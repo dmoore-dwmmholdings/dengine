@@ -54,3 +54,6 @@ target_sources(de_input PRIVATE
 target_sources(de_input PRIVATE
     glyph_table.inc
     glyphs.c)
+
+# DENG-887: touchscreen touches, pointer emulation and gestures.
+target_sources(de_input PRIVATE touch.c)
