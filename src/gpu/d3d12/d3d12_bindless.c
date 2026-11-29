@@ -151,6 +151,11 @@ void de__d3d12_bindless_write_buffer(de_gpu_device *d, u32 index, de__gpu_buffer
     srv.Format = fmt;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    /* DENG-417: a sub-allocated buffer starts `base` bytes into its block resource (a multiple
+     * of 512, so of every pooled stride and of the 4-byte raw word). */
+    const u64 first = elements ? DE__GPU_PAYLOAD(d3d12_buffer, b)->base / (stride ? stride : 4u)
+                               : 0u;
+    srv.Buffer.FirstElement = first;
     srv.Buffer.NumElements = count;
     srv.Buffer.StructureByteStride = stride;
     srv.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
@@ -160,6 +165,7 @@ void de__d3d12_bindless_write_buffer(de_gpu_device *d, u32 index, de__gpu_buffer
         memset(&uav, 0, sizeof uav);
         uav.Format = fmt;
         uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.FirstElement = first;
         uav.Buffer.NumElements = count;
         uav.Buffer.StructureByteStride = stride;
         uav.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;

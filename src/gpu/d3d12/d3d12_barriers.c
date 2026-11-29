@@ -621,6 +621,11 @@ static void legacy_texture(de_gpu_cmd *c, d3d12_cmd *dc, legacy_batch *l, const 
 static void legacy_buffer(de_gpu_cmd *c, d3d12_cmd *dc, legacy_batch *l, const de_gpu_barrier *b,
                           de__gpu_buffer *buf) {
     d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, buf);
+    /* DENG-417: a sub-allocated buffer shares its resource's single legacy state with the rest of
+     * its block. Only UPLOAD and READBACK buffers (never in a barrier) are pooled on the legacy
+     * path, so this is unreachable; skip rather than transition the whole block. */
+    if (db->pooled)
+        return;
     /* Buffers decay to COMMON when an ExecuteCommandLists completes, and legacy submits run one
      * per command list: a state from another recording is COMMON now. */
     const u32 current = db->legacy_serial == dc->serial ? db->legacy_state : DE__D3D12_STATE_COMMON;
@@ -734,6 +739,8 @@ static void record_enhanced(de_gpu_cmd *c, d3d12_cmd *dc, const de_gpu_barrier *
             bb->SyncAfter = (D3D12_BARRIER_SYNC)t.sync_after;
             bb->AccessBefore = (D3D12_BARRIER_ACCESS)t.access_before;
             bb->AccessAfter = (D3D12_BARRIER_ACCESS)t.access_after;
+            /* DENG-417: a sub-allocated buffer syncs its whole block resource (buffer barriers
+             * have no range): more than needed, never less. */
             bb->pResource = DE__GPU_PAYLOAD(d3d12_buffer, rec)->res;
             bb->Offset = 0;
             bb->Size = UINT64_MAX; /* the whole buffer */

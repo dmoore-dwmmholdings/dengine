@@ -12,6 +12,9 @@
  *     signal), with the buffer's ownership released and acquired through COMMON.
  *   - legacy_barriers_forced: the three bodies again on a device forced to legacy ResourceBarrier
  *     (cvar gpu.d3d12.force_legacy_barriers), so CI covers the fallback whatever the adapter.
+ *   - many_small_buffers, legacy_many_small_buffers (DENG-417): 3 x 256 buffers of 256 bytes
+ *     take fewer buffer resources and bytes with sub-allocation than with
+ *     gpu.d3d12.suballoc_max_bytes 0, and copies through pooled buffers keep their neighbours.
  *   - swapchain_present_resize: 120 frames of acquire / clear / present on a hidden 320x240
  *     window, a resize of the window (to 200x150, through SDL) and of the swapchain, 30 more
  * frames, 8 resizes each right after a present (DENG-402: the last present must be done before
@@ -456,6 +459,151 @@ static void body_texture_copy_queue(de_gpu_device *d) {
     de_gpu_fence_destroy(d, consumed);
 }
 
+/* DENG-417: small buffers share block resources. N buffers of each memory kind are made with
+ * gpu.d3d12.suballoc_max_bytes 0 (one placed resource each) and again with the default; the
+ * second run must take fewer ID3D12Resources and fewer bytes. UPLOAD and READBACK buffers are
+ * pooled on both barrier paths, GPU_ONLY ones only with enhanced barriers. Then copies upload ->
+ * GPU_ONLY -> readback through every other pooled buffer must land, and leave the neighbours
+ * (other ranges of the same blocks) as they were. */
+static void set_suballoc(const char *value) {
+    de_cvar cv = de_cvar_find("gpu.d3d12.suballoc_max_bytes");
+    ASSERT_TRUE(cv.id != 0);
+    ASSERT_EQ(de_cvar_set(cv, value), DE_OK);
+}
+
+enum { SMALL_N = 256, SMALL_SIZE = 256, SMALL_COPY = 8 };
+
+typedef struct small_set {
+    de_gpu_buffer gpu[SMALL_N], up[SMALL_N], rb[SMALL_N];
+} small_set;
+
+static void small_create(de_gpu_device *d, small_set *s, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        s->gpu[i] = de_gpu_buffer_create(
+            d, &(de_gpu_buffer_desc){.size = SMALL_SIZE,
+                                     .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC |
+                                              DE_USAGE_COPY_DST,
+                                     .stride = 16,
+                                     .name = "small gpu"});
+        s->up[i] = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = SMALL_SIZE,
+                                                                 .usage = DE_USAGE_COPY_SRC,
+                                                                 .memory = DE_MEM_UPLOAD,
+                                                                 .name = "small upload"});
+        s->rb[i] = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = SMALL_SIZE,
+                                                                 .usage = DE_USAGE_COPY_DST,
+                                                                 .memory = DE_MEM_READBACK,
+                                                                 .name = "small readback"});
+        ASSERT_TRUE(DE_HANDLE_VALID(s->gpu[i]) && DE_HANDLE_VALID(s->up[i]) &&
+                    DE_HANDLE_VALID(s->rb[i]));
+    }
+}
+
+static void small_destroy(de_gpu_device *d, small_set *s, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        de_gpu_buffer_destroy(d, s->gpu[i]);
+        de_gpu_buffer_destroy(d, s->up[i]);
+        de_gpu_buffer_destroy(d, s->rb[i]);
+    }
+    de_gpu_wait_idle(d);
+}
+
+static u64 small_used(de_gpu_device *d) {
+    return de__gpu_mem_kind_used(d, DE_MEM_GPU_ONLY) + de__gpu_mem_kind_used(d, DE_MEM_UPLOAD) +
+           de__gpu_mem_kind_used(d, DE_MEM_READBACK);
+}
+
+static void body_many_small_buffers(de_gpu_device *d) {
+    /* The barrier path is chosen by the device's first command list. */
+    de_gpu_cmd *c = de_gpu_cmd_begin(d, DE_QUEUE_GRAPHICS, "first");
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(de_gpu_queue_submit(d, DE_QUEUE_GRAPHICS, &(de_gpu_submit){.cmds = &c, .cmd_count = 1}),
+              DE_OK);
+    de_gpu_wait_idle(d);
+    const bool enhanced = de__d3d12_enhanced_barriers_active(d);
+    print_mode(d);
+
+    static small_set s;
+    set_suballoc("0");
+    u32 r0 = de__d3d12_buffer_resource_count(d);
+    u64 m0 = small_used(d);
+    small_create(d, &s, SMALL_N);
+    const u32 res_off = de__d3d12_buffer_resource_count(d) - r0;
+    const u64 mem_off = small_used(d) - m0;
+    EXPECT_FALSE(de__d3d12_buffer_pooled(d, s.up[0]));
+    small_destroy(d, &s, SMALL_N);
+
+    set_suballoc("65536");
+    r0 = de__d3d12_buffer_resource_count(d);
+    m0 = small_used(d);
+    small_create(d, &s, SMALL_N);
+    const u32 res_on = de__d3d12_buffer_resource_count(d) - r0;
+    const u64 mem_on = small_used(d) - m0;
+    printf("%u small buffers: %u buffer resources and %llu bytes used without sub-allocation, "
+           "%u and %llu with it\n",
+           3u * SMALL_N, res_off, (unsigned long long)mem_off, res_on,
+           (unsigned long long)mem_on);
+    EXPECT_EQ(res_off, 3u * SMALL_N);
+    EXPECT_LT(res_on, res_off);
+    EXPECT_LT(mem_on, mem_off);
+    /* At most one new block per pooled kind (N * 512 bytes fit in one 4 MiB block). */
+    EXPECT_LE(res_on, enhanced ? 3u : SMALL_N + 2u);
+    EXPECT_TRUE(de__d3d12_buffer_pooled(d, s.up[0]));
+    EXPECT_TRUE(de__d3d12_buffer_pooled(d, s.rb[0]));
+    EXPECT_EQ(de__d3d12_buffer_pooled(d, s.gpu[0]), enhanced);
+    /* Distinct ranges: neighbours do not share an address. */
+    EXPECT_NE(de__d3d12_buffer_address(d, s.up[0]), de__d3d12_buffer_address(d, s.up[1]));
+    EXPECT_NE(de__d3d12_buffer_address(d, s.gpu[0]), de__d3d12_buffer_address(d, s.gpu[1]));
+
+    /* Copies through every other buffer of the first SMALL_COPY. */
+    for (u32 i = 0; i < SMALL_COPY; ++i) {
+        u8 *up = (u8 *)de_gpu_buffer_map(d, s.up[i]);
+        u8 *rb = (u8 *)de_gpu_buffer_map(d, s.rb[i]);
+        ASSERT_TRUE(up && rb);
+        for (u32 k = 0; k < SMALL_SIZE; ++k)
+            up[k] = (u8)(i * 31u + k);
+        memset(rb, 0xEE, SMALL_SIZE);
+    }
+    de_gpu_fence fence = de_gpu_fence_create(d, 0);
+    ASSERT_TRUE(DE_HANDLE_VALID(fence));
+    de_error_clear();
+    c = de_gpu_cmd_begin(d, DE_QUEUE_GRAPHICS, "small copies");
+    ASSERT_TRUE(c != NULL);
+    de_gpu_barrier b[SMALL_COPY];
+    u32 nb = 0;
+    for (u32 i = 0; i < SMALL_COPY; i += 2)
+        b[nb++] = buf_barrier(s.gpu[i], DE_ACCESS_NONE, DE_ACCESS_COPY_DST);
+    de_gpu_cmd_barriers(c, b, nb);
+    for (u32 i = 0; i < SMALL_COPY; i += 2)
+        de_gpu_cmd_copy_buffer(c, s.gpu[i], 0, s.up[i], 0, SMALL_SIZE);
+    nb = 0;
+    for (u32 i = 0; i < SMALL_COPY; i += 2)
+        b[nb++] = buf_barrier(s.gpu[i], DE_ACCESS_COPY_DST, DE_ACCESS_COPY_SRC);
+    de_gpu_cmd_barriers(c, b, nb);
+    for (u32 i = 0; i < SMALL_COPY; i += 2)
+        de_gpu_cmd_copy_buffer(c, s.rb[i], 0, s.gpu[i], 0, SMALL_SIZE);
+    EXPECT_TRUE(de_error_last() == NULL);
+    submit_wait(d, DE_QUEUE_GRAPHICS, c, fence, 1);
+    u32 bad = 0;
+    for (u32 i = 0; i < SMALL_COPY; ++i) {
+        const u8 *rb = (const u8 *)de_gpu_buffer_map(d, s.rb[i]);
+        for (u32 k = 0; k < SMALL_SIZE; ++k) {
+            const u8 want = (i & 1u) ? (u8)0xEE : (u8)(i * 31u + k);
+            if (rb[k] != want) {
+                if (bad == 0)
+                    printf("readback %u byte %u: %u, want %u\n", i, k, rb[k], want);
+                ++bad;
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0u);
+    /* A pooled buffer's name lives in its label, not on the shared block. */
+    char name[64];
+    EXPECT_TRUE(de__d3d12_object_debug_name(d, DE__GPU_BUFFER, s.up[0].id, name, sizeof name));
+    EXPECT_STREQ(name, "small upload");
+    de_gpu_fence_destroy(d, fence);
+    small_destroy(d, &s, SMALL_N);
+}
+
 /* ---------- Tests ---------- */
 
 TEST_F(d3d12, texture_copy_queue_handoff, cmd_fx) {
@@ -712,4 +860,12 @@ TEST_F(d3d12, swapchain_present_resize, sc_fx) {
     f->sc = (de_gpu_swapchain){0};
     de_gpu_wait_idle(d);
     expect_no_debug_errors(d, "the destroy right after a present");
+}
+
+TEST_F(d3d12, many_small_buffers, cmd_fx) {
+    body_many_small_buffers(f->d);
+}
+TEST_F(d3d12, legacy_many_small_buffers, legacy_fx) {
+    body_many_small_buffers(f->d);
+    EXPECT_FALSE(de__d3d12_enhanced_barriers_active(f->d));
 }

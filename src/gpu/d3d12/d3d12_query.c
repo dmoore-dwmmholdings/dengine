@@ -64,7 +64,8 @@ void de__d3d12_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 fir
                                    de__gpu_buffer *dst, u64 dst_off) {
     ID3D12GraphicsCommandList_ResolveQueryData(de__d3d12_cmd(c)->list, payload(h)->heap,
                                                D3D12_QUERY_TYPE_TIMESTAMP, first, count,
-                                               DE__GPU_PAYLOAD(d3d12_buffer, dst)->res, dst_off);
+                                               DE__GPU_PAYLOAD(d3d12_buffer, dst)->res,
+                                               de__d3d12_buffer_base(dst) + dst_off);
 }
 
 u64 de__d3d12_queue_timestamp_frequency(de_gpu_device *d, de_gpu_queue q) {

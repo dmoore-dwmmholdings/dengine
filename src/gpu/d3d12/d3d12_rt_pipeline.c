@@ -172,8 +172,7 @@ void de__d3d12_cmd_dispatch_rays(de_gpu_cmd *c, u32 x, u32 y, u32 z) {
     if (FAILED(ID3D12GraphicsCommandList_QueryInterface(dc->list, &IID_ID3D12GraphicsCommandList4,
                                                         (void **)&list)))
         return;
-    ID3D12Resource *buffer = de__d3d12_buffer_resource(c->device, p->rt_sbt);
-    D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(buffer);
+    D3D12_GPU_VIRTUAL_ADDRESS base = de__d3d12_buffer_address(c->device, p->rt_sbt);
     de__gpu_sbt_layout *l = &p->rt_layout;
     D3D12_DISPATCH_RAYS_DESC args = {0};
     args.RayGenerationShaderRecord = (D3D12_GPU_VIRTUAL_ADDRESS_RANGE){base, l->raygen_size};
