@@ -27,6 +27,8 @@
  *     cache. Their suite is not `mtl`, so they run without shader validation (test_mtl_cmd.c turns
  *     it on for --filter=mtl.*), which leaves a device without an archive
  *     (binary_archive_off_with_shader_validation checks that).
+ *   - mtl_archive.binary_archive_save_request (DENG-920): writes on request (now and on the
+ *     background queue), only when pipelines were added; the next device loads the file.
  *   - scissor_rect, archive_file_name: pure.
  * Metal API validation (MTL_DEBUG_LAYER=1, test_mtl_device.c) and shader validation
  * (test_mtl_cmd.c, for mtl.* tests on the host) are on: a validation error aborts the test. Without
@@ -1046,6 +1048,82 @@ TEST_F(mtl_archive, binary_archive_roundtrip, pipe_fx) {
     d = make_device(f, "");
     EXPECT_EQ(de__mtl_archive_state(d, NULL, NULL, NULL), (u32)DE__MTL_ARCHIVE_NONE);
     run_pipelines(d, &warm, &n);
+    de_gpu_device_destroy(d);
+}
+
+/* Waits up to 5 s for the device's archive writes to reach `n` (background writes). */
+static u32 wait_saves(de_gpu_device *d, u32 n) {
+    for (u32 i = 0; i < 500 && de__mtl_archive_saves(d) < n; ++i)
+        de_sleep_ns(10ull * 1000ull * 1000ull);
+    return de__mtl_archive_saves(d);
+}
+
+/* DENG-920: de__gpu_pipeline_cache_save writes the archive before device destroy (the host's
+ * background and terminate events, the renderer after create), only when pipelines were added,
+ * and a background write runs off the calling thread, safely beside pipeline creation. */
+TEST_F(mtl_archive, binary_archive_save_request, pipe_fx) {
+    need_shaders(f);
+    const char *dir = cache_dir("save-request");
+    de_gpu_device *d = make_device(f, dir);
+    const char *p = NULL;
+    u32 state = de__mtl_archive_state(d, NULL, NULL, &p);
+    char path[512];
+    snprintf(path, sizeof path, "%s", p);
+    if (state != DE__MTL_ARCHIVE_EMPTY) {
+        de_gpu_device_destroy(d);
+        ASSERT_EQ(de_file_delete(path), DE_OK);
+        d = make_device(f, dir);
+    }
+    ASSERT_EQ(de__mtl_archive_state(d, NULL, NULL, NULL), (u32)DE__MTL_ARCHIVE_EMPTY);
+    /* Nothing added: nothing written. */
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_CLEAN);
+    EXPECT_EQ(de__mtl_archive_saves(d), 0u);
+    EXPECT_FALSE(de_path_exists(path));
+
+    u64 ns = 0;
+    u32 n = 0;
+    run_pipelines(d, &ns, &n);
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_SAVED);
+    EXPECT_EQ(de__mtl_archive_saves(d), 1u);
+    EXPECT_TRUE(de_path_exists(path));
+    /* Idempotent: again, and after the same pipelines again (archive hits add nothing). */
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_CLEAN);
+    run_pipelines(d, &ns, &n);
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_CLEAN);
+    EXPECT_EQ(de__mtl_archive_saves(d), 1u);
+    de_gpu_device_destroy(d); /* nothing new: destroy writes nothing either */
+
+    /* Background: a fresh archive, written off this thread while pipelines are created here. */
+    ASSERT_EQ(de_file_delete(path), DE_OK);
+    d = make_device(f, dir);
+    ASSERT_EQ(de__mtl_archive_state(d, NULL, NULL, NULL), (u32)DE__MTL_ARCHIVE_EMPTY);
+    run_pipelines(d, &ns, &n);
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, true), DE__GPU_CACHE_QUEUED);
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, true), DE__GPU_CACHE_QUEUED); /* coalesced */
+    run_pipelines(d, &ns, &n); /* beside the write: hits, or adds that wait for it */
+    EXPECT_EQ(wait_saves(d, 1), 1u);
+    EXPECT_TRUE(de_path_exists(path));
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_CLEAN);
+    EXPECT_EQ(de__mtl_archive_saves(d), 1u);
+    de__gpu_pipeline_stats st;
+    de__gpu_pipeline_stats_get(d, &st);
+    EXPECT_EQ(st.cache_saves, 3u);
+    de_gpu_device_destroy(d);
+
+    /* The next device loads what the background write wrote: every pipeline is a hit. */
+    d = make_device(f, dir);
+    EXPECT_EQ(de__mtl_archive_state(d, NULL, NULL, NULL), (u32)DE__MTL_ARCHIVE_LOADED);
+    run_pipelines(d, &ns, &n);
+    u32 hits = 0, misses = 0;
+    (void)de__mtl_archive_state(d, &hits, &misses, NULL);
+    EXPECT_GE(hits, 3u);
+    EXPECT_EQ(misses, 0u);
+    de_gpu_device_destroy(d);
+
+    /* No cache: "" */
+    d = make_device(f, "");
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, true), DE__GPU_CACHE_NONE);
+    EXPECT_EQ(de__gpu_pipeline_cache_save(d, false), DE__GPU_CACHE_NONE);
     de_gpu_device_destroy(d);
 }
 

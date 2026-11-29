@@ -317,6 +317,16 @@ void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out) {
     out->owner = de_atomic_load_u64(&d->pipelines_owner, DE_ATOMIC_RELAXED);
     out->owner_ns = de_atomic_load_u64(&d->pipeline_owner_ns, DE_ATOMIC_RELAXED);
     out->yields = de_atomic_load_u64(&d->pipeline_yields, DE_ATOMIC_RELAXED);
+    out->cache_saves = de_atomic_load_u64(&d->pipeline_cache_saves, DE_ATOMIC_RELAXED);
+}
+
+de__gpu_cache_save de__gpu_pipeline_cache_save(de_gpu_device *d, bool background) {
+    if (!d)
+        return DE__GPU_CACHE_NONE;
+    (void)de_atomic_fetch_add_u64(&d->pipeline_cache_saves, 1, DE_ATOMIC_RELAXED);
+    if (!d->vt->pipeline_cache_save)
+        return DE__GPU_CACHE_NONE;
+    return (de__gpu_cache_save)d->vt->pipeline_cache_save(d, background);
 }
 
 void de__gpu_set_owner_yield(de_gpu_device *d, de__gpu_owner_yield_fn fn, void *user,
@@ -424,6 +434,7 @@ de_result de_gpu_device_create(const de_gpu_device_desc *desc, de_gpu_device **o
     de_atomic_init_u64(&d->pipelines_owner, 0);
     de_atomic_init_u64(&d->pipeline_owner_ns, 0);
     de_atomic_init_u64(&d->pipeline_yields, 0);
+    de_atomic_init_u64(&d->pipeline_cache_saves, 0); /* DENG-920 */
 
     /* Heaps first: the backend's device_create registers its memory classes. */
     de_result r = de__gpu_heaps_init(d);

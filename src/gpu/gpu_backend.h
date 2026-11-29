@@ -389,6 +389,11 @@ typedef struct de__gpu_backend_vtable {
     /* DENG-734: reserved descriptors between the shared buffer and acceleration ranges.
      * D3D12 puts its buffers' read-only views here; zero preserves ordinary shared numbering. */
     u32 bindless_shared_buffer_srv_count;
+    /* DENG-920: writes the persistent pipeline cache (Metal: the MTLBinaryArchive) when
+     * pipelines were added since it was loaded or last written. `background`: queue the write on
+     * a backend thread and return at once; otherwise write before returning. Any thread, safe
+     * with pipeline creation. Returns a de__gpu_cache_save value. NULL: no persistent cache. */
+    u32 (*pipeline_cache_save)(de_gpu_device *d, bool background);
 } de__gpu_backend_vtable;
 
 /** Backends compiled into the build. Each backend task adds its declaration here. */
@@ -415,6 +420,10 @@ void de__gpu_null_heap_counts(de_gpu_device *d, u32 *live, u64 *bytes, u32 *crea
  * DE__GPU_TEXTURE, handle id): false when it is not a placed resource of a null device. */
 bool de__gpu_null_placement(de_gpu_device *d, de__gpu_kind kind, u32 id, de__gpu_heap **heap,
                             u64 *offset);
+/** DENG-920: the null backend's stand-in for a persistent pipeline cache. A pipeline creation
+ * marks it dirty; de__gpu_pipeline_cache_save "writes" it (counts, no file) only when dirty.
+ * Returns the writes so far; 0 for a device of another backend. */
+u32 de__gpu_null_cache_writes(de_gpu_device *d);
 
 /*
  * Null backend command log (DENG-172; DENG-173 extends it: add ops at the end, append-only). With
@@ -580,6 +589,7 @@ struct de_gpu_device {
      * set once by the backend's device_create and read only on the owner thread. */
     u32 owner_thread;
     de_atomic_u64 pipelines_created, pipelines_owner, pipeline_owner_ns, pipeline_yields;
+    de_atomic_u64 pipeline_cache_saves; /* DENG-920: de__gpu_pipeline_cache_save calls */
     de__gpu_owner_yield_fn owner_yield;
     void *owner_yield_user;
     u64 owner_yield_budget_ns;
@@ -635,6 +645,7 @@ u64 de__gpu_wait_idle_count(de_gpu_device *d);
  * owner-yield calls. */
 typedef struct de__gpu_pipeline_stats {
     u64 created, owner, owner_ns, yields;
+    u64 cache_saves; /**< DENG-920: de__gpu_pipeline_cache_save calls (requests, not writes) */
 } de__gpu_pipeline_stats;
 void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out);
 /** DENG-919: while pipelines are created on the owner thread, de_gpu_pipeline_create calls
@@ -644,6 +655,24 @@ void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out);
  * on the null backend. Call before any pipeline is created. */
 void de__gpu_set_owner_yield(de_gpu_device *d, de__gpu_owner_yield_fn fn, void *user,
                              u64 budget_ns);
+
+/** DENG-920: what de__gpu_pipeline_cache_save did. */
+typedef enum de__gpu_cache_save {
+    DE__GPU_CACHE_NONE,   /**< no persistent pipeline cache (backend or device without one) */
+    DE__GPU_CACHE_CLEAN,  /**< nothing new since it was loaded or last written: no write */
+    DE__GPU_CACHE_SAVED,  /**< written before the call returned */
+    DE__GPU_CACHE_QUEUED, /**< a background write is queued (it skips the file when clean) */
+    DE__GPU_CACHE_FAILED  /**< the write failed (logged); the cache stays dirty */
+} de__gpu_cache_save;
+/**
+ * DENG-920: writes the device's persistent pipeline cache now (`background` false) or on a
+ * backend thread (`background` true), when pipelines were added since it was loaded or last
+ * written; a second call with nothing new writes nothing. Device destroy still writes it too,
+ * but on iOS that rarely runs, so the host calls this on the app's background and terminate
+ * events and the renderer calls it (background) after de_renderer_create. Any thread; safe with
+ * pipeline creation. NULL device: DE__GPU_CACHE_NONE.
+ */
+de__gpu_cache_save de__gpu_pipeline_cache_save(de_gpu_device *d, bool background);
 /** Live objects of one kind (created, not destroyed). */
 u32 de__gpu_live_count(de_gpu_device *d, de__gpu_kind kind);
 /** Indices handed out in one bindless space. */

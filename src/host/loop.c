@@ -33,6 +33,7 @@
 #endif
 #if DE_HAS_GPU
 #include <dengine/de_gpu.h> /* DENG-886: de_gpu_wait_idle before a suspend */
+#include "gpu/gpu_backend.h" /* DENG-920: de__gpu_pipeline_cache_save */
 #endif
 
 #include <errno.h>
@@ -214,8 +215,12 @@ void de__loop_app_event(de__host *h, const de_app_event *ev) {
                 de__render_world_wait_idle(h->engine->renderer);
 #endif
 #if DE_HAS_GPU
-            if (h->engine->gpu != NULL)
+            if (h->engine->gpu != NULL) {
                 de_gpu_wait_idle(h->engine->gpu);
+                /* DENG-920: iOS ends a suspended app without device destroy, so the pipeline
+                 * cache is written now (only when pipelines were added since the last write). */
+                (void)de__gpu_pipeline_cache_save(h->engine->gpu, false);
+            }
 #endif
             h->loop_suspended = true;
             ++h->loop_suspends;
@@ -230,6 +235,11 @@ void de__loop_app_event(de__host *h, const de_app_event *ev) {
         break;
     case DE_EV_APP_TERMINATING:
         DE_INFO(h->log, "the OS is ending the app");
+#if DE_HAS_GPU
+        /* DENG-920: the process may end before device destroy runs. */
+        if (h->engine->gpu != NULL)
+            (void)de__gpu_pipeline_cache_save(h->engine->gpu, false);
+#endif
         loop_lifecycle(h, DE__LIFECYCLE_TERMINATE);
         de_engine_request_quit(h->engine);
         break;

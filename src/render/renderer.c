@@ -415,6 +415,10 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     r->stats.create_pipelines = (u32)(pipes1.created - pipes0.created);
     r->stats.create_pipeline_ms = (f32)((double)(pipes1.owner_ns - pipes0.owner_ns) / 1e6);
     r->stats.create_yields = (u32)(pipes1.yields - pipes0.yields);
+    /* DENG-920: write the pipelines just compiled to the persistent cache off the main thread,
+     * so the next launch loads them even when this process never reaches device destroy (iOS). */
+    if (r->stats.create_pipelines > 0)
+        (void)de__gpu_pipeline_cache_save(r->dev, true);
     DE_INFO(r->log, "renderer: %s (%s), tier %s, %u frames in flight%s", r->caps.device_name,
             de_gpu_backend_name(r->caps.backend), r->settings.tier == DE_TIER_RT ? "rt" : "base",
             r->frames_in_flight, DE_HANDLE_VALID(r->swapchain) ? "" : ", offscreen");

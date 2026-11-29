@@ -125,15 +125,20 @@ typedef struct mtl_device {
     de_mutex library_lock; /* the library cache and the ICB kernel */
     void *libraries;       /* NSMutableDictionary: blob hash -> id<MTLLibrary>, retained */
     void *icb_kernel; /* id<MTLComputePipelineState> of the ICB encoder (first use), retained */
-    de_mutex archive_lock;   /* the archive's additions and counters */
-    void *archive;           /* NSArray of one id<MTLBinaryArchive>, retained; NULL without one */
-    u32 archive_state;       /* DE__MTL_ARCHIVE_* */
-    u32 archive_hits;        /* pipelines found in the archive */
-    u32 archive_misses;      /* pipelines compiled (and added) */
-    bool archive_dirty;      /* pipelines added since it was loaded */
-    u64 pipeline_ns;         /* time spent in pipeline creation (logged at destroy) */
-    char archive_vpath[256]; /* virtual path of the archive file ("" without one) */
-    char archive_path[1024]; /* its native path */
+    de_mutex archive_lock; /* the archive's additions and counters */
+    void *archive;         /* NSArray of one id<MTLBinaryArchive>, retained; NULL without one */
+    u32 archive_state;     /* DE__MTL_ARCHIVE_* */
+    u32 archive_hits;      /* pipelines found in the archive */
+    u32 archive_misses;    /* pipelines compiled (and added) */
+    bool archive_dirty;    /* pipelines added since it was loaded or last written */
+    /* DENG-920: writes outside device destroy (de__mtl_archive_save_now / _later). */
+    de_mutex archive_save_lock; /* one write at a time (the temporary file name is per process) */
+    void *archive_queue;        /* dispatch_queue_t (serial, utility QoS) of background writes */
+    de_atomic_u32 archive_save_queued; /* a background write is queued and has not started */
+    u32 archive_saves;                 /* files written; under archive_lock */
+    u64 pipeline_ns;                   /* time spent in pipeline creation (logged at destroy) */
+    char archive_vpath[256];           /* virtual path of the archive file ("" without one) */
+    char archive_path[1024];           /* its native path */
 
     /* DENG-407: the texture objects of the storage table that residency names with write usage
      * (mtl_bindless.m, mtl_residency.m), under heap_lock: every one on the useHeaps: path (it
@@ -554,8 +559,14 @@ enum {
 /** Opens (or starts) the archive of desc->pipeline_cache_dir at device creation. Never fails:
  * without one, pipelines are compiled every time. */
 void de__mtl_archive_open(de_gpu_device *d, const de_gpu_device_desc *desc);
-/** Writes the archive back (atomically) when pipelines were added; device destroy. */
+/** Device destroy: waits for a queued background write, logs the creation totals, and writes
+ * the archive back (atomically) when pipelines were added since the last write. */
 void de__mtl_archive_save(de_gpu_device *d);
+/** DENG-920 (vtable pipeline_cache_save): writes the archive now, or queues the write on the
+ * archive's serial queue (`background`). A de__gpu_cache_save value. Any thread. */
+u32 de__mtl_archive_save_request(de_gpu_device *d, bool background);
+/** DENG-920: archive files written by this device (tests). */
+u32 de__mtl_archive_saves(de_gpu_device *d);
 void de__mtl_archive_close(de_gpu_device *d);
 /** NSArray<id<MTLBinaryArchive>> for a pipeline descriptor's binaryArchives (not retained), or
  * NULL without an archive. */
