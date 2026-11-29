@@ -5,6 +5,7 @@
 #   tools/ios/sim_smoke.sh [--app <path.app>] [--bundle-id <id>] [--out <dir>]
 #                          [--frames N] [--expect <log line>] [--devices "<type>;<type>"]
 #                          [--timeout <seconds>] [--rotate N] [--keep]
+#                          [--args "<app arguments>"] [--udids "<udid>;<udid>"]
 #
 #   --app        the simulator .app (default: build/ios-sim-debug/examples/hello_triangle/
 #                hello_triangle.app)
@@ -21,6 +22,12 @@
 #                <device>-portrait-again.png; the orientation and safe-area lines go to
 #                <device>-orientation.txt (simctl has no rotate command: the app rotates itself)
 #   --keep       leave the simulators booted (default: shut down and delete them)
+#   --args       more arguments for the app, split on spaces (e.g. "+sample.rotate 600" for a
+#                game run by the engine host, which reads `+name value` cvars)
+#   --udids      DENG-891: use these booted simulators, one per --devices entry, instead of
+#                creating them; they are not shut down or deleted, the app is only terminated
+#                (default: the DE_IOS_SIM_UDIDS environment variable; tools/ios/run_sim_tests.sh
+#                sets it)
 #
 # Each device type gets its own simulator, created for this run as
 # "dengine-ios-ci-<iphone|ipad>-<n>", booted without the Simulator app (headless), and deleted at
@@ -39,6 +46,8 @@ devices="iPhone 17 Pro;iPad Pro 13-inch (M5)"
 timeout_s=120
 keep=0
 rotate=0
+app_args=""
+udids="${DE_IOS_SIM_UDIDS:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -51,7 +60,9 @@ while [[ $# -gt 0 ]]; do
     --timeout) timeout_s="$2"; shift 2 ;;
     --rotate) rotate="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
-    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
+    --args) app_args="$2"; shift 2 ;;
+    --udids) udids="$2"; shift 2 ;;
+    -h | --help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "sim_smoke: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -118,22 +129,37 @@ shoot() {
 failed=0
 n=0
 IFS=';' read -r -a types <<<"$devices"
+given=()
+if [[ -n "$udids" ]]; then
+    IFS=';' read -r -a given <<<"$udids"
+    if [[ ${#given[@]} -ne ${#types[@]} ]]; then
+        echo "sim_smoke: --udids has ${#given[@]} entries for ${#types[@]} --devices" >&2
+        exit 2
+    fi
+    keep=1 # the caller owns these simulators
+fi
 for type in "${types[@]}"; do
     n=$((n + 1))
     tag="$(echo "$type" | tr -c 'A-Za-z0-9\n' '-' | tr -s '-' | sed 's/-$//')"
-    runtime="$(runtime_for "$type")"
-    if [[ -z "$runtime" ]]; then
-        echo "sim_smoke: no iOS runtime supports '$type'" >&2
-        exit 2
+    if [[ ${#given[@]} -gt 0 ]]; then
+        udid="${given[$((n - 1))]}"
+        echo "sim_smoke: $type -> the caller's simulator $udid"
+        xcrun simctl bootstatus "$udid" -b >/dev/null
+    else
+        runtime="$(runtime_for "$type")"
+        if [[ -z "$runtime" ]]; then
+            echo "sim_smoke: no iOS runtime supports '$type'" >&2
+            exit 2
+        fi
+        family=iphone
+        [[ "$type" == iPad* ]] && family=ipad
+        name="dengine-ios-ci-$family-$n"
+        udid="$(xcrun simctl create "$name" "$type" "$runtime")"
+        created+=("$udid")
+        echo "sim_smoke: $type ($runtime) -> $name $udid"
+        xcrun simctl boot "$udid"
+        xcrun simctl bootstatus "$udid" -b >/dev/null
     fi
-    family=iphone
-    [[ "$type" == iPad* ]] && family=ipad
-    name="dengine-ios-ci-$family-$n"
-    udid="$(xcrun simctl create "$name" "$type" "$runtime")"
-    created+=("$udid")
-    echo "sim_smoke: $type ($runtime) -> $name $udid"
-    xcrun simctl boot "$udid"
-    xcrun simctl bootstatus "$udid" -b >/dev/null
     xcrun simctl install "$udid" "$app"
 
     log="$out/$tag.log"
@@ -141,6 +167,10 @@ for type in "${types[@]}"; do
     # --console-pty: the app's stdout and stderr; simctl returns when the app exits.
     extra=()
     [[ "$rotate" -gt 0 ]] && extra=(--rotate "$rotate")
+    if [[ -n "$app_args" ]]; then
+        read -r -a more <<<"$app_args"
+        extra+=("${more[@]}")
+    fi
     xcrun simctl launch --console-pty --terminate-running-process "$udid" "$bundle_id" \
         --frames "$frames" "${extra[@]+"${extra[@]}"}" >"$log" 2>&1 &
     launcher=$!
@@ -202,7 +232,9 @@ for type in "${types[@]}"; do
         tail -n 20 "$log" >&2 || true
         failed=1
     fi
-    if [[ $keep -eq 0 ]]; then
+    if [[ ${#given[@]} -gt 0 ]]; then
+        xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true
+    elif [[ $keep -eq 0 ]]; then
         xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
     fi
 done

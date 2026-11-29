@@ -5,11 +5,15 @@
 # runs, the interruption and the background pause the output, and the foreground resumes it.
 #
 #   tools/ios/audio_smoke.sh [--app <path.app>] [--out <dir>] [--device "<type>"] [--keep]
+#                            [--udid <udid>]
 #
 #   --app     the simulator .app (default: build/ios-sim-debug/examples/audio_tone/audio_tone.app)
 #   --out     where the log and the screenshot go (default: build/ios-audio-smoke)
 #   --device  the simulator device type (default "iPhone 17 Pro")
 #   --keep    leave the simulator booted (default: shut it down and delete it)
+#   --udid    DENG-891: use this booted simulator instead of creating one; it is not shut down
+#             or deleted (default: the first entry of DE_IOS_SIM_UDIDS, which
+#             tools/ios/run_sim_tests.sh sets)
 #
 # The simulator ("dengine-ios-audio-1") is created for this run and deleted at the end, also on
 # failure or Ctrl-C; the script never touches other simulators. Timeline: the app plays for 16 s
@@ -23,13 +27,15 @@ app="$here/build/ios-sim-debug/examples/audio_tone/audio_tone.app"
 out="$here/build/ios-audio-smoke"
 device="iPhone 17 Pro"
 keep=0
+given="${DE_IOS_SIM_UDIDS%%;*}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --app) app="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --device) device="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
-    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+    --udid) given="$2"; shift 2 ;;
+    -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "audio_smoke: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -52,7 +58,7 @@ for r in json.load(sys.stdin)["runtimes"]:
             best = (v, r["identifier"])
 print(best[1] if best else "")
 ' "$device")"
-if [[ -z "$runtime" ]]; then
+if [[ -z "$runtime" && -z "$given" ]]; then
     echo "audio_smoke: no iOS runtime supports '$device'" >&2
     exit 2
 fi
@@ -61,16 +67,26 @@ udid=""
 launcher=""
 cleanup() {
     [[ -n "$launcher" ]] && kill "$launcher" >/dev/null 2>&1 || true
+    if [[ -n "$given" && -n "$udid" ]]; then # the caller owns the simulator
+        xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true
+        return 0
+    fi
     [[ $keep -eq 1 || -z "$udid" ]] && return 0
     xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
     xcrun simctl delete "$udid" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
-udid="$(xcrun simctl create dengine-ios-audio-1 "$device" "$runtime")"
-echo "audio_smoke: $device ($runtime) -> $udid"
-xcrun simctl boot "$udid"
-xcrun simctl bootstatus "$udid" -b >/dev/null
+if [[ -n "$given" ]]; then
+    udid="$given"
+    echo "audio_smoke: the caller's simulator $udid"
+    xcrun simctl bootstatus "$udid" -b >/dev/null
+else
+    udid="$(xcrun simctl create dengine-ios-audio-1 "$device" "$runtime")"
+    echo "audio_smoke: $device ($runtime) -> $udid"
+    xcrun simctl boot "$udid"
+    xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
 xcrun simctl install "$udid" "$app"
 
 log="$out/audio_tone.log"
