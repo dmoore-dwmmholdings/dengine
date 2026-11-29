@@ -8,7 +8,7 @@ static d3d12_cmd *cmd(de_gpu_cmd *c) {
     return de__gpu_cmd_payload(c);
 }
 static u64 address(de__gpu_buffer *b) {
-    return ID3D12Resource_GetGPUVirtualAddress(DE__GPU_PAYLOAD(d3d12_buffer, b)->res);
+    return de__d3d12_buffer_va(b);
 }
 static u64 buffer_address(de_gpu_device *d, de_gpu_buffer h) {
     de__gpu_buffer *b = de__gpu_get_buffer(d, h);
@@ -261,8 +261,9 @@ void de__d3d12_accel_emit(de_gpu_cmd *c, de__gpu_accel *a) {
     transition(c, v->postbuild, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COPY_SOURCE);
     ID3D12GraphicsCommandList_CopyBufferRegion(
-        cmd(c)->list, DE__GPU_PAYLOAD(d3d12_buffer, v->readback)->res, 0,
-        DE__GPU_PAYLOAD(d3d12_buffer, v->postbuild)->res, 0, 8);
+        cmd(c)->list, DE__GPU_PAYLOAD(d3d12_buffer, v->readback)->res,
+        de__d3d12_buffer_base(v->readback), DE__GPU_PAYLOAD(d3d12_buffer, v->postbuild)->res,
+        de__d3d12_buffer_base(v->postbuild), 8);
 }
 bool de__d3d12_accel_read(de_gpu_device *d, de__gpu_accel *a, u64 *bytes) {
     (void)d;
