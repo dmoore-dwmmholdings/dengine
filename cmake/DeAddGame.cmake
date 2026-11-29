@@ -3,7 +3,8 @@
 # de_add_game(NAME <name>
 #             SOURCES <file>...
 #             [GAME_TOML <file>]
-#             [ASSETS <assets.toml> [PACK_NAME <name>]])
+#             [ASSETS <assets.toml> [PACK_NAME <name>]]
+#             [IOS_BUNDLE <de_ios_bundle() arguments>...])
 #
 #   NAME       The game's target name (lower_snake_case is usual).
 #   SOURCES    The game's sources, relative to the calling CMakeLists.txt. One of them defines
@@ -22,8 +23,17 @@
 #              build); otherwise configure warns and no pack is made. The pack is rebuilt when
 #              the manifest or a file below its directory changes (re-run configure after adding
 #              files). The target <name>_pack builds it; the game target depends on it.
+#              iOS (DENG-893): the cook runs in every build type, because an iOS build has no
+#              in-process cooker. A cross build cannot run its own de-cook, so it runs the host's
+#              (DE_HOST_TOOLS_DIR, cmake/DeHostTools.cmake) with the SDK environment that makes
+#              its metallibs iOS ones, and copies the pack into the .app, which is game:/.
 #   PACK_NAME  The pack file name without .dpak (default: game). Packs mount in file-name order,
 #              later names override earlier ones.
+#   IOS_BUNDLE iOS only (ignored elsewhere): arguments passed to de_ios_bundle() as they are,
+#              for example IOS_BUNDLE DISPLAY_NAME "Sky Hop" DEVICE_FAMILY iphone
+#              ORIENTATIONS portrait (bundle id, version, orientations, device family, icon
+#              catalog, launch screen, entitlements: see cmake/DeIos.cmake). On iOS the bundle
+#              also gets game.toml, the ASSETS manifest (under its own file name) and the pack.
 #
 # The game directory is <current binary dir>/<name>. It holds the game binary and game.toml, and
 # it is `game:/` at run time: `dengine --game` mounts the library's directory, and a Shipping
@@ -40,8 +50,9 @@
 #   de_host_desc.static_api = de_game_get_api(). Nothing is loaded at run time. `run_<name>`
 #   runs the executable.
 #
-#   iOS and iPadOS (DENG-886): always the static form, as a flat app bundle <dir>/<name>.app
-#   (de_ios_bundle in cmake/DeIos.cmake). game.toml is copied into the bundle, which is game:/.
+#   iOS and iPadOS (DENG-886, DENG-889): always the static form, as a flat app bundle
+#   <dir>/<name>.app (de_ios_bundle in cmake/DeIos.cmake). game.toml and the ASSETS pack are
+#   copied into the bundle, which is game:/.
 #   There is no run_<name> target: install and launch with xcrun simctl (tools/ios/sim_smoke.sh).
 #
 # Linking rule: the engine is linked into the host, never into a game library. The library
@@ -60,6 +71,7 @@
 # are added after src/, so both can call de_add_game().
 include_guard(GLOBAL)
 include(DeIos)
+include(DeHostTools)
 
 if(DE_IS_SHIPPING)
     set(_de_game_dylib FALSE)
@@ -116,7 +128,8 @@ function(de__game_library target dir)
 endfunction()
 
 function(de_add_game)
-    cmake_parse_arguments(PARSE_ARGV 0 G "" "NAME;GAME_TOML;ASSETS;PACK_NAME" "SOURCES")
+    cmake_parse_arguments(PARSE_ARGV 0 G "" "NAME;GAME_TOML;ASSETS;PACK_NAME"
+                          "SOURCES;IOS_BUNDLE")
     if(G_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "de_add_game: unknown arguments: ${G_UNPARSED_ARGUMENTS}")
     endif()
@@ -178,7 +191,23 @@ function(de_add_game)
             if(G_GAME_TOML)
                 list(APPEND resources "${dir}/game.toml")
             endif()
-            de_ios_bundle(${G_NAME} RESOURCES ${resources})
+            # The pack first: it is a bundle resource, and the bundle is signed after the
+            # resources are copied.
+            if(G_ASSETS)
+                de__game_pack(${G_NAME} "${dir}" "${G_ASSETS}" "${G_PACK_NAME}")
+                get_target_property(_pack ${G_NAME} DE_GAME_PACK)
+                if(_pack)
+                    list(APPEND resources "${_pack}")
+                endif()
+                # The manifest too: the game loads it (game:/<file name>) for the asset ids and
+                # types, and the pack overrides its sources. Nothing else from the source tree.
+                get_target_property(_manifest ${G_NAME} DE_GAME_ASSETS)
+                list(APPEND resources "${_manifest}")
+            endif()
+            # IOS_BUNDLE RESOURCES are added to these (one RESOURCES list for de_ios_bundle).
+            cmake_parse_arguments(_ib "" "" "RESOURCES" ${G_IOS_BUNDLE})
+            de_ios_bundle(${G_NAME} ${_ib_UNPARSED_ARGUMENTS}
+                          RESOURCES ${resources} ${_ib_RESOURCES})
         else()
             add_custom_target(run_${G_NAME}
                 COMMAND ${G_NAME}
@@ -192,7 +221,9 @@ function(de_add_game)
     endif()
     set_target_properties(${G_NAME} PROPERTIES DE_GAME_DIR "${dir}" DE_GAME_FORM ${form})
     if(G_ASSETS)
-        de__game_pack(${G_NAME} "${dir}" "${G_ASSETS}" "${G_PACK_NAME}")
+        if(NOT IOS) # iOS cooked it above, before the bundle
+            de__game_pack(${G_NAME} "${dir}" "${G_ASSETS}" "${G_PACK_NAME}")
+        endif()
     elseif(G_PACK_NAME)
         message(FATAL_ERROR "de_add_game(${G_NAME}): PACK_NAME needs ASSETS")
     endif()
@@ -221,6 +252,10 @@ function(de__game_pack game dir manifest pack)
     # are single-config (Ninja). A multi-config generator is not supported: it gets a status line
     # and no pack. Global property, not DE_MULTI_CONFIG: a game calls this from its own
     # directory, where the engine's directory variables are not set.
+    if(IOS)
+        de__game_pack_ios(${game} "${dir}" "${manifest}" "${pack}")
+        return()
+    endif()
     get_property(multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
     if(multi)
         message(STATUS "de_add_game(${game}): ASSETS is not cooked with a multi-config "
@@ -255,6 +290,42 @@ function(de__game_pack game dir manifest pack)
                 --out "${dir}" --pack-name "${pack}" --cache "${cache}" --quiet
         DEPENDS de-cook ${inputs}
         COMMENT "Cooking ${game} assets into ${pack}.dpak"
+        VERBATIM)
+    add_custom_target(${game}_pack DEPENDS "${out}")
+    set_target_properties(${game}_pack PROPERTIES FOLDER "dengine/games")
+    add_dependencies(${game} ${game}_pack)
+    if(TARGET ${game}_static)
+        add_dependencies(${game}_static ${game}_pack)
+    endif()
+    set_target_properties(${game} PROPERTIES DE_GAME_PACK "${out}")
+endfunction()
+
+# DENG-893: the iOS form of de__game_pack(), in every build type (iOS has no in-process cooker).
+# The host de-cook runs under DE_HOST_COOK_ENV so that its metallibs are for this SDK. dpak has
+# no iOS platform id yet, so the pack is cooked as `--platform macos` (Metal). Its own cache:
+# the cook cache key does not see the SDK environment.
+function(de__game_pack_ios game dir manifest pack)
+    de_host_tool(host_cook de-cook)
+    if(NOT host_cook)
+        message(WARNING "de_add_game(${game}): ASSETS is not cooked: no host de-cook in "
+                        "DE_HOST_TOOLS_DIR ('${DE_HOST_TOOLS_DIR}'). Build it first "
+                        "(cmake --build --preset dev --target de-cook de_engine_shaders_tool) "
+                        "and re-run configure; without ${pack}.dpak the game's own assets "
+                        "will not load")
+        return()
+    endif()
+    cmake_path(GET manifest PARENT_PATH manifest_dir)
+    file(GLOB_RECURSE inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${manifest_dir}/*")
+    list(FILTER inputs EXCLUDE REGEX "/\\.decache/|/\\.git/|/\\.DS_Store$")
+    set(out "${dir}/${pack}.dpak")
+    set(cache "${CMAKE_CURRENT_BINARY_DIR}/${game}_decache_${DE_IOS_SDK}")
+    file(MAKE_DIRECTORY "${cache}")
+    add_custom_command(
+        OUTPUT "${out}"
+        COMMAND ${DE_HOST_COOK_ENV} "${host_cook}" cook "${manifest}" --platform macos
+                --out "${dir}" --pack-name "${pack}" --cache "${cache}" --quiet
+        DEPENDS "${host_cook}" ${inputs}
+        COMMENT "Cooking ${game} assets into ${pack}.dpak (host de-cook, ${DE_IOS_SDK})"
         VERBATIM)
     add_custom_target(${game}_pack DEPENDS "${out}")
     set_target_properties(${game}_pack PROPERTIES FOLDER "dengine/games")

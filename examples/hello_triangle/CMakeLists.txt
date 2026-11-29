@@ -47,25 +47,26 @@ _ht_add_executable(hello_triangle)
 # build directory with the tools, such as build/dev; docs/building.md). The pack goes into the bundle
 # as game:/hello.dpak; main.c reads nothing from the source tree on iOS.
 if(IOS)
+    include(DeHostTools)
     set(_ht_resources "")
-    set(DE_HOST_TOOLS_DIR "" CACHE PATH
-        "iOS: a host (macOS) build directory that has de-cook, for cooking packs")
-    find_program(_ht_host_cook de-cook PATHS "${DE_HOST_TOOLS_DIR}"
-                 PATH_SUFFIXES tools/cook bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    de_host_tool(_ht_host_cook de-cook)
     if(_ht_host_cook)
         set(_ht_pack "${CMAKE_CURRENT_BINARY_DIR}/ios_pack/hello.dpak")
+        set(_ht_cache "${CMAKE_CURRENT_BINARY_DIR}/ios_pack/cache_${DE_IOS_SDK}")
+        file(MAKE_DIRECTORY "${_ht_cache}")
         file(GLOB_RECURSE _ht_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false
              "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*" "${CMAKE_CURRENT_SOURCE_DIR}/textures/*")
-        # --platform macos: dpak has no iOS platform id (an iOS build reads macOS packs) and the
-        # metallib from the host's Metal toolchain loads on the arm64 simulator and devices.
+        # --platform macos: dpak has no iOS platform id (an iOS build reads macOS packs).
+        # DE_HOST_COOK_ENV (DENG-893) makes the host Metal compiler target this iOS SDK, so the
+        # metallibs are iOS (device) or iOS simulator ones, not macOS ones.
         add_custom_command(
             OUTPUT "${_ht_pack}"
-            COMMAND "${_ht_host_cook}" cook "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml"
+            COMMAND ${DE_HOST_COOK_ENV} "${_ht_host_cook}" cook
+                    "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml"
                     --platform macos --out "${CMAKE_CURRENT_BINARY_DIR}/ios_pack"
-                    --cache "${CMAKE_CURRENT_BINARY_DIR}/ios_pack/cache" --pack-name hello
-                    --quiet
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml" ${_ht_inputs}
-            COMMENT "Cooking hello_triangle's shaders with the host de-cook"
+                    --cache "${_ht_cache}" --pack-name hello --quiet
+            DEPENDS "${_ht_host_cook}" "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml" ${_ht_inputs}
+            COMMENT "Cooking hello_triangle's shaders with the host de-cook (${DE_IOS_SDK})"
             VERBATIM)
         add_custom_target(hello_triangle_pack DEPENDS "${_ht_pack}")
         add_dependencies(hello_triangle hello_triangle_pack)
