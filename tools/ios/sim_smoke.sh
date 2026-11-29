@@ -16,8 +16,9 @@
 #                (default "iPhone 17 Pro;iPad Pro 13-inch (M5)")
 #   --timeout    seconds to wait for the app to exit, per device (default 120)
 #   --rotate     DENG-888: pass --rotate N to the app (landscape at frame N, portrait at 2N;
-#                give --frames above 3N; N frames must last over 3 s at 120 Hz, e.g. 600) and take <device>-portrait.png, <device>-landscape.png
-#                and <device>-portrait-again.png; the orientation and safe-area lines go to
+#                give --frames above 3N; N frames must last over 3 s at 120 Hz, e.g. 600)
+#                and take <device>-portrait.png, <device>-landscape.png and
+#                <device>-portrait-again.png; the orientation and safe-area lines go to
 #                <device>-orientation.txt (simctl has no rotate command: the app rotates itself)
 #   --keep       leave the simulators booted (default: shut down and delete them)
 #
