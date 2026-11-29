@@ -8,7 +8,8 @@ struct QuadData
 {
     uint tex;    // bindless index of the sampled texture (de_tex2d)
     uint smp;    // bindless index of the sampler (de_sampler)
-    float scale; // half the quad's size in clip space (1 = the whole target)
+    float2 scale; // half the quad's size in clip space, x and y (1 = the whole target). main.c
+                  // sets them from the target's aspect so the quad stays square (DENG-890).
 };
 
 struct QuadVertex
@@ -28,7 +29,7 @@ QuadVertex vs_main(uint vid : SV_VertexID, uniform QuadData pc)
 {
     float2 uv = k_uv[vid];
     QuadVertex o;
-    o.pos = float4((uv.x * 2.0 - 1.0) * pc.scale, (1.0 - uv.y * 2.0) * pc.scale, 0.5, 1.0);
+    o.pos = float4((uv.x * 2.0 - 1.0) * pc.scale.x, (1.0 - uv.y * 2.0) * pc.scale.y, 0.5, 1.0);
     o.uv = uv;
     return o;
 }
