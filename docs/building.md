@@ -248,8 +248,12 @@ on-device debugging can come later with signing (DENG-890).
   `UIApplicationMain` through SDL3 and then runs the game. The process exits when the game's
   main function returns (SDL3 alone would leave the app running with no loop).
 - `de_ios_bundle()` (`cmake/DeIos.cmake`) makes any executable a bundle: an `Info.plist` from
-  `cmake/ios/Info.plist.in` (bundle id `com.dengine.<target>` by default; set
-  `DE_IOS_BUNDLE_ID_PREFIX`), the `RESOURCES` files at the bundle root, and the signature.
+  `cmake/ios/Info.plist.in`, a compiled asset catalog (the app icon), the launch screen, an
+  entitlements file, the `RESOURCES` files at the bundle root, and the signature. See
+  "iOS packaging" below.
+- With `ASSETS`, `de_add_game()` cooks the manifest with the host `de-cook` in every iOS build
+  type and puts `<PACK_NAME>.dpak` and the manifest in the bundle. Pass bundle options with
+  `IOS_BUNDLE`.
 - `examples/hello_triangle` is the sample: `hello_triangle.app` renders full screen at the
   device's native scale (@3x on iPhone, @2x on iPad). On a device at the Base tier (A14 and
   later) it draws the textured quad scene from `hello.dpak` in the bundle. The iOS simulator's
@@ -257,13 +261,29 @@ on-device debugging can come later with signing (DENG-890).
   draws clear-only frames (an animated colour) through the same swapchain. It reads nothing from
   the source tree.
 
-**Shaders and packs.** A cross build has no cooker (Slang runs on the build host), so it cannot
-cook in-process. Packs are cooked by the host build that `DE_HOST_TOOLS_DIR` names (default in
-the presets: `build/dev`; any macOS build directory with `de-cook`). Its metallib output is
-for devices; the simulator mounts the pack but, below the Base tier, makes no pipelines from it. The engine's own Metal sources (ray tracing and
-path tracing in `src/render`) are compiled with `xcrun -sdk iphonesimulator|iphoneos metal` and
-the iOS deployment target. Without `DE_HOST_TOOLS_DIR`, configure warns and the sample app has
-no pack.
+**Shaders and packs (DENG-893).** A cross build has no cooker (Slang runs on the build host),
+so it cannot cook in-process. It runs the host tools from the build that `DE_HOST_TOOLS_DIR`
+names (default in the presets: `build/dev`; any macOS build directory that has built `de-cook`
+and `de-engine-shaders`). `cmake/DeHostTools.cmake` finds them (`de_host_tool()`) and sets
+`DE_HOST_COOK_ENV`, the command prefix that runs a host tool with `SDKROOT` set to the iOS SDK
+and `IPHONEOS_DEPLOYMENT_TARGET` set: Slang calls the Metal compiler without a target triple,
+so the metallibs it writes are for iOS (`air64-apple-ios17.0.0`, or `...-simulator` in a
+simulator build), not macOS. The cook cache key does not include the environment, so each
+cross build keeps its own cache (`<game>_decache_<sdk>` in its binary dir), never the host's.
+
+- Game packs: `de_add_game(ASSETS)` cooks with the host `de-cook` (`--platform macos`: the pack
+  format has no iOS platform id yet) in every build type, because the iOS app cannot cook at
+  run time. At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
+  logs `mounted N pack(s) from game:/`.
+- Engine shaders: the renderer's Slang shaders are cooked by the host `de-engine-shaders` and
+  embedded in the binary, the same as on macOS.
+- The engine's own Metal sources (ray tracing and path tracing in `src/render`) are compiled with
+  `xcrun -sdk iphonesimulator|iphoneos metal` and the iOS deployment target.
+- Without the host tools, configure warns, the game has no pack and the renderer has no embedded
+  shaders. Build the host first: `cmake --build --preset dev --target de-cook
+  de_engine_shaders_tool`.
+
+The simulator mounts the packs, but below the Base tier it makes no pipelines from them.
 
 **Platform layer.** SDL3's UIKit backend gives the window (always full screen, borderless, at
 the screen's native scale with `SDL_WINDOW_HIGH_PIXEL_DENSITY`) and the `CAMetalLayer` that the
@@ -286,13 +306,67 @@ tests cover the event paths.
 
 **Signing.** Simulator bundles are signed ad hoc (`codesign --sign -`) after the link: the
 simulator does not launch an unsigned app. Device bundles are unsigned. To sign one, set
-`DE_IOS_CODESIGN_IDENTITY`; provisioning profiles and entitlements are DENG-890.
+`DE_IOS_CODESIGN_IDENTITY`; provisioning profiles and signing with the entitlements are
+DENG-890.
+
+#### iOS packaging (DENG-889)
+
+`de_add_game()` passes its `IOS_BUNDLE` arguments to `de_ios_bundle()`; other platforms ignore
+them, so one `de_add_game` call serves every platform:
+
+```cmake
+de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml ASSETS assets.toml
+            IOS_BUNDLE DISPLAY_NAME "My Game" DEVICE_FAMILY both
+                       ORIENTATIONS portrait landscape_left landscape_right
+                       LAUNCH_STORYBOARD "${DE_ROOT_DIR}/cmake/ios/LaunchScreen.storyboard")
+```
+
+| `de_ios_bundle` option | Default | `Info.plist` key |
+|---|---|---|
+| `BUNDLE_ID` | `<DE_IOS_BUNDLE_ID_PREFIX>.<target>` (prefix `com.dengine`) | `CFBundleIdentifier` |
+| `DISPLAY_NAME` | the target name | `CFBundleDisplayName` |
+| `VERSION`, `BUILD_NUMBER` | `DE_IOS_VERSION` (`1.0.0`), `DE_IOS_BUILD_NUMBER` (`1`) | `CFBundleShortVersionString`, `CFBundleVersion` |
+| `DEVICE_FAMILY iphone\|ipad\|both` | `both` | `UIDeviceFamily` |
+| `ORIENTATIONS ...` | `DE_IOS_ORIENTATIONS` (portrait, landscape left and right) | `UISupportedInterfaceOrientations` |
+| `IPAD_ORIENTATIONS ...` | `DE_IOS_IPAD_ORIENTATIONS` (all four) | `UISupportedInterfaceOrientations~ipad` |
+| `ASSET_CATALOG <dir>\|NONE` | `cmake/ios/Assets.xcassets` | `CFBundleIcons` (from `actool`) |
+| `APP_ICON` | `AppIcon` | the icon set in the catalog |
+| `LAUNCH_STORYBOARD <file>` | none: the `UILaunchScreen` keys | `UILaunchStoryboardName` |
+| `INFO_PLIST <file>` | `cmake/ios/Info.plist.in` | the template |
+| `ENTITLEMENTS <file>` | `cmake/ios/Entitlements.plist.in` | not in the plist |
+| `RESOURCES ...` | none | files at the bundle root |
+
+Orientation names are `portrait`, `portrait_upside_down`, `landscape_left` and
+`landscape_right`.
+
+- **Info.plist.** CMake configures the template (`@DE_IOS_...@` variables) into
+  `<target>_ios/Info.base.plist`. The build merges `actool`'s partial plist (the icon keys) into
+  it with `PlistBuddy`, checks the result with `plutil -lint`, and copies it into the bundle.
+  A custom template must keep the `@...@` keys it needs.
+- **Asset catalog.** `actool` compiles the catalog for the device family and the deployment
+  target into `Assets.car` and the icon PNGs. The default catalog has a placeholder 1024 pt
+  `AppIcon` and the `LaunchBackground` colour. Give a game its own catalog with an `AppIcon`
+  icon set (one 1024x1024 PNG is enough for iOS 17).
+- **Launch screen.** With `LAUNCH_STORYBOARD`, `ibtool` compiles it to
+  `<name>.storyboardc` in the bundle. Without it, the `Info.plist` has a `UILaunchScreen`
+  dictionary that uses `LaunchBackground` from the catalog (or an empty one with
+  `ASSET_CATALOG NONE`). `cmake/ios/LaunchScreen.storyboard` is a plain black one.
+- **Entitlements.** The file is configured to `<target>_ios/<target>.entitlements` and stored in
+  the target's `DE_IOS_ENTITLEMENTS` property. It is not used yet: simulator ad hoc signing
+  needs none, and device signing is DENG-890.
+- **Game data.** With `ASSETS`, the pack and the manifest go to the bundle root next to
+  `game.toml`, after the caller's `RESOURCES`. The game loads `game:/<manifest>` as on desktop.
+- `examples/packed_game` is the sample: it loads one shader from its pack and logs
+  `packed_game: shader ready`. `ninja -C build/ios-sim-debug packed_game_sim_smoke` runs it on
+  the simulators.
 
 **Smoke test.** `tools/ios/sim_smoke.sh` creates a new iPhone and iPad simulator
 (`dengine-ios-ci-iphone-1`, `dengine-ios-ci-ipad-2`), boots them headless (no Simulator app),
 installs and launches the app with `--frames 600`, takes a screenshot of each while it renders
 (`xcrun simctl io <udid> screenshot`), checks that the app printed `hello_triangle: done`, and
-deletes the simulators. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
+deletes the simulators. `--app`, `--expect` and `--frames` run another app (see
+`packed_game_sim_smoke`). The screenshot waits for a `window ... pixels` line in the app's log,
+so a game that is smoke tested should print one. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
 the iOS presets build no tests.
 
 **Touch.** Touch input comes through the DENG-887 path only: SDL finger events become
@@ -338,9 +412,8 @@ change, and the script takes `<device>-portrait.png`, `<device>-landscape.png` a
 `mtl.swapchain_multitasking_resizes`, `game_toml.window_orientations_and_system_ui`) cover the
 API on macOS, with a test hook in place of UIKit for the orientation.
 
-**Not yet.** App icons and per-game
-`Info.plist` keys (DENG-889), device signing (DENG-890), an iOS audio backend, and the build-time
-cook of `de_add_game(ASSETS)` and of the renderer's Slang shaders in a cross build.
+**Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS audio backend,
+an iOS platform id in the pack format, and ASTC textures (the cook uses the macOS formats).
 
 ## Options
 
@@ -411,8 +484,9 @@ de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml
 - At engine create, Release and Shipping mount every `*.dpak` in `game:/`. A mounted pack
   overrides the manifests' sources, so the same `de_asset_manifest_load` and asset IDs work in
   every build type.
-- The cook needs the host-built `de-cook`: keep `DE_BUILD_TOOLS ON`. A cross build without an
-  emulator, or `DE_BUILD_TOOLS OFF`, prints a warning and cooks nothing. Cook on the host and
+- The cook needs the host-built `de-cook`: keep `DE_BUILD_TOOLS ON`. An iOS build cooks with
+  the host tools in `DE_HOST_TOOLS_DIR` in every build type (see "iOS and iPadOS"). Another
+  cross build without an emulator, or `DE_BUILD_TOOLS OFF`, prints a warning and cooks nothing. Cook on the host and
   copy the `.dpak` into the game directory. Multi-config generators are not supported yet.
 - Shaders: the renderer does not register the `shader` type on `e->assets`. A game that loads
   its own `.slang` assets calls `de_shader_register_type(e->assets, NULL)` once in `init`,
