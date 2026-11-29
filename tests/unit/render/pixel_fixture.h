@@ -1,6 +1,7 @@
 #ifndef DE_TEST_PIXEL_FIXTURE_H
 #define DE_TEST_PIXEL_FIXTURE_H
 #include "de_test.h"
+#include "render_device.h"
 #include "render/pixel/pixel_internal.h"
 #include "render/renderer_internal.h"
 #include "render/world/render_world.h"
@@ -102,6 +103,8 @@ static void start_pixel(pixel_fixture *f, de_gpu_backend backend, u32 iw, u32 ih
                                                    .pipeline_cache_dir = ""},
                              &f->d) != DE_OK)
         SKIP("native backend unavailable");
+    if (f->native) /* e.g. the iOS simulator GPU, which is below Base and draws clear-only */
+        de_test_require_base_device(DE_OK, f->d);
     ASSERT_EQ(de_type_registry_create(de_heap_allocator(), &f->types), DE_OK);
     ASSERT_EQ(de_world_create(&(de_world_desc){.allocator = de_heap_allocator(), .types = f->types},
                               &f->world),

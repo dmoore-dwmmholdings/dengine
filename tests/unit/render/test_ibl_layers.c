@@ -42,7 +42,9 @@
 /* ---------- GPU fixture ---------- */
 
 enum { K_EVALUATE, K_COUNT };
+#if defined(DE_ILL_TEST_COOK) && DE_ILL_TEST_COOK /* only the cooked-shader fixture uses it (not the iOS build) */
 static const char *const k_entries[K_COUNT] = {"cs_ibl_layers"};
+#endif
 
 /** Seven float4 inputs of ibl_layers_kernels.slang, uploaded with float4 descriptor stride. */
 typedef struct il_case {

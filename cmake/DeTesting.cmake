@@ -129,6 +129,17 @@ include_guard(GLOBAL)
 option(DE_FUZZ_LIBFUZZER "Build fuzz targets with libFuzzer when the compiler supports it" ON)
 set(DE_TESTING_SCRIPT "${CMAKE_CURRENT_LIST_FILE}")
 
+# Script tests (`cmake -P` checks that run a test executable themselves) pass this argument so
+# a cross build runs the executable through CMAKE_CROSSCOMPILING_EMULATOR (the iOS simulator:
+# tools/ios/sim_exec.sh). It is "-DEMULATOR=<emulator command, '|'-separated>", or empty on a
+# native build; the script prepends the list to its command (DENG-899).
+set(DE_TEST_RUN_EMULATOR_ARG "")
+if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+    string(REPLACE ";" "|" _de_emu "${CMAKE_CROSSCOMPILING_EMULATOR}")
+    set(DE_TEST_RUN_EMULATOR_ARG "-DEMULATOR=${_de_emu}")
+    unset(_de_emu)
+endif()
+
 # The framework library: the runner (main) and the checks. Built only when tests are.
 if(DE_BUILD_TESTS AND NOT TARGET de_test_framework)
     add_library(de_test_framework STATIC "${DE_ROOT_DIR}/tests/unit/de_test.c")
@@ -245,6 +256,95 @@ function(de_add_test)
     endif()
     file(WRITE "${base}_include.cmake" "${include_content}")
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${base}_include.cmake")
+    if(IOS)
+        # Runs when this directory is done, after the test's CMakeLists added its definitions.
+        # DEFER evaluates its arguments when the call runs, so bake the name in now.
+        cmake_language(EVAL CODE "cmake_language(DEFER CALL de__ios_bundle_test_data [[${target}]])")
+    endif()
+endfunction()
+
+# ---- iOS test data (DENG-899) -----------------------------------------------------------------
+# The iOS simulator cannot read the source tree (/Volumes is EPERM for simulator processes), and
+# the iOS tests must not read repository files by path. On iOS, every compile definition of a
+# test target whose value is a quoted path inside the source tree (DE_X_DATA_DIR="<root>/...")
+# is copied into the test's .app bundle at build time and the definition is rewritten to point
+# at the copy: <bundle>/test_data/<path relative to the root>. A definition whose value is the
+# root itself (DE_UI_ASSET_ROOT="<root>") is rewritten to <bundle>/test_data only when the target
+# lists the subpaths it needs in the DE_IOS_TEST_ROOT_PATHS property (paths relative to the root):
+#     set_property(TARGET test_x PROPERTY DE_IOS_TEST_ROOT_PATHS assets/ui tests/data/fonts)
+# Without it the definition is left alone (the test then cannot read it on the simulator).
+# Executables made with plain add_executable() call de_ios_test_data(<target>) to get the same.
+function(de_ios_test_data target)
+    if(IOS)
+        # DEFER evaluates its arguments when the call runs, so bake the name in now.
+        cmake_language(EVAL CODE "cmake_language(DEFER CALL de__ios_bundle_test_data [[${target}]])")
+    endif()
+endfunction()
+
+function(de__ios_bundle_test_data target)
+    get_target_property(defs ${target} COMPILE_DEFINITIONS)
+    if(NOT defs)
+        return()
+    endif()
+    get_filename_component(root "${DE_ROOT_DIR}" REALPATH)
+    get_target_property(root_paths ${target} DE_IOS_TEST_ROOT_PATHS)
+    get_target_property(bindir ${target} BINARY_DIR)
+    set(bundle "${bindir}/${target}.app/test_data")
+    set(copied "")
+    set(new_defs "")
+    set(changed FALSE)
+    foreach(def IN LISTS defs)
+        if(NOT def MATCHES "^([A-Za-z_][A-Za-z0-9_]*)=\"([^\"$<>]+)\"$")
+            list(APPEND new_defs "${def}")
+            continue()
+        endif()
+        set(name "${CMAKE_MATCH_1}")
+        get_filename_component(value "${CMAKE_MATCH_2}" REALPATH)
+        if(value STREQUAL root)
+            if(NOT root_paths)
+                list(APPEND new_defs "${def}")
+                continue()
+            endif()
+            set(rels ${root_paths})
+            set(new_value "${bundle}")
+        else()
+            string(FIND "${value}/" "${root}/" at)
+            if(NOT at EQUAL 0 OR NOT EXISTS "${value}")
+                list(APPEND new_defs "${def}")
+                continue()
+            endif()
+            file(RELATIVE_PATH rel "${root}" "${value}")
+            set(rels "${rel}")
+            set(new_value "${bundle}/${rel}")
+        endif()
+        foreach(rel IN LISTS rels)
+            if(rel IN_LIST copied)
+                continue()
+            endif()
+            list(APPEND copied "${rel}")
+            if(IS_DIRECTORY "${root}/${rel}")
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+                        "${root}/${rel}" "${bundle}/${rel}"
+                    VERBATIM)
+            elseif(EXISTS "${root}/${rel}")
+                get_filename_component(parent "${bundle}/${rel}" DIRECTORY)
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${parent}"
+                    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                        "${root}/${rel}" "${bundle}/${rel}"
+                    VERBATIM)
+            else()
+                message(FATAL_ERROR
+                    "${target}: DE_IOS_TEST_ROOT_PATHS names '${rel}', which does not exist")
+            endif()
+        endforeach()
+        list(APPEND new_defs "${name}=\"${new_value}\"")
+        set(changed TRUE)
+    endforeach()
+    if(changed)
+        set_property(TARGET ${target} PROPERTY COMPILE_DEFINITIONS "${new_defs}")
+    endif()
 endfunction()
 
 # ---- Fuzz targets ------------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 #include "de_test.h"
+#include "render_device.h"
 #include <dengine/de_gpu.h>
 #include <dengine/de_memory.h>
 #include <dengine/de_debug.h>
@@ -60,6 +61,9 @@ static void dn_fixture_setup(dn_fixture *f) {
                                                          .allocator = &f->device_alloc},
                                    &f->device),
               DE_OK);
+    /* The acceptance checks read back filtered pixels: a GPU below Base (the iOS simulator)
+     * draws clear-only, so every result would be zero. */
+    de_test_require_base_device(DE_OK, f->device);
     f->renderer.dev = f->device;
     f->renderer.alloc = &f->alloc;
     ASSERT_EQ(de__denoise_create(&f->renderer, &f->owner), DE_OK);

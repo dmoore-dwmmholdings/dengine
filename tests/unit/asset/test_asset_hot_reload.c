@@ -26,6 +26,10 @@
 #include "asset/slots_internal.h"
 #include "platform/de_atomic.h"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #if DE_HR_WITH_PACK
 #include "pack_test_util.h" /* the tools-only pack writer (DENG-211) */
 #endif
@@ -172,7 +176,7 @@ typedef struct hr_fx {
 
 static de_sem g_nap;
 
-#if DE__ASSET_RELOAD_ENABLED
+#if DE__ASSET_RELOAD_ENABLED && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) /* real_watcher only */
 static void nap_ns(u64 ns) {
     (void)de_sem_wait_timeout(&g_nap, ns);
 }
@@ -930,6 +934,8 @@ TEST_F(hot_reload, superseded, hr_fx) {
 TEST_F(hot_reload, real_watcher, hr_fx) {
 #if !DE__ASSET_RELOAD_ENABLED
     SKIP("hot reload is compiled in Debug and Dev builds only");
+#elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    SKIP("iOS and iPadOS have no OS file watcher (DENG-885)");
 #else
     fx_system(f, "real_watcher", true, 0, true);
     put(f, "w.hr", "watch v1");
