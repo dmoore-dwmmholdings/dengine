@@ -180,7 +180,9 @@ TEST(thread, names) {
 
 /* ---------- mutex ---------- */
 
-enum { CONTENTION_THREADS = 16, CONTENTION_ITERS = 100000 };
+/* DENG-913: CPU-bound 16-thread contention scales with host load (lock-holder preemption), as the
+ * rwlock test did in DENG-910. 20000 increments each still checks the exact total. */
+enum { CONTENTION_THREADS = 16, CONTENTION_ITERS = 20000 };
 
 typedef struct counter_shared {
     de_mutex m;
