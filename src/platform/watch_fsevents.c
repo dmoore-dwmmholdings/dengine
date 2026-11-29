@@ -71,9 +71,10 @@ struct de__watch_backend {
     size_t given_len;
     fse_seen seen[FSE_SEEN_RING]; /* touched only on the queue */
     u32 seen_next;
-    /* Start-up barrier: a private directory under the user temp dir, also watched by the
-     * stream, where start creates a marker file. Until the marker's event arrives, events are
-     * from before the start: they only feed the seen ring and are not reported. */
+    /* Start-up barrier: a private directory in the watched directory (else under the user temp
+     * dir, then watched by the stream too), where start creates a marker file. Until the
+     * marker's event arrives, events are from before the start: they only feed the seen ring
+     * and are not reported. */
     char barrier[MAXPATHLEN];
     size_t barrier_len;
     bool priming; /* read and written on the queue */
@@ -323,11 +324,26 @@ static void make_barrier_dir(de__watch_backend *b) {
     static de_atomic_u32 counter;
     char tmp[MAXPATHLEN];
     char dir[MAXPATHLEN + 64];
+    unsigned n_id = (unsigned)de_atomic_fetch_add_u32(&counter, 1, DE_ATOMIC_RELAXED);
+    /* First choice: a hidden directory inside the watched one. FSEvents orders events per
+     * volume, so only a marker on the watched volume proves that the older events of that
+     * volume went by, and only there can the inode floor be taken (DENG-894: with the
+     * barrier on the user temp volume, a file created just before the start and renamed
+     * right after it was reported before its stale ItemCreated flag could be discarded).
+     * It exists for the duration of de__watch_backend_start only. */
+    snprintf(dir, sizeof dir, "%s/.de-watch-%d-%u", b->canon, (int)getpid(), n_id);
+    if (mkdir(dir, 0700) == 0) {
+        if (canonical_dir(dir, b->barrier, &b->barrier_len))
+            return;
+        rmdir(dir);
+        b->barrier_len = 0;
+    }
+    /* The watched directory is read-only: use the user temp directory. */
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
     if (n == 0 || n > sizeof tmp)
         return;
     snprintf(dir, sizeof dir, "%s%sde-watch-%d-%u", tmp, tmp[n - 2] == '/' ? "" : "/",
-             (int)getpid(), (unsigned)de_atomic_fetch_add_u32(&counter, 1, DE_ATOMIC_RELAXED));
+             (int)getpid(), n_id);
     if (mkdir(dir, 0700) != 0)
         return;
     if (!canonical_dir(dir, b->barrier, &b->barrier_len)) {
@@ -390,7 +406,7 @@ de_result de__watch_backend_start(de_file_watch *w, const de__watch_info *info,
     CFIndex ndirs = 0;
     dirs[ndirs] = CFStringCreateWithCString(kCFAllocatorDefault, b->canon, kCFStringEncodingUTF8);
     ndirs += dirs[ndirs] != NULL ? 1 : 0;
-    if (b->barrier_len > 0) {
+    if (b->barrier_len > 0 && !under(b->barrier, b->canon, b->canon_len)) {
         dirs[ndirs] =
             CFStringCreateWithCString(kCFAllocatorDefault, b->barrier, kCFStringEncodingUTF8);
         ndirs += dirs[ndirs] != NULL ? 1 : 0;

@@ -1266,6 +1266,12 @@ de_add_test(NAME sprite_sort SOURCES test_sprite_sort.c LIBS de_render de_core d
 if(TARGET test_sprite_sort)
     target_include_directories(test_sprite_sort PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+# Strict 1 ms budget: Release/Shipping only (optimised, unloaded), label bench, not in default ctest.
+de_add_test(NAME sprite_sort_strict SOURCES test_sprite_sort_strict.c LIBS de_render de_core de_platform de_test_support
+    LABELS bench render CONFIGURATIONS Release Shipping)
+if(TARGET test_sprite_sort_strict)
+    target_include_directories(test_sprite_sort_strict PRIVATE "${DE_ROOT_DIR}/src")
+endif()
 
 if(DE_BUILD_TOOLS)
     de_add_test(NAME render_sprite_rt SOURCES test_sprite_rt.c render_d3d12_test.c
