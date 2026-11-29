@@ -193,11 +193,11 @@ static void watch_window(de_engine *e) {
     }
     char why[48];
     if (first)
-        strcpy(why, "start");
+        snprintf(why, sizeof why, "%s", "start");
     else if (turned)
         snprintf(why, sizeof why, "rotated from %s", orientation_name(g.orientation));
     else
-        strcpy(why, "safe area changed");
+        snprintf(why, sizeof why, "%s", "safe area changed");
     if (turned)
         ++g.rotations;
     DE_INFO(g.log,

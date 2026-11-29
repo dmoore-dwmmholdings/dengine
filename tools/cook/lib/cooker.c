@@ -1,3 +1,6 @@
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS /* getenv: IPHONEOS_DEPLOYMENT_TARGET (DENG-895) */
+#endif
 /*
  * cooker.c: the cooker (DENG-209, SPEC §11.5): create and destroy, and de_cooker_cook, which
  * reads one asset's source, runs its type's importer (twice with verify_determinism) and packs

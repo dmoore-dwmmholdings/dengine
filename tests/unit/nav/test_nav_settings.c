@@ -33,6 +33,22 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#define TMP_PFX ""
+static bool make_temp_dir(char *tmpl, size_t size) {
+    return _mktemp_s(tmpl, size) == 0 && _mkdir(tmpl) == 0;
+}
+#else
+#define TMP_PFX "/tmp/"
+static bool make_temp_dir(char *tmpl, size_t size) {
+    (void)size;
+    return mkdtemp(tmpl) != NULL;
+}
+#endif
+
+
 static void same(const de_nav_settings *a, const de_nav_settings *b) {
     ASSERT_EQ(a->agent_count, b->agent_count);
     for (u32 i = 0; i < a->agent_count; ++i) {
@@ -111,8 +127,8 @@ TEST(nav_settings, settings_custom_roundtrip) {
     round_trip(&s);
 
     /* Through a real file. */
-    char dir[] = "/tmp/de_nav_settings_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_nav_settings_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("navset", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     de_nav_settings back;
     EXPECT_EQ(de_nav_settings_load("navset:/nav.toml", &back), DE_ERR_NOT_FOUND);
@@ -155,8 +171,8 @@ TEST(nav_settings, settings_rejects_bad) {
 
 TEST(nav_settings, settings_runtime_load) {
     const de_nav_settings s = custom();
-    char dir[] = "/tmp/de_nav_settings_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_nav_settings_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("navrt", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     ASSERT_EQ(de_nav_settings_save("navrt:/nav.toml", &s), DE_OK);
 
@@ -287,8 +303,8 @@ TEST(nav_settings, tiles_format) {
 }
 
 TEST(nav_settings, tiles_runtime_load) {
-    char dir[] = "/tmp/de_nav_tiles_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_nav_tiles_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("navtl", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     u8 *file = NULL, *dnav = NULL;
     u64 size = 0, dsize = 0;
@@ -397,8 +413,8 @@ static void check_file(const char *vpath, const de_nav_settings *s, const u32 *t
 }
 
 TEST(nav_settings, tiles_runtime_check) {
-    char dir[] = "/tmp/de_nav_check_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_nav_check_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("navck", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     de_nav_settings s;
     de_nav_settings_default(&s);

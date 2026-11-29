@@ -626,11 +626,9 @@ TEST_F(window, safe_area_points_pixels_event, plat_fx) {
 }
 
 static de_orientation g_orient = DE_ORIENTATION_UNKNOWN;
-static u32 g_orient_calls;
 static de_orientation fake_orientation(SDL_Window *win, void *user) {
     (void)win;
     (void)user;
-    g_orient_calls++;
     return g_orient;
 }
 
