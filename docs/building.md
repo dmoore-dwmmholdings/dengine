@@ -295,7 +295,11 @@ installs and launches the app with `--frames 600`, takes a screenshot of each wh
 deletes the simulators. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
 the iOS presets build no tests.
 
-**Not yet.** Touch input (DENG-887), safe areas (DENG-888), app icons and per-game
+**Touch.** Touch input comes through the DENG-887 path only: SDL finger events become
+`DE_RAW_TOUCH` events, and the engine's `de_input` turns on pointer emulation by default on iOS
+(see `docs/input/touch.md`). The iOS host adds no touch code of its own.
+
+**Not yet.** Safe areas (DENG-888), app icons and per-game
 `Info.plist` keys (DENG-889), device signing (DENG-890), an iOS audio backend, and the build-time
 cook of `de_add_game(ASSETS)` and of the renderer's Slang shaders in a cross build.
 
