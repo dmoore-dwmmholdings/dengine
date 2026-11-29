@@ -13,6 +13,42 @@ de__pixel_layout de__pixel_layout_make(u32 iw, u32 ih, u32 ow, u32 oh, bool inte
     f32 w = iw * scale, h = ih * scale;
     return (de__pixel_layout){scale, ((f32)ow - w) * .5f, ((f32)oh - h) * .5f, w, h};
 }
+de__pixel_layout de__pixel_layout_in(u32 iw, u32 ih, const u32 rect[4], bool integer) {
+    if (!iw || !ih || !rect[2] || !rect[3])
+        return (de__pixel_layout){0};
+    f32 scale = fminf((f32)rect[2] / iw, (f32)rect[3] / ih);
+    if (integer)
+        scale = fmaxf(1, floorf(scale));
+    f32 w = iw * scale, h = ih * scale;
+    return (de__pixel_layout){scale, (f32)rect[0] + ((f32)rect[2] - w) * .5f,
+                              (f32)rect[1] + ((f32)rect[3] - h) * .5f, w, h};
+}
+static u32 min_u32(u32 a, u32 b) {
+    return a < b ? a : b;
+}
+static u32 max_u32(u32 a, u32 b) {
+    return a > b ? a : b;
+}
+bool de__pixel_safe_rect(const u32 viewport_px[4], u32 tw, u32 th, de_window_insets insets,
+                         u32 out[4]) {
+    const u32 vx0 = viewport_px[0], vy0 = viewport_px[1];
+    const u32 vx1 = vx0 + viewport_px[2], vy1 = vy0 + viewport_px[3];
+    const u32 sx0 = min_u32(insets.left, tw), sy0 = min_u32(insets.top, th);
+    const u32 sx1 = tw - min_u32(insets.right, tw), sy1 = th - min_u32(insets.bottom, th);
+    const u32 x0 = max_u32(vx0, sx0), y0 = max_u32(vy0, sy0);
+    const u32 x1 = min_u32(vx1, sx1), y1 = min_u32(vy1, sy1);
+    if (x1 <= x0 || y1 <= y0) {
+        out[0] = out[1] = 0;
+        out[2] = viewport_px[2];
+        out[3] = viewport_px[3];
+        return false;
+    }
+    out[0] = x0 - vx0;
+    out[1] = y0 - vy0;
+    out[2] = x1 - x0;
+    out[3] = y1 - y0;
+    return true;
+}
 de_dvec3 de__pixel_snap(de_dvec3 position, de_plane_2d plane, f64 texel, de_vec2 *residual) {
     *residual = (de_vec2){0};
     if (!(texel > 0) || !isfinite(texel))
@@ -70,6 +106,12 @@ static void stage(de__view_frame *vf, void *user) {
     de__pixel_layout layout = de__pixel_layout_make(
         vf->pixel_art->internal_width, vf->pixel_art->internal_height, vf->output_width,
         vf->output_height, vf->pixel_art->integer_scale_only);
+    if (vf->pixel_safe_area) { /* DENG-917: the rect Extract fitted in the safe area */
+        layout.x = vf->pixel_content.x;
+        layout.y = vf->pixel_content.y;
+        layout.width = vf->pixel_content.z;
+        layout.height = vf->pixel_content.w;
+    }
     p->owner = owner;
     p->src = vf->color;
     p->dst = vf->output;

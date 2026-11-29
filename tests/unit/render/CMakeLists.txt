@@ -1310,6 +1310,14 @@ if(TARGET test_render_pixel_art)
     target_include_directories(test_render_pixel_art PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-917 pixel-art fit inside the safe-area insets and de_view_set_viewport, headless (null
+# backend, no window; insets from the de__views_test_safe_area hook).
+de_add_test(NAME render_pixel_safe_area SOURCES test_pixel_safe_area.c render_d3d12_test.c
+    LIBS ${_de_vis_libs} LABELS unit render TIMEOUT 120)
+if(TARGET test_render_pixel_safe_area)
+    target_include_directories(test_render_pixel_safe_area PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-199 OKLab LUT, Bayer thresholds and independent per-view sprite grids.
 de_add_test(NAME render_palette_dither SOURCES test_palette_dither.c render_d3d12_test.c
     LIBS ${_de_vis_libs} LABELS unit gpu render TIMEOUT 300)

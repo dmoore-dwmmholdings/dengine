@@ -817,12 +817,41 @@ typedef struct de_pixel_art_settings {
     de_texture palette_lut; /* optional */
     f32 dither_strength;
     de_vec4 letterbox_color; /**< clear outside the upscaled image; default opaque black */
+    /** DENG-917: fit and centre the image inside the window's safe area (de_window_safe_area)
+     * instead of the whole viewport; see "Viewport and safe area" below. false: unchanged. */
+    bool fit_safe_area;
 } de_pixel_art_settings;
 /** Enables pixel rendering with a copied configuration; NULL disables it. Zero dimensions
  * select 480x270. Rendering ignores render_scale/dynamic resolution and temporal upscalers;
  * output/UI remain at the view's viewport resolution. */
 DE_API void de_view_set_pixel_art(de_renderer *r, de_view v, const de_pixel_art_settings *s);
 DE_API void de_render_set_2d_plane(de_renderer *r, de_plane_2d plane);
+
+/* ---------- Viewport and safe area (DENG-917) ----------
+ * Two ways to keep a pixel-art image clear of notches, rounded corners and the home indicator:
+ *
+ * - de_pixel_art_settings.fit_safe_area: the view's output keeps its viewport, but the image is
+ *   fitted (integer or fractional scale, as integer_scale_only says) and centred inside the part
+ *   of the viewport that is inside de_window_safe_area() of the renderer's window. The rest is
+ *   letterbox_color. The rect is computed again at every Extract, so it follows rotation, resize
+ *   and DE_EV_WINDOW_SAFE_AREA with no call from the game. It applies only to a view that
+ *   renders to the swapchain (zero target); a render-to-texture view or a renderer without a
+ *   window has no insets. When the viewport has no part inside the safe area, the whole
+ *   viewport is used.
+ * - de_view_set_viewport: the game places the view itself.
+ *
+ * Either way de_view_frame_info.content_px (de_view_layout_info, de_renderer_extract_view_info)
+ * is the rect the image is drawn into, and de_ui pointer mapping uses the same rect.
+ */
+/**
+ * Moves view `v` to `viewport`: normalized x, y, w, h of its target (y down), as
+ * de_view_desc.viewport; all zero = the whole target. DE_ERR_INVALID_ARGUMENT (error context
+ * set, view unchanged) for a NULL renderer or viewport, a stale handle, or a viewport that is
+ * not a rectangle inside 0..1. Applies from the next de_renderer_render_frame; it allocates
+ * nothing and rebuilds no pipeline (a view whose internal size follows the viewport resizes its
+ * graph targets, as an output resize does). Main thread.
+ */
+DE_API de_result de_view_set_viewport(de_renderer *r, de_view v, const f32 viewport[4]);
 
 /* DENG-322: immutable view data and forward-pass participants. */
 typedef struct de_view_frame_info {
