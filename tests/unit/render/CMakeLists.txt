@@ -68,6 +68,19 @@ if(TARGET test_render_loaders)
     endif()
 endif()
 
+# DENG-901: the public cooked-texture API (include/dengine/de_texture.h): parse, subresources,
+# upload size and the texture desc, against the blobs of loader_test_util.h (null backend only).
+de_add_test(NAME texture_api
+    SOURCES test_texture_api.c render_d3d12_test.c
+    LIBS ${_de_rl_libs}
+    LABELS unit render)
+if(TARGET test_texture_api)
+    target_include_directories(test_texture_api PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tools")
+    if(DE_HAS_GPU_D3D12)
+        target_link_libraries(test_texture_api PRIVATE version)
+    endif()
+endif()
+
 # DENG-174: the renderer, its settings, tiers, quality presets and cvars, executable
 # test_renderer; CTest names renderer.<test>. Pure settings tests on synthetic caps; the renderer
 # on the null backend and on Metal (macOS; skipped without a device or below the Base tier); 100

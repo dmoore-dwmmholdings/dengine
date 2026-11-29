@@ -289,7 +289,9 @@ build still keeps its own cache (`<game>_decache_<sdk>` in its binary dir), neve
   a GPU without it. A KTX2 source that is already BC cannot be cooked for iOS. The encode uses
   `quality` (`fast`, `normal`, `high`: astcenc presets fast, medium, thorough) and is the same
   for any number of cook threads. `examples/ios_sample` loads its texture as ASTC and logs
-  `ios_sample: texture ready: ASTC_4X4_SRGB ...` (CTest `ios_sim.ios_sample.astc_texture`). At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
+  `ios_sample: texture ready: ASTC_4X4_SRGB ...` (CTest `ios_sim.ios_sample.astc_texture`). It
+  reads the cooked blob with the public `include/dengine/de_texture.h` (DENG-901), which code
+  without a renderer can use to parse a cooked texture and upload its mips with de_gpu. At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
   logs `mounted N pack(s) from game:/`.
 - Engine shaders: the renderer's Slang shaders are cooked by the host `de-engine-shaders` and
   embedded in the binary, the same as on macOS.

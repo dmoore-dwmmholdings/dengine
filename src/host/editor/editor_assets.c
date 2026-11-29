@@ -471,6 +471,8 @@ static const schema_prop k_texture[] = {
     {"address", "string", "wrap", "wrap clamp", "How mips read past edges", 0, 0},
     {"compression", "string", "auto", "auto none bc1 bc3 bc4 bc5 bc6h bc7", "Block compression", 0,
      0},
+    {"astc_block", "string", "4x4", "4x4 6x6 8x8", "ASTC block size of iOS cooks (DENG-895)", 0,
+     0},
     {"quality", "string", "normal", "fast normal high", "Encoder effort", 0, 0},
     {"rdo_quality", "number", "0", NULL, "Rate-distortion lambda (0: off)", 0, 100},
     {"rt_proxy", "boolean", "false", NULL, "Cook a silhouette proxy for sprite ray tracing", 0, 0},

@@ -22,9 +22,6 @@ foreach(_is ios_sample ios_sample_static)
             # DENG-895: load the ASTC texture of game.dpak (sample_texture.c).
             target_compile_definitions(${_is} PRIVATE IOS_SAMPLE_TEXTURE=1)
         endif()
-        # sample_texture.c reads the cooked blob with the header-only
-        # render/formats/de_cooked_texture.h.
-        target_include_directories(${_is} PRIVATE "${DE_ROOT_DIR}/src")
     endif()
 endforeach()
 

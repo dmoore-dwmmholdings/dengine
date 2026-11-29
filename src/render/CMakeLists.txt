@@ -32,6 +32,7 @@ de_add_module(
 # headers through the tools/ root (tools/check_layers/layers.toml: render -> cook/importers).
 if(TARGET de_render) # not built in headless builds (DE_HEADLESS)
     target_sources(de_render PRIVATE
+        formats/texture_api.c # DENG-901: the public cooked-texture API (de_texture.h)
         loaders/render_assets.h
         loaders/upload_ring.h
         loaders/upload_ring.c
