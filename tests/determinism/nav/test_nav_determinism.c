@@ -120,7 +120,8 @@ static void run(u64 *out) {
                 de_dvec3 hit;
                 const u8 got = de_nav_raycast(n, a, e, &hit) ? 1u : 0u;
                 h = fnv(h, &got, 1);
-                h = fnv_point(h, hit);
+                if (got) /* `hit` is unwritten on a miss: never hash it */
+                    h = fnv_point(h, hit);
             } else {
                 de_dvec3 o = P(0, 0, 0);
                 const u8 got = de_nav_nearest_point(n, a, 1.0f + de_rng_f32(&r) * 3.0f, &o) ? 1u
