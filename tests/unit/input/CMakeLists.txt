@@ -133,3 +133,11 @@ endif()
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
                  "${CMAKE_CURRENT_BINARY_DIR}/test_input_capture_window_serial.cmake")
 endif()
+
+# DENG-887: touchscreen touches, pointer emulation, gestures and text input options.
+if(TARGET de_input)
+    de_add_test(NAME input_touch SOURCES test_touch.c LIBS de_input de_test_support)
+    if(TARGET test_input_touch)
+        target_include_directories(test_input_touch PRIVATE "${DE_ROOT_DIR}/src")
+    endif()
+endif()

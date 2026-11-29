@@ -224,9 +224,16 @@ TEST_F(devices, mouse_events, any_fx) {
     e.wheel.mouse_x = 5.0f;
     e.wheel.mouse_y = 6.0f;
     push(&e);
-    /* Touchscreen and pen events are not part of the raw stream. */
+    /* A finger of an unknown touch device (not a direct touchscreen) is not part of the raw
+     * stream (DENG-887), and neither are mouse events that SDL made from a touch. */
     SDL_zero(e);
     e.type = SDL_EVENT_FINGER_DOWN;
+    push(&e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.which = SDL_TOUCH_MOUSEID;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
     push(&e);
 
     de_raw_input_event ev[16];
@@ -249,6 +256,68 @@ TEST_F(devices, mouse_events, any_fx) {
     EXPECT_FLOAT_EQ(ev[6].mouse_wheel.dy, -1.5, 0.0);
     EXPECT_FLOAT_EQ(ev[6].mouse_wheel.dx, 0.5, 0.0);
     EXPECT_FLOAT_EQ(ev[6].mouse_wheel.x, 5.0, 0.0);
+}
+
+/* ---------- touch (DENG-887) ---------- */
+
+/* SDL's internal touch-device registration (src/events/SDL_touch_c.h). It is not public API, but
+ * the static SDL these tests link has it, and it is the only way to have a real "direct"
+ * touchscreen without hardware. */
+extern int SDL_AddTouch(SDL_TouchID id, SDL_TouchDeviceType type, const char *name);
+extern void SDL_DelTouch(SDL_TouchID id);
+
+TEST_F(devices, touch_events, any_fx) {
+    /* SDL's own touch-to-mouse and mouse-to-touch synthesis is off. */
+    EXPECT_FALSE(SDL_GetHintBoolean(SDL_HINT_TOUCH_MOUSE_EVENTS, true));
+    EXPECT_FALSE(SDL_GetHintBoolean(SDL_HINT_MOUSE_TOUCH_EVENTS, true));
+
+    const SDL_TouchID screen = 0x5151, pad = 0x6262;
+    ASSERT_TRUE(SDL_AddTouch(screen, SDL_TOUCH_DEVICE_DIRECT, "test screen") >= 0);
+    ASSERT_TRUE(SDL_AddTouch(pad, SDL_TOUCH_DEVICE_INDIRECT_RELATIVE, "test trackpad") >= 0);
+    flush_raw();
+
+    static const Uint32 types[4] = {SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION,
+                                    SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED};
+    SDL_Event e;
+    for (u32 i = 0; i < 4; i++) {
+        SDL_zero(e);
+        e.type = types[i];
+        e.tfinger.touchID = screen;
+        e.tfinger.fingerID = 9 + i;
+        e.tfinger.x = 0.25f;
+        e.tfinger.y = 0.75f;
+        e.tfinger.pressure = 0.5f;
+        push(&e);
+    }
+    /* Dropped: a trackpad finger, SDL's mouse- and pen-made touches. */
+    const SDL_TouchID dropped[3] = {pad, SDL_MOUSE_TOUCHID, SDL_PEN_TOUCHID};
+    for (u32 i = 0; i < 3; i++) {
+        SDL_zero(e);
+        e.type = SDL_EVENT_FINGER_DOWN;
+        e.tfinger.touchID = dropped[i];
+        e.tfinger.fingerID = 1;
+        push(&e);
+    }
+
+    de_raw_input_event ev[16];
+    const u32 n = pump_raw(ev, 16);
+    SDL_DelTouch(screen);
+    SDL_DelTouch(pad);
+    ASSERT_EQ(n, 4u);
+    static const de_touch_phase phases[4] = {DE_TOUCH_DOWN, DE_TOUCH_MOVE, DE_TOUCH_UP,
+                                             DE_TOUCH_CANCEL};
+    for (u32 i = 0; i < 4; i++) {
+        EXPECT_EQ(ev[i].kind, DE_RAW_TOUCH);
+        EXPECT_EQ(ev[i].device, (u32)screen);
+        EXPECT_EQ(ev[i].touch.finger, (u64)(9 + i));
+        EXPECT_EQ(ev[i].touch.phase, (u8)phases[i]);
+        EXPECT_FLOAT_EQ(ev[i].touch.x, 0.25, 0.0);
+        EXPECT_FLOAT_EQ(ev[i].touch.y, 0.75, 0.0);
+        EXPECT_FLOAT_EQ(ev[i].touch.pressure, 0.5, 0.0);
+        /* No window: no size, so de_input falls back to normalized coordinates. */
+        EXPECT_EQ(ev[i].window.id, 0u);
+        EXPECT_FLOAT_EQ(ev[i].touch.window_w, 0.0, 0.0);
+    }
 }
 
 /* ---------- text ---------- */
@@ -922,6 +991,11 @@ TEST(devices, headless_unsupported) {
     EXPECT_EQ(de_platform_mouse_relative(none, true), DE_ERR_UNSUPPORTED);
     de_file_dialog_desc fd = {0};
     EXPECT_EQ(de_platform_file_dialog(&fd, NULL, NULL), DE_ERR_INVALID_ARGUMENT);
+    /* DENG-887: text input options and the on-screen keyboard. */
+    de_platform_text_options to = {0};
+    EXPECT_EQ(de_platform_text_input_start_ex(none, NULL, &to), DE_ERR_UNSUPPORTED);
+    EXPECT_FALSE(de_platform_screen_keyboard_supported());
+    EXPECT_FALSE(de_platform_screen_keyboard_shown(none));
     de_platform_shutdown();
 
     /* Not initialised at all. */
@@ -943,6 +1017,9 @@ TEST(devices, headless_build_stubs) {
     EXPECT_EQ(de_platform_cursor_show(true), DE_ERR_UNSUPPORTED);
     de_file_dialog_desc fd = {0};
     EXPECT_EQ(de_platform_file_dialog(&fd, NULL, NULL), DE_ERR_INVALID_ARGUMENT);
+    de_platform_text_options to = {0};
+    EXPECT_EQ(de_platform_text_input_start_ex((de_window){0}, NULL, &to), DE_ERR_UNSUPPORTED);
+    EXPECT_FALSE(de_platform_screen_keyboard_supported());
     de_platform_shutdown();
 }
 

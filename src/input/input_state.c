@@ -271,6 +271,7 @@ void de__input_clear_frame(de_input *in) {
     in->text_dropped = false;
     in->frame_event_count = 0;
     in->frame_events_dropped = 0;
+    de__touch_clear_frame(in);
 }
 
 static void key_event(de_input *in, const de_raw_key *k) {
@@ -403,6 +404,10 @@ void de__input_apply(de_input *in, const de__input_event *ev) {
             pad_sensor(in, slot, ev);
         break;
     }
+    case DE_RAW_TOUCH:
+        note_window(in, ev->window);
+        de__touch_event(in, ev);
+        break;
     case DE_RAW_PAD_TOUCHPAD:
     default:
         break; /* listed in frame_events only */
