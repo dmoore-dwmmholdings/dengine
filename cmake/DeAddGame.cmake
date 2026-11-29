@@ -40,6 +40,10 @@
 #   de_host_desc.static_api = de_game_get_api(). Nothing is loaded at run time. `run_<name>`
 #   runs the executable.
 #
+#   iOS and iPadOS (DENG-886): always the static form, as a flat app bundle <dir>/<name>.app
+#   (de_ios_bundle in cmake/DeIos.cmake). game.toml is copied into the bundle, which is game:/.
+#   There is no run_<name> target: install and launch with xcrun simctl (tools/ios/sim_smoke.sh).
+#
 # Linking rule: the engine is linked into the host, never into a game library. The library
 # leaves the engine's DE_API symbols undefined and binds them, when it is loaded, to the copy
 # in the process:
@@ -55,8 +59,13 @@
 # Included from src/host/CMakeLists.txt. CMake functions are global, and tests/ and examples/
 # are added after src/, so both can call de_add_game().
 include_guard(GLOBAL)
+include(DeIos)
 
 if(DE_IS_SHIPPING)
+    set(_de_game_dylib FALSE)
+elseif(IOS)
+    # iOS loads no code at run time: an app may not dlopen a library it did not ship signed in
+    # its bundle, so every build type uses the static form, built as an .app (DENG-886).
     set(_de_game_dylib FALSE)
 elseif(WIN32 AND NOT DE_BUILD_SHARED)
     set(_de_game_dylib FALSE)
@@ -164,13 +173,21 @@ function(de_add_game)
         set_target_properties(${G_NAME} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "$<1:${dir}>"
             FOLDER "dengine/games")
-        add_custom_target(run_${G_NAME}
-            COMMAND ${G_NAME}
-            DEPENDS ${G_NAME}
-            WORKING_DIRECTORY "${dir}"
-            COMMENT "Running ${G_NAME}"
-            USES_TERMINAL
-            VERBATIM)
+        if(IOS)
+            set(resources "")
+            if(G_GAME_TOML)
+                list(APPEND resources "${dir}/game.toml")
+            endif()
+            de_ios_bundle(${G_NAME} RESOURCES ${resources})
+        else()
+            add_custom_target(run_${G_NAME}
+                COMMAND ${G_NAME}
+                DEPENDS ${G_NAME}
+                WORKING_DIRECTORY "${dir}"
+                COMMENT "Running ${G_NAME}"
+                USES_TERMINAL
+                VERBATIM)
+        endif()
         set(form static)
     endif()
     set_target_properties(${G_NAME} PROPERTIES DE_GAME_DIR "${dir}" DE_GAME_FORM ${form})

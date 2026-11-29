@@ -57,7 +57,18 @@ typedef struct de__platform_sdl_state {
     struct de__platform_sdl_devices *devices;
     /* The engine's one reference on SDL's Vulkan loader (DENG-250), taken lazily. */
     bool vulkan_loaded;
+    /* App lifecycle events (DENG-886). SDL3 does not queue them: it only calls event watches,
+     * from inside the UIKit callback. The watch (events_sdl.c) calls app_event_fn and keeps
+     * the events it did not handle here, in order, for the next de_platform_pump(). */
+    de_app_event_fn app_event_fn;
+    void *app_event_user;
+    SDL_SpinLock app_events_lock;
+    de_app_event app_events[16];
+    u32 app_event_count;
 } de__platform_sdl_state;
+
+/** The SDL event watch that takes the app lifecycle events (events_sdl.c, DENG-886). */
+bool SDLCALL de__platform_sdl_app_event_watch(void *user, SDL_Event *ev);
 
 /** The state, or NULL before de_platform_init() / after de_platform_shutdown(). */
 de__platform_sdl_state *de__platform_sdl_get(void);
@@ -196,6 +207,13 @@ de_result de__platform_sdl_surface_flags(de__platform_sdl_state *st, de_window_s
 void de__platform_sdl_surface_release(de__platform_sdl_window *s);
 /** Drops the engine's Vulkan loader reference. Called at shutdown, after the windows are gone. */
 void de__platform_sdl_surface_shutdown(de__platform_sdl_state *st);
+
+/* 1 on iOS and iPadOS, where the one window always fills the screen (DENG-886). */
+#if defined(SDL_PLATFORM_IOS)
+#define DE__PLATFORM_SDL_MOBILE 1
+#else
+#define DE__PLATFORM_SDL_MOBILE 0
+#endif
 
 #if defined(SDL_PLATFORM_APPLE)
 /** surface_metal.m: sets the Metal layer's contents scale to `scale` (the window's pixel

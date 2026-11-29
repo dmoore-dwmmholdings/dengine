@@ -85,6 +85,7 @@ that can use it (a `condition` on the host system), so `cmake --list-presets` on
 | Windows MSVC | `windows-msvc-debug`, `windows-msvc-release` | Windows | none (`cl` from the VS prompt) | portability check |
 | Windows headless | `windows-headless-release` | Windows | none (`clang-cl`) | `DE_HEADLESS=ON` (server) |
 | Windows cross | `windows-xwin-debug`, `windows-xwin-dev` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
+| iOS / iPadOS | `ios-sim-debug`, `ios-sim-dev`, `ios-device-debug`, `ios-device-release` | macOS | `ios-simulator-arm64.cmake`, `ios-arm64.cmake` | build only: no tests or tools; see [iOS and iPadOS](#ios-and-ipados) |
 | Host alias | `dev` | macOS | `macos-arm64.cmake` | same settings as `macos-dev`, built in `build/dev/` |
 
 `dev` is the host-native Dev preset of the agent build host, which is macOS. On Linux, use
@@ -214,6 +215,89 @@ cmake --build build/linux-sysroot-dev
 ```
 
 The output is a Linux program. Run the tests on Linux or in CI.
+
+### iOS and iPadOS
+
+DENG-885 and DENG-886. A macOS host with Xcode (the iOS SDK and the simulator runtimes) builds
+for iOS 17 and later, iPhone and iPad in one bundle (`UIDeviceFamily` 1 and 2), arm64 only.
+
+| Preset | Toolchain | SDK | Output |
+|---|---|---|---|
+| `ios-sim-debug`, `ios-sim-dev` | `cmake/toolchains/ios-simulator-arm64.cmake` | `iphonesimulator` | simulator `.app`, signed ad hoc |
+| `ios-device-debug`, `ios-device-release` | `cmake/toolchains/ios-arm64.cmake` | `iphoneos` | device `.app`, unsigned |
+
+```sh
+cmake --preset dev && cmake --build --preset dev   # the host build: de-cook cooks the iOS packs
+cmake --preset ios-sim-debug && cmake --build --preset ios-sim-debug
+tools/ios/sim_smoke.sh                             # or: ninja -C build/ios-sim-debug ios_sim_smoke
+cmake --preset ios-device-debug && cmake --build --preset ios-device-debug
+```
+
+**Generator.** The iOS presets use Ninja, like every other preset, and CMake's own iOS support
+(`CMAKE_SYSTEM_NAME iOS`). The Xcode generator is multi-config, and the build types that this
+engine sets from `CMAKE_BUILD_TYPE` (Dev, Shipping) and the build-time cook of
+`de_add_game(ASSETS)` need a single-config generator. Ninja also keeps the iOS build the same
+as the macOS build, so a change that breaks one is visible in the other. An Xcode project for
+on-device debugging can come later with signing (DENG-890).
+
+**What the build makes.**
+
+- `de_add_game()` builds the static form on iOS for every build type (iOS does not load code at
+  run time), as a flat bundle `<game dir>/<name>.app`, with `game.toml` in the bundle. The bundle
+  is `game:/` at run time. The generated `main()` calls `de_platform_run_main()`, which starts
+  `UIApplicationMain` through SDL3 and then runs the game. The process exits when the game's
+  main function returns (SDL3 alone would leave the app running with no loop).
+- `de_ios_bundle()` (`cmake/DeIos.cmake`) makes any executable a bundle: an `Info.plist` from
+  `cmake/ios/Info.plist.in` (bundle id `com.dengine.<target>` by default; set
+  `DE_IOS_BUNDLE_ID_PREFIX`), the `RESOURCES` files at the bundle root, and the signature.
+- `examples/hello_triangle` is the sample: `hello_triangle.app` renders full screen at the
+  device's native scale (@3x on iPhone, @2x on iPad). On a device at the Base tier (A14 and
+  later) it draws the textured quad scene from `hello.dpak` in the bundle. The iOS simulator's
+  Metal device is below the Base tier (no Metal 3, argument buffers tier 1), so there the sample
+  draws clear-only frames (an animated colour) through the same swapchain. It reads nothing from
+  the source tree.
+
+**Shaders and packs.** A cross build has no cooker (Slang runs on the build host), so it cannot
+cook in-process. Packs are cooked by the host build that `DE_HOST_TOOLS_DIR` names (default in
+the presets: `build/dev`; any macOS build directory with `de-cook`). Its metallib output is
+for devices; the simulator mounts the pack but, below the Base tier, makes no pipelines from it. The engine's own Metal sources (ray tracing and
+path tracing in `src/render`) are compiled with `xcrun -sdk iphonesimulator|iphoneos metal` and
+the iOS deployment target. Without `DE_HOST_TOOLS_DIR`, configure warns and the sample app has
+no pack.
+
+**Platform layer.** SDL3's UIKit backend gives the window (always full screen, borderless, at
+the screen's native scale with `SDL_WINDOW_HIGH_PIXEL_DENSITY`) and the `CAMetalLayer` that the
+Metal swapchain draws to. iOS always presents in sync with the display, ProMotion included
+(`CADisableMinimumFrameDurationOnPhone` is in the `Info.plist`). macOS-only APIs are behind
+`TARGET_OS_OSX`. On iOS there is no file watching and no audio backend yet (the null backend).
+
+**App lifecycle.** The platform reports `DE_EV_APP_BACKGROUND` (`a` = 1 leaving the
+foreground, 0 back), `DE_EV_APP_TERMINATING` and `DE_EV_LOW_MEMORY`. SDL3 sends these from the
+UIKit callbacks to event watches only, so the platform layer watches for them. A callback set
+with `de_platform_set_app_event_callback()` gets them synchronously, inside the UIKit callback,
+before iOS can suspend the app; events that the callback does not handle come out of
+`de_platform_pump()`. The host main loop sets that callback: it waits for the GPU and pauses
+on `a` = 1 (it pumps events only, every 50 ms), resumes on `a` = 0, quits on terminate, and
+frees unused assets on low memory. Engine services can hook these through the host's
+lifecycle hooks (`de__loop_add_lifecycle_hook`, `src/host/loop_internal.h`): a save service
+flushes there, inside the UIKit callback. Pause and resume were checked on the simulator by
+hand (`xcrun simctl launch <udid> com.apple.Preferences`, then launch the app again); the unit
+tests cover the event paths.
+
+**Signing.** Simulator bundles are signed ad hoc (`codesign --sign -`) after the link: the
+simulator does not launch an unsigned app. Device bundles are unsigned. To sign one, set
+`DE_IOS_CODESIGN_IDENTITY`; provisioning profiles and entitlements are DENG-890.
+
+**Smoke test.** `tools/ios/sim_smoke.sh` creates a new iPhone and iPad simulator
+(`dengine-ios-ci-iphone-1`, `dengine-ios-ci-ipad-2`), boots them headless (no Simulator app),
+installs and launches the app with `--frames 600`, takes a screenshot of each while it renders
+(`xcrun simctl io <udid> screenshot`), checks that the app printed `hello_triangle: done`, and
+deletes the simulators. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
+the iOS presets build no tests.
+
+**Not yet.** Touch input (DENG-887), safe areas (DENG-888), app icons and per-game
+`Info.plist` keys (DENG-889), device signing (DENG-890), an iOS audio backend, and the build-time
+cook of `de_add_game(ASSETS)` and of the renderer's Slang shaders in a cross build.
 
 ## Options
 

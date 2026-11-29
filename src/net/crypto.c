@@ -22,8 +22,15 @@
 #if defined(_WIN32)
 /* rand_s is in <stdlib.h>. */
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/types.h>
+#if TARGET_OS_IPHONE
+/* iOS and iPadOS have no <sys/random.h>; arc4random_buf is the kernel CSPRNG (DENG-885). */
+#include <stdlib.h>
+#define DE__ENTROPY_ARC4RANDOM 1
+#else
 #include <sys/random.h>
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -249,6 +256,9 @@ de_result de__net_random(void *out, size_t bytes) {
         crypto_wipe(&v, sizeof v);
         done += n;
     }
+#elif defined(DE__ENTROPY_ARC4RANDOM)
+    arc4random_buf(p, bytes); /* never fails (the kernel CSPRNG) */
+    done = bytes;
 #else
     /* getentropy returns at most 256 bytes per call. */
     while (done < bytes) {

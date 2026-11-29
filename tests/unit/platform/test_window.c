@@ -445,6 +445,83 @@ TEST_F(window, pump_window_and_app_events, plat_fx) {
     de_window_destroy(w);
 }
 
+/* DENG-886: SDL's mobile lifecycle events become DE_EV_APP_BACKGROUND / DE_EV_APP_TERMINATING.
+ * UIKit sends them on iOS; pushed here so the mapping is checked on every platform. */
+TEST_F(window, pump_app_lifecycle_events, plat_fx) {
+    (void)f;
+    drain();
+    static const Uint32 k_types[] = {SDL_EVENT_WILL_ENTER_BACKGROUND,
+                                     SDL_EVENT_DID_ENTER_BACKGROUND,
+                                     SDL_EVENT_WILL_ENTER_FOREGROUND,
+                                     SDL_EVENT_DID_ENTER_FOREGROUND, SDL_EVENT_TERMINATING};
+    for (u32 i = 0; i < (u32)(sizeof k_types / sizeof k_types[0]); i++) {
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = k_types[i];
+        ASSERT_TRUE(SDL_PushEvent(&e));
+    }
+    de_app_event ev[8];
+    u32 n = de_platform_pump(ev, 8);
+    ASSERT_EQ(n, 3u); /* the "did enter background" and "will enter foreground" halves drop */
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[0].a, 1u);
+    EXPECT_EQ(ev[1].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[1].a, 0u);
+    EXPECT_EQ(ev[2].kind, DE_EV_APP_TERMINATING);
+    EXPECT_EQ(ev[0].window.id, 0u);
+}
+
+/* DENG-886: the app-event callback sees lifecycle events synchronously, from the OS callback
+ * (SDL's event watch), and the pump does not return the events it handled. */
+static de_app_event g_cb_events[8];
+static u32 g_cb_count;
+static bool g_cb_handle;
+static bool record_app_event(const de_app_event *ev, void *user) {
+    *(u32 *)user += 1;
+    if (g_cb_count < 8)
+        g_cb_events[g_cb_count++] = *ev;
+    return g_cb_handle;
+}
+
+TEST_F(window, app_event_callback, plat_fx) {
+    (void)f;
+    drain();
+    u32 calls = 0;
+    g_cb_count = 0;
+    g_cb_handle = true;
+    de_platform_set_app_event_callback(record_app_event, &calls);
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 1u); /* before any pump */
+    e.type = SDL_EVENT_LOW_MEMORY;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    ASSERT_EQ(g_cb_count, 2u);
+    EXPECT_EQ(g_cb_events[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(g_cb_events[0].a, 1u);
+    EXPECT_EQ(g_cb_events[1].kind, DE_EV_LOW_MEMORY);
+    de_app_event ev[8];
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u); /* handled: not returned again */
+
+    /* A callback that declines leaves the event to the pump. */
+    g_cb_handle = false;
+    e.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 3u);
+    ASSERT_EQ(de_platform_pump(ev, 8), 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[0].a, 0u);
+
+    /* Without a callback, nothing is called. */
+    de_platform_set_app_event_callback(NULL, NULL);
+    e.type = SDL_EVENT_TERMINATING;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 3u);
+    ASSERT_EQ(de_platform_pump(ev, 8), 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_TERMINATING);
+}
+
 static u32 g_hook_calls;
 static void count_hook(const SDL_Event *ev, void *user) {
     (void)ev;

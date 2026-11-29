@@ -19,6 +19,19 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <TargetConditionals.h>
+
+/* Every Metal device, in device_create's `adapter` order. iOS and iPadOS have one GPU and no
+ * MTLCopyAllDevices before iOS 18 (the floor is 17.0), so the list is the system default. */
+static NSArray<id<MTLDevice>> *mtl_all_devices(void) {
+#if TARGET_OS_OSX
+    return MTLCopyAllDevices();
+#else
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev ? @[ dev ] : @[];
+#endif
+}
+
 
 static const char *const k_queue_names[DE_QUEUE_COUNT_] = {"graphics", "compute", "copy"};
 
@@ -76,7 +89,7 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
             if (dev == nil)
                 r = DE_FAIL(DE_ERR_UNSUPPORTED, "metal: this machine has no Metal device");
         } else {
-            NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+            NSArray<id<MTLDevice>> *all = mtl_all_devices();
             if (desc->adapter <= all.count)
                 dev = all[desc->adapter - 1];
             else
@@ -178,7 +191,7 @@ static void mtl_wait_idle(de_gpu_device *d) {
  * de__mtl_caps_fill reports for the same device. */
 static de_result mtl_enumerate_adapters(de_gpu_adapter_info *out, u32 cap, u32 *count) {
     @autoreleasepool {
-        NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+        NSArray<id<MTLDevice>> *all = mtl_all_devices();
         const u32 total = (u32)all.count;
         for (u32 i = 0; i < total && i < cap; ++i) {
             id<MTLDevice> dev = all[i];
@@ -193,8 +206,12 @@ static de_result mtl_enumerate_adapters(de_gpu_adapter_info *out, u32 cap, u32 *
             o->shared_memory = c.shared_memory;
             /* Apple silicon has unified memory; an Intel Mac's integrated GPU is the low-power
              * one; anything else (built-in or eGPU) has its own memory. */
+#if TARGET_OS_OSX
             o->type = dev.hasUnifiedMemory || dev.lowPower ? DE_GPU_ADAPTER_INTEGRATED
                                                            : DE_GPU_ADAPTER_DISCRETE;
+#else
+            o->type = DE_GPU_ADAPTER_INTEGRATED; /* iOS: always the SoC GPU */
+#endif
         }
         *count = total;
     }

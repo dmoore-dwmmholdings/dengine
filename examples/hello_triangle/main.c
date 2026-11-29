@@ -9,6 +9,15 @@
  * and de_gpu_cmd_copy_buffer_to_texture, sampled through bindless texture and sampler indices.
  * Shaders are `shader` assets (assets.toml), cooked in-process in SOURCE mode or read from a pack.
  *
+ * iOS and iPadOS (DENG-886): the same program as an app bundle. It reads its shaders from the
+ * pack in the bundle (game:/hello.dpak, cooked on the build host), draws the quad scene by
+ * default, pauses while the app is in the background, and prints "hello_triangle: done" when it
+ * exits after --frames N (tools/ios/sim_smoke.sh). Arguments come from `xcrun simctl launch`.
+ * The iOS simulator's Metal device is below the Base tier (Apple GPU family 2, argument buffers
+ * tier 1: no bindless), so there the program only clears each swapchain image, in a colour that
+ * changes every frame. That still checks the window, the CAMetalLayer swapchain at native scale,
+ * the frame loop and the lifecycle; the quad scene needs a device (A14 or later).
+ *
  * Exit status: 0 done, 1 failure (any error logged, or a --check pixel differs), 2 usage,
  * 77 the backend, a Base-tier device or a display is not available here (CTest: skipped).
  */
@@ -27,10 +36,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define HELLO_IOS 1 /* an app bundle: no source tree, shaders from game:/hello.dpak */
+#define HELLO_IOS_SIMULATOR TARGET_OS_SIMULATOR
+#else
+#define HELLO_IOS 0
+#define HELLO_IOS_SIMULATOR 0
+#endif
+
 #define FRAMES_IN_FLIGHT 2u
 #define OFFSCREEN_SIZE   256u /* the --offscreen target; the --check pixels assume it */
 #define EXIT_SKIP        77
 #define WAIT_NS          (120ull * 1000000000ull)
+#define PAUSED_SLEEP_NS  (50ull * 1000000ull) /* the pump interval while in the background */
 
 #if defined(DE_DEBUG) || defined(DE_DEV)
 #define HELLO_VALIDATION true /* the backend's API validation (Vulkan layer, D3D12 debug layer) */
@@ -53,6 +74,7 @@ typedef struct app {
     de_load_handle load;
     const char *cache_root; /* "hcache" (--cache-dir) or "cache" */
     bool platform;
+    bool clear_only; /* iOS simulator: below the Base tier, clear the swapchain only */
     de_window window;
     de_gpu_device *d;
     de_gpu_backend backend;
@@ -97,7 +119,12 @@ static int usage(const char *bad) {
 }
 
 static int parse(int argc, char **argv, options *o) {
+#if HELLO_IOS
+    o->assets = NULL; /* the source tree is not on the device */
+    o->quad = true;
+#else
     o->assets = HELLO_ASSET_DIR;
+#endif
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "--offscreen") == 0) {
@@ -162,12 +189,12 @@ static int load_assets(app *a) {
         return fail("de_fs_init");
     }
     a->cache_root = a->o.cache_dir != NULL ? "hcache" : "cache";
-    if (de_fs_mount("hello", a->o.assets, 0, 0) != DE_OK)
+    if (a->o.assets != NULL && de_fs_mount("hello", a->o.assets, 0, 0) != DE_OK)
         return fail("mounting the asset directory");
     char decache[32];
     snprintf(decache, sizeof decache, "%s:/decache", a->cache_root);
     de_asset_system_desc ad = {.tasks = a->tasks, .io_threads = 1, .cache_dir = decache};
-    ad.mode = a->o.pack != NULL ? DE_ASSET_MODE_PACKED : DE_ASSET_MODE_SOURCE;
+    ad.mode = a->o.pack != NULL || HELLO_IOS ? DE_ASSET_MODE_PACKED : DE_ASSET_MODE_SOURCE;
     if (de_asset_system_create(&ad, &a->assets) != DE_OK)
         return fail("de_asset_system_create");
     /* The `shader` type (de_shader.h): in Debug and Dev builds with the tools it cooks .slang
@@ -185,6 +212,10 @@ static int load_assets(app *a) {
         if (de_fs_mount("hpack", dir, 0, 0) != DE_OK ||
             de_asset_pack_mount(a->assets, vpath, 0) != DE_OK)
             return fail("mounting --pack");
+    } else if (HELLO_IOS) {
+        /* The pack in the bundle; game:/ is the bundle (de_fs_init). */
+        if (de_asset_pack_mount(a->assets, "game:/hello.dpak", 0) != DE_OK)
+            return fail("mounting game:/hello.dpak");
     } else {
 #if DE_HAS_COOKER /* Debug and Dev builds with the tools: the in-process cooker */
         if (de_asset_manifest_load(a->assets, "hello:/assets.toml") != DE_OK)
@@ -325,6 +356,14 @@ static int make_quad(app *a) {
 static void record_scene(app *a, de_gpu_cmd *c, de_gpu_texture target) {
     de_gpu_attachment color = {
         .texture = target, .clear = true, .clear_color = {0.2f, 0.4f, 0.6f, 1.0f}, .store = true};
+    if (a->clear_only) { /* a colour that moves every frame: the frames are presented */
+        const f32 t = (f32)(a->frame % 120u) / 119.0f;
+        color.clear_color[0] = 0.2f + 0.6f * t;
+        color.clear_color[2] = 0.8f - 0.6f * t;
+        de_gpu_cmd_begin_render(c, &color, 1, NULL);
+        de_gpu_cmd_end_render(c);
+        return;
+    }
     de_gpu_cmd_begin_render(c, &color, 1, NULL);
     de_gpu_cmd_set_pipeline(c, a->pipe);
     if (a->o.quad) {
@@ -462,6 +501,11 @@ static int run(app *a) {
                                                   : DE_WINDOW_SURFACE_NONE;
         if (de_window_create(&wd, &a->window) != DE_OK)
             return fail("de_window_create");
+        u32 pw = 0, ph = 0, vw = 0, vh = 0;
+        de_window_size_pixels(a->window, &pw, &ph);
+        de_window_size_points(a->window, &vw, &vh);
+        printf("hello_triangle: window %ux%u pixels, %ux%u points (scale %.2f)\n", pw, ph, vw, vh,
+               vw > 0 ? (double)pw / (double)vw : 0.0);
     }
     char pipecache[32];
     snprintf(pipecache, sizeof pipecache, "%s:/pipelines", a->cache_root);
@@ -480,7 +524,13 @@ static int run(app *a) {
     if (!tier.base_ok) {
         fprintf(stderr, "hello_triangle: %s is below the Base tier: %s\n", caps->device_name,
                 tier.base_reason_count > 0 ? tier.base_reasons[0] : "?");
-        return EXIT_SKIP;
+#if HELLO_IOS_SIMULATOR
+        if (!a->o.offscreen) {
+            printf("hello_triangle: clear-only frames on the iOS simulator\n");
+            a->clear_only = true;
+        } else
+#endif
+            return EXIT_SKIP;
     }
     a->fence = de_gpu_fence_create(a->d, 0);
     if (a->o.offscreen) {
@@ -499,22 +549,39 @@ static int run(app *a) {
     }
     if (!DE_HANDLE_VALID(a->fence) || !(DE_HANDLE_VALID(a->offscreen) || DE_HANDLE_VALID(a->sc)))
         return fail("creating the render target");
-    if ((rc = make_pipeline(a)) != 0 || (rc = a->o.quad ? make_quad(a) : make_triangle(a)) != 0)
+    if (!a->clear_only &&
+        ((rc = make_pipeline(a)) != 0 || (rc = a->o.quad ? make_quad(a) : make_triangle(a)) != 0))
         return rc;
 
-    bool quit = false;
+    bool quit = false, paused = false;
     for (u32 n = 0; !quit && (a->o.frames == 0 || n < a->o.frames); ++n) {
         de_app_event ev[16];
         u32 count = a->platform ? de_platform_pump(ev, 16) : 0u;
         for (u32 i = 0; i < count; ++i) {
-            if (ev[i].kind == DE_EV_QUIT || ev[i].kind == DE_EV_WINDOW_CLOSE)
+            if (ev[i].kind == DE_EV_QUIT || ev[i].kind == DE_EV_WINDOW_CLOSE ||
+                ev[i].kind == DE_EV_APP_TERMINATING)
                 quit = true;
+            /* iOS: no GPU work in the background (the OS may end an app that renders there). */
+            /* UIKit can report a change more than once (app and scene): act on changes only. */
+            if (ev[i].kind == DE_EV_APP_BACKGROUND && (ev[i].a != 0) != paused) {
+                paused = ev[i].a != 0;
+                if (paused)
+                    de_gpu_wait_idle(a->d);
+                printf("hello_triangle: %s\n", paused ? "paused (background)" : "resumed");
+            }
+            if (ev[i].kind == DE_EV_LOW_MEMORY)
+                printf("hello_triangle: low memory warning\n");
             if (ev[i].kind == DE_EV_WINDOW_RESIZED && ev[i].a > 0 && ev[i].b > 0) {
                 a->width = ev[i].a;
                 a->height = ev[i].b;
                 if (de_gpu_swapchain_resize(a->d, a->sc, a->width, a->height) != DE_OK)
                     return fail("de_gpu_swapchain_resize");
             }
+        }
+        if (paused && !quit) {
+            de_sleep_ns(PAUSED_SLEEP_NS);
+            --n; /* a paused frame is not one of the --frames */
+            continue;
         }
         if ((rc = frame(a, a->o.frames != 0 && n + 1u == a->o.frames)) != 0)
             return rc;
@@ -548,8 +615,12 @@ static void shutdown(app *a) {
     de_fs_shutdown();
 }
 
-int main(int argc, char **argv) {
+/* The program; on iOS it runs inside UIApplicationMain (de_platform_run_main). */
+static int hello_main(int argc, char **argv) {
     static app a; /* zeroed */
+#if HELLO_IOS
+    setvbuf(stdout, NULL, _IOLBF, 0); /* the simulator's console is not a terminal */
+#endif
     int rc = parse(argc, argv, &a.o);
     if (rc != 0)
         return rc;
@@ -565,5 +636,10 @@ int main(int argc, char **argv) {
     de_log_shutdown();
     if (rc == 0)
         printf("hello_triangle: done\n");
+    fflush(stdout);
     return rc;
+}
+
+int main(int argc, char **argv) {
+    return de_platform_run_main(argc, argv, hello_main);
 }

@@ -52,6 +52,10 @@ void de_platform_shutdown(void) {
     de__headless_up = false;
 }
 
+int de_platform_run_main(int argc, char **argv, int (*main_fn)(int argc, char **argv)) {
+    return main_fn ? main_fn(argc, argv) : 1; /* no UIKit headless (DENG-886) */
+}
+
 bool de_platform_headless(void) {
     return true;
 }
@@ -164,6 +168,11 @@ void de_window_vulkan_destroy_surface(void *vk_instance, u64 vk_surface,
     (void)vk_instance;
     (void)vk_surface;
     (void)vk_allocation_callbacks;
+}
+
+void de_platform_set_app_event_callback(de_app_event_fn fn, void *user) {
+    (void)fn; /* headless: no app lifecycle (DENG-886) */
+    (void)user;
 }
 
 u32 de_platform_pump(de_app_event *events, u32 max_events) {

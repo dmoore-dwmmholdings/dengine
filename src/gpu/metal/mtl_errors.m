@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <TargetConditionals.h>
 
 /** Bytes of fault text kept per device; command buffers recorded in full. */
 #define FAULT_TEXT 8192u
@@ -71,8 +72,10 @@ static const char *cb_error_name(NSInteger code) {
         return "InvalidResource";
     case MTLCommandBufferErrorMemoryless:
         return "Memoryless";
+#if TARGET_OS_OSX
     case MTLCommandBufferErrorDeviceRemoved:
         return "DeviceRemoved";
+#endif
     case MTLCommandBufferErrorStackOverflow:
         return "StackOverflow";
     default:

@@ -131,22 +131,21 @@ files = [
     "SDL3-3.4.18/wayland-protocols/**",
 ]
 # Not vendored: SDL's own tests and the SDL_test library, examples, docs, and the source trees of
-# platforms the engine does not target (SPEC §3.1: Windows, Linux, macOS). The SDL sources that
-# include headers from these trees do so only under that platform's #ifdef.
+# platforms the engine does not target (SPEC §3.1: Windows, Linux, macOS, iOS and iPadOS). The SDL
+# sources that include headers from these trees do so only under that platform's #ifdef. The
+# ios/ and uikit/ trees are vendored for the iOS and iPadOS host (DENG-884, DENG-886).
 exclude = [
     "SDL3-3.4.18/cmake/test/**",
     "SDL3-3.4.18/src/test/**",
     "SDL3-3.4.18/src/**/android/**",
     "SDL3-3.4.18/src/**/emscripten/**",
     "SDL3-3.4.18/src/**/haiku/**",
-    "SDL3-3.4.18/src/**/ios/**",
     "SDL3-3.4.18/src/**/n3ds/**",
     "SDL3-3.4.18/src/**/ngage/**",
     "SDL3-3.4.18/src/**/ps2/**",
     "SDL3-3.4.18/src/**/psp/**",
     "SDL3-3.4.18/src/**/qnx/**",
     "SDL3-3.4.18/src/**/riscos/**",
-    "SDL3-3.4.18/src/**/uikit/**",
     "SDL3-3.4.18/src/**/vita/**",
     "SDL3-3.4.18/src/video/openvr/**",
 ]
