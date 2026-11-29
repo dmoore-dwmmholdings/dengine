@@ -67,6 +67,51 @@ typedef struct de__input_capture_sink {
     void *user;
 } de__input_capture_sink;
 
+/* ---------- Touch (DENG-887, touch.c) ---------- */
+
+typedef struct de__touch {
+    de_touch pub;
+    f32 travel_pt; /**< farthest distance from start_pt, points */
+    bool live;     /**< finger still down (false once ENDED / CANCELED) */
+    bool tap_candidate; /**< set at the up: its session can still make a tap */
+} de__touch;
+
+/** Two-finger pan / pinch tracking. */
+typedef struct de__touch_pair {
+    bool active;
+    u32 device[2];
+    u64 id[2];
+    de_vec2 c0, pan_prev;   /**< midpoint at start and at the last pan event, points */
+    f32 d0, d_prev;         /**< distance at start and at the last event, points */
+    bool pan, pinch;        /**< began */
+} de__touch_pair;
+
+typedef struct de__touch_state {
+    de__touch touches[DE_INPUT_MAX_TOUCHES]; /**< listed touches, oldest first */
+    u32 count;
+    u64 dropped_total;        /**< fingers ignored because all slots were taken */
+    bool pointer_emulation;
+    bool pointer_down;        /**< the primary touch holds DE_MOUSE_LEFT */
+    bool has_primary;         /**< a primary touch is live */
+    /* Gesture recognizer. */
+    de_gesture_config cfg;
+    de_gesture gestures[DE_INPUT_MAX_GESTURES];
+    u32 gesture_count;
+    u64 gestures_dropped_total;
+    f64 clock;                /**< sum of frame dt, seconds */
+    u32 session_max;          /**< most fingers down at once since the screen was last empty */
+    bool session_canceled;    /**< a touch of this session was canceled */
+    bool long_press;          /**< a long press is running */
+    bool long_press_done;     /**< this session already had a long press */
+    de_vec2 long_press_pos;
+    u32 lp_device;            /**< the long-pressed touch */
+    u64 lp_id;
+    f64 last_tap_time;
+    de_vec2 last_tap_pos;
+    u32 last_taps;            /**< 0: no tap to continue */
+    de__touch_pair pair;
+} de__touch_state;
+
 struct de_input {
     de_allocator alloc;
     u32 mem_tag;
@@ -150,6 +195,8 @@ struct de_input {
     void *key_label_user;
     de_glyph_family glyph_family;
     bool glyph_family_changed; /**< the family changed in this frame */
+
+    de__touch_state touch; /* DENG-887 */
 };
 
 /* ---------- Pads ---------- */
@@ -206,6 +253,17 @@ de_result de__haptics_init(de_input *in);
 void de__haptics_shutdown(de_input *in);
 /** haptics.c (DENG-87): advance rumble timers and send effects (de_input_begin_frame). */
 void de__haptics_update(de_input *in, f32 dt);
+
+/** touch.c (DENG-887): set up touch state at create (`pointer` from de_input_desc). */
+void de__touch_init(de_input *in, de_input_touch_pointer pointer);
+/** touch.c: apply one DE_RAW_TOUCH event (from de__input_apply). */
+void de__touch_event(de_input *in, const de__input_event *ev);
+/** touch.c: drop the touches that ended last frame, reset deltas and gestures (clear_frame). */
+void de__touch_clear_frame(de_input *in);
+/** touch.c: cancel every touch (focus loss). */
+void de__touch_cancel_all(de_input *in);
+/** touch.c: advance hold times and recognize gestures (de_input_begin_frame, after events). */
+void de__touch_update(de_input *in, f32 dt);
 
 /** glyphs.c (DENG-88): set this frame's glyph family and its change flag, from the last used
  * device (end of de_input_begin_frame, after the events are applied). */

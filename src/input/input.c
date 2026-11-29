@@ -72,6 +72,7 @@ de_result de_input_create(const de_input_desc *desc, de_input **out) {
     in->pad_sensors_off = d.pad_sensors_off;
     in->comp_cursor = -1;
     in->comp_length = -1;
+    de__touch_init(in, d.touch_pointer);
 
     de_result r = de__actions_init(in);
     if (r == DE_OK) {
@@ -363,6 +364,25 @@ de_result de_text_input_area(de_input *in, const de_platform_text_area *area) {
     return de_platform_text_input_area(window, area);
 }
 
+de_result de_text_input_start_ex(de_input *in, const de_platform_text_area *area,
+                                 const de_platform_text_options *opts) {
+    if (in == NULL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_text_input_start_ex: in is required");
+    const de_window w = input_window(in);
+    if (!DE_HANDLE_VALID(w))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_text_input_start_ex: no window known yet");
+    DE_TRY(de_platform_text_input_start_ex(w, area, opts));
+    in->text_active = true;
+    return DE_OK;
+}
+
+bool de_text_input_screen_keyboard_shown(const de_input *in) {
+    if (in == NULL)
+        return false;
+    const de_window w = input_window(in);
+    return DE_HANDLE_VALID(w) && de_platform_screen_keyboard_shown(w);
+}
+
 void de_text_input_stop(de_input *in) {
     if (in == NULL)
         return;
@@ -400,9 +420,12 @@ void de__input_begin_frame_dt(de_input *in, f32 dt) {
     if (in->focus_lost_pending) {
         in->focus_lost_pending = false;
         de__input_release_all(in);
+        de__touch_cancel_all(in);
     }
     if (in->relative_dirty)
         apply_relative(in);
+
+    de__touch_update(in, dt); /* DENG-887: hold times and gestures */
 
     de__gyro_update(in, dt);
     de__haptics_update(in, dt);

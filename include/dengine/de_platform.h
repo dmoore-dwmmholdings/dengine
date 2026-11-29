@@ -419,7 +419,9 @@ typedef enum de_raw_input_kind {
     DE_RAW_PAD_TOUCHPAD, /**< `pad_touch`: a finger on a gamepad touchpad (DualShock 4, DualSense)
                           */
     DE_RAW_PAD_SENSOR,   /**< `sensor`: gyro or accelerometer sample of gamepad `device` */
-    DE_RAW_TEXT_EDIT     /**< `text`: IME composition (pre-edit) text, with the edit cursor */
+    DE_RAW_TEXT_EDIT,    /**< `text`: IME composition (pre-edit) text, with the edit cursor */
+    DE_RAW_TOUCH         /**< `touch`: a finger on a touchscreen (DENG-887); `device` is the
+                              touch device */
 } de_raw_input_kind;
 
 /** Keyboard modifier flags in de_raw_key.mods. */
@@ -505,8 +507,15 @@ typedef struct de_raw_pad_axis {
     f32 value;
 } de_raw_pad_axis;
 
-/** What a touchpad finger did. */
-typedef enum de_touch_phase { DE_TOUCH_DOWN, DE_TOUCH_MOVE, DE_TOUCH_UP } de_touch_phase;
+/** What a touchpad or touchscreen finger did. DE_TOUCH_CANCEL (touchscreens only) means the OS
+ * took the touch away (an incoming call, a system gesture): treat it as an up that must not
+ * trigger anything. */
+typedef enum de_touch_phase {
+    DE_TOUCH_DOWN,
+    DE_TOUCH_MOVE,
+    DE_TOUCH_UP,
+    DE_TOUCH_CANCEL
+} de_touch_phase;
 
 /** DE_RAW_PAD_TOUCHPAD payload. */
 typedef struct de_raw_pad_touch {
@@ -515,6 +524,23 @@ typedef struct de_raw_pad_touch {
     f32 x, y;            /**< normalized [0, 1], origin top left */
     f32 pressure;        /**< [0, 1] */
 } de_raw_pad_touch;
+
+/** DE_RAW_TOUCH payload (DENG-887): one finger on a direct touchscreen, such as an iPhone or
+ * iPad screen or a touch monitor. Trackpads (indirect touch devices) are not reported; SDL's
+ * synthetic touches from the mouse and the pen are not reported either. The window's size and
+ * pixel density at the time of the event come with it, so de_input can convert the position to
+ * points and pixels without asking the platform. */
+typedef struct de_raw_touch {
+    /** Finger id, unique among the fingers that are down on `device`. The OS may reuse it after
+     * the finger goes up. Never 0 for a real finger. */
+    u64 finger;
+    f32 x, y;       /**< position normalized to `window`, [0, 1], origin top left */
+    f32 pressure;   /**< [0, 1]; a constant for screens without pressure sensing */
+    f32 window_w;   /**< `window` width in logical points (0 when `window` is zero) */
+    f32 window_h;   /**< `window` height in logical points */
+    f32 pixel_density; /**< pixels per logical point of `window` (0 when `window` is zero) */
+    u8 phase;       /**< de_touch_phase */
+} de_raw_touch;
 
 /** Motion sensor types (gamepad and device sensors). Units: accelerometers m/s² (gravity
  * included), gyroscopes rad/s. Axes for a gamepad held level: +x right, +y up, +z towards the
@@ -562,6 +588,7 @@ typedef struct de_raw_input_event {
         de_raw_pad_axis pad_axis;
         de_raw_pad_touch pad_touch;
         de_raw_sensor sensor;
+        de_raw_touch touch;
     };
 } de_raw_input_event;
 
@@ -569,7 +596,11 @@ typedef struct de_raw_input_event {
  * Pops up to `max` raw input events, oldest first, into `out` and returns how many.
  *
  * de_platform_pump() fills the ring; call this after each pump until it returns less than
- * `max`. No allocation. Touchscreen, pen and joysticks that are not gamepads are not reported.
+ * `max`. No allocation. Direct touchscreens are reported (DE_RAW_TOUCH); pens and joysticks that
+ * are not gamepads are not. SDL's own touch-to-mouse and mouse-to-touch synthesis is turned off
+ * at init (SDL_HINT_TOUCH_MOUSE_EVENTS and SDL_HINT_MOUSE_TOUCH_EVENTS are "0"), and mouse
+ * events that SDL marks as coming from a touch are dropped, so one finger never arrives twice.
+ * Pointer emulation is de_input's job (de_touch_set_pointer_emulation()).
  * Returns 0 when the platform is not initialised or `out` is NULL.
  */
 DE_API u32 de_platform_input_events(de_raw_input_event *out, u32 max);
@@ -771,6 +802,47 @@ DE_API void de_platform_text_input_stop(de_window w);
 
 /** True while text input is on for `w`. */
 DE_API bool de_platform_text_input_active(de_window w);
+
+/** What kind of text an on-screen keyboard should offer (DENG-887). Desktop keyboards ignore it. */
+typedef enum de_platform_text_kind {
+    DE_TEXT_KIND_TEXT = 0, /**< free text */
+    DE_TEXT_KIND_NAME,     /**< a person's name */
+    DE_TEXT_KIND_EMAIL,
+    DE_TEXT_KIND_USERNAME,
+    DE_TEXT_KIND_PASSWORD, /**< hidden text */
+    DE_TEXT_KIND_NUMBER    /**< digits only */
+} de_platform_text_kind;
+
+/** How an on-screen keyboard capitalizes. */
+typedef enum de_platform_text_caps {
+    DE_TEXT_CAPS_DEFAULT = 0, /**< the platform default for `kind` */
+    DE_TEXT_CAPS_NONE,
+    DE_TEXT_CAPS_SENTENCES,
+    DE_TEXT_CAPS_WORDS,
+    DE_TEXT_CAPS_LETTERS
+} de_platform_text_caps;
+
+/** Hints for on-screen keyboards. Zero-initialized means free text with platform defaults. */
+typedef struct de_platform_text_options {
+    de_platform_text_kind kind;
+    de_platform_text_caps caps;
+    bool autocorrect_off; /**< ask the keyboard not to autocorrect */
+    bool multiline;       /**< Return inserts a line break instead of ending input */
+} de_platform_text_options;
+
+/**
+ * de_platform_text_input_start() with on-screen keyboard hints (SDL_StartTextInputWithProperties).
+ * `opts` may be NULL (same as de_platform_text_input_start()). On desktop the hints have no
+ * effect. Same errors as de_platform_text_input_start().
+ */
+DE_API de_result de_platform_text_input_start_ex(de_window w, const de_platform_text_area *area,
+                                                 const de_platform_text_options *opts);
+
+/** True if the platform has an on-screen keyboard (iOS, Android; false on desktop and headless). */
+DE_API bool de_platform_screen_keyboard_supported(void);
+
+/** True while the on-screen keyboard is shown for `w`. False on desktop, headless or stale `w`. */
+DE_API bool de_platform_screen_keyboard_shown(de_window w);
 
 /* ---------- File dialogs ---------- */
 
