@@ -49,8 +49,14 @@ if(TARGET de_audio AND DE_BUILD_TOOLS)
     de_add_test(NAME audio_sources SOURCES test_sources.c LIBS de_audio de_cooker de_pack_lib)
     de_add_test(NAME audio_streaming SOURCES test_streaming.c LIBS de_audio de_cooker TIMEOUT 120)
     de_add_test(NAME audio_procedural SOURCES test_procedural.c LIBS de_audio)
+    # DENG-906: the strict 8x streaming pace; Release/Shipping only, label bench, not in default ctest.
+    de_add_test(NAME audio_streaming_strict SOURCES test_streaming_strict.c LIBS de_audio de_cooker
+        TIMEOUT 120 LABELS bench audio CONFIGURATIONS Release Shipping)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/source-tmp")
-    foreach(_source_test test_audio_sources test_audio_streaming test_audio_procedural)
+    foreach(_source_test test_audio_sources test_audio_streaming test_audio_procedural test_audio_streaming_strict)
+        if(NOT TARGET ${_source_test})
+            continue()
+        endif()
         target_include_directories(${_source_test} PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tools")
         target_compile_definitions(${_source_test} PRIVATE
             "DE_AUDIO_SOURCE_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data\""
@@ -60,6 +66,9 @@ if(TARGET de_audio AND DE_BUILD_TOOLS)
         # Controlled fixture paths use standard C file I/O, as the render artifact tests do.
         target_compile_definitions(test_audio_sources PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_compile_definitions(test_audio_streaming PRIVATE _CRT_SECURE_NO_WARNINGS)
+        if(TARGET test_audio_streaming_strict)
+            target_compile_definitions(test_audio_streaming_strict PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
     endif()
 endif()
 
