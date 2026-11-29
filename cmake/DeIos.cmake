@@ -1,43 +1,104 @@
-# DeIos.cmake: iOS and iPadOS app bundles (DENG-885, DENG-886).
+# DeIos.cmake: iOS and iPadOS app bundles (DENG-885, DENG-886, DENG-889).
 #
 # de_ios_bundle(<target>
 #               [DISPLAY_NAME <name>]
 #               [BUNDLE_ID <reverse.dns.id>]
+#               [VERSION <x.y.z>] [BUILD_NUMBER <n>]
+#               [DEVICE_FAMILY iphone|ipad|both]
+#               [ORIENTATIONS <o>...] [IPAD_ORIENTATIONS <o>...]
+#               [ASSET_CATALOG <dir.xcassets>|NONE] [APP_ICON <name>]
+#               [LAUNCH_STORYBOARD <file.storyboard>]
+#               [INFO_PLIST <template>] [ENTITLEMENTS <template>]
 #               [RESOURCES <file>...])
 #
-#   Makes the executable <target> a flat iOS .app bundle (<target>.app/<target>) with an
-#   Info.plist made from cmake/ios/Info.plist.in, copies RESOURCES to the bundle root after the
-#   link, and signs simulator bundles ad hoc (the simulator does not launch an unsigned app).
-#   The bundle root is the executable's directory, so it is `game:/` at run time: a file in
-#   RESOURCES is `game:/<file name>`.
+#   Makes the executable <target> a flat iOS .app bundle (<target>.app/<target>):
+#     - Info.plist: INFO_PLIST (default cmake/ios/Info.plist.in) configured with the values
+#       below, then the asset catalog's partial Info.plist (CFBundleIcons) merged in.
+#     - Assets.car and the icon PNGs: ASSET_CATALOG compiled with actool (app icon APP_ICON).
+#     - The launch screen: LAUNCH_STORYBOARD compiled with ibtool (UILaunchStoryboardName), or
+#       else the UILaunchScreen key, coloured by the catalog's LaunchBackground colour set when
+#       it has one.
+#     - The entitlements placeholder: ENTITLEMENTS configured to <target>_ios/<target>.entitlements
+#       (target property DE_IOS_ENTITLEMENTS). Not used yet: signing is DENG-890.
+#     - RESOURCES copied to the bundle root.
+#   All of it is copied after every link, then simulator bundles are signed ad hoc (the
+#   simulator does not launch an unsigned app). The bundle root is the executable's directory,
+#   so it is `game:/` at run time: a file in RESOURCES is `game:/<file name>`.
 #
-#   DISPLAY_NAME  CFBundleDisplayName (default: <target>).
-#   BUNDLE_ID     CFBundleIdentifier (default: ${DE_IOS_BUNDLE_ID_PREFIX}.<target>, with '_'
-#                 replaced by '-').
-#   RESOURCES     Files copied to the bundle root after every link (absolute, or relative to
-#                 the calling CMakeLists.txt). Generated files are fine: name their target in
-#                 add_dependencies(<target> ...).
+#   DISPLAY_NAME      CFBundleDisplayName, the name under the icon (default: <target>).
+#   BUNDLE_ID         CFBundleIdentifier (default: ${DE_IOS_BUNDLE_ID_PREFIX}.<target>, with '_'
+#                     replaced by '-').
+#   VERSION           CFBundleShortVersionString (default: DE_IOS_VERSION, else PROJECT_VERSION,
+#                     else 0.1.0).
+#   BUILD_NUMBER      CFBundleVersion (default: DE_IOS_BUILD_NUMBER, else VERSION).
+#   DEVICE_FAMILY     UIDeviceFamily and the actool/ibtool target devices: iphone, ipad or both
+#                     (default: DE_IOS_DEVICE_FAMILY, "1,2" = both; "1" and "2" work too).
+#   ORIENTATIONS      UISupportedInterfaceOrientations (iPhone), any of portrait,
+#                     portrait_upside_down, landscape_left, landscape_right
+#                     (default: DE_IOS_ORIENTATIONS).
+#   IPAD_ORIENTATIONS UISupportedInterfaceOrientations~ipad (default: DE_IOS_IPAD_ORIENTATIONS).
+#   ASSET_CATALOG     An .xcassets directory (default: cmake/ios/Assets.xcassets, the engine's
+#                     placeholder icon and launch colour). NONE: no catalog and no icon.
+#   APP_ICON          The app icon set in the catalog (default: AppIcon).
+#   LAUNCH_STORYBOARD A launch .storyboard (cmake/ios/LaunchScreen.storyboard is a plain one).
+#   INFO_PLIST        An Info.plist template (configure_file @ONLY, with the DE_IOS_ variables
+#                     that the default template uses).
+#   ENTITLEMENTS      An entitlements template (default: cmake/ios/Entitlements.plist.in).
+#   RESOURCES         Files copied to the bundle root after every link (absolute, or relative to
+#                     the calling CMakeLists.txt). Generated files are fine: name their target in
+#                     add_dependencies(<target> ...).
 #
 # A no-op on every other platform, so a CMakeLists.txt can call it unconditionally.
-#
-# Extension points for later issues (minimal on purpose):
-#   - DENG-889 (bundle and Info.plist): app icons, asset catalogs, launch storyboards and extra
-#     Info.plist keys go into cmake/ios/Info.plist.in or a per-target template.
-#   - DENG-890 (signing): device bundles are unsigned unless DE_IOS_CODESIGN_IDENTITY is set;
-#     then they are signed with that identity (no entitlements or provisioning profile yet).
+# de_add_game() calls it on iOS and passes de_add_game(IOS_BUNDLE <these arguments>) through.
 include_guard(GLOBAL)
 
 set(DE_IOS_BUNDLE_ID_PREFIX "com.dengine" CACHE STRING
     "iOS: the CFBundleIdentifier prefix of de_ios_bundle() apps")
+set(DE_IOS_VERSION "" CACHE STRING
+    "iOS: the default CFBundleShortVersionString (empty: the project version)")
+set(DE_IOS_BUILD_NUMBER "" CACHE STRING
+    "iOS: the default CFBundleVersion, the build number (empty: the version)")
+set(DE_IOS_ORIENTATIONS "portrait;landscape_left;landscape_right" CACHE STRING
+    "iOS: the default iPhone orientations (portrait, portrait_upside_down, landscape_left, landscape_right)")
+set(DE_IOS_IPAD_ORIENTATIONS "portrait;portrait_upside_down;landscape_left;landscape_right"
+    CACHE STRING "iOS: the default iPad orientations")
 set(DE_IOS_CODESIGN_IDENTITY "" CACHE STRING
     "iOS device builds: the codesign identity (empty: unsigned, DENG-890)")
+set(DE__IOS_DIR "${CMAKE_CURRENT_LIST_DIR}/ios" CACHE INTERNAL "")
 set(DE__IOS_PLIST_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/ios/Info.plist.in" CACHE INTERNAL "")
+
+# "portrait;landscape_left" -> <string>UIInterfaceOrientation...</string>... in <out>.
+function(de__ios_orientations_xml out target list)
+    set(xml "")
+    foreach(o IN LISTS list)
+        string(TOLOWER "${o}" o)
+        if(o STREQUAL "portrait")
+            set(name Portrait)
+        elseif(o STREQUAL "portrait_upside_down")
+            set(name PortraitUpsideDown)
+        elseif(o STREQUAL "landscape_left")
+            set(name LandscapeLeft)
+        elseif(o STREQUAL "landscape_right")
+            set(name LandscapeRight)
+        else()
+            message(FATAL_ERROR "de_ios_bundle(${target}): unknown orientation '${o}' (portrait, "
+                                "portrait_upside_down, landscape_left, landscape_right)")
+        endif()
+        string(APPEND xml "<string>UIInterfaceOrientation${name}</string>")
+    endforeach()
+    if(xml STREQUAL "")
+        message(FATAL_ERROR "de_ios_bundle(${target}): no orientations")
+    endif()
+    set(${out} "${xml}" PARENT_SCOPE)
+endfunction()
 
 function(de_ios_bundle target)
     if(NOT IOS)
         return()
     endif()
-    cmake_parse_arguments(PARSE_ARGV 1 B "" "DISPLAY_NAME;BUNDLE_ID" "RESOURCES")
+    cmake_parse_arguments(PARSE_ARGV 1 B ""
+        "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS"
+        "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES")
     if(B_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "de_ios_bundle(${target}): unknown arguments: ${B_UNPARSED_ARGUMENTS}")
     endif()
@@ -48,35 +109,194 @@ function(de_ios_bundle target)
         string(REPLACE "_" "-" _id "${target}")
         set(B_BUNDLE_ID "${DE_IOS_BUNDLE_ID_PREFIX}.${_id}")
     endif()
+    if(NOT B_BUNDLE_ID MATCHES "^[A-Za-z0-9.-]+$")
+        message(FATAL_ERROR "de_ios_bundle(${target}): BUNDLE_ID '${B_BUNDLE_ID}' may use "
+                            "A-Z a-z 0-9 . - only")
+    endif()
+    foreach(_pair "VERSION;DE_IOS_VERSION" "BUILD_NUMBER;DE_IOS_BUILD_NUMBER"
+                  "ORIENTATIONS;DE_IOS_ORIENTATIONS" "IPAD_ORIENTATIONS;DE_IOS_IPAD_ORIENTATIONS"
+                  "DEVICE_FAMILY;DE_IOS_DEVICE_FAMILY")
+        list(GET _pair 0 _k)
+        list(GET _pair 1 _d)
+        if(NOT B_${_k})
+            set(B_${_k} "${${_d}}")
+        endif()
+    endforeach()
+    if(NOT B_VERSION)
+        set(B_VERSION "${PROJECT_VERSION}")
+    endif()
+    if(NOT B_VERSION)
+        set(B_VERSION "0.1.0")
+    endif()
+    if(NOT B_BUILD_NUMBER)
+        set(B_BUILD_NUMBER "${B_VERSION}")
+    endif()
+    if(NOT B_DEVICE_FAMILY)
+        set(B_DEVICE_FAMILY "1,2")
+    endif()
+    if(NOT B_APP_ICON)
+        set(B_APP_ICON AppIcon)
+    endif()
+    if(NOT B_ASSET_CATALOG)
+        set(B_ASSET_CATALOG "${DE__IOS_DIR}/Assets.xcassets")
+    endif()
+    if(NOT B_INFO_PLIST)
+        set(B_INFO_PLIST "${DE__IOS_PLIST_TEMPLATE}")
+    endif()
+    if(NOT B_ENTITLEMENTS)
+        set(B_ENTITLEMENTS "${DE__IOS_DIR}/Entitlements.plist.in")
+    endif()
+    foreach(_v INFO_PLIST ENTITLEMENTS)
+        cmake_path(ABSOLUTE_PATH B_${_v} BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        if(NOT EXISTS "${B_${_v}}")
+            message(FATAL_ERROR "de_ios_bundle(${target}): ${_v} '${B_${_v}}' does not exist")
+        endif()
+    endforeach()
+
     if(DE_IOS_SDK STREQUAL "iphonesimulator")
         set(DE_IOS_PLATFORM_NAME "iPhoneSimulator")
     else()
         set(DE_IOS_PLATFORM_NAME "iPhoneOS")
     endif()
 
-    # UIDeviceFamily: "1,2" -> <integer>1</integer><integer>2</integer>.
+    # UIDeviceFamily: iphone -> 1, ipad -> 2, both -> 1,2. actool and ibtool get the same.
+    string(TOLOWER "${B_DEVICE_FAMILY}" _fam)
+    string(REPLACE "both" "1,2" _fam "${_fam}")
+    string(REPLACE "iphone" "1" _fam "${_fam}")
+    string(REPLACE "ipad" "2" _fam "${_fam}")
+    string(REPLACE "," ";" _families "${_fam}")
     set(DE_IOS_DEVICE_FAMILY_XML "")
-    string(REPLACE "," ";" _families "${DE_IOS_DEVICE_FAMILY}")
+    set(_target_devices "")
     foreach(_f IN LISTS _families)
         string(STRIP "${_f}" _f)
+        if(_f STREQUAL "1")
+            list(APPEND _target_devices --target-device iphone)
+        elseif(_f STREQUAL "2")
+            list(APPEND _target_devices --target-device ipad)
+        else()
+            message(FATAL_ERROR "de_ios_bundle(${target}): DEVICE_FAMILY '${B_DEVICE_FAMILY}' "
+                                "(iphone, ipad, both, or 1 and 2)")
+        endif()
         string(APPEND DE_IOS_DEVICE_FAMILY_XML "<integer>${_f}</integer>")
     endforeach()
+    de__ios_orientations_xml(DE_IOS_ORIENTATIONS_XML ${target} "${B_ORIENTATIONS}")
+    de__ios_orientations_xml(DE_IOS_IPAD_ORIENTATIONS_XML ${target} "${B_IPAD_ORIENTATIONS}")
+
+    set(work "${CMAKE_CURRENT_BINARY_DIR}/${target}_ios")
+    file(MAKE_DIRECTORY "${work}")
+    set(tool_args --minimum-deployment-target "${CMAKE_OSX_DEPLOYMENT_TARGET}" ${_target_devices}
+                  --errors --warnings --output-format human-readable-text)
+    set(outputs "")
+
+    # The asset catalog: Assets.car, the icon PNGs and a partial Info.plist (CFBundleIcons).
+    set(partial "")
+    set(_has_catalog FALSE)
+    if(NOT B_ASSET_CATALOG STREQUAL "NONE")
+        cmake_path(ABSOLUTE_PATH B_ASSET_CATALOG BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                   NORMALIZE)
+        if(NOT IS_DIRECTORY "${B_ASSET_CATALOG}")
+            message(FATAL_ERROR "de_ios_bundle(${target}): ASSET_CATALOG '${B_ASSET_CATALOG}' "
+                                "is not a directory")
+        endif()
+        set(_has_catalog TRUE)
+        file(GLOB_RECURSE _cat_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false
+             "${B_ASSET_CATALOG}/*")
+        set(partial "${work}/assets_partial.plist")
+        set(_icon_args "")
+        if(IS_DIRECTORY "${B_ASSET_CATALOG}/${B_APP_ICON}.appiconset")
+            set(_icon_args --app-icon "${B_APP_ICON}")
+        else()
+            message(WARNING "de_ios_bundle(${target}): no ${B_APP_ICON}.appiconset in "
+                            "'${B_ASSET_CATALOG}': the app has no icon")
+        endif()
+        add_custom_command(
+            OUTPUT "${partial}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${work}/catalog"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${work}/catalog"
+            COMMAND xcrun actool --compile "${work}/catalog" --platform "${DE_IOS_SDK}"
+                    ${_icon_args} --output-partial-info-plist "${partial}" --compress-pngs
+                    ${tool_args} "${B_ASSET_CATALOG}"
+            DEPENDS ${_cat_inputs}
+            COMMENT "Compiling the asset catalog of ${target}.app (actool)"
+            VERBATIM)
+        list(APPEND outputs "${partial}")
+    endif()
+
+    # The launch screen: a storyboard, or UILaunchScreen (iOS 14 and later).
+    if(B_LAUNCH_STORYBOARD)
+        cmake_path(ABSOLUTE_PATH B_LAUNCH_STORYBOARD BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                   NORMALIZE)
+        cmake_path(GET B_LAUNCH_STORYBOARD STEM _sb)
+        set(_sbc "${work}/storyboard/${_sb}.storyboardc")
+        add_custom_command(
+            OUTPUT "${_sbc}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_sbc}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${work}/storyboard"
+            COMMAND xcrun ibtool --compile "${_sbc}" "${B_LAUNCH_STORYBOARD}" ${tool_args}
+            DEPENDS "${B_LAUNCH_STORYBOARD}"
+            COMMENT "Compiling the launch screen of ${target}.app (ibtool)"
+            VERBATIM)
+        list(APPEND outputs "${_sbc}")
+        set(DE_IOS_LAUNCH_XML "\t<key>UILaunchStoryboardName</key>\n\t<string>${_sb}</string>")
+    elseif(_has_catalog AND IS_DIRECTORY "${B_ASSET_CATALOG}/LaunchBackground.colorset")
+        set(DE_IOS_LAUNCH_XML "\t<key>UILaunchScreen</key>\n\t<dict>\n\t\t<key>UIColorName</key>\n\t\t<string>LaunchBackground</string>\n\t</dict>")
+    else()
+        set(DE_IOS_LAUNCH_XML "\t<key>UILaunchScreen</key>\n\t<dict/>")
+    endif()
+
     set(DE_IOS_EXECUTABLE "${target}")
     set(DE_IOS_DISPLAY_NAME "${B_DISPLAY_NAME}")
     set(DE_IOS_BUNDLE_ID "${B_BUNDLE_ID}")
-    set(DE_IOS_VERSION "${PROJECT_VERSION}")
-    if(NOT DE_IOS_VERSION)
-        set(DE_IOS_VERSION "0.1.0")
-    endif()
+    set(DE_IOS_VERSION "${B_VERSION}")
+    set(DE_IOS_BUILD_NUMBER "${B_BUILD_NUMBER}")
     set(DE_IOS_MIN_OS "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-    set(plist "${CMAKE_CURRENT_BINARY_DIR}/${target}_Info.plist")
-    configure_file("${DE__IOS_PLIST_TEMPLATE}" "${plist}" @ONLY)
+    set(base_plist "${work}/Info.base.plist")
+    configure_file("${B_INFO_PLIST}" "${base_plist}" @ONLY)
+    set(entitlements "${work}/${target}.entitlements")
+    configure_file("${B_ENTITLEMENTS}" "${entitlements}" @ONLY)
+
+    # The final Info.plist: the configured template plus the catalog's keys, checked by plutil.
+    set(plist "${work}/Info.plist")
+    set(_merge "")
+    if(partial)
+        set(_merge COMMAND /usr/libexec/PlistBuddy -c "Merge ${partial}" "${plist}")
+    endif()
+    add_custom_command(
+        OUTPUT "${plist}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${base_plist}" "${plist}"
+        ${_merge}
+        COMMAND plutil -lint -s "${plist}"
+        DEPENDS "${base_plist}" ${partial}
+        COMMENT "Writing the Info.plist of ${target}.app"
+        VERBATIM)
+    add_custom_target(${target}_ios_bundle DEPENDS "${plist}" ${outputs})
+    set_target_properties(${target}_ios_bundle PROPERTIES FOLDER "dengine/games")
+    add_dependencies(${target} ${target}_ios_bundle)
 
     set_target_properties(${target} PROPERTIES
         MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_INFO_PLIST "${plist}"
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${B_BUNDLE_ID}")
+        MACOSX_BUNDLE_INFO_PLIST "${base_plist}"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${B_BUNDLE_ID}"
+        DE_IOS_BUNDLE_ID "${B_BUNDLE_ID}"
+        DE_IOS_ENTITLEMENTS "${entitlements}")
 
+    # After the link: the final Info.plist (CMake writes the base one when it generates), the
+    # compiled catalog and storyboard, then RESOURCES.
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy "${plist}" "$<TARGET_BUNDLE_DIR:${target}>/Info.plist"
+        VERBATIM)
+    if(_has_catalog)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${work}/catalog"
+                    "$<TARGET_BUNDLE_DIR:${target}>"
+            VERBATIM)
+    endif()
+    if(B_LAUNCH_STORYBOARD)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${work}/storyboard"
+                    "$<TARGET_BUNDLE_DIR:${target}>"
+            VERBATIM)
+    endif()
     foreach(_r IN LISTS B_RESOURCES)
         cmake_path(ABSOLUTE_PATH _r BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
         add_custom_command(TARGET ${target} POST_BUILD

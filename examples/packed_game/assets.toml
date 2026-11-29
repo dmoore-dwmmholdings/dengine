@@ -1,0 +1,6 @@
+# examples/packed_game: the game's assets. Engine asset types only, so `de-cook cook` cooks it
+# without the game library: de_add_game(ASSETS) cooks it into game.dpak (Release and Shipping on
+# desktop; every build type on iOS, with the host de-cook). Debug and Dev desktop builds cook
+# shaders/tint.slang in-process from the copy in the game directory.
+[assets]
+"shaders/packed_game_tint" = { type = "shader", source = "shaders/tint.slang" }
