@@ -193,6 +193,18 @@ typedef struct de__audio_devmgr {
     de_atomic_u32 events; /* de__audio_device_event bits not handled yet */
     de_atomic_u32 quit;
     de_atomic_u32 opens; /* streams opened so far (switch counter for tests) */
+    /* DENG-892: the OS audio session and output pausing (session.c). The fields below `paused`
+     * are control-side state under `lock`; `inputs` and `paused_mirror` are any-thread. */
+    const de__audio_session_ops *session_ops; /* NULL: no session (desktop, the null backend) */
+    void *session;
+    de_audio_session_desc session_config;
+    bool session_active;
+    bool stream_running; /* `stream` was started and not stopped */
+    u32 paused;          /* de_audio_pause_reason bits */
+    de_mpmc inputs;      /* u32 de__audio_session_input values, in arrival order */
+    bool inputs_ready;
+    de_atomic_u32 paused_mirror;       /* `paused`, for de_audio_output_paused */
+    de_atomic_u32 session_activations; /* tests and logs */
 } de__audio_devmgr;
 
 /* ---- The system ------------------------------------------------------------------------------ */
@@ -280,6 +292,8 @@ typedef struct de__audio_create_opts {
     /** DE_AUDIO_NULL only: no mixer thread and no device thread; the output is produced and
      * consumed inside de__audio_null_pump, on the caller's thread. Deterministic. */
     bool null_manual;
+    /** DENG-892, tests: use this audio session instead of the platform's (any backend). */
+    const de__audio_session_ops *test_session;
 } de__audio_create_opts;
 
 de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_opts *opts,
@@ -369,6 +383,18 @@ void de__audio_device_notify(void *user, u32 events);
 void de__audio_device_wake(de_audio *a);
 /** Streams opened since create. */
 u32 de__audio_device_opens(const de_audio *a);
+
+/* DENG-892: audio session and pausing (session.c). */
+/** Chooses the session (`test` or the platform's) and creates it. Before the control thread. */
+de_result de__audio_session_init(de_audio *a, const de__audio_session_ops *test);
+/** dev.lock held. Stops the stream, deactivates and destroys the session. */
+void de__audio_session_shutdown(de_audio *a);
+/** Any thread: queues a de__audio_session_input and wakes the control thread. */
+void de__audio_session_post(void *user, u32 input);
+/** dev.lock held. Applies the queued inputs, then stops or starts the stream to match. */
+void de__audio_session_pump(de_audio *a);
+/** dev.lock held. Activates the session if the output may play. False when it is paused. */
+bool de__audio_session_ready(de_audio *a);
 
 /* ---- backend_null.c (test hooks) ------------------------------------------------------------- */
 

@@ -188,7 +188,7 @@ TEST(audio_voices, allocation_and_lock_free_256_voices) {
     d.max_voices = 256;
     d.allocator = &alloc;
     de_audio *a = NULL;
-    de__audio_create_opts options = {true};
+    de__audio_create_opts options = {.null_manual = true};
     ASSERT_EQ(de__audio_create_ex(&d, &options, &a), DE_OK);
     static test_source source[256];
     for (u32 i = 0; i < 256; ++i) {
@@ -211,7 +211,7 @@ TEST(audio_voices, pitch_changes_reject_aliases_and_restore_passband_without_all
     de_allocator alloc = de_tracking_allocator_init(&tracking, NULL, DE_MEM_AUDIO);
     de_audio_desc desc = {.backend = DE_AUDIO_NULL, .allocator = &alloc, .max_voices = 4};
     de_audio *a = NULL;
-    de__audio_create_opts opts = {true};
+    de__audio_create_opts opts = {.null_manual = true};
     ASSERT_EQ(de__audio_create_ex(&desc, &opts, &a), DE_OK);
     sine_source source = {0};
     source.base.vt = &sine_vt;

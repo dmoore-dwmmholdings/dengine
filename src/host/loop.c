@@ -25,6 +25,9 @@
 #include "anim/anim_host.h"
 #include <dengine/de_text.h>
 #include <dengine/de_input.h> /* DENG-84 */
+#if DE_HAS_AUDIO
+#include <dengine/de_audio.h> /* DENG-892 */
+#endif
 #if DE_HAS_RENDER
 #include "render/world/render_world.h" /* DENG-175: de__render_extract_and_kick */
 #endif
@@ -244,6 +247,11 @@ void de__loop_app_event(de__host *h, const de_app_event *ev) {
     /* DENG-84: window focus reaches the input state (a focus loss releases held keys). */
     if (h->engine->input != NULL)
         de_input_app_event(h->engine->input, ev);
+#if DE_HAS_AUDIO
+    /* DENG-892: on iOS the background event stops the audio output before the OS suspends us. */
+    if (h->engine->audio != NULL)
+        de_audio_app_event(h->engine->audio, ev);
+#endif
 }
 
 /* DENG-886: the platform calls this from inside the OS callback for the lifecycle events

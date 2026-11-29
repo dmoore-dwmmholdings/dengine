@@ -146,6 +146,13 @@ de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_audio_create: unknown backend %d",
                        (int)desc->backend);
     const bool manual = opts != NULL && opts->null_manual;
+    if ((u32)desc->session.category > (u32)DE_AUDIO_SESSION_PLAYBACK ||
+        (u32)desc->session.mode > (u32)DE_AUDIO_SESSION_MODE_SPOKEN_AUDIO)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_audio_create: unknown session category or mode");
+    if (desc->session.background_audio && desc->session.category != DE_AUDIO_SESSION_PLAYBACK)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_audio_create: background_audio needs DE_AUDIO_SESSION_PLAYBACK");
     if (manual && desc->backend != DE_AUDIO_NULL)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "audio: manual mode needs DE_AUDIO_NULL");
 
@@ -194,6 +201,9 @@ de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_
     if (r == DE_OK) {
         de__rt_guard_install();
         guard = true;
+        /* DENG-892: the session settings and a test's session, read by device init. */
+        a->dev.session_config = desc->session;
+        a->dev.session_ops = opts != NULL ? opts->test_session : NULL;
         r = de__audio_device_init(a, desc->backend);
         device = r == DE_OK;
     }

@@ -289,7 +289,7 @@ The simulator mounts the packs, but below the Base tier it makes no pipelines fr
 the screen's native scale with `SDL_WINDOW_HIGH_PIXEL_DENSITY`) and the `CAMetalLayer` that the
 Metal swapchain draws to. iOS always presents in sync with the display, ProMotion included
 (`CADisableMinimumFrameDurationOnPhone` is in the `Info.plist`). macOS-only APIs are behind
-`TARGET_OS_OSX`. On iOS there is no file watching and no audio backend yet (the null backend).
+`TARGET_OS_OSX`. On iOS there is no file watching.
 
 **App lifecycle.** The platform reports `DE_EV_APP_BACKGROUND` (`a` = 1 leaving the
 foreground, 0 back), `DE_EV_APP_TERMINATING` and `DE_EV_LOW_MEMORY`. SDL3 sends these from the
@@ -369,6 +369,44 @@ deletes the simulators. `--app`, `--expect` and `--frames` run another app (see
 so a game that is smoke tested should print one. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
 the iOS presets build no tests.
 
+**Audio (DENG-892).** `DE_AUDIO_COREAUDIO` (and `DE_AUDIO_DEFAULT`) on iOS is the RemoteIO
+audio unit (`src/audio/backend/coreaudio_ios.c`). It shares the render callback body with the
+macOS HAL backend (`coreaudio_render.c`): the same float32 interleaved format, ring copy and
+counters. The OS picks the route, so there is one device, `system`. Before the stream starts,
+the audio system sets up and activates the app's `AVAudioSession` (`ios_session.m`) from
+`de_audio_desc.session`:
+
+| `category` | AVAudioSession category | Other apps' audio | Silent switch and screen lock |
+| :- | :- | :- | :- |
+| `DE_AUDIO_SESSION_AMBIENT` (default) | Ambient | mixes | silences the game |
+| `DE_AUDIO_SESSION_SOLO_AMBIENT` | SoloAmbient | stops it | silences the game |
+| `DE_AUDIO_SESSION_PLAYBACK` | Playback | stops it; mixes with `mix_with_others` | the game still plays |
+
+`mode` picks `AVAudioSessionModeDefault`, `MoviePlayback` or `SpokenAudio`. The output pauses
+(the stream stops, the mixer waits on its full ring and `de_audio_clock()` stands still; nothing
+is flushed) while any reason in `de_audio_output_paused()` is set:
+
+- **Background.** The app leaves the foreground. Forward lifecycle events with
+  `de_audio_app_event()` from the `de_platform_set_app_event_callback()` callback: the output
+  stops and the session deactivates inside the UIKit callback. The host does this for games
+  (`src/host/loop.c`). With `background_audio` the game keeps playing in the background. It
+  needs `DE_AUDIO_SESSION_PLAYBACK` and `UIBackgroundModes` = `audio` in the app's
+  `Info.plist` (give `de_ios_bundle()` an `INFO_PLIST` template that has it).
+- **Interruption.** A call, Siri, an alarm or a solo app takes the audio. The output resumes when
+  the interruption ends, with or without the OS's "should resume" hint (game audio is part of
+  the game), or when the app comes back to the foreground. A failed activation (another app
+  holds the audio) is treated as an interruption.
+- **Route.** The headphones or another output go away (Apple's guidelines: do not switch to the
+  speaker by surprise). The output resumes on `de_audio_resume_output()` (for example when the
+  player unpauses) or when a new output is plugged in. `keep_playing_on_route_loss` turns this
+  off.
+
+A media services reset sets the session up again and reopens the stream. Desktop platforms have
+no session: `de_audio_app_event()` and `de_audio_resume_output()` do nothing there, and
+`de_audio_output_paused()` is 0. `tools/ios/audio_smoke.sh` (or the `ios_audio_smoke` target of
+the `ios-sim-debug` build) plays `examples/audio_tone` on a fresh iPhone simulator with a fake
+interruption and a trip to the background, and checks the `audio:` log lines.
+
 **Touch.** Touch input comes through the DENG-887 path only: SDL finger events become
 `DE_RAW_TOUCH` events, and the engine's `de_input` turns on pointer emulation by default on iOS
 (see `docs/input/touch.md`). The iOS host adds no touch code of its own.
@@ -412,8 +450,8 @@ change, and the script takes `<device>-portrait.png`, `<device>-landscape.png` a
 `mtl.swapchain_multitasking_resizes`, `game_toml.window_orientations_and_system_ui`) cover the
 API on macOS, with a test hook in place of UIKit for the orientation.
 
-**Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS audio backend,
-an iOS platform id in the pack format, and ASTC textures (the cook uses the macOS formats).
+**Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS platform id in
+the pack format, and ASTC textures (the cook uses the macOS formats).
 
 ## Options
 
