@@ -1,6 +1,11 @@
-# Project file of examples/ios_sample.
+# Project file of examples/ios_sample. [window] orientations is the run-time default and, on iOS,
+# the Info.plist list (DENG-897): portrait and both landscapes, so `+sample.rotate` can ask for
+# either. The iPad also gets these three.
 [game]
 name = "iOS Sample"
+
+[window]
+orientations = ["portrait", "landscape_left", "landscape_right"]
 
 [timing]
 frame_cap_hz = 60

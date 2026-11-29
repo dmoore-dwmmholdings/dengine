@@ -383,8 +383,11 @@ installs and launches the app with `--frames 600`, takes a screenshot of each wh
 (`xcrun simctl io <udid> screenshot`), checks that the app printed `hello_triangle: done`, and
 deletes the simulators. `--app`, `--expect` and `--frames` run another app (see
 `packed_game_sim_smoke`). The screenshot waits for a `window ... pixels` line in the app's log,
-so a game that is smoke tested should print one. Logs and screenshots go to `build/ios-sim-smoke/`. It is not a CTest:
-the iOS presets build no tests.
+so a game that is smoke tested should print one. Logs and screenshots go to `build/ios-sim-smoke/`. The
+same script runs as a CTest of the `ios-sim` label (see "iOS simulator tests" below).
+`--args "<arguments>"` passes more arguments to the app (for a host game, `+name value` cvars),
+and `--udids "<iPhone>;<iPad>"` (or `DE_IOS_SIM_UDIDS`) uses simulators that the caller booted
+instead of creating them.
 
 **Audio (DENG-892).** `DE_AUDIO_COREAUDIO` (and `DE_AUDIO_DEFAULT`) on iOS is the RemoteIO
 audio unit (`src/audio/backend/coreaudio_ios.c`). It shares the render callback body with the
@@ -466,6 +469,72 @@ change, and the script takes `<device>-portrait.png`, `<device>-landscape.png` a
 `<device>-portrait-again.png`. The unit tests (`window.safe_area_*`, `window.orientation_*`,
 `mtl.swapchain_multitasking_resizes`, `game_toml.window_orientations_and_system_ui`) cover the
 API on macOS, with a test hook in place of UIKit for the orientation.
+
+#### iOS simulator tests (DENG-891)
+
+`tools/ios/run_sim_tests.sh` is the one command that tests iOS on the simulators. It:
+
+1. creates an iPhone and an iPad simulator (`dengine-ios-ci-run-<iphone|ipad>-<pid>`, default
+   types `iPhone 17 Pro` and `iPad Pro 13-inch (M5)`, the newest runtime that supports each)
+   and boots them headless;
+2. builds the host tools in `build/dev` if they are missing, the `ios-sim-debug` preset, and a
+   separate simulator build of the engine unit tests;
+3. runs the unit tests (`ctest -L unit`) in the iPhone simulator, except the tests in
+   `tools/ios/sim_unit_exclude.txt`;
+4. runs the smoke tests (`ctest -L ios-sim` in `build/ios-sim-debug`) on both simulators;
+5. writes the logs, `unit.xml`, `smoke.xml` and the screenshots to `build/ios-sim-results/`
+   (`--out`);
+6. deletes the simulators, also on failure or Ctrl-C (`--keep-sims` keeps them).
+
+It prints one summary line per step and exits 0 (all passed), 1 (a test or a build failed) or 2
+(a setup error). It stops the run when no log grows for 10 minutes (`--idle`), and refuses to
+start with under 20 GB free. `--skip-unit` and `--skip-smoke` run one half. A full run with warm build
+directories takes about 8 minutes on an M-series Mac (4 for the unit tests, 2.5 for the smoke tests); a cold unit test build adds most of the time.
+
+**Unit tests on the simulator.** On iOS `de_add_test()` builds each test as an `.app` bundle.
+The unit test build sets `CMAKE_CROSSCOMPILING_EMULATOR` to `tools/ios/sim_exec.sh`, which runs
+the bundle's executable in the simulator named by `DE_IOS_SIM_UDID` with `xcrun simctl spawn`
+and passes the `DE_TEST_*` and `DE_LOG*` variables on (`SIMCTL_CHILD_*`). Test discovery runs
+the tests at build time, so `DE_IOS_SIM_UDID` must be set for the build too. The build
+directory must be on the internal disk (default `$TMPDIR/dengine-ios-sim-test-<hash>`,
+`--build-dir`): a simulator process cannot open files on an external volume such as `/Volumes`,
+so tests built there fail to load their libraries. This also keeps the rule that a test on the
+simulator never reads repository files by path. The build runs with `-k 0`; the tests that do not
+compile for iOS get a failing `<name>_NOT_BUILT` entry, so a newly broken test fails the run.
+
+`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 207 of the 3201
+unit tests that do not run on the simulator yet: 12 that do not compile for iOS, 149 that read
+test data from the repository by path, 28 that need a GPU feature the simulator lacks, 13 that
+start another process or tool, 4 that need a desktop platform feature and 1 timing budget.
+Remove a name when its test is ported.
+
+**Smoke tests (`ios-sim` label).** `examples/ios_sample` registers them in the `ios-sim-debug`
+build (`RESOURCE_LOCK ios-sim`, so they run one at a time). Without `DE_IOS_SIM_UDIDS` each
+creates and deletes its own simulators, so `ctest -L ios-sim` also works alone.
+
+| Test | What it checks |
+| :- | :- |
+| `ios_sim.ios_sample.launch_touch` | iPhone and iPad: the sample launches, loads its shader from `game.dpak`, lays out the HUD in the safe area, and a tap injected on the button reaches the game (`ios_sample: button pressed (1)`) |
+| `ios_sim.ios_sample.rotate` | iPhone and iPad: landscape at frame 600 and portrait at 1200 (`+sample.rotate 600`), a screenshot in each orientation, and two rotations counted at exit |
+| `ios_sim.ios_sample.lifecycle` | `tools/ios/lifecycle_smoke.sh`: Settings sends the app to the background (`app suspended`), launching it again resumes it (`app resumed`), and the game sees the pause |
+| `ios_sim.hello_triangle` | `sim_smoke.sh` defaults |
+| `ios_sim.packed_game` | `packed_game: shader ready` (the cooked pack) |
+| `ios_sim.audio_tone` | `tools/ios/audio_smoke.sh`: the audio session, an interruption and a background trip |
+
+**The sample (`examples/ios_sample`).** A host game built with `de_add_game(... IOS_BUNDLE
+DEVICE_FAMILY both)`, its orientations in `game.toml` `[window] orientations`. It draws a top
+bar, a bottom bar and a button inside `de_window_safe_area_points()`, and lays them out again on
+every orientation or safe-area change; a tap on the button (`de_gestures()`) plays a beep through
+`de_audio` and changes the colours. The simulator GPU is below the Base tier, so there it draws
+clear-only frames (the clear colour still follows the taps and the orientation) and logs the HUD
+rectangles. Cvars: `+sample.rotate N` (landscape at frame N, portrait at 2N) and `+sample.tap N`
+(inject a tap on the button at frame N). simctl cannot touch the screen, so the injection sends
+a finger down and up through SDL's internal touch entry points (`SDL_AddTouch`,
+`SDL_SendTouch`), the path a UIKit touch takes; it is in `touch_inject.c`, on iOS only. The
+lines the tests look for start with `ios_sample: `.
+
+**CI.** GitHub Actions has no workflow for these tests; run the script on a Mac with Xcode and
+the iOS simulator runtimes.
 
 **Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS platform id in
 the pack format, and ASTC textures (the cook uses the macOS formats).

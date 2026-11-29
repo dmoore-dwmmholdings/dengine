@@ -13,7 +13,6 @@ de_add_game(NAME ios_sample SOURCES ios_sample.c touch_inject.c
             ASSETS assets.toml
             IOS_BUNDLE DISPLAY_NAME "iOS Sample"
                        DEVICE_FAMILY both
-                       ORIENTATIONS portrait landscape_left landscape_right
                        LAUNCH_STORYBOARD "${DE_ROOT_DIR}/cmake/ios/LaunchScreen.storyboard")
 foreach(_is ios_sample ios_sample_static)
     if(TARGET ${_is})
