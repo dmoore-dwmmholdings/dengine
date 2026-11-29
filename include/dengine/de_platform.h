@@ -161,6 +161,10 @@ typedef struct de_window_desc {
      * de_window_surface). DE_WINDOW_SURFACE_NONE (zero) for D3D12 and windows nobody renders
      * to. */
     de_window_surface surface;
+    /** iOS and iPadOS (DENG-888): the orientations the game supports, a mask of
+     * DE_ORIENTATION_BIT() values (see de_window_set_orientations). 0 = every orientation the
+     * app bundle lists. Ignored on desktop. */
+    u32 orientations;
 } de_window_desc;
 
 /**
@@ -187,6 +191,90 @@ typedef struct de_window_insets {
 } de_window_insets;
 /** Zero insets for a stale handle, headless platform, or an unrestricted window. */
 DE_API de_window_insets de_window_safe_area(de_window w);
+/** The same insets in points (logical units: de_window_size_points(), touch and cursor
+ * coordinates). Zero in the same cases (DENG-888).
+ *
+ * Both calls are current after the DE_EV_WINDOW_SAFE_AREA event that a rotation, a resize
+ * (iPad Split View, Slide Over, Stage Manager), the status bar or the home indicator sends.
+ * Desktop windows have zero insets, except a fullscreen window on a Mac display with a camera
+ * housing, which reports the housing as a top inset. */
+DE_API de_window_insets de_window_safe_area_points(de_window w);
+
+/* ---------- Orientation and system UI (iOS and iPadOS, DENG-888) ----------
+ * The interface orientation uses UIKit's names: "landscape left" has the home button or home
+ * indicator on the left. Desktop windows have no orientation (DE_ORIENTATION_UNKNOWN): the
+ * setters below store their value and return DE_OK, so a game can call them on any platform.
+ * Main thread only. */
+
+typedef enum de_orientation {
+    DE_ORIENTATION_UNKNOWN,              /**< desktop, or not known yet */
+    DE_ORIENTATION_PORTRAIT,             /**< upright */
+    DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN, /**< iPad only: iPhone never rotates to it */
+    DE_ORIENTATION_LANDSCAPE_LEFT,       /**< home indicator on the left */
+    DE_ORIENTATION_LANDSCAPE_RIGHT       /**< home indicator on the right */
+} de_orientation;
+
+/** The mask bit of one orientation, for de_window_set_orientations(). */
+#define DE_ORIENTATION_BIT(o) (1u << (u32)(o))
+#define DE_ORIENTATIONS_PORTRAIT                                                                \
+    (DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT) |                                              \
+     DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN))
+#define DE_ORIENTATIONS_LANDSCAPE                                                               \
+    (DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_LEFT) |                                        \
+     DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_RIGHT))
+#define DE_ORIENTATIONS_ALL (DE_ORIENTATIONS_PORTRAIT | DE_ORIENTATIONS_LANDSCAPE)
+
+/** The window's current interface orientation. DE_ORIENTATION_UNKNOWN on desktop and for a
+ * stale handle. On an iPad in Split View this is the device's orientation, not the window's
+ * shape: lay out from de_window_size_points(). */
+DE_API de_orientation de_window_orientation(de_window w);
+
+/**
+ * Sets the orientations the game supports: a mask of DE_ORIENTATION_BIT() values, or 0 for
+ * every orientation the app bundle lists (Info.plist UISupportedInterfaceOrientations). The
+ * OS only uses orientations the bundle also lists; when none are common it uses the bundle's
+ * list. iPhone never uses PORTRAIT_UPSIDE_DOWN. When the current orientation is not in the
+ * new set, the app rotates to one that is (DE_EV_WINDOW_ORIENTATION follows). Clears a lock.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle, bits outside DE_ORIENTATIONS_ALL).
+ */
+DE_API de_result de_window_set_orientations(de_window w, u32 mask);
+
+/** The mask last set by de_window_create(), de_window_set_orientations() or a lock (0 = the
+ * bundle's list). 0 for a stale handle. */
+DE_API u32 de_window_get_orientations(de_window w);
+
+/**
+ * `lock` true: allows only the current orientation until unlocked (for example during a
+ * tilt-controlled level). `lock` false: restores the mask that was set before the lock.
+ * Locking twice keeps the first saved mask.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle); DE_ERR_UNSUPPORTED (lock with no
+ *         known orientation, as on desktop).
+ */
+DE_API de_result de_window_lock_orientation(de_window w, bool lock);
+
+/** True while de_window_lock_orientation() holds a lock. */
+DE_API bool de_window_orientation_locked(de_window w);
+
+/** The home indicator (the bar at the bottom of Face ID devices). */
+typedef enum de_home_indicator {
+    DE_HOME_INDICATOR_DEFAULT,       /**< the platform's choice: DEFER_GESTURES while the
+                                          status bar is hidden, SHOWN while it is visible */
+    DE_HOME_INDICATOR_SHOWN,         /**< shown; one swipe up goes home */
+    DE_HOME_INDICATOR_AUTO_HIDE,     /**< hidden after a few seconds without touches; one
+                                          swipe up goes home */
+    DE_HOME_INDICATOR_DEFER_GESTURES /**< shown; the first swipe from a screen edge only
+                                          highlights it, a second swipe goes home (for games
+                                          with edge swipes) */
+} de_home_indicator;
+
+/** Sets the home indicator behaviour. No effect on desktop.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle, bad value). */
+DE_API de_result de_window_set_home_indicator(de_window w, de_home_indicator mode);
+
+/** Shows or hides the status bar (hidden when the window opens). A visible status bar adds to
+ * the top safe-area inset; the window keeps its size. No effect on desktop.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle); DE_ERR_INTERNAL if the OS refuses. */
+DE_API de_result de_window_set_status_bar(de_window w, bool visible);
 
 /**
  * Switches between windowed, borderless fullscreen and exclusive fullscreen. Exclusive
@@ -312,8 +400,13 @@ typedef enum de_app_event_kind {
                                  foreground. Stop GPU work and save now: the OS may suspend
                                  the app without another event. `a` = 0 it is back in the
                                  foreground. Desktop platforms never send it. */
-    DE_EV_APP_TERMINATING   /**< iOS and iPadOS: the OS ends the app now. Save; the app may
+    DE_EV_APP_TERMINATING,  /**< iOS and iPadOS: the OS ends the app now. Save; the app may
                                  not get another frame. */
+    DE_EV_WINDOW_SAFE_AREA, /**< `window`'s safe-area insets changed (DENG-888): query
+                                 de_window_safe_area() or de_window_safe_area_points() */
+    DE_EV_WINDOW_ORIENTATION /**< `window`'s interface orientation changed (DENG-888): `a` =
+                                  the new de_orientation, `b` = the old one. The resize and
+                                  safe-area events of the rotation come first. */
 } de_app_event_kind;
 
 /** Why a DE_EV_DISPLAY_CHANGED event was sent (its `b` field). */

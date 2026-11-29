@@ -130,6 +130,15 @@ if(TARGET de_platform AND NOT DE_HEADLESS)
         target_link_libraries(de_platform PRIVATE ${_de_surface_frameworks})
         set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_surface_frameworks})
     endif()
+    # window_uikit.m (iOS and iPadOS, DENG-888): the window scene's orientation and rotation
+    # requests, which C cannot reach.
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE sdl/window_uikit.m)
+        set_source_files_properties(sdl/window_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_uikit_frameworks "$<LINK_LIBRARY:FRAMEWORK,UIKit>")
+        target_link_libraries(de_platform PRIVATE ${_de_uikit_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_uikit_frameworks})
+    endif()
 endif()
 
 # ---- File watching (DENG-248) ----

@@ -411,9 +411,47 @@ interruption and a trip to the background, and checks the `audio:` log lines.
 `DE_RAW_TOUCH` events, and the engine's `de_input` turns on pointer emulation by default on iOS
 (see `docs/input/touch.md`). The iOS host adds no touch code of its own.
 
-**Not yet.** Safe areas (DENG-888), device signing and the use of the entitlements
-(DENG-890), an iOS platform id in the pack format, and ASTC textures (the cook uses the macOS
-formats).
+**Safe areas, orientation and multitasking (DENG-888).** All of it is in
+`include/dengine/de_platform.h`. On desktop the insets are zero, the orientation is
+`DE_ORIENTATION_UNKNOWN`, and the orientation, home indicator and status bar setters only store
+their value.
+
+- *Safe area.* `de_window_safe_area()` gives the insets in pixels (for the renderer and the
+  viewport), `de_window_safe_area_points()` in points (for touch and UI layout). They change on
+  rotation, on a resize (Split View, Slide Over, Stage Manager) and when the status bar or home
+  indicator changes; `DE_EV_WINDOW_SAFE_AREA` says when. Example insets (points, l,t,r,b):
+  iPhone 17 Pro portrait 0,62,0,34, landscape 62,0,62,20; iPad Pro 13-inch 0,0,0,25 in both.
+- *Orientation.* `de_window_desc.orientations` (or `[window] orientations` in `game.toml`) is a
+  mask of `DE_ORIENTATION_BIT()` values; 0 means the bundle's `UISupportedInterfaceOrientations`.
+  `de_window_set_orientations()` changes it at run time and rotates at once if the current
+  orientation is no longer allowed (`requestGeometryUpdate`). `de_window_lock_orientation()`
+  holds the current orientation until unlocked or until a new mask is set. The OS only
+  rotates to orientations that the `Info.plist` also lists, and never to upside-down portrait
+  on iPhone. `DE_EV_WINDOW_ORIENTATION` (`a` new, `b` old) comes after the rotation's
+  `DE_EV_WINDOW_RESIZED` and `DE_EV_WINDOW_SAFE_AREA`, so the swapchain has the new size first.
+- *No stretched frames.* On iOS the `CAMetalLayer` has `contentsGravity = center`: while UIKit
+  animates a rotation or a resize, a drawable of the old size is shown unscaled (cropped or with
+  a border) until the next frame at the new size, never stretched.
+- *Multitasking.* The window can take any size; the swapchain follows `DE_EV_WINDOW_RESIZED`.
+  A game that needs the full screen sets `[window] requires_fullscreen = true` (default false)
+  for the bundle's `UIRequiresFullScreen` (DENG-889 writes the `Info.plist` keys). iPadOS 26
+  deprecates `UIRequiresFullScreen` and runs every app in a resizable window: there, a
+  landscape request while the iPad is held in portrait gives a landscape-shaped window.
+- *System UI.* `de_window_set_home_indicator()` (`[window] home_indicator`: `default`,
+  `shown`, `auto_hide`, `defer_gestures`; default: edge gestures deferred, as SDL does for
+  full-screen windows) and `de_window_set_status_bar()` (`[window] status_bar`, default
+  hidden). Showing the status bar makes the window bordered, which is how SDL decides it.
+
+`tools/ios/sim_smoke.sh --frames 2000 --rotate 600` checks rotation on the simulators: simctl
+cannot rotate a device, so the sample rotates itself through `de_window_set_orientations()`
+(landscape at frame 600, portrait at 1200), prints the orientation and the insets on every
+change, and the script takes `<device>-portrait.png`, `<device>-landscape.png` and
+`<device>-portrait-again.png`. The unit tests (`window.safe_area_*`, `window.orientation_*`,
+`mtl.swapchain_multitasking_resizes`, `game_toml.window_orientations_and_system_ui`) cover the
+API on macOS, with a test hook in place of UIKit for the orientation.
+
+**Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS platform id in
+the pack format, and ASTC textures (the cook uses the macOS formats).
 
 ## Options
 

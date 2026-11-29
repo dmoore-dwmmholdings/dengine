@@ -126,6 +126,53 @@ TEST_F(game_toml, window_surface_auto_and_explicit_backends, gt_fx) {
     EXPECT_TRUE(strstr(de_error_last()->message, "window.surface") != NULL);
 }
 
+/* DENG-888: orientations (a name or an array of names), home indicator and status bar. */
+TEST_F(game_toml, window_orientations_and_system_ui, gt_fx) {
+    de__game_config c;
+    de__game_config_defaults(&c);
+    EXPECT_EQ(c.window_orientations, 0u); /* 0: the bundle's list */
+    EXPECT_EQ(c.window_home_indicator, DE_HOME_INDICATOR_DEFAULT);
+    EXPECT_FALSE(c.window_status_bar);
+    EXPECT_FALSE(c.window_requires_fullscreen);
+
+    static const struct {
+        const char *value;
+        u32 mask;
+    } cases[] = {
+        {"'portrait'", DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT)},
+        {"'portrait_upside_down'", DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN)},
+        {"'landscape_left'", DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_LEFT)},
+        {"'landscape_right'", DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_RIGHT)},
+        {"'landscape'", DE_ORIENTATIONS_LANDSCAPE},
+        {"'all'", DE_ORIENTATIONS_ALL},
+        {"['portrait', 'landscape_right']",
+         DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT) |
+             DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_RIGHT)},
+        {"['landscape', 'portrait', 'portrait']",
+         DE_ORIENTATIONS_LANDSCAPE | DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT)},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        char text[128];
+        snprintf(text, sizeof text, "[window]\norientations = %s\n", cases[i].value);
+        ASSERT_EQ(de__game_config_parse(text, strlen(text), "inline", &c), DE_OK);
+        EXPECT_EQ(c.window_orientations, cases[i].mask);
+    }
+
+    static const char *const indicators[] = {"default", "shown", "auto_hide", "defer_gestures"};
+    for (u32 i = 0; i < 4; ++i) {
+        char text[96];
+        snprintf(text, sizeof text, "[window]\nhome_indicator = '%s'\n", indicators[i]);
+        ASSERT_EQ(de__game_config_parse(text, strlen(text), "inline", &c), DE_OK);
+        EXPECT_EQ((u32)c.window_home_indicator, i);
+    }
+
+    static const char text[] = "[window]\nstatus_bar = true\nrequires_fullscreen = true\n";
+    ASSERT_EQ(de__game_config_parse(text, sizeof text - 1, "inline", &c), DE_OK);
+    EXPECT_TRUE(c.window_status_bar);
+    EXPECT_TRUE(c.window_requires_fullscreen);
+    EXPECT_EQ(warnings(), 0u);
+}
+
 TEST_F(game_toml, defaults, gt_fx) {
     de__game_config c;
     /* The de_timing defaults of de_game.h. */
@@ -195,6 +242,13 @@ TEST_F(game_toml, bad_types, gt_fx) {
         {"[window]\nmode = 'tiny'\n", "window.mode"},
         {"[window]\nhigh_dpi = 1\n", "window.high_dpi"},
         {"[window]\ntitle = 3\n", "window.title"},
+        {"[window]\norientations = 'sideways'\n", "window.orientations"}, /* DENG-888 */
+        {"[window]\norientations = []\n", "window.orientations"},
+        {"[window]\norientations = ['portrait', 3]\n", "window.orientations"},
+        {"[window]\norientations = 1\n", "window.orientations"},
+        {"[window]\nhome_indicator = 'hidden'\n", "window.home_indicator"},
+        {"[window]\nstatus_bar = 'on'\n", "window.status_bar"},
+        {"[window]\nrequires_fullscreen = 0\n", "window.requires_fullscreen"},
         {"[game]\nname = 3\n", "game.name"},
         {"[game]\nlibrary = ['a']\n", "game.library"},
         {"[tasks]\nworkers = -1\n", "tasks.workers"},
