@@ -305,9 +305,15 @@ typedef enum de_app_event_kind {
                                  `window` set for the per-window reasons */
     DE_EV_DROP_FILE,        /**< a file dropped on `window`; `path` (UTF-8) */
     DE_EV_LOW_MEMORY,       /**< the OS is low on memory: free caches */
-    DE_EV_WINDOW_CLOSE      /**< the user asked to close `window` (close button). The window
+    DE_EV_WINDOW_CLOSE,     /**< the user asked to close `window` (close button). The window
                                  stays open until de_window_destroy(). With one window open,
                                  DE_EV_QUIT follows. */
+    DE_EV_APP_BACKGROUND,   /**< iOS and iPadOS (DENG-886): `a` = 1 the app is leaving the
+                                 foreground. Stop GPU work and save now: the OS may suspend
+                                 the app without another event. `a` = 0 it is back in the
+                                 foreground. Desktop platforms never send it. */
+    DE_EV_APP_TERMINATING   /**< iOS and iPadOS: the OS ends the app now. Save; the app may
+                                 not get another frame. */
 } de_app_event_kind;
 
 /** Why a DE_EV_DISPLAY_CHANGED event was sent (its `b` field). */
@@ -344,6 +350,32 @@ typedef struct de_app_event {
  * (de_platform_file_dialog()) call their callbacks from here, after the events are polled.
  */
 DE_API u32 de_platform_pump(de_app_event *events, u32 max_events);
+
+/**
+ * Called for DE_EV_APP_BACKGROUND, DE_EV_APP_TERMINATING and DE_EV_LOW_MEMORY at the moment
+ * the OS sends them, from inside the OS callback, on the main thread (DENG-886). On iOS the OS
+ * may suspend or end the app as soon as that callback returns, before the next
+ * de_platform_pump(), so work that must finish (stop GPU work, save) belongs here. Return true
+ * when the event is handled: de_platform_pump() then does not return it as well. Return false
+ * to also get it from the pump.
+ */
+typedef bool (*de_app_event_fn)(const de_app_event *ev, void *user);
+
+/**
+ * Sets the one app event callback (NULL removes it). Without one, the events above reach
+ * de_platform_pump() only. Main thread. A no-op before de_platform_init() and when headless.
+ */
+DE_API void de_platform_set_app_event_callback(de_app_event_fn fn, void *user);
+
+/**
+ * Runs `main_fn(argc, argv)` as the program's main function and returns its result. On iOS and
+ * iPadOS it first starts UIKit (UIApplicationMain, through SDL) and calls `main_fn` from inside
+ * it; the process then ends with `main_fn`'s result and this call does not return. Elsewhere it
+ * calls `main_fn` directly. Call it from main() before anything else: the main() that
+ * de_add_game() generates does (DENG-886). de_platform_init() and the rest of the engine are
+ * then called from `main_fn`.
+ */
+DE_API int de_platform_run_main(int argc, char **argv, int (*main_fn)(int argc, char **argv));
 
 /* ==========================================================================================
  * End of the platform init, displays, windows and event pump sections (DENG-245).

@@ -123,6 +123,12 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
         flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (desc->hidden)
         flags |= SDL_WINDOW_HIDDEN;
+#if defined(SDL_PLATFORM_IOS)
+    /* iOS and iPadOS (DENG-886): one window that fills the screen, at the screen's native scale
+     * (@2x, @3x) so the drawable has every pixel. The status bar is hidden; safe areas are
+     * DENG-888. The requested size and mode are ignored. */
+    flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+#endif
     de_result sr = de__platform_sdl_surface_flags(st, desc->surface, &flags); /* DENG-250 */
     if (sr != DE_OK)
         return DE_FAIL_WRAP(sr, "de_window_create: surface");
@@ -145,7 +151,7 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
     if (!win)
         return DE_FAIL(DE_ERR_INTERNAL, "de_window_create: SDL_CreateWindow: %s", SDL_GetError());
 
-    if (desc->mode != DE_WINDOW_WINDOWED) {
+    if (desc->mode != DE_WINDOW_WINDOWED && !DE__PLATFORM_SDL_MOBILE) {
         de_result r = de__apply_mode(win, desc->mode);
         if (r != DE_OK) {
             SDL_DestroyWindow(win);

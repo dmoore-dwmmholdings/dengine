@@ -333,6 +333,70 @@
       ]
     },
     {
+      "name": "os-ios",
+      "hidden": true,
+      "inherits": [
+        "base"
+      ],
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "description": "iOS / iPadOS cross build (DENG-885): Ninja, no tools or tests; packs are cooked by the host build in build/dev (DE_HOST_TOOLS_DIR).",
+      "cacheVariables": {
+        "DE_BUILD_TESTS": "OFF",
+        "DE_BUILD_TOOLS": "OFF",
+        "DE_BUILD_EXAMPLES": "ON",
+        "DE_GPU_VULKAN": "OFF",
+        "DE_HOST_TOOLS_DIR": "${sourceDir}/build/dev"
+      }
+    },
+    {
+      "name": "ios-sim-debug",
+      "displayName": "iOS Simulator arm64 Debug",
+      "inherits": [
+        "os-ios"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-simulator-arm64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "ios-sim-dev",
+      "displayName": "iOS Simulator arm64 Dev",
+      "inherits": [
+        "os-ios"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-simulator-arm64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Dev"
+      }
+    },
+    {
+      "name": "ios-device-debug",
+      "displayName": "iOS device arm64 Debug (unsigned)",
+      "inherits": [
+        "os-ios"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-arm64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "ios-device-release",
+      "displayName": "iOS device arm64 Release (unsigned)",
+      "inherits": [
+        "os-ios"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-arm64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
       "name": "dev",
       "displayName": "Host Dev (= macos-dev)",
       "description": "Alias for the host-native Dev preset (macos-dev).",
@@ -579,6 +643,34 @@
         "host-not-windows"
       ],
       "configurePreset": "windows-xwin-dev"
+    },
+    {
+      "name": "ios-sim-debug",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-sim-debug"
+    },
+    {
+      "name": "ios-sim-dev",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-sim-dev"
+    },
+    {
+      "name": "ios-device-debug",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-device-debug"
+    },
+    {
+      "name": "ios-device-release",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-device-release"
     },
     {
       "name": "dev",

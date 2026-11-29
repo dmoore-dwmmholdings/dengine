@@ -408,6 +408,18 @@ if(TARGET de_render)
     target_sources(de_render PRIVATE shadows/contact_shadows.c shadows/contact_internal.h)
 endif()
 
+# The native Metal libraries below target the build's SDK: macOS by default, the iOS device or
+# simulator SDK under cmake/toolchains/ios-*.cmake (DENG-885).
+set(_de_metal_sdk_args "")
+if(IOS AND DE_IOS_SDK STREQUAL "iphonesimulator")
+    set(_de_metal_sdk_args -sdk iphonesimulator metal
+        "-mios-simulator-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+elseif(IOS AND DE_IOS_SDK)
+    set(_de_metal_sdk_args -sdk "${DE_IOS_SDK}" metal "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+else()
+    set(_de_metal_sdk_args metal)
+endif()
+
 # DENG-44: renderer-owned RT acceleration structures and common query infrastructure.
 if(TARGET de_render)
     target_sources(de_render PRIVATE rt/scene_as.c rt/rt_frame.c rt/rt_internal.h)
@@ -416,7 +428,7 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
     set(_de_rt_library "${CMAKE_CURRENT_BINARY_DIR}/rt_trace.metallib")
     set(_de_rt_embed "${CMAKE_CURRENT_BINARY_DIR}/rt_trace_metal.c")
     add_custom_command(OUTPUT "${_de_rt_library}"
-        COMMAND xcrun metal -std=metal3.1
+        COMMAND xcrun ${_de_metal_sdk_args} -std=metal3.1
             "-fmodules-cache-path=${CMAKE_CURRENT_BINARY_DIR}/rt-metal-cache"
             "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal" -o "${_de_rt_library}"
         DEPENDS "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal"
@@ -461,7 +473,7 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
     set(_de_pt_library "${CMAKE_CURRENT_BINARY_DIR}/pt.metallib")
     set(_de_pt_embed "${CMAKE_CURRENT_BINARY_DIR}/pt_metal.c")
     add_custom_command(OUTPUT "${_de_pt_library}"
-        COMMAND xcrun metal -std=metal3.1
+        COMMAND xcrun ${_de_metal_sdk_args} -std=metal3.1
             "-fmodules-cache-path=${CMAKE_CURRENT_BINARY_DIR}/pt-metal-cache"
             "${DE_ROOT_DIR}/shaders/pathtracer/pt_raygen.metal" -o "${_de_pt_library}"
         DEPENDS "${DE_ROOT_DIR}/shaders/pathtracer/pt_raygen.metal"

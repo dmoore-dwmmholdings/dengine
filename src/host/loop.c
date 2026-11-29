@@ -28,6 +28,9 @@
 #if DE_HAS_RENDER
 #include "render/world/render_world.h" /* DENG-175: de__render_extract_and_kick */
 #endif
+#if DE_HAS_GPU
+#include <dengine/de_gpu.h> /* DENG-886: de_gpu_wait_idle before a suspend */
+#endif
 
 #include <errno.h>
 #include <stdlib.h>
@@ -39,6 +42,9 @@ static const char *const k_schedule_names[DE_SCHEDULE_COUNT_] = {
 
 /* App events taken per de_platform_pump call; the loop calls again while the buffer fills. */
 #define LOOP_EVENT_BATCH 16u
+
+/* How long the loop sleeps between event pumps while the app is suspended (DENG-886). */
+#define LOOP_SUSPENDED_PUMP_NS (50ull * 1000000ull)
 
 /* The "fell behind" warning comes at most once per this much real time. */
 #define LOOP_WARN_INTERVAL_NS (5ull * 1000000000ull)
@@ -70,6 +76,26 @@ de_result de__loop_add_frame_begin_hook(de__host *h, de__loop_hook_fn fn, void *
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__loop_add_frame_begin_hook: h is NULL");
     return loop_add_hook(h->loop_hooks.frame_begin, &h->loop_hooks.frame_begin_count, fn, user,
                          "frame_begin");
+}
+
+de_result de__loop_add_lifecycle_hook(de__host *h, de__lifecycle_hook_fn fn, void *user) {
+    if (h == NULL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__loop_add_lifecycle_hook: h is NULL");
+    if (fn == NULL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__loop_add_lifecycle_hook: fn is NULL");
+    de__loop_hooks *l = &h->loop_hooks;
+    if (l->lifecycle_count >= DE__LOOP_MAX_HOOKS)
+        return DE_FAIL(DE_ERR_BUSY, "de__loop_add_lifecycle_hook: %u hooks already (max)",
+                       DE__LOOP_MAX_HOOKS);
+    l->lifecycle[l->lifecycle_count].fn = fn;
+    l->lifecycle[l->lifecycle_count].user = user;
+    ++l->lifecycle_count;
+    return DE_OK;
+}
+
+static void loop_lifecycle(de__host *h, de__lifecycle what) {
+    for (u32 i = 0; i < h->loop_hooks.lifecycle_count; ++i)
+        h->loop_hooks.lifecycle[i].fn(h, what, h->loop_hooks.lifecycle[i].user);
 }
 
 /* Runs one hook list in order. The count is read on every step, so a hook added by a hook runs
@@ -170,23 +196,75 @@ static de_result loop_schedule(de_world *w, de_schedule s, f32 dt, f32 alpha, u6
     return DE_OK;
 }
 
-/* Step 1: drains the platform's event queue. DE_EV_QUIT (last window closed, Cmd-Q, SIGINT,
- * SIGTERM) asks the loop to stop after this frame. The other app events have no consumer in the
- * host yet (window resize goes to the renderer in S12). */
+void de__loop_app_event(de__host *h, const de_app_event *ev) {
+    switch (ev->kind) {
+    case DE_EV_QUIT:
+        DE_INFO(h->log, "quit requested by the platform");
+        de_engine_request_quit(h->engine);
+        break;
+    case DE_EV_APP_BACKGROUND: /* DENG-886: iOS and iPadOS */
+        if (ev->a != 0 && !h->loop_suspended) {
+            /* No frame may be in flight when iOS suspends the app: GPU work from the
+             * background is refused. The suspend hooks save before the OS can stop us. */
+#if DE_HAS_RENDER
+            if (h->engine->renderer != NULL)
+                de__render_world_wait_idle(h->engine->renderer);
+#endif
+#if DE_HAS_GPU
+            if (h->engine->gpu != NULL)
+                de_gpu_wait_idle(h->engine->gpu);
+#endif
+            h->loop_suspended = true;
+            ++h->loop_suspends;
+            DE_INFO(h->log, "app suspended: the main loop is paused");
+            loop_lifecycle(h, DE__LIFECYCLE_SUSPEND);
+        } else if (ev->a == 0 && h->loop_suspended) {
+            h->loop_suspended = false;
+            ++h->loop_resumes;
+            DE_INFO(h->log, "app resumed: the main loop runs again");
+            loop_lifecycle(h, DE__LIFECYCLE_RESUME);
+        }
+        break;
+    case DE_EV_APP_TERMINATING:
+        DE_INFO(h->log, "the OS is ending the app");
+        loop_lifecycle(h, DE__LIFECYCLE_TERMINATE);
+        de_engine_request_quit(h->engine);
+        break;
+    case DE_EV_LOW_MEMORY:
+        DE_WARN(h->log, "the OS is low on memory: evicting unused assets");
+#if DE_HAS_ASSETS
+        if (h->engine->assets != NULL)
+            de_asset_flush_unused(h->engine->assets);
+#endif
+        loop_lifecycle(h, DE__LIFECYCLE_LOW_MEMORY);
+        break;
+    default:
+        break;
+    }
+    /* DENG-84: window focus reaches the input state (a focus loss releases held keys). */
+    if (h->engine->input != NULL)
+        de_input_app_event(h->engine->input, ev);
+}
+
+/* DENG-886: the platform calls this from inside the OS callback for the lifecycle events
+ * (background, terminating, low memory), on the main thread, during de_platform_pump. iOS can
+ * suspend the app as soon as that callback returns, so the suspend hooks (saves) run here,
+ * not after the pump. */
+static bool loop_app_event_now(const de_app_event *ev, void *user) {
+    de__loop_app_event((de__host *)user, ev);
+    return true;
+}
+
+/* Step 1: drains the platform's event queue (de__loop_app_event). DE_EV_QUIT (last window
+ * closed, Cmd-Q, SIGINT, SIGTERM) asks the loop to stop after this frame. The app lifecycle
+ * events pause and resume the loop (DENG-886). Window resize goes to the renderer. */
 static void loop_pump(de__host *h) {
     de_app_event ev[LOOP_EVENT_BATCH];
     u32 n;
     do {
         n = de_platform_pump(ev, LOOP_EVENT_BATCH);
-        for (u32 i = 0; i < n; ++i) {
-            if (ev[i].kind == DE_EV_QUIT) {
-                DE_INFO(h->log, "quit requested by the platform");
-                de_engine_request_quit(h->engine);
-            }
-            /* DENG-84: window focus reaches the input state (a focus loss releases held keys). */
-            if (h->engine->input != NULL)
-                de_input_app_event(h->engine->input, &ev[i]);
-        }
+        for (u32 i = 0; i < n; ++i)
+            de__loop_app_event(h, &ev[i]);
     } while (n == LOOP_EVENT_BATCH);
 }
 
@@ -271,6 +349,9 @@ de_result de__loop_run(de__host *h) {
     if (h->log.id == 0)
         h->log = de_log_register_category("host", DE_LOG_INFO);
     h->loop_frames = 0;
+    h->loop_suspended = false;
+    h->loop_suspends = 0;
+    h->loop_resumes = 0;
 
     u64 max_frames = h->loop_max_frames;
     DE_TRY(loop_arg_frames(h->desc.argc, h->desc.argv, &max_frames));
@@ -320,6 +401,7 @@ de_result de__loop_run(de__host *h) {
               "kick_ns,last_ns,pace_ns\n",
               phase_trace);
     }
+    de_platform_set_app_event_callback(loop_app_event_now, h);
     r = loop_schedule(w, DE_SCHEDULE_STARTUP, 0.0f, 0.0f, 0);
 
     u64 last_ns = loop_now(h);
@@ -359,6 +441,13 @@ de_result de__loop_run(de__host *h) {
         }
         if (phase_trace)
             phase[1] = de_time_now_ns();
+        /* DENG-886: in the background only events run, a few times a second, until the app
+         * is back in the foreground. The time away is not simulated: the clock restarts. */
+        if (h->loop_suspended && !de_engine_quit_requested(e)) {
+            de_sleep_ns(LOOP_SUSPENDED_PUMP_NS);
+            last_ns = loop_now(h);
+            continue;
+        }
 #if DE_HAS_ASSETS
         /* DENG-143: finished loads are published and their events queued before First, so this
          * frame's systems see the new load states; de.asset_events sends the events in First. */
@@ -465,6 +554,7 @@ de_result de__loop_run(de__host *h) {
             break;
     }
 
+    de_platform_set_app_event_callback(NULL, NULL);
     if (phase_trace)
         fclose(phase_trace);
     if (tc_own)

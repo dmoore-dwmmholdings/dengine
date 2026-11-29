@@ -31,8 +31,15 @@
 #if defined(_WIN32)
 /* rand_s is in <stdlib.h>. */
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/types.h>
+#if TARGET_OS_IPHONE
+/* iOS and iPadOS have no <sys/random.h>; arc4random_buf is the kernel CSPRNG (DENG-885). */
+#include <stdlib.h>
+#define DE__ENTROPY_ARC4RANDOM 1
+#else
 #include <sys/random.h>
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -309,6 +316,9 @@ static bool os_entropy(u64 *out) {
     if (rand_s(&lo) != 0 || rand_s(&hi) != 0)
         return false;
     *out = ((u64)hi << 32) | (u64)lo;
+    return true;
+#elif defined(DE__ENTROPY_ARC4RANDOM)
+    arc4random_buf(out, sizeof *out);
     return true;
 #else
     return getentropy(out, sizeof *out) == 0;

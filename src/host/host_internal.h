@@ -60,6 +60,13 @@ typedef struct de__host {
 
     /* ---- DENG-623: the Dev-only editor service (editor/editor.c). NULL: not running. ---- */
     struct de__editor *editor;
+
+    /* ---- DENG-886: app lifecycle (loop.c). ---- */
+    /** The app is in the background (DE_EV_APP_BACKGROUND): the loop pumps events only. */
+    bool loop_suspended;
+    /** Times the app was suspended / resumed during the last de__loop_run. */
+    u32 loop_suspends;
+    u32 loop_resumes;
 } de__host;
 
 /* ---------- Main loop (loop.c; DENG-91 owns the body) ---------- */
@@ -173,6 +180,25 @@ bool de__headless_on_console_ctrl(u32 ctrl_type);
  * names the other game's table afterwards. Neither library is opened or closed.
  */
 void de__game_module_swap(de__game_module *m, de__game_module *other);
+
+/* ---------- App lifecycle (loop.c; DENG-886) ---------- */
+
+/**
+ * Adds `fn(h, what, user)` to the hooks the loop calls, in registration order, when the platform
+ * reports an app lifecycle change (de__lifecycle). The extension point for anything that must
+ * act before the OS suspends or ends the app: the save service flushes here. Main thread.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (`h` or `fn` NULL) or DE_ERR_BUSY (DE__LOOP_MAX_HOOKS
+ *         lifecycle hooks already).
+ */
+de_result de__loop_add_lifecycle_hook(de__host *h, de__lifecycle_hook_fn fn, void *user);
+
+/**
+ * Handles one app event the way the loop's event pump does: DE_EV_QUIT and DE_EV_APP_TERMINATING
+ * ask to quit, DE_EV_APP_BACKGROUND pauses or resumes the loop (`h->loop_suspended`) and
+ * DE_EV_LOW_MEMORY evicts unused assets; the lifecycle hooks run for the last three. For tests,
+ * which push events without a platform. Main thread.
+ */
+void de__loop_app_event(de__host *h, const de_app_event *ev);
 
 DE_EXTERN_C_END
 #endif /* DE_HOST_HOST_INTERNAL_H */

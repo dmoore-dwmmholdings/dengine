@@ -65,7 +65,7 @@ if(TARGET de_audio)
 endif()
 
 # DENG-311: native pure-C HAL output; platform frameworks stay private to the backend.
-if(TARGET de_audio AND APPLE)
+if(TARGET de_audio AND APPLE AND NOT IOS) # iOS: the null backend until an AVAudioSession backend exists
     target_sources(de_audio PRIVATE backend/coreaudio.c backend/coreaudio_devices.c
         backend/coreaudio_internal.h)
     target_compile_definitions(de_audio PRIVATE DE_AUDIO_HAS_COREAUDIO=1)

@@ -42,6 +42,54 @@ endfunction()
 
 _ht_add_executable(hello_triangle)
 
+# DENG-886: on iOS and iPadOS, hello_triangle.app. A cross build has no cooker, so the shaders
+# come in a pack that the build host's de-cook cooks from assets.toml (DE_HOST_TOOLS_DIR: a macOS
+# build directory with the tools, such as build/dev; docs/building.md). The pack goes into the bundle
+# as game:/hello.dpak; main.c reads nothing from the source tree on iOS.
+if(IOS)
+    set(_ht_resources "")
+    set(DE_HOST_TOOLS_DIR "" CACHE PATH
+        "iOS: a host (macOS) build directory that has de-cook, for cooking packs")
+    find_program(_ht_host_cook de-cook PATHS "${DE_HOST_TOOLS_DIR}"
+                 PATH_SUFFIXES tools/cook bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(_ht_host_cook)
+        set(_ht_pack "${CMAKE_CURRENT_BINARY_DIR}/ios_pack/hello.dpak")
+        file(GLOB_RECURSE _ht_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false
+             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*" "${CMAKE_CURRENT_SOURCE_DIR}/textures/*")
+        # --platform macos: dpak has no iOS platform id (an iOS build reads macOS packs) and the
+        # metallib from the host's Metal toolchain loads on the arm64 simulator and devices.
+        add_custom_command(
+            OUTPUT "${_ht_pack}"
+            COMMAND "${_ht_host_cook}" cook "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml"
+                    --platform macos --out "${CMAKE_CURRENT_BINARY_DIR}/ios_pack"
+                    --cache "${CMAKE_CURRENT_BINARY_DIR}/ios_pack/cache" --pack-name hello
+                    --quiet
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml" ${_ht_inputs}
+            COMMENT "Cooking hello_triangle's shaders with the host de-cook"
+            VERBATIM)
+        add_custom_target(hello_triangle_pack DEPENDS "${_ht_pack}")
+        add_dependencies(hello_triangle hello_triangle_pack)
+        list(APPEND _ht_resources "${_ht_pack}")
+    else()
+        message(WARNING "hello_triangle: no de-cook in DE_HOST_TOOLS_DIR "
+                        "('${DE_HOST_TOOLS_DIR}'): the app has no hello.dpak and will not draw")
+    endif()
+    de_ios_bundle(hello_triangle DISPLAY_NAME "Hello Triangle" RESOURCES ${_ht_resources})
+    # The smoke test (tools/ios/sim_smoke.sh): fresh headless iPhone and iPad simulators, install,
+    # launch with --frames, a screenshot each, the "done" line checked. Not a CTest: the iOS
+    # presets build no tests (nothing in a cross build runs on the build host).
+    if(DE_IOS_SDK STREQUAL "iphonesimulator")
+        add_custom_target(ios_sim_smoke
+            COMMAND "${DE_ROOT_DIR}/tools/ios/sim_smoke.sh"
+                    --app "$<TARGET_BUNDLE_DIR:hello_triangle>"
+                    --out "${CMAKE_BINARY_DIR}/ios-sim-smoke"
+            DEPENDS hello_triangle
+            COMMENT "Smoke-testing hello_triangle.app on iPhone and iPad simulators"
+            USES_TERMINAL
+            VERBATIM)
+    endif()
+endif()
+
 # ---- CTests (Test plan): each scene on each backend this build has, offscreen, 3 frames, a PNG
 # screenshot and 4 pixel checks (--check). Exit 77 = skipped: no device for the backend on this
 # machine, shaders not cooked for its target (DXIL without DXC), or a build that cannot cook
