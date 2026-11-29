@@ -206,7 +206,13 @@ function(de_add_game)
             endif()
             # IOS_BUNDLE RESOURCES are added to these (one RESOURCES list for de_ios_bundle).
             cmake_parse_arguments(_ib "" "" "RESOURCES" ${G_IOS_BUNDLE})
-            de_ios_bundle(${G_NAME} ${_ib_UNPARSED_ARGUMENTS}
+            # DENG-897: the plist takes [window] requires_fullscreen and orientations from
+            # game.toml; IOS_BUNDLE arguments override them (the last GAME_TOML wins).
+            set(_ib_toml "")
+            if(G_GAME_TOML)
+                set(_ib_toml GAME_TOML "${toml}")
+            endif()
+            de_ios_bundle(${G_NAME} ${_ib_toml} ${_ib_UNPARSED_ARGUMENTS}
                           RESOURCES ${resources} ${_ib_RESOURCES})
         else()
             add_custom_target(run_${G_NAME}
