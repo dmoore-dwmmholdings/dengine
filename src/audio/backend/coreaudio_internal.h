@@ -1,6 +1,7 @@
 #ifndef DE_AUDIO_COREAUDIO_INTERNAL_H
 #define DE_AUDIO_COREAUDIO_INTERNAL_H
 #include "audio/audio_internal.h"
+#include "audio/backend/coreaudio_render.h" /* DENG-892: shared with iOS */
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -31,7 +32,6 @@ bool de__ca_string(AudioDeviceID device, AudioObjectPropertySelector property, c
                    u32 capacity);
 OSStatus de__ca_listener(AudioObjectID object, UInt32 count,
                          const AudioObjectPropertyAddress *addresses, void *user);
-AudioChannelLayoutTag de__ca_layout(u32 channels);
 /* Same callback used by HAL and the hardware-independent RT contract test. */
 OSStatus de__ca_render(void *user, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
                        UInt32 bus, UInt32 frames, AudioBufferList *buffers);

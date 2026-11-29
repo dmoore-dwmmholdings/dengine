@@ -27,7 +27,8 @@ DE_HANDLE(de_effect);
 /** Output backend. Only the backends compiled in (DE_AUDIO_HAS_<X>, src/audio/CMakeLists.txt)
  * can be chosen; DE_AUDIO_NULL is always there. */
 typedef enum de_audio_backend {
-    /** The OS backend: WASAPI (Windows), PipeWire then ALSA (Linux), Core Audio (macOS). Falls
+    /** The OS backend: WASAPI (Windows), PipeWire then ALSA (Linux), Core Audio (macOS: the HAL
+     * output unit; iOS and iPadOS: the RemoteIO unit with an AVAudioSession). Falls
      * back to DE_AUDIO_NULL, with a warning, when none is compiled in or none can be opened. */
     DE_AUDIO_DEFAULT,
     DE_AUDIO_WASAPI,
@@ -38,6 +39,55 @@ typedef enum de_audio_backend {
      * headless runs, servers and tests. */
     DE_AUDIO_NULL
 } de_audio_backend;
+
+/* ---------- Audio session (iOS and iPadOS, DENG-892) ---------- */
+
+/** How the app's audio relates to other apps and to the silent switch (AVAudioSession category).
+ * Desktop platforms ignore it. */
+typedef enum de_audio_session_category {
+    /** The default. Mixes with other apps' audio (music keeps playing). The silent switch and the
+     * screen lock silence it. For games whose sound is not essential.
+     * (AVAudioSessionCategoryAmbient) */
+    DE_AUDIO_SESSION_AMBIENT,
+    /** Solo: other apps' audio stops while the game plays. The silent switch and the screen lock
+     * silence it. (AVAudioSessionCategorySoloAmbient) */
+    DE_AUDIO_SESSION_SOLO_AMBIENT,
+    /** Playback: plays with the silent switch on. Solo unless `mix_with_others`. The only category
+     * that can keep playing in the background (`background_audio`).
+     * (AVAudioSessionCategoryPlayback) */
+    DE_AUDIO_SESSION_PLAYBACK
+} de_audio_session_category;
+
+/** AVAudioSession mode: a hint for the OS's signal processing. */
+typedef enum de_audio_session_mode {
+    DE_AUDIO_SESSION_MODE_DEFAULT,        /**< AVAudioSessionModeDefault */
+    DE_AUDIO_SESSION_MODE_MOVIE_PLAYBACK, /**< AVAudioSessionModeMoviePlayback */
+    DE_AUDIO_SESSION_MODE_SPOKEN_AUDIO    /**< AVAudioSessionModeSpokenAudio */
+} de_audio_session_mode;
+
+/** de_audio_desc.session. `{0}` gives ambient, mixing, paused in the background. */
+typedef struct de_audio_session_desc {
+    de_audio_session_category category;
+    de_audio_session_mode mode;
+    /** DE_AUDIO_SESSION_PLAYBACK only: mix with other apps instead of stopping them. The other
+     * categories decide this themselves (ambient mixes, solo ambient does not). */
+    bool mix_with_others;
+    /** Keep playing when the app goes to the background. Needs DE_AUDIO_SESSION_PLAYBACK (else
+     * de_audio_create returns DE_ERR_INVALID_ARGUMENT) and the `audio` entry in the app's
+     * UIBackgroundModes (Info.plist). Without it the output stops in the background. */
+    bool background_audio;
+    /** Keep playing when the current route goes away (headphones unplugged): the sound then comes
+     * out of the speaker. By default the output pauses until de_audio_resume_output() or a new
+     * route is plugged in, as Apple's guidelines ask. */
+    bool keep_playing_on_route_loss;
+} de_audio_session_desc;
+
+/** Bits of de_audio_output_paused(): why the output is paused. */
+typedef enum de_audio_pause_reason {
+    DE_AUDIO_PAUSED_BACKGROUND = 1u << 0,  /**< the app is in the background */
+    DE_AUDIO_PAUSED_INTERRUPTED = 1u << 1, /**< a call, Siri, an alarm or another app took audio */
+    DE_AUDIO_PAUSED_ROUTE = 1u << 2,       /**< the headphones (or another route) went away */
+} de_audio_pause_reason;
 
 /** de_audio_create() settings. `(de_audio_desc){0}` gives the defaults. */
 typedef struct de_audio_desc {
@@ -51,6 +101,8 @@ typedef struct de_audio_desc {
     bool hrtf;        /**< S26; ignored until then */
     u32 command_capacity; /**< commands in flight to the mixer; 0 = 4096; rounded up to a power of 2
                            */
+    /** iOS and iPadOS audio session (DENG-892); desktop ignores it */
+    de_audio_session_desc session;
 } de_audio_desc;
 
 /**
@@ -104,6 +156,31 @@ DE_API u32 de_audio_list_devices(de_audio *a, de_audio_device_info *out, u32 max
  *         cannot be opened (the output then stays on, or falls back to, the default).
  */
 DE_API de_result de_audio_set_device(de_audio *a, const char *id);
+
+/* ---------- App lifecycle and pausing (DENG-892) ---------- */
+struct de_app_event;
+/**
+ * Passes an app event (de_platform.h) to the audio system. On iOS and iPadOS, DE_EV_APP_BACKGROUND
+ * with `a` = 1 stops the output and deactivates the audio session before the call returns (unless
+ * `session.background_audio`); `a` = 0 starts it again. Call it from the de_app_event_fn callback
+ * (de_platform_set_app_event_callback); the engine host does this for de_engine.audio. Other
+ * events, and every event on desktop platforms, are ignored. Main thread. NULL `a` or `ev` is
+ * ignored.
+ */
+DE_API void de_audio_app_event(de_audio *a, const struct de_app_event *ev);
+/**
+ * Why the output is paused: a set of de_audio_pause_reason bits, 0 when it plays. While paused, the
+ * device is stopped, the mixer sleeps and de_audio_clock() stands still; commands still queue and
+ * apply when it plays again. Only iOS and iPadOS pause; elsewhere this is always 0. Any thread.
+ */
+DE_API u32 de_audio_output_paused(const de_audio *a);
+/**
+ * Asks to play again after an interruption or a lost route (for example, when the player taps
+ * "resume"). Clears DE_AUDIO_PAUSED_INTERRUPTED and DE_AUDIO_PAUSED_ROUTE; the background reason
+ * stays until the app is back in the foreground. Returns at once; the control thread restarts the
+ * output. Any thread except the audio thread.
+ */
+DE_API void de_audio_resume_output(de_audio *a);
 
 /* ---------- Buses and effects ---------- */
 DE_API de_bus de_audio_master(de_audio *a);

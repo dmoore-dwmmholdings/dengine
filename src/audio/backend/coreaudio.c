@@ -1,46 +1,14 @@
 /* Core Audio owns callback threads. Only ring copies and atomic counters run there. */
 #include "audio/backend/coreaudio_internal.h"
-#include "core/de_compiler.h"
 #include <string.h>
-AudioChannelLayoutTag de__ca_layout(u32 channels) {
-    switch (channels) {
-    case 1:
-        return kAudioChannelLayoutTag_Mono;
-    case 2:
-        return kAudioChannelLayoutTag_Stereo;
-    case 6:
-        return kAudioChannelLayoutTag_MPEG_5_1_A;
-    case 8:
-        return kAudioChannelLayoutTag_MPEG_7_1_C;
-    default:
-        return kAudioChannelLayoutTag_Unknown | channels;
-    }
-}
+/* DENG-892: the render body and the stream format are shared with iOS (coreaudio_render.c). */
 OSStatus de__ca_render(void *user, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
                        UInt32 bus, UInt32 frames, AudioBufferList *buffers) {
     (void)flags;
     (void)time;
     (void)bus;
     de__coreaudio_stream *s = user;
-    /* This is OS-owned, so establish the engine FP environment on each callback thread. */
-    static DE_THREAD_LOCAL bool initialized;
-    if (!initialized) {
-        de_fp_env_init_thread();
-        initialized = true;
-    }
-    de__rt_guard_enter();
-    if (buffers && buffers->mNumberBuffers == 1 && buffers->mBuffers[0].mData &&
-        buffers->mBuffers[0].mNumberChannels == s->desc.channels &&
-        (u64)frames * s->desc.channels * sizeof(f32) <= buffers->mBuffers[0].mDataByteSize) {
-        s->desc.render(s->desc.user, buffers->mBuffers[0].mData, frames);
-        de_atomic_fetch_add_u64(&s->frames, frames, DE_ATOMIC_RELAXED);
-    } else if (buffers) {
-        for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i)
-            if (buffers->mBuffers[i].mData)
-                memset(buffers->mBuffers[i].mData, 0, buffers->mBuffers[i].mDataByteSize);
-    }
-    de_atomic_fetch_add_u64(&s->callbacks, 1, DE_ATOMIC_RELAXED);
-    de__rt_guard_leave();
+    de__ca_render_into(&s->desc, &s->callbacks, &s->frames, frames, buffers);
     return noErr;
 }
 static de_result create(const de__audio_backend_desc *d, void **out) {
@@ -175,14 +143,7 @@ static de_result open_stream(void *backend, const char *uid, const de__audio_str
             requested != s->previous_buffer &&
             AudioObjectSetPropertyData(device, &p, 0, NULL, sizeof requested, &requested) == noErr;
     }
-    AudioStreamBasicDescription format = {0};
-    format.mSampleRate = desc->sample_rate;
-    format.mFormatID = kAudioFormatLinearPCM;
-    format.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-    format.mBytesPerPacket = format.mBytesPerFrame = desc->channels * sizeof(f32);
-    format.mFramesPerPacket = 1;
-    format.mChannelsPerFrame = desc->channels;
-    format.mBitsPerChannel = 32;
+    AudioStreamBasicDescription format = de__ca_format(desc->sample_rate, desc->channels);
     if (status == noErr)
         status = AudioUnitSetProperty(s->unit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Input, 0, &format, sizeof format);

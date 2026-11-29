@@ -97,6 +97,65 @@ typedef struct de__audio_backend_vtbl {
     void (*poll_devices)(void *backend); /**< optional control-thread poll, never RT */
 } de__audio_backend_vtbl;
 
+/* ---- Audio session (DENG-892) -----------------------------------------------------------------
+ *
+ * The OS audio session (AVAudioSession on iOS and iPadOS) is separate from the output backend: the
+ * device manager owns one when the platform has one, activates it before it starts a stream, and
+ * deactivates it after it stops one. The session reports what the OS does (interruptions, route
+ * changes, a media services reset) through `input`, from any thread; `input` only queues the
+ * event and wakes the control thread. session.c turns those inputs into pause reasons
+ * (de_audio_pause_reason) and the control thread stops or starts the stream to match. */
+
+/** Inputs of the session state machine (de__audio_session_next). */
+typedef enum de__audio_session_input {
+    DE__AS_APP_BACKGROUND = 1, /**< the app leaves the foreground */
+    DE__AS_APP_FOREGROUND,     /**< the app is back in the foreground */
+    DE__AS_INTERRUPTION_BEGAN, /**< a call, Siri, an alarm or a solo app took the audio */
+    DE__AS_INTERRUPTION_ENDED, /**< that interruption ended */
+    DE__AS_ROUTE_LOST,         /**< the route went away (headphones unplugged) */
+    DE__AS_ROUTE_ADDED,        /**< a new route came (headphones plugged in) */
+    DE__AS_RESUME_REQUESTED,   /**< de_audio_resume_output */
+    DE__AS_ACTIVATION_FAILED,  /**< the session could not be activated (another app holds it) */
+    DE__AS_MEDIA_RESET,        /**< the OS media server restarted: set the session up again */
+} de__audio_session_input;
+
+typedef void (*de__audio_session_input_fn)(void *user, u32 input);
+
+typedef struct de__audio_session_create_desc {
+    const de_allocator *allocator; /**< never NULL */
+    de_audio_session_desc config;
+    u32 sample_rate;  /**< preferred hardware rate */
+    u32 block_frames; /**< preferred IO buffer, in frames */
+    de__audio_session_input_fn input;
+    void *user;
+} de__audio_session_create_desc;
+
+/** An OS audio session. Every function runs on non-real-time threads under the device manager's
+ * mutex (the control thread, or the main thread for a background event). */
+typedef struct de__audio_session_ops {
+    const char *name;
+    /** Makes the session object and starts observing the OS notifications. Does not activate. */
+    de_result (*create)(const de__audio_session_create_desc *desc, void **out);
+    /** Stops observing; returns when no `input` call runs any more. */
+    void (*destroy)(void *session);
+    /** Sets the category, mode and preferences and activates the session. */
+    de_result (*activate)(void *session);
+    /** Deactivates the session (other apps' audio may resume). */
+    void (*deactivate)(void *session);
+} de__audio_session_ops;
+
+/** The state machine: the pause reasons after `input`. Pure, so tests drive it directly. */
+u32 de__audio_session_next(u32 reasons, const de_audio_session_desc *config, u32 input);
+/** Name of an input, for logs ("interruption-began", ...). */
+const char *de__audio_session_input_name(u32 input);
+
+#ifndef DE_AUDIO_HAS_IOS_SESSION
+#define DE_AUDIO_HAS_IOS_SESSION 0
+#endif
+#if DE_AUDIO_HAS_IOS_SESSION
+extern const de__audio_session_ops de__audio_session_ios;
+#endif
+
 extern const de__audio_backend_vtbl de__audio_backend_null;
 #if DE_AUDIO_HAS_WASAPI
 extern const de__audio_backend_vtbl de__audio_backend_wasapi;

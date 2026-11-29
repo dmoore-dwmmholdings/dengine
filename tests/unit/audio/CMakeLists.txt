@@ -113,3 +113,9 @@ if(TARGET de_audio AND UNIX)
         target_compile_definitions(test_audio_linux PRIVATE DE_AUDIO_HAS_PIPEWIRE=1)
     endif()
 endif()
+
+# DENG-892: the audio session state machine and output pausing, with a fake session.
+if(TARGET de_audio)
+    de_add_test(NAME audio_session SOURCES test_session.c LIBS de_audio TIMEOUT 60)
+    target_include_directories(test_audio_session PRIVATE "${DE_ROOT_DIR}/src")
+endif()
