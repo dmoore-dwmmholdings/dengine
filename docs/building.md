@@ -327,8 +327,10 @@ de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml ASSETS assets.toml
 | `DISPLAY_NAME` | the target name | `CFBundleDisplayName` |
 | `VERSION`, `BUILD_NUMBER` | `DE_IOS_VERSION` (`1.0.0`), `DE_IOS_BUILD_NUMBER` (`1`) | `CFBundleShortVersionString`, `CFBundleVersion` |
 | `DEVICE_FAMILY iphone\|ipad\|both` | `both` | `UIDeviceFamily` |
-| `ORIENTATIONS ...` | `DE_IOS_ORIENTATIONS` (portrait, landscape left and right) | `UISupportedInterfaceOrientations` |
-| `IPAD_ORIENTATIONS ...` | `DE_IOS_IPAD_ORIENTATIONS` (all four) | `UISupportedInterfaceOrientations~ipad` |
+| `ORIENTATIONS ...` | `game.toml` `[window] orientations`, else `DE_IOS_ORIENTATIONS` (portrait, landscape left and right) | `UISupportedInterfaceOrientations` |
+| `IPAD_ORIENTATIONS ...` | `game.toml` `[window] orientations`, else `DE_IOS_IPAD_ORIENTATIONS` (all four) | `UISupportedInterfaceOrientations~ipad` |
+| `REQUIRES_FULLSCREEN ON\|OFF` | `game.toml` `[window] requires_fullscreen`, else off | `UIRequiresFullScreen` (written only when true) |
+| `GAME_TOML <file>` | the `GAME_TOML` of `de_add_game()` | none: the file `[window]` is read from |
 | `ASSET_CATALOG <dir>\|NONE` | `cmake/ios/Assets.xcassets` | `CFBundleIcons` (from `actool`) |
 | `APP_ICON` | `AppIcon` | the icon set in the catalog |
 | `LAUNCH_STORYBOARD <file>` | none: the `UILaunchScreen` keys | `UILaunchStoryboardName` |
@@ -337,7 +339,22 @@ de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml ASSETS assets.toml
 | `RESOURCES ...` | none | files at the bundle root |
 
 Orientation names are `portrait`, `portrait_upside_down`, `landscape_left` and
-`landscape_right`.
+`landscape_right`, plus the shorthands `landscape` (left and right) and `all` (four), the same
+names as `game.toml`.
+
+**`game.toml` and the plist (DENG-897).** `de_add_game()` hands its `GAME_TOML` to
+`de_ios_bundle()`, which reads `[window] requires_fullscreen` and `orientations` at configure
+time (and re-runs configure when the file changes). So one file drives the run-time defaults and
+the plist. For each value the first of these that is set wins: the `de_ios_bundle()` argument
+(`REQUIRES_FULLSCREEN`, `ORIENTATIONS`, `IPAD_ORIENTATIONS`), then `game.toml`, then the default
+(`requires_fullscreen = false`, as at run time, and the `DE_IOS_*` lists). A `game.toml`
+`orientations` list goes to the iPhone and the iPad keys alike; iOS never rotates an iPhone to
+upside-down portrait. `UIRequiresFullScreen` is written only when true, with a configure warning:
+iPadOS 26 deprecates it. `de_window_set_orientations()` can only narrow the plist list, so list
+every orientation the game will ask for. A custom `INFO_PLIST` template gets
+`@DE_IOS_REQUIRES_FULLSCREEN_XML@` for the key. The check `ios_plist_window_keys`
+(`ctest -L check`) covers the default, `requires_fullscreen = true`, `landscape`, `all` and the
+overrides.
 
 - **Info.plist.** CMake configures the template (`@DE_IOS_...@` variables) into
   `<target>_ios/Info.base.plist`. The build merges `actool`'s partial plist (the icon keys) into
@@ -434,7 +451,7 @@ their value.
   a border) until the next frame at the new size, never stretched.
 - *Multitasking.* The window can take any size; the swapchain follows `DE_EV_WINDOW_RESIZED`.
   A game that needs the full screen sets `[window] requires_fullscreen = true` (default false)
-  for the bundle's `UIRequiresFullScreen` (DENG-889 writes the `Info.plist` keys). iPadOS 26
+  for the bundle's `UIRequiresFullScreen` (the bundle step writes it from `game.toml`, DENG-897). iPadOS 26
   deprecates `UIRequiresFullScreen` and runs every app in a resizable window: there, a
   landscape request while the iPad is held in portrait gives a landscape-shaped window.
 - *System UI.* `de_window_set_home_indicator()` (`[window] home_indicator`: `default`,

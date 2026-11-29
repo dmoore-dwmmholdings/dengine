@@ -33,10 +33,16 @@
 #   BUILD_NUMBER      CFBundleVersion (default: DE_IOS_BUILD_NUMBER, else VERSION).
 #   DEVICE_FAMILY     UIDeviceFamily and the actool/ibtool target devices: iphone, ipad or both
 #                     (default: DE_IOS_DEVICE_FAMILY, "1,2" = both; "1" and "2" work too).
+#   GAME_TOML         The game's game.toml (de_add_game passes its GAME_TOML): [window]
+#                     requires_fullscreen and orientations feed the keys below (DENG-897).
+#   REQUIRES_FULLSCREEN ON|OFF  UIRequiresFullScreen, written only when true. Overrides game.toml
+#                     (default: game.toml, else false, the run-time default).
 #   ORIENTATIONS      UISupportedInterfaceOrientations (iPhone), any of portrait,
-#                     portrait_upside_down, landscape_left, landscape_right
-#                     (default: DE_IOS_ORIENTATIONS).
-#   IPAD_ORIENTATIONS UISupportedInterfaceOrientations~ipad (default: DE_IOS_IPAD_ORIENTATIONS).
+#                     portrait_upside_down, landscape_left, landscape_right, and the shorthands
+#                     landscape (left and right) and all. Overrides game.toml
+#                     (default: game.toml orientations, else DE_IOS_ORIENTATIONS).
+#   IPAD_ORIENTATIONS UISupportedInterfaceOrientations~ipad, same names (default: game.toml
+#                     orientations, else DE_IOS_IPAD_ORIENTATIONS).
 #   ASSET_CATALOG     An .xcassets directory (default: cmake/ios/Assets.xcassets, the engine's
 #                     placeholder icon and launch colour). NONE: no catalog and no icon.
 #   APP_ICON          The app icon set in the catalog (default: AppIcon).
@@ -70,8 +76,20 @@ set(DE__IOS_PLIST_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/ios/Info.plist.in" CACHE I
 # "portrait;landscape_left" -> <string>UIInterfaceOrientation...</string>... in <out>.
 function(de__ios_orientations_xml out target list)
     set(xml "")
+    # The shorthands of game.toml: landscape (left and right) and all (four).
+    set(expanded "")
     foreach(o IN LISTS list)
         string(TOLOWER "${o}" o)
+        if(o STREQUAL "landscape")
+            list(APPEND expanded landscape_left landscape_right)
+        elseif(o STREQUAL "all")
+            list(APPEND expanded portrait portrait_upside_down landscape_left landscape_right)
+        else()
+            list(APPEND expanded "${o}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES expanded)
+    foreach(o IN LISTS expanded)
         if(o STREQUAL "portrait")
             set(name Portrait)
         elseif(o STREQUAL "portrait_upside_down")
@@ -82,7 +100,7 @@ function(de__ios_orientations_xml out target list)
             set(name LandscapeRight)
         else()
             message(FATAL_ERROR "de_ios_bundle(${target}): unknown orientation '${o}' (portrait, "
-                                "portrait_upside_down, landscape_left, landscape_right)")
+                                "portrait_upside_down, landscape_left, landscape_right, landscape, all)")
         endif()
         string(APPEND xml "<string>UIInterfaceOrientation${name}</string>")
     endforeach()
@@ -92,12 +110,100 @@ function(de__ios_orientations_xml out target list)
     set(${out} "${xml}" PARENT_SCOPE)
 endfunction()
 
+# DENG-897: reads [window] requires_fullscreen and orientations from a game.toml (the same keys
+# and names as src/host/game_toml.c). Sets <prefix>_FULLSCREEN (TRUE, FALSE or empty: not set)
+# and <prefix>_ORIENTATIONS (a list, empty: not set) in the caller's scope. A small reader, not
+# a TOML parser: it handles the one-line and multi-line forms of these two keys.
+function(de__ios_read_game_toml prefix file)
+    set(fullscreen "")
+    set(orients "")
+    file(READ "${file}" content)
+    string(REPLACE "\r" "" content "${content}")
+    string(REGEX REPLACE "#[^\n]*" "" content "${content}")
+    set(content "\n${content}\n")
+    if(content MATCHES "\n[ \t]*\\[window\\][ \t]*\n(.*)$")
+        set(body "\n${CMAKE_MATCH_1}")
+        # The section ends at the next table header.
+        if(body MATCHES "^(.*)\n[ \t]*\\[\\[?[A-Za-z_\"]")
+            set(body "${CMAKE_MATCH_1}")
+        endif()
+        if(body MATCHES "\n[ \t]*requires_fullscreen[ \t]*=[ \t]*(true|false)")
+            if(CMAKE_MATCH_1 STREQUAL "true")
+                set(fullscreen TRUE)
+            else()
+                set(fullscreen FALSE)
+            endif()
+        endif()
+        if(body MATCHES "\n[ \t]*orientations[ \t]*=[ \t]*(\\[[^]]*\\]|\"[^\"]*\")")
+            string(REGEX MATCHALL "\"[^\"]*\"" quoted "${CMAKE_MATCH_1}")
+            foreach(q IN LISTS quoted)
+                string(REPLACE "\"" "" q "${q}")
+                list(APPEND orients "${q}")
+            endforeach()
+        endif()
+    endif()
+    set(${prefix}_FULLSCREEN "${fullscreen}" PARENT_SCOPE)
+    set(${prefix}_ORIENTATIONS "${orients}" PARENT_SCOPE)
+endfunction()
+
+# DENG-897: resolves the window keys of the Info.plist. Per value, the first that is set wins:
+#   1. the explicit argument (REQUIRES_FULLSCREEN, ORIENTATIONS, IPAD_ORIENTATIONS),
+#   2. game.toml [window] (GAME_TOML <file>), the same values the game reads at run time,
+#   3. the default: requires_fullscreen = false (as at run time), and the DE_IOS_ORIENTATIONS /
+#      DE_IOS_IPAD_ORIENTATIONS cache variables.
+# game.toml `orientations` applies to the iPhone and the iPad list alike (iOS never rotates an
+# iPhone to upside-down portrait, whatever the list says). Sets DE_IOS_REQUIRES_FULLSCREEN_XML,
+# DE_IOS_ORIENTATIONS_XML and DE_IOS_IPAD_ORIENTATIONS_XML in the caller's scope.
+function(de__ios_window_plist target)
+    cmake_parse_arguments(PARSE_ARGV 1 W "" "GAME_TOML;REQUIRES_FULLSCREEN"
+                          "ORIENTATIONS;IPAD_ORIENTATIONS")
+    set(toml_fullscreen "")
+    set(toml_orients "")
+    if(W_GAME_TOML)
+        if(NOT EXISTS "${W_GAME_TOML}")
+            message(FATAL_ERROR "de_ios_bundle(${target}): GAME_TOML '${W_GAME_TOML}' does not exist")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${W_GAME_TOML}")
+        de__ios_read_game_toml(toml "${W_GAME_TOML}")
+        set(toml_fullscreen "${toml_FULLSCREEN}")
+        set(toml_orients "${toml_ORIENTATIONS}")
+    endif()
+
+    set(fullscreen FALSE)
+    if(NOT "${W_REQUIRES_FULLSCREEN}" STREQUAL "")
+        if(W_REQUIRES_FULLSCREEN)
+            set(fullscreen TRUE)
+        endif()
+    elseif(NOT "${toml_fullscreen}" STREQUAL "")
+        set(fullscreen ${toml_fullscreen})
+    endif()
+    set(xml "")
+    if(fullscreen)
+        message(WARNING "de_ios_bundle(${target}): UIRequiresFullScreen is deprecated and "
+                        "iPadOS 26 ignores it (the app still gets a resizable window)")
+        set(xml "\t<key>UIRequiresFullScreen</key>\n\t<true/>")
+    endif()
+    set(DE_IOS_REQUIRES_FULLSCREEN_XML "${xml}" PARENT_SCOPE)
+
+    foreach(_k ORIENTATIONS IPAD_ORIENTATIONS)
+        if(W_${_k})
+            set(list "${W_${_k}}")
+        elseif(toml_orients)
+            set(list "${toml_orients}")
+        else()
+            set(list "${DE_IOS_${_k}}")
+        endif()
+        de__ios_orientations_xml(_xml ${target} "${list}")
+        set(DE_IOS_${_k}_XML "${_xml}" PARENT_SCOPE)
+    endforeach()
+endfunction()
+
 function(de_ios_bundle target)
     if(NOT IOS)
         return()
     endif()
     cmake_parse_arguments(PARSE_ARGV 1 B ""
-        "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS"
+        "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS;GAME_TOML;REQUIRES_FULLSCREEN"
         "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES")
     if(B_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "de_ios_bundle(${target}): unknown arguments: ${B_UNPARSED_ARGUMENTS}")
@@ -114,7 +220,6 @@ function(de_ios_bundle target)
                             "A-Z a-z 0-9 . - only")
     endif()
     foreach(_pair "VERSION;DE_IOS_VERSION" "BUILD_NUMBER;DE_IOS_BUILD_NUMBER"
-                  "ORIENTATIONS;DE_IOS_ORIENTATIONS" "IPAD_ORIENTATIONS;DE_IOS_IPAD_ORIENTATIONS"
                   "DEVICE_FAMILY;DE_IOS_DEVICE_FAMILY")
         list(GET _pair 0 _k)
         list(GET _pair 1 _d)
@@ -179,8 +284,18 @@ function(de_ios_bundle target)
         endif()
         string(APPEND DE_IOS_DEVICE_FAMILY_XML "<integer>${_f}</integer>")
     endforeach()
-    de__ios_orientations_xml(DE_IOS_ORIENTATIONS_XML ${target} "${B_ORIENTATIONS}")
-    de__ios_orientations_xml(DE_IOS_IPAD_ORIENTATIONS_XML ${target} "${B_IPAD_ORIENTATIONS}")
+    if(B_GAME_TOML)
+        cmake_path(ABSOLUTE_PATH B_GAME_TOML BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+    endif()
+    set(_win_args "")
+    if(B_GAME_TOML)
+        list(APPEND _win_args GAME_TOML "${B_GAME_TOML}")
+    endif()
+    if(NOT "${B_REQUIRES_FULLSCREEN}" STREQUAL "")
+        list(APPEND _win_args REQUIRES_FULLSCREEN "${B_REQUIRES_FULLSCREEN}")
+    endif()
+    de__ios_window_plist(${target} ${_win_args}
+                         ORIENTATIONS ${B_ORIENTATIONS} IPAD_ORIENTATIONS ${B_IPAD_ORIENTATIONS})
 
     set(work "${CMAKE_CURRENT_BINARY_DIR}/${target}_ios")
     file(MAKE_DIRECTORY "${work}")
