@@ -871,10 +871,14 @@ TEST(decache, concurrent_store) {
  * Metal target of the shaders, IPHONEOS_DEPLOYMENT_TARGET) is part of the key. Desktop keys do not
  * read it: a macOS cook with the variable set hits the entry stored without it. */
 static void set_ios_target(const char *v) {
+#if defined(_WIN32)
+    (void)_putenv_s("IPHONEOS_DEPLOYMENT_TARGET", v != NULL ? v : ""); /* "" removes it */
+#else
     if (v != NULL)
         (void)setenv("IPHONEOS_DEPLOYMENT_TARGET", v, 1);
     else
         (void)unsetenv("IPHONEOS_DEPLOYMENT_TARGET");
+#endif
 }
 
 TEST(decache, ios_platform_key) {

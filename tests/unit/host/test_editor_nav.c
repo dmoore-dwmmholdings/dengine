@@ -41,6 +41,27 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#define TMP_PFX ""
+static bool make_temp_dir(char *tmpl, size_t size) {
+    return _mktemp_s(tmpl, size) == 0 && _mkdir(tmpl) == 0;
+}
+static int make_dir(const char *path) {
+    return _mkdir(path);
+}
+#else
+#define TMP_PFX "/tmp/"
+static bool make_temp_dir(char *tmpl, size_t size) {
+    (void)size;
+    return mkdtemp(tmpl) != NULL;
+}
+static int make_dir(const char *path) {
+    return mkdir(path, 0700);
+}
+#endif
+
 #define STORAGE  (4u << 20)
 #define RESPONSE (1u << 20)
 #define PARAMS   (64u << 10)
@@ -555,8 +576,8 @@ TEST_F(editor_nav, cancel_and_overlay, nav_fx) {
 /* DENG-833: nav.configure writes the project file; a restarted service (register again) loads it,
  * and the runtime loads the same file. */
 TEST_F(editor_nav, settings_persist, nav_fx) {
-    char dir[] = "/tmp/de_ed_nav_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_ed_nav_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("ednav", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     /* The fixture registered before the path was known: the next tick loads it (no file yet). */
     de__ed_nav_set_settings_path("ednav:/nav.toml");
@@ -619,8 +640,8 @@ TEST_F(editor_nav, settings_persist, nav_fx) {
  * (baked, same polygons, no rebake, the test path works); tiles whose inputs moved show dirty and
  * rebake; the runtime adds the same tiles with de_nav_settings_load_tiles. */
 TEST_F(editor_nav, tiles_persist, nav_fx) {
-    char dir[] = "/tmp/de_ed_nav_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_ed_nav_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("ednavt", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     de__ed_nav_set_settings_path("ednavt:/nav.toml");
     frame(f);
@@ -731,8 +752,8 @@ static u32 count_state(nav_fx *f, const char *state) {
 }
 
 TEST_F(editor_nav, tiles_per_scene, nav_fx) {
-    char dir[] = "/tmp/de_ed_nav_sc_XXXXXX";
-    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char dir[] = TMP_PFX "de_ed_nav_sc_XXXXXX";
+    ASSERT_TRUE(make_temp_dir(dir, sizeof dir));
     ASSERT_EQ(de_fs_mount("ednavs", dir, DE_MOUNT_WRITABLE, 0), DE_OK);
     memset(&g_host877, 0, sizeof g_host877);
     f->editor.h = &g_host877;
@@ -753,7 +774,7 @@ TEST_F(editor_nav, tiles_per_scene, nav_fx) {
     /* A scene with no tiles file of its own: the switch reloads, from the legacy file. */
     char sub[64];
     snprintf(sub, sizeof sub, "%s/scenes", dir);
-    ASSERT_EQ(mkdir(sub, 0700), 0);
+    ASSERT_EQ(make_dir(sub), 0);
     ASSERT_EQ(de_file_write_all_atomic("ednavs:/scenes/a.scene", "", 0), DE_OK);
     ASSERT_EQ(de_file_write_all_atomic("ednavs:/scenes/b.scene", "", 0), DE_OK);
     const u64 a = scene_load(f, "ednavs:/scenes/a.scene");

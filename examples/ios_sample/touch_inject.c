@@ -6,7 +6,9 @@
  */
 #include "touch_inject.h"
 
+#if defined(__APPLE__)
 #include <TargetConditionals.h>
+#endif
 
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <SDL3/SDL.h>

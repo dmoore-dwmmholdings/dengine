@@ -283,7 +283,7 @@ static void wp_proxy_spawn(de_world_partition *p, wp_cell *c) {
     char name[WP_NAME_MAX + 48];
     if (!de__cell_proxy_name(name, sizeof name - 8, p->name, c->cx, c->cy))
         return;
-    strcat(name, "#proxy");
+    memcpy(name + strlen(name), "#proxy", sizeof "#proxy");
     de_mesh mesh = de_asset_mesh(p->assets, de_asset_id_from(name));
     de_entity e = de_entity_spawn(p->world);
     bool added = de_entity_add(p->world, e, p->c_tf) != NULL &&
@@ -363,7 +363,7 @@ static void wp_proxy_update(de_world_partition *p, wp_cell *c) {
             de_mesh mesh = {0};
             char name[WP_NAME_MAX + 48];
             if (de__cell_proxy_name(name, sizeof name - 8, p->name, c->cx, c->cy)) {
-                strcat(name, "#proxy");
+                memcpy(name + strlen(name), "#proxy", sizeof "#proxy");
                 mesh = de_asset_mesh(p->assets, de_asset_id_from(name));
             }
             DeMeshRenderer *mr = (DeMeshRenderer *)de_entity_add(p->world, c->proxy_e, p->c_mr);
