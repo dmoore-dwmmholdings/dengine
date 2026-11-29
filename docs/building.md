@@ -389,9 +389,9 @@ is flushed) while any reason in `de_audio_output_paused()` is set:
 - **Background.** The app leaves the foreground. Forward lifecycle events with
   `de_audio_app_event()` from the `de_platform_set_app_event_callback()` callback: the output
   stops and the session deactivates inside the UIKit callback. The host does this for games
-  (`src/host/loop.c`). With `background_audio` (needs `DE_AUDIO_SESSION_PLAYBACK` and
-  `UIBackgroundModes` = `audio` in the app's `Info.plist`: pass de_ios_bundle() an `INFO_PLIST` template with it) the game keeps
-  playing in the background.
+  (`src/host/loop.c`). With `background_audio` the game keeps playing in the background. It
+  needs `DE_AUDIO_SESSION_PLAYBACK` and `UIBackgroundModes` = `audio` in the app's
+  `Info.plist` (give `de_ios_bundle()` an `INFO_PLIST` template that has it).
 - **Interruption.** A call, Siri, an alarm or a solo app takes the audio. The output resumes when
   the interruption ends, with or without the OS's "should resume" hint (game audio is part of
   the game), or when the app comes back to the foreground. A failed activation (another app
