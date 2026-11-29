@@ -309,6 +309,24 @@ u64 de__gpu_wait_idle_count(de_gpu_device *d) {
     return de_atomic_load_u64(&d->wait_idles, DE_ATOMIC_RELAXED);
 }
 
+void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out) {
+    *out = (de__gpu_pipeline_stats){0};
+    if (!d)
+        return;
+    out->created = de_atomic_load_u64(&d->pipelines_created, DE_ATOMIC_RELAXED);
+    out->owner = de_atomic_load_u64(&d->pipelines_owner, DE_ATOMIC_RELAXED);
+    out->owner_ns = de_atomic_load_u64(&d->pipeline_owner_ns, DE_ATOMIC_RELAXED);
+    out->yields = de_atomic_load_u64(&d->pipeline_yields, DE_ATOMIC_RELAXED);
+}
+
+void de__gpu_set_owner_yield(de_gpu_device *d, de__gpu_owner_yield_fn fn, void *user,
+                             u64 budget_ns) {
+    d->owner_yield = fn;
+    d->owner_yield_user = fn ? user : NULL;
+    d->owner_yield_budget_ns = budget_ns;
+    d->owner_yield_last_ns = 0;
+}
+
 u32 de__gpu_live_count(de_gpu_device *d, de__gpu_kind kind) {
     return de__gpu_pool_get_stats(&d->pools[kind]).live;
 }
@@ -401,6 +419,11 @@ de_result de_gpu_device_create(const de_gpu_device_desc *desc, de_gpu_device **o
     de_mutex_init(&d->texture_lease_lock);
     de__gpu_deferred_init(&d->deferred, a);
     de_atomic_init_u32(&d->lost, 0); /* DENG-328 */
+    d->owner_thread = de_thread_current_id(); /* DENG-919 */
+    de_atomic_init_u64(&d->pipelines_created, 0);
+    de_atomic_init_u64(&d->pipelines_owner, 0);
+    de_atomic_init_u64(&d->pipeline_owner_ns, 0);
+    de_atomic_init_u64(&d->pipeline_yields, 0);
 
     /* Heaps first: the backend's device_create registers its memory classes. */
     de_result r = de__gpu_heaps_init(d);
@@ -838,12 +861,44 @@ u32 de_gpu_sampler_bindless(de_gpu_device *d, de_gpu_sampler h) {
 
 /* ---------- Pipelines ---------- */
 
+static de_gpu_pipeline pipeline_create(de_gpu_device *d, const de_gpu_pipeline_desc *desc);
+
+/* DENG-919: a pipeline compile can take tens of milliseconds, and a renderer creates dozens at
+ * de_renderer_create. On iOS the host runs that on the main thread inside UIKit's run loop, and
+ * iOS ends an app whose run loop does not turn for about 5 s. So creation counts and times the
+ * pipelines made on the owner thread, and turns that thread's event loop (owner_yield) once
+ * owner_yield_budget_ns has passed since the last turn. Other threads and devices without a
+ * yield (every desktop backend) only count. */
 de_gpu_pipeline de_gpu_pipeline_create(de_gpu_device *d, const de_gpu_pipeline_desc *desc) {
-    de_gpu_pipeline h = {0};
     if (!d) {
         DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_gpu_pipeline_create: device is NULL");
-        return h;
+        return (de_gpu_pipeline){0};
     }
+    const bool owner = de_thread_current_id() == d->owner_thread;
+    const u64 t0 = owner ? de_time_now_ns() : 0;
+    de_gpu_pipeline h = pipeline_create(d, desc);
+    if (h.id)
+        (void)de_atomic_fetch_add_u64(&d->pipelines_created, 1, DE_ATOMIC_RELAXED);
+    if (!owner)
+        return h;
+    const u64 t1 = de_time_now_ns();
+    (void)de_atomic_fetch_add_u64(&d->pipeline_owner_ns, t1 - t0, DE_ATOMIC_RELAXED);
+    if (h.id)
+        (void)de_atomic_fetch_add_u64(&d->pipelines_owner, 1, DE_ATOMIC_RELAXED);
+    if (d->owner_yield) {
+        if (d->owner_yield_last_ns == 0)
+            d->owner_yield_last_ns = t0;
+        if (t1 - d->owner_yield_last_ns >= d->owner_yield_budget_ns) {
+            d->owner_yield(d->owner_yield_user);
+            (void)de_atomic_fetch_add_u64(&d->pipeline_yields, 1, DE_ATOMIC_RELAXED);
+            d->owner_yield_last_ns = de_time_now_ns();
+        }
+    }
+    return h;
+}
+
+static de_gpu_pipeline pipeline_create(de_gpu_device *d, const de_gpu_pipeline_desc *desc) {
+    de_gpu_pipeline h = {0};
     LOST_CREATE(d, "de_gpu_pipeline_create", h); /* DENG-328 */
     if (de__gpu_validate_pipeline_desc(d, desc) != DE_OK)
         return h;

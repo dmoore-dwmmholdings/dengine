@@ -543,6 +543,9 @@ u32 de__gpu_deferred_pending(de__gpu_deferred *q);
 
 /* ---------- The device (front-end part) ---------- */
 
+/** DENG-919: runs the OS event loop of the device's owner thread (iOS: the UIKit run loop). */
+typedef void (*de__gpu_owner_yield_fn)(void *user);
+
 struct de_gpu_device {
     const de__gpu_backend_vtable *vt;
     const de_allocator *alloc;
@@ -572,6 +575,15 @@ struct de_gpu_device {
     struct de__gpu_crash *crash;
     /** DENG-432: global GPU drains (de_gpu_wait_idle and the deferred-push fallback). */
     de_atomic_u64 wait_idles;
+    /** DENG-919 (gpu.c): pipeline-creation counters and the owner-thread yield. `owner_thread`
+     * is the thread that created the device (the main thread in the host). The yield fields are
+     * set once by the backend's device_create and read only on the owner thread. */
+    u32 owner_thread;
+    de_atomic_u64 pipelines_created, pipelines_owner, pipeline_owner_ns, pipeline_yields;
+    de__gpu_owner_yield_fn owner_yield;
+    void *owner_yield_user;
+    u64 owner_yield_budget_ns;
+    u64 owner_yield_last_ns;
 };
 
 static inline void *de__gpu_device_payload(de_gpu_device *d) {
@@ -617,6 +629,21 @@ u32 de__gpu_collect(de_gpu_device *d);
 u32 de__gpu_deferred_count(de_gpu_device *d);
 /** Global GPU drains since device creation (DENG-432 evidence: retirement needs none). */
 u64 de__gpu_wait_idle_count(de_gpu_device *d);
+/** DENG-919: pipeline creation since device creation. `created` counts pipelines made on any
+ * thread; `owner` and `owner_ns` the ones made on the device's owner thread (the main thread in
+ * the host) and the time spent in de_gpu_pipeline_create there, failures included; `yields` the
+ * owner-yield calls. */
+typedef struct de__gpu_pipeline_stats {
+    u64 created, owner, owner_ns, yields;
+} de__gpu_pipeline_stats;
+void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out);
+/** DENG-919: while pipelines are created on the owner thread, de_gpu_pipeline_create calls
+ * `fn(user)` after a creation once `budget_ns` has passed since the last call (0 = after each
+ * creation), so a long run of compiles does not stall the OS event loop of that thread. NULL
+ * turns it off (the default). The Metal backend sets it on iOS at device creation; tests set it
+ * on the null backend. Call before any pipeline is created. */
+void de__gpu_set_owner_yield(de_gpu_device *d, de__gpu_owner_yield_fn fn, void *user,
+                             u64 budget_ns);
 /** Live objects of one kind (created, not destroyed). */
 u32 de__gpu_live_count(de_gpu_device *d, de__gpu_kind kind);
 /** Indices handed out in one bindless space. */

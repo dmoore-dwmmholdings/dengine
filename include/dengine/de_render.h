@@ -1235,6 +1235,12 @@ typedef struct de_render_stats {
     f32 frame_wait_ms;
     /** CPU time inside swapchain acquisition/presentation; zero for offscreen frames. */
     f32 frame_acquire_ms, frame_present_ms;
+    /** DENG-919, written once by de_renderer_create: the pipelines it created, the time pipeline
+     * creation took on the device's thread (the main thread in the host), and how often that
+     * thread's OS event loop was turned between pipelines (iOS only; 0 elsewhere). */
+    u32 create_pipelines;
+    f32 create_pipeline_ms;
+    u32 create_yields;
 } de_render_stats;
 DE_API const de_render_stats *de_renderer_stats(const de_renderer *r);
 

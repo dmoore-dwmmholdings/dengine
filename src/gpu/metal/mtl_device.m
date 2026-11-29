@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <pthread.h> /* pthread_main_np (DENG-919) */
+#endif
 
 /* Every Metal device, in device_create's `adapter` order. iOS and iPadOS have one GPU and no
  * MTLCopyAllDevices before iOS 18 (the floor is 17.0), so the list is the system default. */
@@ -72,6 +75,30 @@ static void device_release(de_gpu_device *d) {
     de_mutex_destroy(&m->library_lock);
     de_mutex_destroy(&m->archive_lock);
 }
+
+#if TARGET_OS_IPHONE
+/* DENG-919: renderer creation compiles its pipelines on the main thread inside UIKit's run loop
+ * (SDL calls the game's main from the app delegate), and iOS ends an app whose run loop does not
+ * turn for about 5 s ("App Exit Runloop Hang"). de_gpu_pipeline_create calls this between
+ * pipelines on the device's thread at most every OWNER_YIELD_NS. It turns the run loop the way
+ * SDL's event pump does (tracking mode, then default mode, until no source is handled); UIKit
+ * input and lifecycle events go to SDL's queue as during a frame. */
+#define OWNER_YIELD_NS (50ull * 1000ull * 1000ull)
+
+static void mtl_turn_run_loop(void *user) {
+    (void)user;
+    if (!pthread_main_np())
+        return;
+    @autoreleasepool {
+        /* UIKit's UITrackingRunLoopMode by its value: the backend does not link UIKit. */
+        const CFStringRef modes[2] = {CFSTR("UITrackingRunLoopMode"), kCFRunLoopDefaultMode};
+        for (u32 m = 0; m < 2; ++m)
+            for (u32 i = 0; i < 64; ++i)
+                if (CFRunLoopRunInMode(modes[m], 0.000002, TRUE) != kCFRunLoopRunHandledSource)
+                    break;
+    }
+}
+#endif
 
 static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *desc,
                                    de_gpu_caps *caps) {
@@ -127,6 +154,10 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
             r = de__mtl_residency_init(d);
         if (r == DE_OK)
             de__mtl_archive_open(d, desc); /* DENG-325: never fails */
+#if TARGET_OS_IPHONE
+        if (r == DE_OK)
+            de__gpu_set_owner_yield(d, mtl_turn_run_loop, NULL, OWNER_YIELD_NS); /* DENG-919 */
+#endif
         if (r == DE_OK)
             r = de__mtl_errors_init(d, desc); /* DENG-328 */
     }
