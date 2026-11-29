@@ -9,7 +9,7 @@
 #               [ASSET_CATALOG <dir.xcassets>|NONE] [APP_ICON <name>]
 #               [LAUNCH_STORYBOARD <file.storyboard>]
 #               [INFO_PLIST <template>] [ENTITLEMENTS <template>]
-#               [RESOURCES <file>...])
+#               [RESOURCES <file>...] [RESOURCE_DIRS <dir>...])
 #
 #   Makes the executable <target> a flat iOS .app bundle (<target>.app/<target>):
 #     - Info.plist: INFO_PLIST (default cmake/ios/Info.plist.in) configured with the values
@@ -21,7 +21,7 @@
 #     - The entitlements placeholder: ENTITLEMENTS configured to <target>_ios/<target>.entitlements
 #       (target property DE_IOS_ENTITLEMENTS). Device signing with DE_IOS_DEVELOPMENT_TEAM adds
 #       its keys to the profile's entitlements (DENG-890).
-#     - RESOURCES copied to the bundle root.
+#     - RESOURCES copied to the bundle root; RESOURCE_DIRS copied with their tree (DENG-916).
 #   All of it is copied after every link, then simulator bundles are signed ad hoc (the
 #   simulator does not launch an unsigned app) and device bundles are signed for the team in
 #   DE_IOS_DEVELOPMENT_TEAM, when it is set (DENG-890). The bundle root is the executable's directory,
@@ -54,6 +54,15 @@
 #   ENTITLEMENTS      An entitlements template (default: cmake/ios/Entitlements.plist.in).
 #   RESOURCES         Files copied to the bundle root after every link (absolute, or relative to
 #                     the calling CMakeLists.txt). Generated files are fine: name their target in
+#                     add_dependencies(<target> ...).
+#   RESOURCE_DIRS     Directory trees copied into the bundle root after every link, before
+#                     signing (DENG-916), so a game keeps `game:/data/layout.toml` and
+#                     `game:/assets/...` as on desktop. A relative <dir> keeps its path (relative
+#                     to the calling CMakeLists.txt): `data/strings` ends up at
+#                     <bundle>/data/strings. An absolute <dir> is copied as <bundle>/<its last
+#                     name>. Several directories may share a parent. A change to a file in a
+#                     directory relinks the target on the next build (re-run CMake after adding
+#                     or removing files). Generated directories are fine: name their target in
 #                     add_dependencies(<target> ...).
 #
 # A no-op on every other platform, so a CMakeLists.txt can call it unconditionally.
@@ -271,7 +280,7 @@ function(de_ios_bundle target)
     endif()
     cmake_parse_arguments(PARSE_ARGV 1 B ""
         "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS;GAME_TOML;REQUIRES_FULLSCREEN"
-        "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES")
+        "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES;RESOURCE_DIRS")
     if(B_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "de_ios_bundle(${target}): unknown arguments: ${B_UNPARSED_ARGUMENTS}")
     endif()
@@ -492,9 +501,32 @@ function(de_ios_bundle target)
             VERBATIM)
     endforeach()
 
+    # DENG-916: whole directory trees, keeping the relative path under the bundle root.
+    set(_dir_files "")
+    foreach(_d IN LISTS B_RESOURCE_DIRS)
+        cmake_path(IS_ABSOLUTE _d _abs)
+        if(_abs)
+            cmake_path(GET _d FILENAME _rel)
+        else()
+            set(_rel "${_d}")
+        endif()
+        cmake_path(ABSOLUTE_PATH _d BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        cmake_path(NORMAL_PATH _rel)
+        if(_rel MATCHES "^\\.\\.(/|$)" OR _rel STREQUAL "")
+            message(FATAL_ERROR "de_ios_bundle(${target}): RESOURCE_DIRS '${_d}' must be below the "
+                                "calling directory, or absolute")
+        endif()
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_d}"
+                    "$<TARGET_BUNDLE_DIR:${target}>/${_rel}"
+            VERBATIM)
+        file(GLOB_RECURSE _found CONFIGURE_DEPENDS LIST_DIRECTORIES false "${_d}/*")
+        list(APPEND _dir_files ${_found})
+    endforeach()
+
     # Signing runs last: POST_BUILD commands run in the order they were added, and a bundle
-    # changed after signing no longer verifies. So put every bundle file in RESOURCES, not in a
-    # POST_BUILD command added after this call.
+    # changed after signing no longer verifies. So put every bundle file in RESOURCES or
+    # RESOURCE_DIRS, not in a POST_BUILD command added after this call.
     de__ios_bundle_sign(${target})
 
     # DENG-890: the POST_BUILD steps run only when the executable links. A changed resource or
@@ -507,6 +539,7 @@ function(de_ios_bundle target)
         cmake_path(ABSOLUTE_PATH _r BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
         list(APPEND _link_deps "${_r}")
     endforeach()
+    list(APPEND _link_deps ${_dir_files})
     if(CMAKE_GENERATOR STREQUAL "Ninja")
         list(APPEND _link_deps "${CMAKE_BINARY_DIR}/build.ninja")
     endif()

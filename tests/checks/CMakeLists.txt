@@ -30,6 +30,16 @@ add_test(NAME ios_plist_window_keys
         -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_plist.cmake")
 set_tests_properties(ios_plist_window_keys PROPERTIES LABELS check TIMEOUT 30)
 
+# DENG-916: de_ios_bundle(RESOURCE_DIRS) builds a tiny simulator bundle and checks the nested files
+# and the signature. macOS only (skipped elsewhere); builds only, launches nothing.
+add_test(NAME ios_resource_dirs
+    COMMAND "${CMAKE_COMMAND}" "-DDE_ROOT_DIR=${DE_ROOT_DIR}"
+        "-DDE_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ios-resource-dirs"
+        "-DDE_GENERATOR_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_resource_dirs.cmake")
+set_tests_properties(ios_resource_dirs PROPERTIES LABELS check TIMEOUT 180
+    SKIP_REGULAR_EXPRESSION "ios_resource_dirs: SKIPPED")
+
 set(_de_det_list "${CMAKE_CURRENT_BINARY_DIR}/deterministic_objects_$<CONFIG>.txt")
 
 function(de__write_deterministic_objects out)
