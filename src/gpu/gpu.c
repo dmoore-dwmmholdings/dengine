@@ -1517,7 +1517,6 @@ void de_gpu_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de_gpu_texture dst, u32 mi
           t->depth_or_layers);
 #if DE__GPU_VALIDATE_COMMANDS
     {
-        const bool bc = de__gpu_format_is_compressed(t->format);
         u32 w = t->width >> mip, h = t->height >> mip;
         w = w ? w : 1u;
         h = h ? h : 1u;
@@ -1526,8 +1525,9 @@ void de_gpu_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de_gpu_texture dst, u32 mi
             dz = t->depth_or_layers >> mip;
             dz = dz ? dz : 1u;
         }
-        const u32 cols = bc ? (w + 3u) / 4u : w;
-        const u32 rows = bc ? (h + 3u) / 4u : h;
+        const u32 bw = de__gpu_format_block_w(t->format), bh = de__gpu_format_block_h(t->format);
+        const u32 cols = (w + bw - 1u) / bw;
+        const u32 rows = (h + bh - 1u) / bh;
         const u64 row_bytes = (u64)cols * de__gpu_format_block_bytes(t->format);
         CHECK(row_pitch % COPY_ROW_PITCH_ALIGN == 0 && row_pitch >= row_bytes,
               "%s(\"%s\"): row_pitch %u must be a multiple of %u and at least %llu", F, c->name,
@@ -1565,7 +1565,6 @@ void de_gpu_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de_gpu_buffer dst, u64 dst
           t->name);
 #if DE__GPU_VALIDATE_COMMANDS
     {
-        const bool bc = de__gpu_format_is_compressed(t->format);
         u32 w = t->width >> mip, h = t->height >> mip;
         w = w ? w : 1u;
         h = h ? h : 1u;
@@ -1574,8 +1573,9 @@ void de_gpu_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de_gpu_buffer dst, u64 dst
             dz = t->depth_or_layers >> mip;
             dz = dz ? dz : 1u;
         }
-        const u32 cols = bc ? (w + 3u) / 4u : w;
-        const u32 rows = bc ? (h + 3u) / 4u : h;
+        const u32 bw = de__gpu_format_block_w(t->format), bh = de__gpu_format_block_h(t->format);
+        const u32 cols = (w + bw - 1u) / bw;
+        const u32 rows = (h + bh - 1u) / bh;
         const u64 row_bytes = (u64)cols * de__gpu_format_block_bytes(t->format);
         CHECK(row_pitch % COPY_ROW_PITCH_ALIGN == 0 && row_pitch >= row_bytes,
               "%s(\"%s\"): row_pitch %u must be a multiple of %u and at least %llu", F, c->name,

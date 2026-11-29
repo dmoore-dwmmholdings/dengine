@@ -18,8 +18,9 @@
 #   without a target triple, so the compiler takes the platform from SDKROOT and the deployment
 #   target from the environment: the metallib is `air64-apple-ios17.0.0` (device) or
 #   `...-simulator` (simulator), not macOS. Empty on every other platform.
-#   The cook cache key does not see the environment, so a cross build must use its own cache
-#   directory (in its binary dir), never the host build's.
+#   The cook cache key holds the platform (ios, ios-simulator) and, for iOS, the deployment
+#   target (DENG-895), but not SDKROOT, so a cross build still uses its own cache directory per
+#   SDK (in its binary dir), never the host build's.
 include_guard(GLOBAL)
 
 set(DE_HOST_TOOLS_DIR "" CACHE PATH

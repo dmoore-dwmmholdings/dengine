@@ -769,6 +769,7 @@ All vendored and pinned in `third_party/`, each with its license file. ✔ = pla
 | tinyexr or own | EXR import | C++ | BSD-3 | ? |
 | libktx / Basis Universal | KTX2 import, transcoding | C/C++ | Apache-2.0 | ✔ (tools) |
 | bc7enc_rdo or similar | BC compression | C/C++ | MIT / public domain | ✔ (tools) |
+| astc-encoder | ASTC LDR compression (iOS cooks, DENG-895) | C++ | Apache-2.0 | ✔ (tools) |
 | meshoptimizer | meshlets, LOD, quantization | C++ (C API) | MIT | ✔ (tools) |
 | dr_wav, dr_flac | WAV/FLAC | C | MIT / public domain | ✔ |
 | libopus | Opus streams | C | BSD-3 | ? (Q11) |

@@ -408,6 +408,21 @@ patches = [
 ]
 
 [[lib]]
+name = "astcenc"
+# ASTC LDR encoder for the texture importer's iOS cooks (DENG-895; SPEC §22 "astc-encoder"). Tools
+# only, C++ behind the importer's C shim tools/cook/importers/texture/texture_astc_enc.cpp
+# (DENG-2 Q1). Arm's reference encoder: invariant builds give the same bits on every host and ISA,
+# which a cook needs. Chosen over the Basis Universal ASTC path, which needs the whole basisu
+# encoder, and over writing an own encoder. Its decompressor is used by the importer tests.
+version = "5.7.1"
+url = "https://github.com/ARM-software/astc-encoder/archive/refs/tags/5.7.1.tar.gz"
+sha256 = "37ff3928c4c156fb3ac0d1adb5df144ff9c5cdbc8a8e1ffeb20229cc7f35c767"
+license = "Apache-2.0"
+license_file = "LICENSE.txt"
+# The codec library only: no command-line tool (astcenccli_*), image loaders, tests or fuzzers.
+files = ["Source/astcenc.h", "Source/astcenc_*.cpp", "Source/astcenc_*.h"]
+
+[[lib]]
 name = "bcdec"
 # Reference BC1 to BC7 decoder for the texture importer's tests (DENG-99): the BC tests decode the
 # cooked blocks with it and measure PSNR. DENG-696 also uses it for Dev editor comparison PNGs;

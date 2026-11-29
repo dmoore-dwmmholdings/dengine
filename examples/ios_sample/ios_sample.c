@@ -9,7 +9,9 @@
  *   frame N and for portrait at frame 2N (de_window_set_orientations, DENG-888);
  * - audio: a procedural voice through de_audio, created as e->audio so the host stops and starts
  *   it with the app lifecycle (DENG-892);
- * - a cooked dpak: its shader (shaders/rect.slang) is in game.dpak in the app bundle (DENG-889).
+ * - a cooked dpak: its shader (shaders/rect.slang) is in game.dpak in the app bundle (DENG-889);
+ * - an ASTC texture: on iOS the pack holds textures/badge.png cooked as ASTC, which the game
+ *   loads into a GPU texture (sample_texture.c, DENG-895).
  *
  * Built with de_add_game(ASSETS ... IOS_BUNDLE ...), so it is ios_sample.app on iOS and a game
  * library or executable on desktop. On the iOS simulator the GPU is below the Base tier: the
@@ -34,6 +36,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "sample_texture.h"
 #include "touch_inject.h"
 
 #define SAMPLE_SHADER      "shaders/ios_sample_rect"
@@ -460,6 +463,9 @@ static void game_update(de_system_ctx *ctx) {
     }
     handle_touch(e);
     watch_shader(e);
+#if IOS_SAMPLE_TEXTURE
+    sample_texture_watch(e, SAMPLE_TIMEOUT_NS);
+#endif
     draw(e);
     ++g.frame;
 }
@@ -480,12 +486,18 @@ static de_result game_init(de_engine *e) {
         .type = DE_CVAR_INT});
     /* The renderer is not used, so the game registers the shader type itself (de_shader.h). */
     DE_TRY(de_shader_register_type(e->assets, NULL));
+#if IOS_SAMPLE_TEXTURE
+    DE_TRY(sample_texture_register(e, g.log));
+#endif
     DE_TRY(de_asset_manifest_load(e->assets, "game:/assets.toml"));
     g.load = de_asset_load(e->assets, de_asset_id_from(SAMPLE_SHADER), 0);
     if (!DE_HANDLE_VALID(g.load))
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "ios_sample: de_asset_load failed");
     g.start_ns = de_time_now_ns();
     start_gpu(e);
+#if IOS_SAMPLE_TEXTURE
+    sample_texture_start(e);
+#endif
     start_audio(e);
     return DE_OK;
 }
@@ -509,6 +521,9 @@ static void game_register_systems(de_engine *e, de_world *w) {
 
 static void game_shutdown(de_engine *e) {
     const bool heard = e->audio != NULL && de_audio_clock(e->audio) > 0;
+#if IOS_SAMPLE_TEXTURE
+    sample_texture_stop(e);
+#endif
     if (e->gpu != NULL) {
         de_gpu_wait_idle(e->gpu);
         if (DE_HANDLE_VALID(g.pipe))

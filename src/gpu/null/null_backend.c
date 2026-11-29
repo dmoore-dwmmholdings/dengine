@@ -270,17 +270,15 @@ static de_result null_buffer_requirements(de_gpu_device *d, const de_gpu_buffer_
 static de_result null_texture_requirements(de_gpu_device *d, const de_gpu_texture_desc *desc,
                                            de__gpu_mem_req *out) {
     (void)d;
-    const bool bc = de__gpu_format_is_compressed(desc->format);
+    const u64 bw = de__gpu_format_block_w(desc->format), bh = de__gpu_format_block_h(desc->format);
     const u64 block = de__gpu_format_block_bytes(desc->format);
     u64 bytes = 0;
     for (u32 m = 0; m < desc->mip_count; ++m) {
         u64 w = desc->width >> m, h = desc->height >> m;
         w = w ? w : 1;
         h = h ? h : 1;
-        if (bc) {
-            w = (w + 3) / 4;
-            h = (h + 3) / 4;
-        }
+        w = (w + bw - 1) / bw;
+        h = (h + bh - 1) / bh;
         u64 z = desc->depth_or_layers;
         if (desc->dim == DE_TEX_3D) {
             z >>= m;
