@@ -1,8 +1,8 @@
 /*
  * sample_texture.c: the cooked ASTC texture of examples/ios_sample (DENG-895). On iOS the game
  * has no renderer (the simulator GPU is below the Base tier), so it registers a small runtime
- * `texture` type of its own. Its loader parses the cooked DTEX blob from game.dpak
- * (render/formats/de_cooked_texture.h, header-only), checks that the format is ASTC, creates the
+ * `texture` type of its own. Its loader parses the cooked DTEX blob from game.dpak with the
+ * public cooked-texture API (de_texture.h, DENG-901), checks that the format is ASTC, creates the
  * GPU texture and copies every mip into it. The log line "ios_sample: texture ready: ASTC..."
  * proves that the iOS pack holds ASTC and that the GPU took it; the simulator tests look for it.
  *
@@ -15,9 +15,8 @@
 #include <dengine/de_debug.h>
 #include <dengine/de_gpu.h>
 #include <dengine/de_platform.h>
+#include <dengine/de_texture.h>
 #include <string.h>
-
-#include "render/formats/de_cooked_texture.h"
 
 #define SAMPLE_TEXTURE_WAIT_NS (5ull * 1000000000ull)
 
@@ -53,14 +52,8 @@ static const char *astc_name(u32 format) {
 }
 
 /* Copies the mips of layer 0 into `t` through one upload buffer, and waits for the copy. */
-static de_result upload(de_gpu_device *d, de_gpu_texture t, const de_cooked_texture_view *v) {
-    u64 total = 0;
-    for (u32 m = 0; m < v->mip_count; ++m) {
-        de_cooked_texture_subresource sr;
-        if (!de_cooked_texture_subresource_at(v, m, &sr))
-            return DE_FAIL(DE_ERR_PARSE, "sample texture: no mip %u", m);
-        total = de_cooked_texture_align(total + sr.size, DE_COOKED_TEXTURE_SUBRESOURCE_ALIGN);
-    }
+static de_result upload(de_gpu_device *d, de_gpu_texture t, const de_texture_info *v) {
+    const u64 total = de_texture_upload_size(v); /* covers every layer; layer 0 is the first part */
     de_gpu_buffer up = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = total,
                                                                      .usage = DE_USAGE_COPY_SRC,
                                                                      .memory = DE_MEM_UPLOAD,
@@ -78,11 +71,12 @@ static de_result upload(de_gpu_device *d, de_gpu_texture t, const de_cooked_text
     de_gpu_cmd_barriers(c, &b, 1);
     u64 at = 0;
     for (u32 m = 0; m < v->mip_count; ++m) {
-        de_cooked_texture_subresource sr;
-        (void)de_cooked_texture_subresource_at(v, m, &sr);
-        memcpy(dst + at, v->blob + sr.offset, (size_t)sr.size);
+        de_texture_subresource sr; /* in range for a parsed texture: it cannot fail */
+        (void)de_texture_subresource_get(v, 0, m, &sr);
+        memcpy(dst + at, sr.data, (size_t)sr.size);
         de_gpu_cmd_copy_buffer_to_texture(c, t, m, 0, up, at, sr.row_pitch);
-        at = de_cooked_texture_align(at + sr.size, DE_COOKED_TEXTURE_SUBRESOURCE_ALIGN);
+        at += sr.size;
+        at = (at + DE_TEXTURE_SUBRESOURCE_ALIGN - 1u) & ~(u64)(DE_TEXTURE_SUBRESOURCE_ALIGN - 1u);
     }
     b.before = DE_ACCESS_COPY_DST;
     b.after = DE_ACCESS_SHADER_READ;
@@ -103,22 +97,20 @@ static de_result load(de_asset_load_ctx *ctx) {
     de_engine *e = (de_engine *)de_asset_load_ctx_user(ctx);
     u64 size = 0;
     const void *data = de_asset_load_ctx_data(ctx, &size);
-    de_cooked_texture_view v;
-    const char *why = NULL;
-    if (!de_cooked_texture_parse(data, size, &v, &why))
-        return de_asset_load_ctx_fail(ctx, DE_ERR_PARSE, "not a cooked texture: %s", why);
+    de_texture_info v;
+    if (de_texture_parse(data, size, &v) != DE_OK) {
+        const de_error *err = de_error_last();
+        return de_asset_load_ctx_fail(ctx, DE_ERR_PARSE, "%s",
+                                      err != NULL ? err->message : "not a cooked texture");
+    }
     const char *name = astc_name(v.format);
     if (name == NULL)
         return de_asset_load_ctx_fail(ctx, DE_ERR_UNSUPPORTED, "format %u is not ASTC", v.format);
     if (e->gpu == NULL)
         return de_asset_load_ctx_fail(ctx, DE_ERR_UNSUPPORTED, "no GPU device");
-    de_gpu_texture t = de_gpu_texture_create(
-        e->gpu, &(de_gpu_texture_desc){.format = (de_gpu_format)v.format,
-                                       .width = v.width,
-                                       .height = v.height,
-                                       .mip_count = v.mip_count,
-                                       .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_DST,
-                                       .name = SAMPLE_TEXTURE});
+    de_gpu_texture_desc td;
+    de_texture_gpu_desc(&v, DE_USAGE_SAMPLED | DE_USAGE_COPY_DST, SAMPLE_TEXTURE, &td);
+    de_gpu_texture t = de_gpu_texture_create(e->gpu, &td);
     if (!DE_HANDLE_VALID(t)) {
         const de_error *err = de_error_last();
         return de_asset_load_ctx_fail(ctx, DE_ERR_UNSUPPORTED, "the GPU refused %s: %s", name,
