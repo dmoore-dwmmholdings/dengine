@@ -21,12 +21,21 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 /* ---- Platforms ------------------------------------------------------------------------------- */
 
 de_cook_platform de_cook_platform_host(void) {
 #if defined(_WIN32)
     return DE_COOK_PLATFORM_WINDOWS;
+#elif defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+    return DE_COOK_PLATFORM_IOS_SIMULATOR;
+#elif defined(__APPLE__) && TARGET_OS_IOS
+    return DE_COOK_PLATFORM_IOS;
 #elif defined(__APPLE__)
     return DE_COOK_PLATFORM_MACOS;
 #else
@@ -44,6 +53,10 @@ const char *de_cook_platform_name(de_cook_platform p) {
         return "linux";
     case DE_COOK_PLATFORM_MACOS:
         return "macos";
+    case DE_COOK_PLATFORM_IOS:
+        return "ios";
+    case DE_COOK_PLATFORM_IOS_SIMULATOR:
+        return "ios-simulator";
     }
     return "unknown";
 }
@@ -55,7 +68,7 @@ de_result de_cooker_create(const de_cooker_desc *desc, de_cooker **out) {
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_cooker_create: out is NULL");
     *out = NULL;
     de_cooker_desc d = desc != NULL ? *desc : (de_cooker_desc){0};
-    if ((u32)d.platform > (u32)DE_COOK_PLATFORM_MACOS)
+    if ((u32)d.platform > (u32)DE_COOK_PLATFORM_IOS_SIMULATOR)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_cooker_create: unknown platform %u",
                        (u32)d.platform);
     if ((u32)d.verify_determinism > (u32)DE_COOK_VERIFY_OFF)
@@ -69,6 +82,11 @@ de_result de_cooker_create(const de_cooker_desc *desc, de_cooker **out) {
     c->alloc = a;
     c->tasks = d.tasks;
     c->platform = d.platform != DE_COOK_PLATFORM_HOST ? d.platform : de_cook_platform_host();
+    if (c->platform == DE_COOK_PLATFORM_IOS || c->platform == DE_COOK_PLATFORM_IOS_SIMULATOR) {
+        const char *dt = getenv("IPHONEOS_DEPLOYMENT_TARGET");
+        if (dt != NULL)
+            (void)snprintf(c->metal_target, sizeof c->metal_target, "%s", dt);
+    }
 #if defined(DE_DEBUG)
     c->verify = d.verify_determinism != DE_COOK_VERIFY_OFF;
 #else

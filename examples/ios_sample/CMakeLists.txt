@@ -8,7 +8,7 @@ if(NOT TARGET de_gpu_shader)
     return() # DE_HEADLESS, or no shader module
 endif()
 
-de_add_game(NAME ios_sample SOURCES ios_sample.c touch_inject.c
+de_add_game(NAME ios_sample SOURCES ios_sample.c touch_inject.c sample_texture.c
             GAME_TOML game.toml
             ASSETS assets.toml
             IOS_BUNDLE DISPLAY_NAME "iOS Sample"
@@ -19,7 +19,12 @@ foreach(_is ios_sample ios_sample_static)
         target_link_libraries(${_is} PRIVATE de_build_flags)
         if(IOS)
             target_link_libraries(${_is} PRIVATE de_tp_sdl3) # touch_inject.c: SDL internals
+            # DENG-895: load the ASTC texture of game.dpak (sample_texture.c).
+            target_compile_definitions(${_is} PRIVATE IOS_SAMPLE_TEXTURE=1)
         endif()
+        # sample_texture.c reads the cooked blob with the header-only
+        # render/formats/de_cooked_texture.h.
+        target_include_directories(${_is} PRIVATE "${DE_ROOT_DIR}/src")
     endif()
 endforeach()
 
@@ -53,8 +58,13 @@ if(IOS AND DE_IOS_SDK STREQUAL "iphonesimulator")
         # Background and foreground through simctl.
         add_test(NAME ios_sim.ios_sample.lifecycle
                  COMMAND "${_tools}/lifecycle_smoke.sh" --app "${_app}" --out "${_out}/lifecycle")
+        # The iOS pack's texture is ASTC and the simulator GPU takes it (DENG-895).
+        add_test(NAME ios_sim.ios_sample.astc_texture
+                 COMMAND "${_tools}/sim_smoke.sh" --app "${_app}" --frames 240
+                         --expect "ios_sample: texture ready: ASTC_4X4_SRGB"
+                         --out "${_out}/astc_texture")
         set(_tests ios_sim.ios_sample.launch_touch ios_sim.ios_sample.rotate
-                   ios_sim.ios_sample.lifecycle)
+                   ios_sim.ios_sample.lifecycle ios_sim.ios_sample.astc_texture)
         if(TARGET hello_triangle)
             add_test(NAME ios_sim.hello_triangle
                      COMMAND "${_tools}/sim_smoke.sh" --app "$<TARGET_BUNDLE_DIR:hello_triangle>"

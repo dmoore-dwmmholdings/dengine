@@ -863,3 +863,60 @@ TEST(decache, concurrent_store) {
     de_cooker_destroy(c);
     dc_teardown(&f);
 }
+
+/* ---- decache.ios_platform_key -------------------------------------------------------------------
+ */
+
+/* DENG-895: iOS and the iOS simulator have their own keys, and on iOS the deployment target (the
+ * Metal target of the shaders, IPHONEOS_DEPLOYMENT_TARGET) is part of the key. Desktop keys do not
+ * read it: a macOS cook with the variable set hits the entry stored without it. */
+static void set_ios_target(const char *v) {
+    if (v != NULL)
+        (void)setenv("IPHONEOS_DEPLOYMENT_TARGET", v, 1);
+    else
+        (void)unsetenv("IPHONEOS_DEPLOYMENT_TARGET");
+}
+
+TEST(decache, ios_platform_key) {
+    EXPECT_STREQ(de_cook_platform_name(DE_COOK_PLATFORM_IOS), "ios");
+    EXPECT_STREQ(de_cook_platform_name(DE_COOK_PLATFORM_IOS_SIMULATOR), "ios-simulator");
+    dc_fx f;
+    dc_setup(&f, "ios_key");
+    dc_put(&f, "k/main.txt", "main source");
+    settle();
+    de__manifest_asset a = ckt_asset("k/main", "upper", "k/main.txt", NULL, 0);
+    de_cook_result r;
+    /* Each cooker: a miss the first time, a hit the second (`want` imports in all). */
+    struct {
+        de_cook_platform platform;
+        const char *target;
+        bool miss;
+    } steps[] = {
+        {DE_COOK_PLATFORM_MACOS, NULL, true},
+        {DE_COOK_PLATFORM_MACOS, "17.0", false}, /* desktop: the target is not in the key */
+        {DE_COOK_PLATFORM_IOS, "17.0", true},
+        {DE_COOK_PLATFORM_IOS_SIMULATOR, "17.0", true},
+        {DE_COOK_PLATFORM_IOS, "18.0", true},
+        {DE_COOK_PLATFORM_IOS, "17.0", false},
+        {DE_COOK_PLATFORM_IOS_SIMULATOR, "17.0", false},
+    };
+    u32 want = 0;
+    for (u32 i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
+        printf("  step %u: %s %s\n", i, de_cook_platform_name(steps[i].platform),
+               steps[i].target != NULL ? steps[i].target : "-");
+        set_ios_target(steps[i].target);
+        de_cooker *c = dc_cooker(&f, steps[i].platform, 7);
+        ASSERT_TRUE(c != NULL);
+        ASSERT_EQ(dc_cook(&f, c, &a, &r), DE_OK);
+        EXPECT_EQ((int)r.platform, (int)steps[i].platform);
+        de_cook_result_free(&r);
+        want += steps[i].miss ? 1u : 0u;
+        EXPECT_EQ(imports(&f), want);
+        ASSERT_EQ(dc_cook(&f, c, &a, &r), DE_OK);
+        de_cook_result_free(&r);
+        EXPECT_EQ(imports(&f), want);
+        de_cooker_destroy(c);
+    }
+    set_ios_target(NULL);
+    dc_teardown(&f);
+}

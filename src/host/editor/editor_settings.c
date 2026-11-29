@@ -230,9 +230,11 @@ static i32 cook(void *user) {
         result = de__ed_settings_values(&params.settings, &arena, &settings);
     de_cook_platform platform = DE_COOK_PLATFORM_HOST;
     if (params.has_platform)
-        platform = de_ep_str_eq(params.platform, "windows") ? DE_COOK_PLATFORM_WINDOWS
-                   : de_ep_str_eq(params.platform, "macos") ? DE_COOK_PLATFORM_MACOS
-                                                            : DE_COOK_PLATFORM_LINUX;
+        platform = de_ep_str_eq(params.platform, "windows")         ? DE_COOK_PLATFORM_WINDOWS
+                   : de_ep_str_eq(params.platform, "macos")         ? DE_COOK_PLATFORM_MACOS
+                   : de_ep_str_eq(params.platform, "ios")           ? DE_COOK_PLATFORM_IOS
+                   : de_ep_str_eq(params.platform, "ios-simulator") ? DE_COOK_PLATFORM_IOS_SIMULATOR
+                                                                    : DE_COOK_PLATFORM_LINUX;
     if (result == DE_OK)
         result = de_type_registry_create(&job->allocator, &types);
     if (result == DE_OK)

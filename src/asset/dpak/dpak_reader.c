@@ -25,6 +25,10 @@
 
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 struct dpak_reader {
     const de_allocator *alloc;
     dpak_header h;
@@ -73,7 +77,13 @@ u32 dpak_platform_host(void) {
 #if defined(_WIN32)
     return DPAK_PLATFORM_WINDOWS;
 #elif defined(__APPLE__)
+#if TARGET_OS_IOS && TARGET_OS_SIMULATOR
+    return DPAK_PLATFORM_IOS_SIMULATOR;
+#elif TARGET_OS_IOS
+    return DPAK_PLATFORM_IOS;
+#else
     return DPAK_PLATFORM_MACOS;
+#endif
 #elif defined(__linux__)
     return DPAK_PLATFORM_LINUX;
 #else
@@ -91,6 +101,10 @@ static const char *platform_name(u32 p) {
         return "linux";
     case DPAK_PLATFORM_MACOS:
         return "macos";
+    case DPAK_PLATFORM_IOS:
+        return "ios";
+    case DPAK_PLATFORM_IOS_SIMULATOR:
+        return "ios-simulator";
     default:
         return "unknown";
     }

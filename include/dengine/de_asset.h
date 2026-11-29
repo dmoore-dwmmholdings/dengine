@@ -629,7 +629,9 @@ typedef enum de_cook_platform {
     DE_COOK_PLATFORM_HOST = 0, /**< only in a cooker desc: the platform the cooker runs on */
     DE_COOK_PLATFORM_WINDOWS = 1,
     DE_COOK_PLATFORM_LINUX = 2,
-    DE_COOK_PLATFORM_MACOS = 3
+    DE_COOK_PLATFORM_MACOS = 3,
+    DE_COOK_PLATFORM_IOS = 4,          /**< iOS devices (iphoneos SDK, ASTC textures) */
+    DE_COOK_PLATFORM_IOS_SIMULATOR = 5 /**< the iOS simulator (iphonesimulator SDK, ASTC) */
 } de_cook_platform;
 
 /** The source file's bytes and their count in `*size`. Never NULL ("" for an empty file). */

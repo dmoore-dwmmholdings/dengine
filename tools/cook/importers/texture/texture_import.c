@@ -12,6 +12,7 @@
  *
  * Built with the deterministic float flags (no FMA contraction; tools/cook/CMakeLists.txt).
  */
+#include "texture_astc.h"
 #include "texture_bc.h"
 #include "texture_import.h"
 #include "texture_internal.h"
@@ -107,6 +108,16 @@ static de_result read_settings(de_asset_import_ctx *ctx, de_tex_settings *s) {
                                         DE_TEXTURE_RDO_QUALITY_MAX);
         s->rdo_quality = (f32)q;
     }
+    /* DENG-895: iOS GPUs sample ASTC, not BC. `astc_block` is read on every platform (so a bad
+     * value fails everywhere) and used only by iOS cooks. */
+    const char *astc = de_asset_import_setting_string(ctx, "astc_block", "4x4");
+    u32 block = DE_TEX_ASTC_BLOCK_DEFAULT;
+    if (!de_tex_astc_block_parse(astc, &block))
+        return de_asset_import_fail(ctx, DE_ERR_INVALID_ARGUMENT,
+                                    "texture: astc_block \"%s\" (4x4, 6x6 or 8x8)", astc);
+    de_cook_platform platform = de_asset_import_platform(ctx);
+    if (platform == DE_COOK_PLATFORM_IOS || platform == DE_COOK_PLATFORM_IOS_SIMULATOR)
+        s->astc_block = block;
     return DE_OK;
 }
 
@@ -266,7 +277,7 @@ static de_result cook_image(de_asset_import_ctx *ctx, const de_allocator *a, de_
      * formats with alpha (BC3 and BC7 encode from 8-bit alpha); 0 measures the float values. */
     mp.alpha_levels = format == DE_FMT_RGBA8_UNORM || format == DE_FMT_RGBA8_SRGB ||
                               format == DE_FMT_BC3_SRGB || format == DE_FMT_BC7_UNORM ||
-                              format == DE_FMT_BC7_SRGB
+                              format == DE_FMT_BC7_SRGB || de_tex_astc_is_astc(format)
                           ? 255u
                           : 0u;
     mp.full_chain = s->mips && !s->pixel_art;
@@ -289,6 +300,7 @@ static de_result cook_image(de_asset_import_ctx *ctx, const de_allocator *a, de_
     d.encode.quality = s->quality;
     d.encode.rdo_quality = s->rdo_quality;
     d.encode.tasks = de_cooker_import_tasks(ctx);
+    d.encode.channels = de_tex_astc_channels(choice.compression);
     de_tex_dtex t;
     de_result r = de_tex_dtex_from_chain(a, &d, &chain, &t);
     de_tex_chain_free(a, &chain);
@@ -365,6 +377,10 @@ static de_result cook_blocks(de_asset_import_ctx *ctx, const de_allocator *a,
         return de_asset_import_fail(ctx, DE_ERR_UNSUPPORTED,
                                     "texture: an environment cannot come from block-compressed "
                                     "KTX2 levels (give a float or 8-bit source)");
+    if (s->astc_block != 0)
+        return de_asset_import_fail(ctx, DE_ERR_UNSUPPORTED,
+                                    "texture: iOS GPUs cannot sample the BC levels of this KTX2 "
+                                    "file (give an uncompressed or Basis source for iOS)");
     u32 first = 0;
     if (s->max_size != 0)
         while (first + 1u < b->mip_count &&

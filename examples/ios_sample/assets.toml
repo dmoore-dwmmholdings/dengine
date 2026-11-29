@@ -3,3 +3,5 @@
 # shaders/rect.slang in-process from the copy in the game directory.
 [assets]
 "shaders/ios_sample_rect" = { type = "shader", source = "shaders/rect.slang" }
+# DENG-895: an sRGB texture; the iOS cooks store it as ASTC 4x4 (BC7 on desktop).
+"textures/ios_sample_badge" = { type = "texture", source = "textures/badge.png" }

@@ -4,6 +4,7 @@
  * for `compression = "auto"`, k_formats turns a compression into a de_gpu_format. See texture_bc.h
  * for the rules in words.
  */
+#include "texture_astc.h"
 #include "texture_bc.h"
 
 #include <dengine/de_base.h>
@@ -180,6 +181,11 @@ de_tex_format_choice de_tex_bc_choose_image(const de_tex_settings *s, const de_t
     for (u64 i = 0; i < n && !q.has_alpha; ++i)
         q.has_alpha = img->rgba[i * 4u + 3u] < 1.0f;
     q.block_aligned = img->width % 4u == 0 && img->height % 4u == 0;
+    if (s->astc_block != 0) {
+        /* DENG-895: ASTC has no alignment rule (Metal and Vulkan take partial edge blocks). */
+        q.block_aligned = true;
+        return de_tex_astc_remap(de_tex_bc_choose(&q), s->astc_block);
+    }
     return de_tex_bc_choose(&q);
 }
 
@@ -195,5 +201,7 @@ de_tex_format_choice de_tex_bc_choose_env(const de_tex_settings *s, const de_tex
     q.source = de_tex_source_class_of(img);
     q.has_alpha = false; /* the prefilter writes alpha 1 */
     q.block_aligned = face_size % 4u == 0;
+    if (s->astc_block != 0)
+        return de_tex_astc_remap(de_tex_bc_choose(&q), s->astc_block); /* BC6H -> RGBA16F */
     return de_tex_bc_choose(&q);
 }

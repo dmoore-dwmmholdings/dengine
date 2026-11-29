@@ -173,6 +173,18 @@ set_source_files_properties(${_de_texture_bc_sources} importers/texture/texture_
     PROPERTIES COMPILE_OPTIONS "${DE_DETERMINISTIC_FLAGS}")
 target_link_libraries(de_cooker PRIVATE de_tp_bc7enc_rdo)
 
+# DENG-895: ASTC for iOS cooks (tools/cook/importers/texture/texture_astc*): the BC choice mapped
+# to ASTC (texture_astc.c) and Arm's astc-encoder behind texture_astc_enc.cpp (de_tp_astcenc, an
+# invariant build). Tools only, linked only into de_cooker. Deterministic float flags, as above.
+target_sources(de_cooker PRIVATE
+    importers/texture/texture_astc.h
+    importers/texture/texture_astc.c
+    importers/texture/texture_astc_enc.cpp)
+set_source_files_properties(importers/texture/texture_astc.c importers/texture/texture_astc_enc.cpp
+    TARGET_DIRECTORY de_cooker
+    PROPERTIES COMPILE_OPTIONS "${DE_DETERMINISTIC_FLAGS}")
+target_link_libraries(de_cooker PRIVATE de_tp_astcenc)
+
 # DENG-394: `de-cook cook --game <lib>` loads a game library with the host's loader
 # (src/host/game_module.c, "host/game_module.h") and calls its register_types. A game library
 # binds to the engine in the host process (cmake/DeAddGame.cmake), so where de_add_game() builds

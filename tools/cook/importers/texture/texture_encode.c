@@ -7,10 +7,12 @@
  * subresource. A BC encoder gets the same input (a mip of f32 RGBA) and writes rows of 4x4 blocks
  * with the given row pitch; the DTEX writer computes block rows from
  * de_cooked_texture_format_block. DENG-98 implements the uncompressed outputs RGBA8_UNORM,
- * RGBA8_SRGB and RGBA16_FLOAT; DENG-99 the BC1/BC3/BC4/BC5/BC6H/BC7 rows (texture_bc.c).
+ * RGBA8_SRGB and RGBA16_FLOAT; DENG-99 the BC1/BC3/BC4/BC5/BC6H/BC7 rows (texture_bc.c);
+ * DENG-895 the ASTC rows of iOS cooks (texture_astc.c).
  *
  * Built with the deterministic float flags (no FMA contraction; tools/cook/CMakeLists.txt).
  */
+#include "texture_astc.h"
 #include "texture_bc.h"
 #include "texture_internal.h"
 
@@ -172,6 +174,13 @@ static const struct {
     {DE_FMT_BC6H_UFLOAT, NULL, de_tex_bc_encode},
     {DE_FMT_BC7_UNORM, NULL, de_tex_bc_encode},
     {DE_FMT_BC7_SRGB, NULL, de_tex_bc_encode},
+    /* DENG-895: ASTC LDR for iOS cooks (texture_astc.c). */
+    {DE_FMT_ASTC_4X4_UNORM, NULL, de_tex_astc_encode},
+    {DE_FMT_ASTC_4X4_SRGB, NULL, de_tex_astc_encode},
+    {DE_FMT_ASTC_6X6_UNORM, NULL, de_tex_astc_encode},
+    {DE_FMT_ASTC_6X6_SRGB, NULL, de_tex_astc_encode},
+    {DE_FMT_ASTC_8X8_UNORM, NULL, de_tex_astc_encode},
+    {DE_FMT_ASTC_8X8_SRGB, NULL, de_tex_astc_encode},
 };
 
 static int find_encoder(de_gpu_format f) {
