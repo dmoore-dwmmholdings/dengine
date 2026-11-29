@@ -9,7 +9,9 @@
 #      tools/ios/sim_unit_exclude.txt;
 #   4. runs the smoke tests (CTest label ios-sim in build/ios-sim-debug): examples/ios_sample
 #      launch with an injected tap, rotation and a background/foreground cycle; hello_triangle
-#      and packed_game on iPhone and iPad; audio_tone with an interruption and a background trip;
+#      and packed_game on iPhone and iPad; audio_tone with an interruption and a background trip.
+#      Each smoke test runs under tools/ios/sim_guard.sh (DENG-907): after 300 s it is a FAIL,
+#      with HANG.txt in the test's output directory, the app terminated and the script killed;
 #   5. collects the logs, the JUnit files and the screenshots in --out;
 #   6. deletes the simulators, also on failure or Ctrl-C.
 #
