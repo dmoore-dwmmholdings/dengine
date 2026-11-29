@@ -8,5 +8,7 @@ In this repo:
 
 - [`../SPEC.md`](../SPEC.md): the technical specification.
 - [`building.md`](building.md): presets, toolchains and how to build and test.
+- [`ios/signing.md`](ios/signing.md) and [`ios/testflight.md`](ios/testflight.md): iOS signing,
+  simulator runs, device installs and the TestFlight upload runbook.
 - [`agents/`](agents/): how the agent build loop works (orchestrator, worker, conventions, docs).
 - [`modules/_template.md`](modules/_template.md): the section layout of a Trama `Module:` page.

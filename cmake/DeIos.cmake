@@ -19,10 +19,12 @@
 #       else the UILaunchScreen key, coloured by the catalog's LaunchBackground colour set when
 #       it has one.
 #     - The entitlements placeholder: ENTITLEMENTS configured to <target>_ios/<target>.entitlements
-#       (target property DE_IOS_ENTITLEMENTS). Not used yet: signing is DENG-890.
+#       (target property DE_IOS_ENTITLEMENTS). Device signing with DE_IOS_DEVELOPMENT_TEAM adds
+#       its keys to the profile's entitlements (DENG-890).
 #     - RESOURCES copied to the bundle root.
 #   All of it is copied after every link, then simulator bundles are signed ad hoc (the
-#   simulator does not launch an unsigned app). The bundle root is the executable's directory,
+#   simulator does not launch an unsigned app) and device bundles are signed for the team in
+#   DE_IOS_DEVELOPMENT_TEAM, when it is set (DENG-890). The bundle root is the executable's directory,
 #   so it is `game:/` at run time: a file in RESOURCES is `game:/<file name>`.
 #
 #   DISPLAY_NAME      CFBundleDisplayName, the name under the icon (default: <target>).
@@ -68,10 +70,75 @@ set(DE_IOS_ORIENTATIONS "portrait;landscape_left;landscape_right" CACHE STRING
     "iOS: the default iPhone orientations (portrait, portrait_upside_down, landscape_left, landscape_right)")
 set(DE_IOS_IPAD_ORIENTATIONS "portrait;portrait_upside_down;landscape_left;landscape_right"
     CACHE STRING "iOS: the default iPad orientations")
+# Device signing (DENG-890, docs/ios/signing.md). With DE_IOS_DEVELOPMENT_TEAM set, a device
+# bundle is signed after the link by tools/ios/sign_bundle.sh: Xcode's automatic signing
+# (CODE_SIGN_STYLE Automatic, DEVELOPMENT_TEAM) makes the development profile, through the
+# one-file Xcode project in tools/ios/provision, because Ninja cannot do it. Empty: device
+# bundles stay unsigned, as before. The Team ID is not secret; the presets ios-device-signed-*
+# set it. Simulator bundles are always signed ad hoc, never with the team.
+set(DE_IOS_DEVELOPMENT_TEAM "" CACHE STRING
+    "iOS device builds: the Apple Developer Team ID for automatic signing (empty: unsigned)")
 set(DE_IOS_CODESIGN_IDENTITY "" CACHE STRING
-    "iOS device builds: the codesign identity (empty: unsigned, DENG-890)")
+    "iOS device builds: the codesign identity (empty: the team profile's certificate; with no team, unsigned)")
 set(DE__IOS_DIR "${CMAKE_CURRENT_LIST_DIR}/ios" CACHE INTERNAL "")
 set(DE__IOS_PLIST_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/ios/Info.plist.in" CACHE INTERNAL "")
+get_filename_component(_de_ios_tools "${CMAKE_CURRENT_LIST_DIR}/../tools/ios" ABSOLUTE)
+set(DE__IOS_TOOLS_DIR "${_de_ios_tools}" CACHE INTERNAL "tools/ios: sign_bundle.sh, provision.sh")
+unset(_de_ios_tools)
+
+# DENG-890: the DT* keys Xcode writes into every Info.plist it builds (the SDK, the platform
+# and the Xcode that made the bundle). `xcodebuild -exportArchive` (tools/ios/archive.sh) and
+# App Store Connect need them; without them the export writes no .ipa. Read once per build tree.
+function(de__ios_dt_plist out)
+    set(path "${CMAKE_BINARY_DIR}/ios-dt-${DE_IOS_SDK}.plist")
+    if(NOT EXISTS "${path}")
+        macro(_de_q var)
+            execute_process(COMMAND ${ARGN} OUTPUT_VARIABLE ${var}
+                            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        endmacro()
+        _de_q(sdk_ver xcrun --sdk ${DE_IOS_SDK} --show-sdk-version)
+        _de_q(sdk_build xcrun --sdk ${DE_IOS_SDK} --show-sdk-build-version)
+        _de_q(plat_ver xcrun --sdk ${DE_IOS_SDK} --show-sdk-platform-version)
+        _de_q(xc xcodebuild -version)
+        string(REGEX MATCH "Xcode ([0-9]+)\\.?([0-9]*)\\.?([0-9]*)" _m "${xc}")
+        set(xmaj "${CMAKE_MATCH_1}")
+        set(xmin "${CMAKE_MATCH_2}")
+        set(xpat "${CMAKE_MATCH_3}")
+        if(xmin STREQUAL "")
+            set(xmin 0)
+        endif()
+        if(xpat STREQUAL "")
+            set(xpat 0)
+        endif()
+        string(REGEX MATCH "Build version ([0-9A-Za-z]+)" _m "${xc}")
+        set(xbuild "${CMAKE_MATCH_1}")
+        if(sdk_ver STREQUAL "" OR xmaj STREQUAL "")
+            set(${out} "" PARENT_SCOPE)
+            return()
+        endif()
+        if(DE_IOS_SDK STREQUAL "iphonesimulator")
+            set(plat iphonesimulator)
+        else()
+            set(plat iphoneos)
+        endif()
+        set(kv DTPlatformName "${plat}" DTPlatformVersion "${plat_ver}"
+               DTSDKName "${plat}${sdk_ver}" DTSDKBuild "${sdk_build}"
+               DTPlatformBuild "${sdk_build}" DTCompiler "com.apple.compilers.llvm.clang.1_0"
+               DTXcode "${xmaj}${xmin}${xpat}" DTXcodeBuild "${xbuild}")
+        set(xml "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n")
+        list(LENGTH kv n)
+        math(EXPR last "${n} - 1")
+        foreach(i RANGE 0 ${last} 2)
+            math(EXPR j "${i} + 1")
+            list(GET kv ${i} k)
+            list(GET kv ${j} v)
+            string(APPEND xml "\t<key>${k}</key>\n\t<string>${v}</string>\n")
+        endforeach()
+        string(APPEND xml "</dict>\n</plist>\n")
+        file(WRITE "${path}" "${xml}")
+    endif()
+    set(${out} "${path}" PARENT_SCOPE)
+endfunction()
 
 # "portrait;landscape_left" -> <string>UIInterfaceOrientation...</string>... in <out>.
 function(de__ios_orientations_xml out target list)
@@ -376,12 +443,16 @@ function(de_ios_bundle target)
     if(partial)
         set(_merge COMMAND /usr/libexec/PlistBuddy -c "Merge ${partial}" "${plist}")
     endif()
+    de__ios_dt_plist(_dt)
+    if(_dt)
+        list(APPEND _merge COMMAND /usr/libexec/PlistBuddy -c "Merge ${_dt}" "${plist}")
+    endif()
     add_custom_command(
         OUTPUT "${plist}"
         COMMAND "${CMAKE_COMMAND}" -E copy "${base_plist}" "${plist}"
         ${_merge}
         COMMAND plutil -lint -s "${plist}"
-        DEPENDS "${base_plist}" ${partial}
+        DEPENDS "${base_plist}" ${partial} ${_dt}
         COMMENT "Writing the Info.plist of ${target}.app"
         VERBATIM)
     add_custom_target(${target}_ios_bundle DEPENDS "${plist}" ${outputs})
@@ -392,6 +463,8 @@ function(de_ios_bundle target)
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_INFO_PLIST "${base_plist}"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${B_BUNDLE_ID}"
+        XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DE_IOS_DEVELOPMENT_TEAM}"
         DE_IOS_BUNDLE_ID "${B_BUNDLE_ID}"
         DE_IOS_ENTITLEMENTS "${entitlements}")
 
@@ -423,15 +496,50 @@ function(de_ios_bundle target)
     # changed after signing no longer verifies. So put every bundle file in RESOURCES, not in a
     # POST_BUILD command added after this call.
     de__ios_bundle_sign(${target})
+
+    # DENG-890: the POST_BUILD steps run only when the executable links. A changed resource or
+    # Info.plist does not relink by itself, and each CMake generate writes the base Info.plist
+    # over the bundle's, which breaks the signature. So the link also depends on the final
+    # Info.plist, the resources and, with Ninja, build.ninja (written by each generate). Not on
+    # the bundle's own files: Ninja would see them as newer than the link and relink every time.
+    set(_link_deps "${plist}")
+    foreach(_r IN LISTS B_RESOURCES)
+        cmake_path(ABSOLUTE_PATH _r BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        list(APPEND _link_deps "${_r}")
+    endforeach()
+    if(CMAKE_GENERATOR STREQUAL "Ninja")
+        list(APPEND _link_deps "${CMAKE_BINARY_DIR}/build.ninja")
+    endif()
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_link_deps})
 endfunction()
 
 function(de__ios_bundle_sign target)
     if(DE_IOS_SDK STREQUAL "iphonesimulator")
         set(identity "-") # ad hoc: enough for the simulator
+    elseif(DE_IOS_DEVELOPMENT_TEAM)
+        # Development signing for the team (DENG-890): profile, entitlements, then codesign.
+        if(NOT DE_IOS_DEVELOPMENT_TEAM MATCHES "^[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]$")
+            message(FATAL_ERROR "DE_IOS_DEVELOPMENT_TEAM '${DE_IOS_DEVELOPMENT_TEAM}' is not a "
+                "Team ID (10 letters and digits, developer.apple.com > Membership details)")
+        endif()
+        get_target_property(_bid ${target} DE_IOS_BUNDLE_ID)
+        get_target_property(_ent ${target} DE_IOS_ENTITLEMENTS)
+        set(_id_args "")
+        if(DE_IOS_CODESIGN_IDENTITY)
+            set(_id_args --identity "${DE_IOS_CODESIGN_IDENTITY}")
+        endif()
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${DE__IOS_TOOLS_DIR}/sign_bundle.sh"
+                    --app "$<TARGET_BUNDLE_DIR:${target}>" --team "${DE_IOS_DEVELOPMENT_TEAM}"
+                    --bundle-id "${_bid}" --entitlements "${_ent}" ${_id_args}
+                    --provision-dir "${CMAKE_BINARY_DIR}/ios-provision/${_bid}"
+            COMMENT "Signing ${target}.app for team ${DE_IOS_DEVELOPMENT_TEAM}"
+            VERBATIM)
+        return()
     elseif(DE_IOS_CODESIGN_IDENTITY)
         set(identity "${DE_IOS_CODESIGN_IDENTITY}")
     else()
-        return() # device build, unsigned (DENG-890)
+        return() # device build, unsigned: set DE_IOS_DEVELOPMENT_TEAM to sign (DENG-890)
     endif()
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND codesign --force --sign "${identity}" --timestamp=none

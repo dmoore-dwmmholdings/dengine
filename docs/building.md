@@ -240,6 +240,7 @@ for iOS 17 and later, iPhone and iPad in one bundle (`UIDeviceFamily` 1 and 2), 
 |---|---|---|---|
 | `ios-sim-debug`, `ios-sim-dev` | `cmake/toolchains/ios-simulator-arm64.cmake` | `iphonesimulator` | simulator `.app`, signed ad hoc |
 | `ios-device-debug`, `ios-device-release` | `cmake/toolchains/ios-arm64.cmake` | `iphoneos` | device `.app`, unsigned |
+| `ios-device-signed-debug`, `ios-device-signed-release` | `cmake/toolchains/ios-arm64.cmake` | `iphoneos` | device `.app`, signed for development ([`ios/signing.md`](ios/signing.md)) |
 
 ```sh
 cmake --preset dev && cmake --build --preset dev   # the host build: de-cook cooks the iOS packs
@@ -253,7 +254,8 @@ cmake --preset ios-device-debug && cmake --build --preset ios-device-debug
 engine sets from `CMAKE_BUILD_TYPE` (Dev, Shipping) and the build-time cook of
 `de_add_game(ASSETS)` need a single-config generator. Ninja also keeps the iOS build the same
 as the macOS build, so a change that breaks one is visible in the other. An Xcode project for
-on-device debugging can come later with signing (DENG-890).
+on-device debugging can come later. Device signing works with Ninja through a one-file Xcode
+stub project ([`ios/signing.md`](ios/signing.md), DENG-890).
 
 **What the build makes.**
 
@@ -338,9 +340,11 @@ hand (`xcrun simctl launch <udid> com.apple.Preferences`, then launch the app ag
 tests cover the event paths.
 
 **Signing.** Simulator bundles are signed ad hoc (`codesign --sign -`) after the link: the
-simulator does not launch an unsigned app. Device bundles are unsigned. To sign one, set
-`DE_IOS_CODESIGN_IDENTITY`; provisioning profiles and signing with the entitlements are
-DENG-890.
+simulator does not launch an unsigned app. Device bundles are unsigned unless
+`DE_IOS_DEVELOPMENT_TEAM` is set (the `ios-device-signed-*` presets): then Xcode's automatic
+signing provisions them for that team, with the entitlements (DENG-890,
+[`ios/signing.md`](ios/signing.md)). Simulator runs: `tools/ios/sim_run.sh`; device installs:
+`tools/ios/device_install.sh`; TestFlight: [`ios/testflight.md`](ios/testflight.md).
 
 #### iOS packaging (DENG-889)
 
@@ -402,8 +406,8 @@ overrides.
   dictionary that uses `LaunchBackground` from the catalog (or an empty one with
   `ASSET_CATALOG NONE`). `cmake/ios/LaunchScreen.storyboard` is a plain black one.
 - **Entitlements.** The file is configured to `<target>_ios/<target>.entitlements` and stored in
-  the target's `DE_IOS_ENTITLEMENTS` property. It is not used yet: simulator ad hoc signing
-  needs none, and device signing is DENG-890.
+  the target's `DE_IOS_ENTITLEMENTS` property. Device signing with `DE_IOS_DEVELOPMENT_TEAM`
+  adds its keys to the profile's entitlements (DENG-890); simulator ad hoc signing uses none.
 - **Game data.** With `ASSETS`, the pack and the manifest go to the bundle root next to
   `game.toml`, after the caller's `RESOURCES`. The game loads `game:/<manifest>` as on desktop.
 - `examples/packed_game` is the sample: it loads one shader from its pack and logs
@@ -579,7 +583,8 @@ lines the tests look for start with `ios_sample: `.
 **CI.** GitHub Actions has no workflow for these tests; run the script on a Mac with Xcode and
 the iOS simulator runtimes.
 
-**Not yet.** Device signing and the use of the entitlements (DENG-890).
+**Devices.** Device signing, installs and TestFlight are in [`ios/signing.md`](ios/signing.md)
+and [`ios/testflight.md`](ios/testflight.md) (DENG-890).
 
 ## Options
 

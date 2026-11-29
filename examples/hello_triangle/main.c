@@ -404,11 +404,16 @@ static void record_scene(app *a, de_gpu_cmd *c, de_gpu_texture target) {
     de_gpu_cmd_begin_render(c, &color, 1, NULL);
     de_gpu_cmd_set_pipeline(c, a->pipe);
     if (a->o.quad) {
+        /* A square quad, 75% of the target's shorter side, at the target's current size (a
+         * resize or rotation updates a->width and a->height). A square target (--check) gets
+         * 0.75 on both axes. */
+        const f32 w = (f32)(a->width ? a->width : 1u), h = (f32)(a->height ? a->height : 1u);
+        const f32 side = 0.75f * (w < h ? w : h);
         const struct {
             u32 tex, smp;
-            f32 scale;
+            f32 scale_x, scale_y;
         } pc = {de_gpu_texture_bindless(a->d, a->tex, 0, false),
-                de_gpu_sampler_bindless(a->d, a->smp), 0.75f};
+                de_gpu_sampler_bindless(a->d, a->smp), side / w, side / h};
         de_gpu_cmd_push_constants(c, &pc, sizeof pc);
         de_gpu_cmd_draw(c, 6, 1, 0, 0);
     } else {

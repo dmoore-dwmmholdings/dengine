@@ -397,6 +397,39 @@
       }
     },
     {
+      "name": "ios-device-signed",
+      "hidden": true,
+      "inherits": [
+        "os-ios"
+      ],
+      "description": "iOS device build signed for development (DENG-890): Xcode automatic signing for the team in DE_IOS_DEVELOPMENT_TEAM (override with -D or a CMakeUserPresets.json). docs/ios/signing.md.",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-arm64.cmake",
+      "cacheVariables": {
+        "DE_IOS_DEVELOPMENT_TEAM": "P5GS55MLHL",
+        "DE_IOS_BUNDLE_ID_PREFIX": "com.dwmmholdings"
+      }
+    },
+    {
+      "name": "ios-device-signed-debug",
+      "displayName": "iOS device arm64 Debug (signed for development)",
+      "inherits": [
+        "ios-device-signed"
+      ],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "ios-device-signed-release",
+      "displayName": "iOS device arm64 Release (signed for development; archive.sh re-signs for TestFlight)",
+      "inherits": [
+        "ios-device-signed"
+      ],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
       "name": "dev",
       "displayName": "Host Dev (= macos-dev)",
       "description": "Alias for the host-native Dev preset (macos-dev).",
@@ -671,6 +704,20 @@
         "host-darwin"
       ],
       "configurePreset": "ios-device-release"
+    },
+    {
+      "name": "ios-device-signed-debug",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-device-signed-debug"
+    },
+    {
+      "name": "ios-device-signed-release",
+      "inherits": [
+        "host-darwin"
+      ],
+      "configurePreset": "ios-device-signed-release"
     },
     {
       "name": "dev",
