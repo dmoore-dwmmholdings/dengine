@@ -150,6 +150,12 @@ foreach(_golden_backend IN ITEMS metal vulkan d3d12)
             TIMEOUT 300 # cooks its shaders (Slang) first
             SKIP_RETURN_CODE 77
             ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1")
+        if(_golden_backend STREQUAL "metal")
+            # DENG-906: under shader validation, concurrent Metal goldens contend for the GPU and
+            # some frames lose their CSM shadows (pixel2d mean ~0.014 > threshold). One Metal
+            # golden at a time; other tests still run in parallel with it.
+            set_tests_properties(${_golden_test} PROPERTIES RESOURCE_LOCK de_golden_metal_gpu)
+        endif()
     endforeach()
 endforeach()
 

@@ -46,6 +46,18 @@ cmake --preset dev -DDE_SANITIZE=address        # a preset plus one extra cache 
 cmake --list-presets=all                        # the presets this host can use
 ```
 
+### Parallel runs and shared resources
+
+`ctest -j` runs most tests at the same time. Some tests share a resource, so CTest keeps them apart:
+
+- Metal goldens (`golden.metal.*`) hold the resource lock `de_golden_metal_gpu`. Only one runs at
+  a time; other tests still run beside it. With `MTL_SHADER_VALIDATION=1` and several Metal
+  goldens on the GPU at once, frames could lose their CSM shadows and fail FLIP (DENG-906).
+- Strict timing checks are in separate tests with the label `bench` that run only in `Release`
+  and `Shipping` (`ctest -C Release -L bench` on an idle host). The default tests use a loaded
+  budget. Examples: `ui_style_strict` (DENG-903) and `audio_streaming_strict`, the 8x streaming
+  pace (DENG-906).
+
 ## Prerequisites
 
 Every host needs:
