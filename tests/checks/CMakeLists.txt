@@ -40,6 +40,17 @@ add_test(NAME ios_resource_dirs
 set_tests_properties(ios_resource_dirs PROPERTIES LABELS check TIMEOUT 180
     SKIP_REGULAR_EXPRESSION "ios_resource_dirs: SKIPPED")
 
+# DENG-918: tools/ios/provision.sh's xcodebuild arguments (Xcode 27 needs -scheme with
+# -derivedDataPath). A dry run plus `xcodebuild -showBuildSettings`: no Apple account, device,
+# signing or network. macOS with Xcode only (skipped elsewhere).
+if(CMAKE_HOST_APPLE)
+    add_test(NAME ios_provision_args
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_provision.sh"
+            "${CMAKE_CURRENT_BINARY_DIR}/ios-provision-args")
+    set_tests_properties(ios_provision_args PROPERTIES LABELS check TIMEOUT 180
+        SKIP_REGULAR_EXPRESSION "ios_provision_args: SKIPPED")
+endif()
+
 set(_de_det_list "${CMAKE_CURRENT_BINARY_DIR}/deterministic_objects_$<CONFIG>.txt")
 
 function(de__write_deterministic_objects out)

@@ -3,13 +3,16 @@
 # for one bundle ID from Xcode's automatic signing (DENG-890).
 #
 #   tools/ios/provision.sh --team <Team ID> --bundle-id <id> --out <dir> [--limit <seconds>]
-#                          [--force]
+#                          [--force] [--dry-run]
 #
 #   --team       the Apple Developer Team ID (the build passes DE_IOS_DEVELOPMENT_TEAM)
 #   --bundle-id  the app's CFBundleIdentifier
 #   --out        where the results go (the build uses <build>/ios-provision/<bundle id>)
 #   --limit      the hard time limit of the xcodebuild run (default 300 s)
 #   --force      ask Xcode again even when the cached results are still good
+#   --dry-run    generate the stub project into <out>/xcode, print the xcodebuild arguments one
+#                per line and stop: no xcodebuild run, no signing, no network (the
+#                ios_provision_args check, DENG-918). <out>/xcode is kept for the caller.
 #
 # The engine builds with Ninja, which cannot do Xcode's automatic signing itself. So this script
 # generates the one-file Xcode project in tools/ios/provision (CODE_SIGN_STYLE Automatic,
@@ -36,6 +39,7 @@ bundle_id=""
 out=""
 limit=300
 force=0
+dry_run=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --team) team="$2"; shift 2 ;;
@@ -43,7 +47,8 @@ while [[ $# -gt 0 ]]; do
     --out) out="$2"; shift 2 ;;
     --limit) limit="$2"; shift 2 ;;
     --force) force=1; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --dry-run) dry_run=1; force=1; shift ;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) echo "provision: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -79,22 +84,35 @@ rm -rf "$work"
 # in the script's own directory, and remove that directory on every exit, also on failure (the
 # log and the results are outside it).
 derived="$work/derived"
-trap 'rm -rf "$work"' EXIT
+if [[ $dry_run -eq 0 ]]; then
+    trap 'rm -rf "$work"' EXIT
+fi
 log="$out/xcodebuild.log"
+# DENG-918: Xcode 27 refuses -derivedDataPath without -scheme (exit 64), so the stub project gets
+# a generated scheme and is built by scheme. SYMROOT keeps every product in the work directory
+# (Xcode's default with a scheme is under DerivedData); CMake's CONFIGURATION_BUILD_DIR puts the
+# stub app at <work>/Debug-iphoneos/de_provision_stub.app, within the depth the `find` below uses.
+# tests/checks/check_ios_provision.sh (ctest ios_provision_args) checks these arguments.
 if ! cmake -G Xcode -S "$here/provision" -B "$work" -DCMAKE_SYSTEM_NAME=iOS \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_XCODE_GENERATE_SCHEME=ON \
         -DDE_TEAM="$team" -DDE_BUNDLE_ID="$bundle_id" > "$out/cmake.log" 2>&1; then
     echo "provision: generating the Xcode stub project failed, see $out/cmake.log" >&2
     tail -5 "$out/cmake.log" >&2
     exit 1
 fi
+xcb_args=(-project "$work/de_provision.xcodeproj"
+    -scheme de_provision_stub -configuration Debug -sdk iphoneos
+    -allowProvisioningUpdates -allowProvisioningDeviceRegistration
+    -derivedDataPath "$derived"
+    SYMROOT="$work/build" OBJROOT="$work/obj" build)
+if [[ $dry_run -eq 1 ]]; then
+    printf '%s\n' "${xcb_args[@]}"
+    exit 0
+fi
 echo "provision: asking Xcode to sign $bundle_id for team $team (automatic signing)"
 set +e
-"$here/run_limited.sh" "$limit" xcodebuild -project "$work/de_provision.xcodeproj" \
-    -target de_provision_stub -configuration Debug -sdk iphoneos \
-    -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-    -derivedDataPath "$derived" \
-    OBJROOT="$work/obj" build > "$log" 2>&1
+"$here/run_limited.sh" "$limit" xcodebuild "${xcb_args[@]}" > "$log" 2>&1
 rc=$?
 set -e
 app="$(find "$work" -maxdepth 3 -type d -name de_provision_stub.app -path '*iphoneos*' | head -1)"

@@ -22,6 +22,11 @@
  * DENG-173: markers, timestamps, breadcrumbs and resolves are logged too (their cmd_* entries
  * only feed the log), and a resolve writes made-up ticks (de__gpu_null_tick) into the destination
  * buffer when it is mapped, so the render graph's GPU timers can be tested without a GPU.
+ *
+ * DENG-920: a stand-in for a persistent pipeline cache, in counters only (no file): a pipeline
+ * creation marks it dirty, and pipeline_cache_save "writes" it (de__gpu_null_cache_writes) only
+ * when dirty, so the save triggers and their idempotence can be tested headless. A background
+ * save is done at once and reported as queued, as Metal reports it.
  */
 #include "gpu/gpu_backend.h"
 #include "gpu/gpu_accel_internal.h"
@@ -43,6 +48,7 @@ typedef struct null_device {
     u32 log_barrier_count, log_barrier_cap;
     de_gpu_wait *log_waits;
     u32 log_wait_count, log_wait_cap;
+    de_atomic_u32 cache_dirty, cache_writes; /* DENG-920: the stand-in pipeline cache */
 } null_device;
 
 typedef struct null_buffer {
@@ -81,6 +87,8 @@ static de_result null_device_create(de_gpu_device *d, const de_gpu_device_desc *
     de_atomic_init_u32(&n->heaps_created, 0);
     de_atomic_init_u64(&n->heap_bytes, 0);
     de_atomic_init_u32(&n->log_on, 0);
+    de_atomic_init_u32(&n->cache_dirty, 0);
+    de_atomic_init_u32(&n->cache_writes, 0);
     de_mutex_init(&n->log_lock);
     n->log = NULL;
     n->log_barriers = NULL;
@@ -164,10 +172,18 @@ static de_result null_sampler_create(de_gpu_device *d, de__gpu_sampler *s,
 
 static de_result null_pipeline_create(de_gpu_device *d, de__gpu_pipeline *p,
                                       const de_gpu_pipeline_desc *desc) {
-    (void)d;
     (void)p;
     (void)desc;
+    de_atomic_store_u32(&nd(d)->cache_dirty, 1, DE_ATOMIC_RELEASE); /* DENG-920 */
     return DE_OK;
+}
+
+static u32 null_pipeline_cache_save(de_gpu_device *d, bool background) {
+    null_device *n = nd(d);
+    if (de_atomic_exchange_u32(&n->cache_dirty, 0, DE_ATOMIC_ACQ_REL) == 0)
+        return background ? DE__GPU_CACHE_QUEUED : DE__GPU_CACHE_CLEAN;
+    (void)de_atomic_fetch_add_u32(&n->cache_writes, 1, DE_ATOMIC_RELAXED);
+    return background ? DE__GPU_CACHE_QUEUED : DE__GPU_CACHE_SAVED;
 }
 
 static de_result null_query_heap_create(de_gpu_device *d, de__gpu_query_heap *h,
@@ -344,6 +360,7 @@ const de__gpu_backend_vtable de__gpu_null_vtable = {
     .device_create = null_device_create,
     .device_destroy = null_device_destroy,
     .wait_idle = null_wait_idle,
+    .pipeline_cache_save = null_pipeline_cache_save, /* DENG-920 */
     .buffer_create = null_buffer_create,
     .buffer_destroy = null_buffer_destroy,
     .texture_create = null_texture_create,
@@ -394,6 +411,12 @@ void de__gpu_null_heap_counts(de_gpu_device *d, u32 *live, u64 *bytes, u32 *crea
         *bytes = n ? de_atomic_load_u64(&n->heap_bytes, DE_ATOMIC_RELAXED) : 0;
     if (created)
         *created = n ? de_atomic_load_u32(&n->heaps_created, DE_ATOMIC_RELAXED) : 0;
+}
+
+u32 de__gpu_null_cache_writes(de_gpu_device *d) {
+    if (!d || d->vt != &de__gpu_null_vtable)
+        return 0;
+    return de_atomic_load_u32(&nd(d)->cache_writes, DE_ATOMIC_RELAXED);
 }
 
 bool de__gpu_null_placement(de_gpu_device *d, de__gpu_kind kind, u32 id, de__gpu_heap **heap,

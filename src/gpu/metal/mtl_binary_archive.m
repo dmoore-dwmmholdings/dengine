@@ -16,15 +16,23 @@
  * pipeline from there. Additions run under a device lock. Mesh pipelines are archived from macOS
  * 15 on (addMeshRenderPipelineFunctionsWithDescriptor:).
  *
- * At device destroy, when pipelines were added, the archive is serialized to a temporary file in
- * the same directory and renamed over the old one, so a crash leaves the old file or the new one.
- * The log line says how many pipelines came from the archive and how long creation took.
+ * When pipelines were added, the archive is serialized to a temporary file in the same directory
+ * and renamed over the old one, so a crash leaves the old file or the new one. That happens at
+ * device destroy, which rarely runs on iOS (the OS ends a suspended app without it), and, since
+ * DENG-920, on request (de__gpu_pipeline_cache_save): the host asks on the app's background and
+ * terminate events (written before the event returns), the renderer after de_renderer_create (on
+ * the archive's serial background queue, so the main thread does not wait for it). A write with
+ * nothing added since the last one does nothing. Writes take archive_save_lock (one at a time)
+ * and serialize under archive_lock, so no pipeline is added while the archive is written: an
+ * addition waits for the write and marks the archive dirty again. The destroy log line says how
+ * many pipelines came from the archive and how long creation took.
  *
  * With Metal shader validation on (MTL_SHADER_VALIDATION) there is no archive: validation
  * instruments every pipeline, and instrumented pipelines never match archived ones.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include "gpu/metal/mtl_internal.h"
 
@@ -184,17 +192,22 @@ bool de__mtl_archive_add(de_gpu_device *d, void *descriptor) {
     return ok;
 }
 
-void de__mtl_archive_save(de_gpu_device *d) {
+/* Writes the archive when it is dirty: DE__GPU_CACHE_CLEAN, _SAVED or _FAILED. Any thread. */
+static u32 archive_write(de_gpu_device *d) {
     mtl_device *m = de__mtl_dev(d);
-    const double ms = (double)m->pipeline_ns / 1e6;
-    if (m->archive_hits + m->archive_misses > 0)
-        DE_INFO(d->log,
-                "metal: pipeline creation took %.3f ms: %u pipelines from the binary archive, "
-                "%u compiled",
-                ms, m->archive_hits, m->archive_misses);
     id<MTLBinaryArchive> archive = archive_of(m);
-    if (archive == nil || !m->archive_dirty)
-        return;
+    if (archive == nil)
+        return DE__GPU_CACHE_NONE;
+    de_mutex_lock(&m->archive_save_lock);
+    de_mutex_lock(&m->archive_lock);
+    const bool dirty = m->archive_dirty;
+    const u32 added = m->archive_misses;
+    de_mutex_unlock(&m->archive_lock);
+    if (!dirty) {
+        de_mutex_unlock(&m->archive_save_lock);
+        return DE__GPU_CACHE_CLEAN;
+    }
+    const u64 t0 = de_time_now_ns();
     /* The directory: the virtual path without its file name. */
     char dir[sizeof m->archive_vpath];
     snprintf(dir, sizeof dir, "%s", m->archive_vpath);
@@ -207,28 +220,111 @@ void de__mtl_archive_save(de_gpu_device *d) {
     de_error_clear();
     char tmp[sizeof m->archive_path + 32];
     snprintf(tmp, sizeof tmp, "%s.%d.tmp", m->archive_path, (int)getpid());
+    bool ok;
     @autoreleasepool {
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp]];
         NSError *err = nil;
-        if (![archive serializeToURL:url error:&err]) {
+        /* Under archive_lock: no addition while the archive is serialized. An addition after
+         * this sets archive_dirty again, so the next write includes it. */
+        de_mutex_lock(&m->archive_lock);
+        ok = [archive serializeToURL:url error:&err];
+        if (ok)
+            m->archive_dirty = false;
+        de_mutex_unlock(&m->archive_lock);
+        if (!ok)
             DE_WARN(d->log, "metal: pipeline cache \"%s\" not saved: %s", m->archive_vpath,
                     err ? err.localizedDescription.UTF8String : "no reason given");
-            (void)unlink(tmp);
-            return;
-        }
     }
-    if (rename(tmp, m->archive_path) != 0) {
+    if (ok && rename(tmp, m->archive_path) != 0) {
         DE_WARN(d->log, "metal: pipeline cache \"%s\" not saved: rename failed", m->archive_vpath);
-        (void)unlink(tmp);
-        return;
+        ok = false;
+        de_mutex_lock(&m->archive_lock);
+        m->archive_dirty = true;
+        de_mutex_unlock(&m->archive_lock);
     }
-    m->archive_dirty = false;
-    DE_INFO(d->log, "metal: pipeline cache \"%s\" saved (%u pipelines added)", m->archive_vpath,
-            m->archive_misses);
+    if (!ok) {
+        (void)unlink(tmp);
+        de_mutex_unlock(&m->archive_save_lock);
+        return DE__GPU_CACHE_FAILED;
+    }
+    de_mutex_lock(&m->archive_lock);
+    ++m->archive_saves;
+    de_mutex_unlock(&m->archive_lock);
+    de_mutex_unlock(&m->archive_save_lock);
+    DE_INFO(d->log, "metal: pipeline cache \"%s\" saved (%u pipelines added) in %.1f ms",
+            m->archive_vpath, added, (double)(de_time_now_ns() - t0) / 1e6);
+    return DE__GPU_CACHE_SAVED;
+}
+
+/* Waits until every queued background write has run. */
+static void archive_drain(mtl_device *m) {
+    if (m->archive_queue) {
+        dispatch_queue_t q = (__bridge dispatch_queue_t)m->archive_queue;
+        dispatch_sync(q, ^{
+                      }); /* serial: runs after every earlier block */
+    }
+}
+
+u32 de__mtl_archive_save_request(de_gpu_device *d, bool background) {
+    mtl_device *m = de__mtl_dev(d);
+    if (archive_of(m) == nil)
+        return DE__GPU_CACHE_NONE;
+    if (!background)
+        return archive_write(d);
+    if (!m->archive_queue) {
+        de_mutex_lock(&m->archive_save_lock);
+        if (!m->archive_queue) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+            dispatch_queue_t q = dispatch_queue_create("de.gpu.metal.pipeline-cache", attr);
+            m->archive_queue = (void *)CFBridgingRetain(q);
+        }
+        de_mutex_unlock(&m->archive_save_lock);
+    }
+    /* One queued write at a time: a write that has not started yet takes later additions too. */
+    if (de_atomic_exchange_u32(&m->archive_save_queued, 1, DE_ATOMIC_ACQ_REL) == 0) {
+        dispatch_queue_t q = (__bridge dispatch_queue_t)m->archive_queue;
+        dispatch_async(q, ^{
+          de_atomic_store_u32(&m->archive_save_queued, 0, DE_ATOMIC_RELEASE);
+          @autoreleasepool {
+              (void)archive_write(d);
+          }
+        });
+    }
+    return DE__GPU_CACHE_QUEUED;
+}
+
+u32 de__mtl_archive_saves(de_gpu_device *d) {
+    if (!de__mtl_device_object(d))
+        return 0;
+    mtl_device *m = de__mtl_dev(d);
+    de_mutex_lock(&m->archive_lock);
+    const u32 n = m->archive_saves;
+    de_mutex_unlock(&m->archive_lock);
+    return n;
+}
+
+void de__mtl_archive_save(de_gpu_device *d) {
+    mtl_device *m = de__mtl_dev(d);
+    archive_drain(m);
+    const double ms = (double)m->pipeline_ns / 1e6;
+    if (m->archive_hits + m->archive_misses > 0)
+        DE_INFO(d->log,
+                "metal: pipeline creation took %.3f ms: %u pipelines from the binary archive, "
+                "%u compiled",
+                ms, m->archive_hits, m->archive_misses);
+    (void)archive_write(d);
 }
 
 void de__mtl_archive_close(de_gpu_device *d) {
     mtl_device *m = de__mtl_dev(d);
+    archive_drain(m);
+    if (m->archive_queue) {
+        @autoreleasepool {
+            (void)CFBridgingRelease(m->archive_queue);
+        }
+    }
+    m->archive_queue = NULL;
     if (m->archive) {
         @autoreleasepool {
             (void)CFBridgingRelease(m->archive);

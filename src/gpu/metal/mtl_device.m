@@ -74,6 +74,7 @@ static void device_release(de_gpu_device *d) {
     de_mutex_destroy(&m->size_lock);
     de_mutex_destroy(&m->library_lock);
     de_mutex_destroy(&m->archive_lock);
+    de_mutex_destroy(&m->archive_save_lock);
 }
 
 #if TARGET_OS_IPHONE
@@ -108,6 +109,8 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
     de_mutex_init(&m->size_lock);
     de_mutex_init(&m->library_lock);
     de_mutex_init(&m->archive_lock);
+    de_mutex_init(&m->archive_save_lock); /* DENG-920 */
+    de_atomic_init_u32(&m->archive_save_queued, 0);
     de_result r = DE_OK;
     @autoreleasepool {
         id<MTLDevice> dev = nil;
@@ -267,6 +270,7 @@ const de__gpu_backend_vtable de__gpu_metal_vtable = {
     .device_create = mtl_device_create,
     .device_destroy = mtl_device_destroy,
     .wait_idle = mtl_wait_idle,
+    .pipeline_cache_save = de__mtl_archive_save_request, /* DENG-920 */
     .buffer_create = de__mtl_buffer_create,
     .buffer_destroy = de__mtl_buffer_destroy,
     .texture_create = de__mtl_texture_create,
