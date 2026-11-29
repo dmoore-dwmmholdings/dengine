@@ -23,6 +23,13 @@ add_test(NAME linux_pkgconfig_isolation
 set_tests_properties(linux_pkgconfig_isolation PROPERTIES LABELS check
     SKIP_REGULAR_EXPRESSION "linux_pkgconfig_isolation: SKIPPED" TIMEOUT 30)
 
+# DENG-897: the iOS Info.plist keys from game.toml [window] (script mode, runs on every host).
+add_test(NAME ios_plist_window_keys
+    COMMAND "${CMAKE_COMMAND}" "-DDE_ROOT_DIR=${DE_ROOT_DIR}"
+        "-DDE_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ios-plist"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_plist.cmake")
+set_tests_properties(ios_plist_window_keys PROPERTIES LABELS check TIMEOUT 30)
+
 set(_de_det_list "${CMAKE_CURRENT_BINARY_DIR}/deterministic_objects_$<CONFIG>.txt")
 
 function(de__write_deterministic_objects out)

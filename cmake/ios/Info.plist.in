@@ -3,8 +3,8 @@
 <!-- Info.plist of a dengine iOS / iPadOS app (cmake/DeIos.cmake, DENG-886, DENG-889). Configured
      per target with configure_file(@ONLY); the build then merges the asset catalog's keys
      (CFBundleIcons, from actool) into it. The bundle id, versions, display name, device family,
-     orientations and launch screen come from de_ios_bundle() arguments or their DE_IOS_* cache
-     defaults. A game can pass its own template (de_ios_bundle INFO_PLIST) with the same DE_IOS_ variables. -->
+     orientations and launch screen come from de_ios_bundle() arguments, the game's game.toml
+     [window] (DENG-897: requires_fullscreen, orientations) or the DE_IOS_* cache defaults. A game can pass its own template (de_ios_bundle INFO_PLIST) with the same DE_IOS_ variables. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -44,8 +44,7 @@
 	     UILaunchStoryboardName. Without either, iOS runs the app in a letterboxed legacy screen
 	     size, not at the device's native resolution. -->
 @DE_IOS_LAUNCH_XML@
-	<key>UIRequiresFullScreen</key>
-	<true/>
+@DE_IOS_REQUIRES_FULLSCREEN_XML@
 	<key>UIStatusBarHidden</key>
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
