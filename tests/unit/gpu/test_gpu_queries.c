@@ -753,6 +753,7 @@ static void record_markers(q_fx *f, de_gpu_pipeline pipe) {
     de_gpu_buffer_destroy(d, buf);
 }
 
+#if DE_HAS_GPU_VULKAN || (defined(_WIN32) && DE_HAS_GPU_D3D12) /* its only callers */
 static void run_markers(q_fx *f, de_gpu_backend backend) {
     need_shaders(f, backend);
     open_backend(f, backend);
@@ -761,6 +762,7 @@ static void run_markers(q_fx *f, de_gpu_backend backend) {
     record_markers(f, pipe); /* a recycled list: stale per-level state must not leak in */
     de_gpu_pipeline_destroy(f->d, pipe);
 }
+#endif
 
 /* ---------- Metal ---------- */
 #if DE_HAS_GPU_METAL

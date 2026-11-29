@@ -55,7 +55,9 @@
 /* ---------- GPU fixture ---------- */
 
 enum { K_SAMPLE, K_QUAD, K_FILM, K_COUNT };
+#if defined(DE_LAY_TEST_COOK) && DE_LAY_TEST_COOK /* only the cooked-shader fixture uses it (not the iOS build) */
 static const char *const k_entries[K_COUNT] = {"cs_sample", "cs_quad", "cs_film"};
+#endif
 
 /** One case of standard_layers_kernels.slang (four float4: see case_surface there). */
 typedef struct sk_case {

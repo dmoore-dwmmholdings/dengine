@@ -4,6 +4,7 @@
  * runners without a display). A DE_HEADLESS build has no video, so the engine runs headless.
  */
 #include "de_test.h"
+#include "render_device.h"
 
 #include "host/engine_internal.h"
 
@@ -92,7 +93,7 @@ static void host_renderer(native_host_window *f, bool vulkan) {
         &f->device);
     if (result == DE_ERR_UNSUPPORTED)
         SKIP("requested GPU backend unavailable");
-    ASSERT_EQ(result, DE_OK);
+    de_test_require_base_device(result, f->device); /* the renderer needs Base (not the iOS simulator) */
     f->engine->gpu = f->device;
     ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device,
                                                      .window = f->engine->window,

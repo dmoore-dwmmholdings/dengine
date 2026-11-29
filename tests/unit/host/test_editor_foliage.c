@@ -21,6 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef DE_HAS_COOKER
+#define DE_HAS_COOKER 0
+#endif
+
 #define STORAGE  (8u << 20) /* the editor arena (ED_ARENA_CAP) */
 #define RESPONSE (512u << 10)
 
@@ -1095,6 +1099,9 @@ TEST_F(editor_foliage, loaded_pages_join_the_scene_of_their_layer, foliage_fx) {
  * page goes with the layer; redo brings both back with the same instances. */
 TEST_F(editor_foliage, undoing_a_prefab_instantiate_takes_its_pages_and_redo_brings_them_back,
        foliage_fx) {
+#if !DE_HAS_COOKER
+    SKIP("instantiating the patch prefab from source needs the in-process cooker (DE_HAS_COOKER)");
+#else
     de__ed_scene_register(&f->ed);
     de_ep_edit_op op;
     memset(&op, 0, sizeof op);
@@ -1143,6 +1150,7 @@ TEST_F(editor_foliage, undoing_a_prefab_instantiate_takes_its_pages_and_redo_bri
     EXPECT_EQ(st.cells[0].inst[1].type, 1u);
     de__foliage_store_free(&st);
     f->layer = keep;
+#endif
 }
 
 /* Paints about 200 000 instances (nine 70 m brushes): more undo data than the 8 MiB edit arena

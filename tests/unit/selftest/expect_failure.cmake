@@ -1,8 +1,10 @@
 # Runs test_selftest_fail (built with DE_TEST_SELFTEST_FAIL) and checks how failures and skips
 # are reported. Usage: cmake -DEXE=<test_selftest_fail> -P expect_failure.cmake
 
+# A cross build passes -DEMULATOR (DE_TEST_RUN_EMULATOR_ARG in DeTesting.cmake): run EXE through it.
+string(REPLACE "|" ";" emulator "${EMULATOR}")
 function(run_exe out_rc out_text)
-    execute_process(COMMAND "${EXE}" ${ARGN}
+    execute_process(COMMAND ${emulator} "${EXE}" ${ARGN}
         OUTPUT_VARIABLE text ERROR_VARIABLE text RESULT_VARIABLE rc)
     set(${out_rc} "${rc}" PARENT_SCOPE)
     set(${out_text} "${text}" PARENT_SCOPE)

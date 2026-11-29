@@ -90,7 +90,9 @@ TEST(standard, lut_reference_sane) {
 /* ---------- GPU fixture ---------- */
 
 enum { K_SAMPLE, K_QUAD, K_F0, K_RESOLVE, K_COUNT };
+#if defined(DE_STD_TEST_COOK) && DE_STD_TEST_COOK /* only the cooked-shader fixture uses it (not the iOS build) */
 static const char *const k_entries[K_COUNT] = {"cs_sample", "cs_quad", "cs_f0", "cs_resolve"};
+#endif
 
 /** One case of standard_kernels.slang (three float4: see case_surface there). */
 typedef struct sk_case {

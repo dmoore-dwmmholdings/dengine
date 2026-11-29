@@ -126,7 +126,12 @@ TEST_F(surface, metal_layer_class, surf_fx) {
         u32 pw = 0, ph = 0;
         de_window_size_pixels(w, &pw, &ph);
         ASSERT_GT(pw, 0u);
-        double density = (double)pw / 320.0;
+        /* Divide by the window's actual point size, not the 320 asked for: iOS windows are
+         * always full screen. */
+        u32 lw = 0, lh = 0;
+        de_window_size_points(w, &lw, &lh);
+        ASSERT_GT(lw, 0u);
+        double density = (double)pw / (double)lw;
         EXPECT_FLOAT_EQ(test_surface_layer_scale(n.metal_layer), density, 1e-3);
         double dw = 0.0, dh = 0.0;
         test_surface_layer_drawable(n.metal_layer, &dw, &dh);
