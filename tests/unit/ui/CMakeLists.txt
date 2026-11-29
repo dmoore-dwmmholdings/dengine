@@ -18,6 +18,15 @@ if(TARGET test_ui_layout AND DE_BUILD_TOOLS AND DE_HAS_RENDER)
  target_compile_definitions(test_ui_layout PRIVATE "DE_UI_ASSET_ROOT=\"${DE_ROOT_DIR}\"")
 endif()
 
+# Strict 1 ms theme-switch budget: Release/Shipping only (optimised, unloaded), label bench, not in default ctest.
+if(TARGET de_ui)
+ de_add_test(NAME ui_style_strict SOURCES test_style_theme_strict.c LIBS de_ui de_platform de_ecs de_reflect de_tp_tomlc17 de_test_support
+  LABELS bench ui CONFIGURATIONS Release Shipping)
+ if(TARGET test_ui_style_strict)
+  target_include_directories(test_ui_style_strict PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()
+
 # DENG-317 real retained commands, ownership and allocation/performance checks.
 if(TARGET de_ui)
  de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS ui)

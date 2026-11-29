@@ -4,7 +4,7 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "style_test_util.h"
+#include "style_theme_bench.h"
 #include "asset/hot_reload_internal.h"
 TEST_F(ui_style_resolve, specificity_sheet_order_state_and_class_removal, ui_fx) {
     ASSERT_EQ(style_install(f->ui, "[style.button]\nopacity=0.1\n[style.\".danger\"]\nopacity=0."
@@ -116,21 +116,13 @@ TEST_F(ui_style_resolve, shared_cascade_keeps_entity_values_and_selector_revisio
     }
 }
 TEST_F(ui_style_resolve, theme_2000_node_budget_and_idle_counter, ui_fx) {
-    ASSERT_EQ(style_install(f->ui, "[vars]\nprimary='#000'\n[theme.dark.vars]\nprimary='#fff'\n["
-                                   "style.button]\nbackground='$primary'"),
-              DE_OK);
-    de_entity root = ui_node(f, (de_entity){0});
-    for (u32 i = 0; i < 2000; ++i)
-        (void)style_button(f, root, NULL);
-    style_step(f, 0);
-    ASSERT_EQ(de_ui_set_theme(f->ui, "dark"), DE_OK);
-    u64 start = de_time_now_ns();
-    style_step(f, 0);
-    f64 ms = (de_time_now_ns() - start) / 1000000.;
-    fprintf(stderr, "theme switch2000nodes %.3fms\n", ms);
+    u32 restyled = 0;
+    double ms = style_theme_bench_run(f, &restyled);
+    ASSERT_TRUE(ms >= 0.0);
     /* The neutral root has no matching rule and needs no style publication. */
-    EXPECT_EQ(de_ui_get_style_stats(f->ui).entities_restyled, 2000u);
-    EXPECT_TRUE(ms <= 1.0);
+    EXPECT_EQ(restyled, 2000u);
+    /* Loaded budget; the strict 1 ms check is ui_style_strict (Release/Shipping only). */
+    EXPECT_TRUE(ms <= STYLE_THEME_BENCH_LOADED_BUDGET_MS);
     style_step(f, 0);
     EXPECT_EQ(de_ui_get_style_stats(f->ui).entities_restyled, 0u);
 }
