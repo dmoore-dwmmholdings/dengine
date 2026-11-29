@@ -57,7 +57,6 @@ void de__game_config_defaults(de__game_config *out) {
     out->window_mode = DE_WINDOW_WINDOWED;
     out->window_high_dpi = true;
     out->window_surface_auto = true;
-    out->window_requires_fullscreen = true; /* DENG-888 */
     out->timing.mode = DE_TIMING_FIXED;
     out->timing.fixed_hz = DE_TIMING_DEFAULT_FIXED_HZ;
     out->timing.max_catchup_steps = DE_TIMING_DEFAULT_MAX_CATCHUP_STEPS;

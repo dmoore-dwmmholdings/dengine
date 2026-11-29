@@ -321,10 +321,10 @@ their value.
   animates a rotation or a resize, a drawable of the old size is shown unscaled (cropped or with
   a border) until the next frame at the new size, never stretched.
 - *Multitasking.* The window can take any size; the swapchain follows `DE_EV_WINDOW_RESIZED`.
-  `[window] requires_fullscreen` (default true) is for the bundle's `UIRequiresFullScreen`
-  (DENG-889 writes the `Info.plist` keys). iPadOS 26 deprecates `UIRequiresFullScreen` and runs
-  every app in a resizable window: there, a landscape request while the iPad is held in
-  portrait gives a landscape-shaped window.
+  A game that needs the full screen sets `[window] requires_fullscreen = true` (default false)
+  for the bundle's `UIRequiresFullScreen` (DENG-889 writes the `Info.plist` keys). iPadOS 26
+  deprecates `UIRequiresFullScreen` and runs every app in a resizable window: there, a
+  landscape request while the iPad is held in portrait gives a landscape-shaped window.
 - *System UI.* `de_window_set_home_indicator()` (`[window] home_indicator`: `default`,
   `shown`, `auto_hide`, `defer_gestures`; default: edge gestures deferred, as SDL does for
   full-screen windows) and `de_window_set_status_bar()` (`[window] status_bar`, default

@@ -133,7 +133,7 @@ TEST_F(game_toml, window_orientations_and_system_ui, gt_fx) {
     EXPECT_EQ(c.window_orientations, 0u); /* 0: the bundle's list */
     EXPECT_EQ(c.window_home_indicator, DE_HOME_INDICATOR_DEFAULT);
     EXPECT_FALSE(c.window_status_bar);
-    EXPECT_TRUE(c.window_requires_fullscreen);
+    EXPECT_FALSE(c.window_requires_fullscreen);
 
     static const struct {
         const char *value;
@@ -166,10 +166,10 @@ TEST_F(game_toml, window_orientations_and_system_ui, gt_fx) {
         EXPECT_EQ((u32)c.window_home_indicator, i);
     }
 
-    static const char text[] = "[window]\nstatus_bar = true\nrequires_fullscreen = false\n";
+    static const char text[] = "[window]\nstatus_bar = true\nrequires_fullscreen = true\n";
     ASSERT_EQ(de__game_config_parse(text, sizeof text - 1, "inline", &c), DE_OK);
     EXPECT_TRUE(c.window_status_bar);
-    EXPECT_FALSE(c.window_requires_fullscreen);
+    EXPECT_TRUE(c.window_requires_fullscreen);
     EXPECT_EQ(warnings(), 0u);
 }
 
