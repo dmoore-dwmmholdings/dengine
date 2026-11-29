@@ -23,6 +23,8 @@ DE_EXTERN_C_BEGIN
  *     [window]  title = "My Game"  width = 1280  height = 720
  *               mode = "windowed" | "borderless" | "fullscreen"   high_dpi = true
  *               surface = "auto" | "none" | "metal" | "vulkan"
+ *               orientations = ["portrait", "landscape"]   home_indicator = "default"
+ *               status_bar = false   requires_fullscreen = true   (iOS and iPadOS, DENG-888)
  *     [timing]  mode = "fixed" | "variable"  fixed_hz = 60  max_catchup_steps = 4
  *               time_scale = 1.0  frame_cap_hz = 0
  *               timing_critical_thread = false   (DENG-726: the loop thread opts in)
@@ -72,6 +74,19 @@ typedef struct de__game_config {
     bool window_high_dpi;                  /**< [window] high_dpi; true */
     de_window_surface window_surface;      /**< [window] surface when explicitly selected */
     bool window_surface_auto;              /**< Default: match the platform GPU backend */
+    /* DENG-888, iOS and iPadOS (ignored on desktop). */
+    u32 window_orientations; /**< [window] orientations: a DE_ORIENTATION_BIT() mask from
+                                  "portrait", "portrait_upside_down", "landscape_left",
+                                  "landscape_right", "landscape", "all" (one name or an
+                                  array); 0 = the bundle's list */
+    de_home_indicator window_home_indicator; /**< [window] home_indicator: "default",
+                                                  "shown", "auto_hide", "defer_gestures" */
+    bool window_status_bar;                  /**< [window] status_bar; false (hidden) */
+    /** [window] requires_fullscreen; true. iPadOS: false lets the game run in Split View,
+     *  Slide Over and Stage Manager windows of any size. The app bundle's
+     *  UIRequiresFullScreen key decides, so the bundle step reads this value (DENG-889);
+     *  the running engine does not use it. */
+    bool window_requires_fullscreen;
     de_timing timing;                      /**< [timing]; the DE_TIMING_DEFAULT_* values, fixed */
     /** [timing] timing_critical_thread; false. When true, de__loop_run() makes its thread
      *  timing-critical (de_thread_set_timing_critical, DENG-726) for the run. */

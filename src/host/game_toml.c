@@ -33,6 +33,18 @@ typedef struct gt_parser {
 
 static const char *const k_window_modes[] = {"windowed", "borderless", "fullscreen"};
 static const char *const k_window_surfaces[] = {"auto", "none", "metal", "vulkan"};
+/* DENG-888: [window] orientations entries (the masks below, same order) and home_indicator. */
+static const char *const k_window_orientations[] = {
+    "portrait", "portrait_upside_down", "landscape_left", "landscape_right", "landscape", "all"};
+static const u32 k_window_orientation_masks[] = {
+    DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT),
+    DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN),
+    DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_LEFT),
+    DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_RIGHT),
+    DE_ORIENTATIONS_LANDSCAPE,
+    DE_ORIENTATIONS_ALL};
+static const char *const k_home_indicators[] = {"default", "shown", "auto_hide",
+                                                "defer_gestures"};
 static const char *const k_timing_modes[] = {"fixed", "variable"};
 
 void de__game_config_defaults(de__game_config *out) {
@@ -45,6 +57,7 @@ void de__game_config_defaults(de__game_config *out) {
     out->window_mode = DE_WINDOW_WINDOWED;
     out->window_high_dpi = true;
     out->window_surface_auto = true;
+    out->window_requires_fullscreen = true; /* DENG-888 */
     out->timing.mode = DE_TIMING_FIXED;
     out->timing.fixed_hz = DE_TIMING_DEFAULT_FIXED_HZ;
     out->timing.max_catchup_steps = DE_TIMING_DEFAULT_MAX_CATCHUP_STEPS;
@@ -193,6 +206,31 @@ static de_result gt_enum(const gt_parser *p, const toml_datum_t *v, const char *
     return gt_fail(p, v, path, "expected %s, found %s", expected, gt_type_name(v->type));
 }
 
+/* DENG-888: [window] orientations: one name or an array of names, ORed into a mask. */
+static de_result gt_orientations(const gt_parser *p, const toml_datum_t *v, const char *path,
+                                 u32 *dst) {
+    const u32 count = (u32)(sizeof k_window_orientations / sizeof k_window_orientations[0]);
+    u32 mask = 0, which = 0;
+    if (v->type == TOML_ARRAY) {
+        if (v->u.arr.size == 0)
+            return gt_fail(p, v, path, "expected at least one orientation");
+        for (int32_t i = 0; i < v->u.arr.size; ++i) {
+            de_result r = gt_enum(p, &v->u.arr.elem[i], path, k_window_orientations, count,
+                                  &which);
+            if (r != DE_OK)
+                return r;
+            mask |= k_window_orientation_masks[which];
+        }
+    } else {
+        de_result r = gt_enum(p, v, path, k_window_orientations, count, &which);
+        if (r != DE_OK)
+            return r;
+        mask = k_window_orientation_masks[which];
+    }
+    *dst = mask;
+    return DE_OK;
+}
+
 /* ---- Sections ---------------------------------------------------------------------------- */
 
 static de_result gt_game(gt_parser *p, const toml_datum_t *t) {
@@ -243,6 +281,16 @@ static de_result gt_window(gt_parser *p, const toml_datum_t *t) {
             c->window_surface = surface == 2   ? DE_WINDOW_SURFACE_METAL
                                 : surface == 3 ? DE_WINDOW_SURFACE_VULKAN
                                                : DE_WINDOW_SURFACE_NONE;
+        } else if (gt_key_is(t, i, "orientations")) { /* DENG-888 */
+            r = gt_orientations(p, v, path, &c->window_orientations);
+        } else if (gt_key_is(t, i, "home_indicator")) {
+            u32 hi = 0;
+            r = gt_enum(p, v, path, k_home_indicators, 4, &hi);
+            c->window_home_indicator = (de_home_indicator)hi;
+        } else if (gt_key_is(t, i, "status_bar")) {
+            r = gt_bool(p, v, path, &c->window_status_bar);
+        } else if (gt_key_is(t, i, "requires_fullscreen")) {
+            r = gt_bool(p, v, path, &c->window_requires_fullscreen);
         } else {
             gt_unknown(p, v, path);
         }

@@ -121,6 +121,9 @@ static bool de__translate(de__platform_sdl_state *st, const SDL_Event *ev, de_ap
         out->a = de__platform_sdl_display_index(st, SDL_GetDisplayForWindow(slot->sdl));
         out->b = DE_DISPLAY_HDR;
         return true;
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED: /* DENG-888 */
+        out->kind = DE_EV_WINDOW_SAFE_AREA;
+        return true;
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         out->kind = DE_EV_DISPLAY_CHANGED;
         out->a = de__platform_sdl_display_index(st, SDL_GetDisplayForWindow(slot->sdl));
@@ -244,6 +247,9 @@ u32 de_platform_pump(de_app_event *events, u32 max_events) {
         de__take_lifecycle(st, NULL, ~0u, true);
     else
         n += de__take_lifecycle(st, events + n, max_events - n, false);
+    /* Orientation changes (DENG-888), after the resize and safe-area events of the rotation. */
+    n += de__platform_sdl_orientation_events(st, events ? events + n : NULL,
+                                             max_events ? max_events - n : 0, max_events == 0);
     /* File dialogs that finished since the last pump (DENG-246, dialog_sdl.c). */
     de__platform_sdl_dialogs_dispatch();
     return n;

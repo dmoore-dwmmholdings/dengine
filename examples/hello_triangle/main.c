@@ -2,7 +2,7 @@
  *
  *   hello_triangle [--backend metal|vulkan|d3d12|default] [--scene triangle|quad] [--frames N]
  *                  [--adapter N] [--offscreen] [--screenshot out.png] [--check]
- *                  [--pack file.dpak] [--assets dir] [--cache-dir dir]
+ *                  [--pack file.dpak] [--assets dir] [--cache-dir dir] [--rotate N]
  *
  * Scene `triangle`: one triangle whose vertices the shader pulls from a bindless buffer, with its
  * colour in the push constants. Scene `quad`: a checker texture, uploaded through an UPLOAD buffer
@@ -17,6 +17,12 @@
  * tier 1: no bindless), so there the program only clears each swapchain image, in a colour that
  * changes every frame. That still checks the window, the CAMetalLayer swapchain at native scale,
  * the frame loop and the lifecycle; the quad scene needs a device (A14 or later).
+ *
+ * Rotation (DENG-888): simctl cannot rotate a simulator, so `--rotate N` makes the program do it
+ * through the public API: at frame N it allows landscape only (de_window_set_orientations), at
+ * frame 2N portrait only. It prints the orientation, the window size and the safe-area insets
+ * (points and pixels) at start and on every orientation or safe-area event; sim_smoke.sh takes
+ * a screenshot for each orientation from those lines.
  *
  * Exit status: 0 done, 1 failure (any error logged, or a --check pixel differs), 2 usage,
  * 77 the backend, a Base-tier device or a display is not available here (CTest: skipped).
@@ -64,6 +70,7 @@ typedef struct options {
     bool quad, offscreen, check;
     u32 frames;  /* 0 = until the window closes */
     u32 adapter; /* 0 = the best one that meets the Base tier; n = the n-th (de_gpu_device_desc) */
+    u32 rotate;  /* DENG-888: landscape at frame N, portrait at 2N; 0 = never */
     const char *screenshot, *pack, *assets, *cache_dir;
 } options;
 
@@ -108,12 +115,40 @@ static int fail(const char *what) {
     return e != NULL && e->result == DE_ERR_UNSUPPORTED ? EXIT_SKIP : 1;
 }
 
+static const char *orientation_name(de_orientation o) {
+    switch (o) {
+    case DE_ORIENTATION_PORTRAIT:
+        return "portrait";
+    case DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN:
+        return "portrait_upside_down";
+    case DE_ORIENTATION_LANDSCAPE_LEFT:
+        return "landscape_left";
+    case DE_ORIENTATION_LANDSCAPE_RIGHT:
+        return "landscape_right";
+    default:
+        return "unknown";
+    }
+}
+
+/* DENG-888: one line with the orientation, the window size and the safe-area insets. */
+static void print_window(const app *a, const char *why) {
+    u32 pw = 0, ph = 0, vw = 0, vh = 0;
+    de_window_size_pixels(a->window, &pw, &ph);
+    de_window_size_points(a->window, &vw, &vh);
+    const de_window_insets px = de_window_safe_area(a->window);
+    const de_window_insets pt = de_window_safe_area_points(a->window);
+    printf("hello_triangle: orientation %s (%s): size %ux%u px, %ux%u pt; safe area (l,t,r,b) "
+           "%u,%u,%u,%u pt, %u,%u,%u,%u px\n",
+           orientation_name(de_window_orientation(a->window)), why, pw, ph, vw, vh, pt.left,
+           pt.top, pt.right, pt.bottom, px.left, px.top, px.right, px.bottom);
+}
+
 static int usage(const char *bad) {
     fprintf(stderr,
             "hello_triangle: bad argument '%s'\nusage: hello_triangle [--backend "
             "metal|vulkan|d3d12|default] [--scene triangle|quad] [--frames N] "
             "[--adapter N] [--offscreen] [--screenshot out.png] [--check] [--pack file.dpak] "
-            "[--assets dir] [--cache-dir dir]\n",
+            "[--assets dir] [--cache-dir dir] [--rotate N]\n",
             bad);
     return 2;
 }
@@ -152,6 +187,8 @@ static int parse(int argc, char **argv, options *o) {
             o->quad = strcmp(v, "quad") == 0;
         } else if (strcmp(a, "--frames") == 0) {
             o->frames = (u32)strtoul(v, NULL, 10);
+        } else if (strcmp(a, "--rotate") == 0) {
+            o->rotate = (u32)strtoul(v, NULL, 10);
         } else if (strcmp(a, "--adapter") == 0) {
             o->adapter = (u32)strtoul(v, NULL, 10);
         } else if (strcmp(a, "--screenshot") == 0) {
@@ -553,8 +590,17 @@ static int run(app *a) {
         ((rc = make_pipeline(a)) != 0 || (rc = a->o.quad ? make_quad(a) : make_triangle(a)) != 0))
         return rc;
 
+    if (a->platform)
+        print_window(a, "start");
     bool quit = false, paused = false;
     for (u32 n = 0; !quit && (a->o.frames == 0 || n < a->o.frames); ++n) {
+        if (a->platform && a->o.rotate != 0 && (n == a->o.rotate || n == 2u * a->o.rotate)) {
+            const bool land = n == a->o.rotate;
+            printf("hello_triangle: requesting %s\n", land ? "landscape" : "portrait");
+            if (de_window_set_orientations(a->window, land ? DE_ORIENTATIONS_LANDSCAPE
+                                                           : DE_ORIENTATIONS_PORTRAIT) != DE_OK)
+                return fail("de_window_set_orientations");
+        }
         de_app_event ev[16];
         u32 count = a->platform ? de_platform_pump(ev, 16) : 0u;
         for (u32 i = 0; i < count; ++i) {
@@ -571,6 +617,14 @@ static int run(app *a) {
             }
             if (ev[i].kind == DE_EV_LOW_MEMORY)
                 printf("hello_triangle: low memory warning\n");
+            if (ev[i].kind == DE_EV_WINDOW_SAFE_AREA)
+                print_window(a, "safe area changed");
+            if (ev[i].kind == DE_EV_WINDOW_ORIENTATION) {
+                char why[48];
+                snprintf(why, sizeof why, "rotated from %s",
+                         orientation_name((de_orientation)ev[i].b));
+                print_window(a, why);
+            }
             if (ev[i].kind == DE_EV_WINDOW_RESIZED && ev[i].a > 0 && ev[i].b > 0) {
                 a->width = ev[i].a;
                 a->height = ev[i].b;

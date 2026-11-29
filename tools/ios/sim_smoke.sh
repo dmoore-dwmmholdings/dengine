@@ -4,7 +4,7 @@
 #
 #   tools/ios/sim_smoke.sh [--app <path.app>] [--bundle-id <id>] [--out <dir>]
 #                          [--frames N] [--expect <log line>] [--devices "<type>;<type>"]
-#                          [--timeout <seconds>] [--keep]
+#                          [--timeout <seconds>] [--rotate N] [--keep]
 #
 #   --app        the simulator .app (default: build/ios-sim-debug/examples/hello_triangle/
 #                hello_triangle.app)
@@ -15,6 +15,10 @@
 #   --devices    simulator device type names, ';'-separated
 #                (default "iPhone 17 Pro;iPad Pro 13-inch (M5)")
 #   --timeout    seconds to wait for the app to exit, per device (default 120)
+#   --rotate     DENG-888: pass --rotate N to the app (landscape at frame N, portrait at 2N;
+#                give --frames above 3N; N frames must last over 3 s at 120 Hz, e.g. 600) and take <device>-portrait.png, <device>-landscape.png
+#                and <device>-portrait-again.png; the orientation and safe-area lines go to
+#                <device>-orientation.txt (simctl has no rotate command: the app rotates itself)
 #   --keep       leave the simulators booted (default: shut down and delete them)
 #
 # Each device type gets its own simulator, created for this run as
@@ -33,6 +37,7 @@ expect="hello_triangle: done"
 devices="iPhone 17 Pro;iPad Pro 13-inch (M5)"
 timeout_s=120
 keep=0
+rotate=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,8 +48,9 @@ while [[ $# -gt 0 ]]; do
     --expect) expect="$2"; shift 2 ;;
     --devices) devices="$2"; shift 2 ;;
     --timeout) timeout_s="$2"; shift 2 ;;
+    --rotate) rotate="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
-    -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "sim_smoke: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -88,6 +94,26 @@ print(best[1] if best else "")
 ' "$1"
 }
 
+# Waits (at most `$3` half-seconds) until `$1` holds at least `$2` lines matching `$4`, or the
+# launcher exits.
+wait_lines() {
+    local file="$1" count="$2" tries="$3" pattern="$4"
+    for _ in $(seq 1 "$tries"); do
+        [[ "$(grep -c -- "$pattern" "$file" 2>/dev/null || true)" -ge "$count" ]] && return 0
+        kill -0 "$launcher" 2>/dev/null || return 1
+        sleep 0.5
+    done
+    return 1
+}
+
+shoot() {
+    if xcrun simctl io "$udid" screenshot "$1" >/dev/null 2>&1; then
+        echo "sim_smoke: screenshot $1"
+    else
+        echo "sim_smoke: $type: screenshot $1 failed" >&2
+    fi
+}
+
 failed=0
 n=0
 IFS=';' read -r -a types <<<"$devices"
@@ -112,8 +138,10 @@ for type in "${types[@]}"; do
     log="$out/$tag.log"
     : >"$log"
     # --console-pty: the app's stdout and stderr; simctl returns when the app exits.
+    extra=()
+    [[ "$rotate" -gt 0 ]] && extra=(--rotate "$rotate")
     xcrun simctl launch --console-pty --terminate-running-process "$udid" "$bundle_id" \
-        --frames "$frames" >"$log" 2>&1 &
+        --frames "$frames" "${extra[@]+"${extra[@]}"}" >"$log" 2>&1 &
     launcher=$!
 
     # Screenshot once the app draws: it prints its window size before the first frame.
@@ -124,10 +152,30 @@ for type in "${types[@]}"; do
         sleep 0.5
     done
     sleep 2
-    if xcrun simctl io "$udid" screenshot "$shot" >/dev/null 2>&1; then
-        echo "sim_smoke: screenshot $shot"
+    if [[ "$rotate" -gt 0 ]]; then
+        # One screenshot per orientation, each a second after the app reports the rotation.
+        shoot "$out/$tag-portrait.png"
+        # The app counts frames (60 or 120 Hz): give --rotate enough frames for this shot.
+        if grep -q "requesting landscape" "$log"; then
+            echo "sim_smoke: $type: the app rotated before the portrait screenshot (raise --rotate)" >&2
+            failed=1
+        fi
+        if wait_lines "$log" 1 120 "orientation .* (rotated from"; then
+            sleep 1
+            shoot "$out/$tag-landscape.png"
+        else
+            echo "sim_smoke: $type: no rotation to landscape" >&2
+            failed=1
+        fi
+        if wait_lines "$log" 2 120 "orientation .* (rotated from"; then
+            sleep 1
+            shoot "$out/$tag-portrait-again.png"
+        else
+            echo "sim_smoke: $type: no rotation back to portrait" >&2
+            failed=1
+        fi
     else
-        echo "sim_smoke: $type: screenshot failed" >&2
+        shoot "$shot"
     fi
 
     # Wait for the app to exit after --frames, at most --timeout seconds.
@@ -143,6 +191,9 @@ for type in "${types[@]}"; do
     done
     wait "$launcher" 2>/dev/null || true
 
+    if [[ "$rotate" -gt 0 ]]; then
+        grep -E "orientation |requesting " "$log" | tr -d '\r' >"$out/$tag-orientation.txt" || true
+    fi
     if grep -q -- "$expect" "$log"; then
         echo "sim_smoke: $type: PASS ($(grep -m1 'window .* pixels' "$log" | tr -d '\r'))"
     else

@@ -110,6 +110,50 @@ de_window_insets de_window_safe_area(de_window w) {
     return (de_window_insets){0};
 }
 
+de_window_insets de_window_safe_area_points(de_window w) {
+    (void)w;
+    return (de_window_insets){0};
+}
+
+de_orientation de_window_orientation(de_window w) {
+    (void)w;
+    return DE_ORIENTATION_UNKNOWN;
+}
+
+de_result de_window_set_orientations(de_window w, u32 mask) {
+    (void)w;
+    (void)mask;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "de_window_set_orientations: headless build");
+}
+
+u32 de_window_get_orientations(de_window w) {
+    (void)w;
+    return 0;
+}
+
+de_result de_window_lock_orientation(de_window w, bool lock) {
+    (void)w;
+    (void)lock;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "de_window_lock_orientation: headless build");
+}
+
+bool de_window_orientation_locked(de_window w) {
+    (void)w;
+    return false;
+}
+
+de_result de_window_set_home_indicator(de_window w, de_home_indicator mode) {
+    (void)w;
+    (void)mode;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "de_window_set_home_indicator: headless build");
+}
+
+de_result de_window_set_status_bar(de_window w, bool visible) {
+    (void)w;
+    (void)visible;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "de_window_set_status_bar: headless build");
+}
+
 de_result de_window_set_mode(de_window w, de_window_mode mode) {
     (void)w;
     (void)mode;
