@@ -74,6 +74,7 @@
 #include <dengine/de_gpu.h>
 #include <dengine/de_math.h>
 #include <dengine/de_memory.h>
+#include <dengine/de_platform.h>
 #include <dengine/de_render.h>
 #include "render/view_hidden.h"
 
@@ -164,6 +165,12 @@ typedef struct de__view_frame {
     de_gpu_buffer hidden_buffer;
     bool probe_capture; /**< Fixed radiance capture: no temporal effects or probes. */
     const de_pixel_art_settings *pixel_art;
+    /** DENG-917: fit_safe_area applies. Main side: `pixel_safe` is the safe part of the viewport
+     * (x, y, w, h relative to the viewport's origin). Render side: `pixel_content` is the image
+     * rect frozen at Extract (de_view_frame_info.content_px), which Pixel.Upscale draws into. */
+    bool pixel_safe_area;
+    u32 pixel_safe[4];
+    de_vec4 pixel_content;
     de_vec2 pixel_residual;
     de__pixel_snap_grid pixel_grid, prev_pixel_grid;
     u32 output_width, output_height;
@@ -266,6 +273,9 @@ typedef struct de__view_info {
 bool de__view_info_get(const de_renderer *r, de_view v, de__view_info *out);
 /** Compile counters of the view's graph (de__rg_compile_stats); zero for a stale handle. */
 void de__view_graph_stats(const de_renderer *r, de_view v, u64 *compiles, u64 *hits);
+/** DENG-917 test hook: insets used instead of de_window_safe_area() (NULL: the window's again),
+ * so a renderer without a window can exercise fit_safe_area. Main thread. */
+void de__views_test_safe_area(de_renderer *r, const de_window_insets *insets);
 /** Retired views whose GPU objects are not released yet. */
 u32 de__views_retired_count(const de_renderer *r);
 /** Metal pre-record retirement drains. Read only with the render thread idle. */
