@@ -14,10 +14,12 @@
 #include "render/world/render_world.h"
 #include "gpu/shader/shader_internal.h"
 #include "asset/hot_reload_internal.h"
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* An unavailable fixture must register its skip directly: MSVC otherwise inlines
  * the unconditional skip and diagnoses every following assertion as unreachable. */
@@ -130,6 +132,7 @@ typedef struct tmfx {
     de_type_registry *types;
     de_gpu_texture target;
     u64 frame;
+    char tmp[512]; /* Per-test writable mount root: ctest runs the tests in parallel. */
 } tmfx;
 static void tmfx_setup(tmfx *f) {
     (void)f;
@@ -142,7 +145,7 @@ static void close_assets(tmfx *f) {
     f->load = (de_load_handle){0};
     de_asset_system_destroy(f->assets);
     f->assets = NULL;
-    de_fs_unmount("tmtest", DE_TONEMAP_TEST_TMP);
+    de_fs_unmount("tmtest", f->tmp);
     de_fs_unmount("tmtest", DE_TONEMAP_SHADER_DIR);
 }
 static void tmfx_teardown(tmfx *f) {
@@ -217,7 +220,7 @@ TEST(tonemap, fixture_below_base_cleanup_and_supported_execution) {
     tm_current_probe = NULL;
 }
 
-static void open_fixture(tmfx *f, bool assets) {
+static void open_fixture(tmfx *f, bool assets, const char *test_name) {
 #if !DE_HAS_GPU_METAL
     (void)f;
     (void)assets;
@@ -229,7 +232,11 @@ static void open_fixture(tmfx *f, bool assets) {
     de_test_require_base_device(device_result, f->dev);
     if (assets) {
         ASSERT_EQ(de_fs_mount("tmtest", DE_TONEMAP_SHADER_DIR, 0, 0), DE_OK);
-        ASSERT_EQ(de_fs_mount("tmtest", DE_TONEMAP_TEST_TMP, DE_MOUNT_WRITABLE, 1), DE_OK);
+        /* custom.slang and assets.toml are rewritten by each test, and the tests run as separate
+         * parallel processes: a shared directory let one test's reload see another's source. */
+        snprintf(f->tmp, sizeof f->tmp, "%s/%s", DE_TONEMAP_TEST_TMP, test_name);
+        ASSERT_TRUE(mkdir(f->tmp, 0777) == 0 || errno == EEXIST);
+        ASSERT_EQ(de_fs_mount("tmtest", f->tmp, DE_MOUNT_WRITABLE, 1), DE_OK);
         ASSERT_EQ(de_asset_system_create(&(de_asset_system_desc){.mode = DE_ASSET_MODE_SOURCE,
                                                                  .io_threads = 1,
                                                                  .hot_reload = true},
@@ -305,7 +312,7 @@ static void run(tmfx *f, de_tonemapper mapper, const f32 params[8], bool hdr, f3
             out[i][c] = half(bytes[4 * i + c]);
 }
 TEST_F(tonemap, builtin_reference_values, tmfx) {
-    open_fixture(f, false);
+    open_fixture(f, false, NULL);
     for (u32 which = 0; which < 5; ++which) {
         f32 out[16][4];
         run(f, de_tonemapper_builtin(f->r, (de_builtin_tonemapper)which), NULL, false, out);
@@ -466,7 +473,7 @@ static void custom_roundtrip(tmfx *f, bool assets_first) {
 #if !DE_HAS_COOKER
     SKIP("Custom source reload requires a Dev/Debug build with the cooker");
 #endif
-    open_fixture(f, true);
+    open_fixture(f, true, assets_first ? "assets_first" : "reload");
     write_shader(1);
     const char *manifest =
         "[assets]\n\"tonemap/custom\"={type=\"shader\",source=\"custom.slang\"}\n";
@@ -557,7 +564,7 @@ static void observe_tone_order(de__view_frame *frame, void *user) {
     }
 }
 TEST_F(tonemap, temporal_reconstruction_precedes_nonlinear_mapper, tmfx) {
-    open_fixture(f, false);
+    open_fixture(f, false, NULL);
     const f32 params[8] = {0};
     view_input state;
     open_view(f, de_tonemapper_builtin(f->r, DE_TM_REINHARD), params, &state);
