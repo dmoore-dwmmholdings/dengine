@@ -1,225 +1,44 @@
 # tools/ios/sim_unit_exclude.txt: the engine unit tests that tools/ios/run_sim_tests.sh does not
-# run on the iOS simulator (DENG-891), one exact CTest name per line, grouped by reason. It is
-# passed to `ctest --exclude-from-file`. Lines that start with '#' are comments.
-# Measured on the iOS 26.5 simulator (iPhone 17 Pro). Porting them is DENG follow-up work: remove
-# a name here when its test runs on the simulator. A test that is not listed and fails is a
-# failure of the run.
+# run on the iOS simulator (DENG-891, DENG-899), one exact CTest name per line, grouped by
+# reason. It is passed to `ctest --exclude-from-file`. Lines that start with '#' are comments.
+# Measured on the iOS 26.5 simulator (iPhone 17 Pro). A test that is not listed and fails is a
+# failure of the run. Tests that need something the simulator lacks (a Base-tier GPU, the
+# cooker, an OS file watcher) SKIP there instead of being listed. Test data reaches the bundle
+# through de_add_test (DeTesting.cmake, de__ios_bundle_test_data).
 
-# ---- not-built (12): The test target does not compile for iOS (Cocoa or desktop-only sources, or -Werror on code the iOS build leaves unused). The runner checks that only these fail to build.
+# ---- not-built (5): The test target does not compile for iOS. The runner checks that only these fail to build.
+# AudioToolbox HAL device APIs (CoreAudio/AudioHardware.h) are macOS-only.
 audio_coreaudio_NOT_BUILT
-editor_ui_NOT_BUILT
+# The helpers use macOS-only Metal API (MTLCopyAllDevices, CAMetalLayer.displaySyncEnabled).
 gpu_metal_NOT_BUILT
-gpu_queries_NOT_BUILT
-render_brdf_NOT_BUILT
-render_ibl_layers_NOT_BUILT
+# Needs the tools library (dpak_writer.h); the iOS build has DE_BUILD_TOOLS=OFF.
 render_irradiance_ssgi_NOT_BUILT
+# Links de_cooker, a tools library the iOS build does not have.
 render_pt_reference_NOT_BUILT
-render_standard_NOT_BUILT
-render_standard_layers_NOT_BUILT
-render_transmission_NOT_BUILT
+# window_cocoa.m checks NSWindow state through AppKit.
 window_NOT_BUILT
 
-# ---- repo-files (149): The test reads repository or build-tree files by path (test data, manifests, goldens, scripts). The simulator cannot read /Volumes, and the iOS tests must not read repo files by path: these need their data in the test bundle.
-action_toml.load_basic_file
-asset.asset_system.destroy_frees_everything
-asset.asset_system.manifest_load_vfs
-asset.asset_system.set_locale
-asset.manifest.defaults_overlay
-asset.manifest.example_parses
-asset.manifest.malformed_toml
-asset.manifest.oom_sweep
-asset_events.events.evicted_through_world
-asset_events.events.loaded_failed
-asset_events.events.no_events_flag
-asset_events.events.null_emit_fn
-asset_events.events.request_done
-asset_events.events.resource_ref
-asset_events.events.two_frame_lifetime
-asset_events.events.update_no_alloc
-asset_host.bundle_ready
-asset_host.bundle_ready_uncapped
-asset_load.load.bundle_ready
-asset_pipeline.pipeline.zstd_payload
-asset_resolve.resolve.deterministic_order
-asset_resolve.resolve.example_bundles
-asset_resolve.resolve.oom_sweep
-asset_resolve.resolve.system_load
-asset_scene.blob.roundtrip
-asset_scene.prefab.instantiate_parent
-asset_scene.scene.asset_ref_dependency
-asset_scene.scene.cook_deterministic
-asset_scene.scene.cook_roundtrip
-asset_scene.scene.format_rejects_damage
-asset_scene.scene.import_errors
-asset_scene.scene.migrate_on_instantiate
-asset_scene.scene.unknown_component
-bin.golden_bytes
-context_stack.contexts_toml
-core.cvar.toml_roundtrip
-core.cvar.toml_unknown_pending
-core_cvar_shipping.cvar.toml_roundtrip
-core_cvar_shipping.cvar.toml_unknown_pending
-dmath.golden_bitwise
-editor_animation_service.absent_capability_is_unsupported
-editor_animation_service.bounded_set_idles_out_and_cleans_up
-editor_animation_service.busy_then_cooked_pose_and_version_elision
-editor_animation_service.explicit_errors_match_the_mock
-editor_foliage.a_100m_brush_at_4_per_m2_is_stored_in_full
-editor_foliage.a_copy_of_a_layer_larger_than_the_edit_arena_takes_every_page
-editor_foliage.a_duplicated_layer_gets_its_own_copy_of_the_pages
-editor_foliage.a_page_write_that_runs_out_of_pages_changes_nothing
-editor_foliage.a_version_1_layer_loads_onto_pages
-editor_foliage.align_to_normal_tilts_on_the_terrain_and_survives_undo
-editor_foliage.an_edit_whose_undo_data_does_not_fit_fails_with_a_message
-editor_foliage.bad_ops_are_refused
-editor_foliage.capability_and_info_shape
-editor_foliage.despawning_a_layer_larger_than_the_edit_arena_chunks_the_clear
-editor_foliage.despawning_a_layer_takes_its_pages_and_undo_restores_them
-editor_foliage.erase_at_full_strength_clears_the_brush_and_keeps_other_types
-editor_foliage.instances_report_ten_floats_each_and_filter_by_type
-editor_foliage.loaded_pages_join_the_scene_of_their_layer
-editor_foliage.paint_places_on_the_surface_and_undo_redo_restore_it
-editor_foliage.painting_again_keeps_spacing_and_the_same_seed_is_deterministic
-editor_foliage.removing_the_component_takes_the_pages_and_undo_restores_them
-editor_foliage.scatter_reruns_deterministically_keeps_painted_and_clears
-editor_foliage.the_layer_round_trips_through_the_text_format
-editor_foliage.type_reports_the_asset_or_an_error
-editor_foliage.undoing_a_prefab_instantiate_takes_its_pages_and_redo_brings_them_back
-editor_model_info_async.model_info_async.capacity_deadline_and_failure
-editor_model_info_async.model_info_async.epoch_reset_shutdown_and_reentrant_send_release_once
-editor_model_info_async.model_info_async.failed_load_returns_legacy_not_found
-editor_model_info_async.model_info_async.held_load_does_not_wait_and_serializes_on_completion
-editor_model_info_async.model_info_async.oversized_cold_and_warm_responses_return_busy
-editor_model_info_async.model_info_async.warm_query_succeeds_with_full_pending_queue
-editor_scene_text.scene_text.determinism_golden
-engine.host_run_api_version_mismatch
-engine.host_run_bad_game_toml
-engine.host_run_call_order
-engine.host_run_game_toml_arg
-engine.host_run_init_failure
-engine.host_run_missing_game_toml_uses_defaults
-engine.host_run_no_game
-engine_offscreen.failed_init_unwinds_without_video_or_shutdown_callback
-engine_offscreen.null_gpu_renderer_hooks_and_extract_pipelined
-engine_offscreen.null_gpu_renderer_hooks_and_extract_unpipelined
-engine_offscreen.public_cli_selects_mode_before_game_init
-engine_offscreen.public_descriptor_runs_extract_without_video
-engine_offscreen.unavailable_video_driver_does_not_block_offscreen_startup
-game_toml.bad_types
-game_toml.cvars_applied
-game_toml.full
-game_toml.unknown_key_warns
-glyphs.ids_documented
-gpu_backends.backends.d3d12_srv_offset
-headless.dev_dir_option
-headless.engine_assets
-headless.minimal_game.spin_fixed
-headless.minimal_game.spin_variable
-headless.no_window
-headless.sigterm_quit
-host_physics.editor_session_attaches_after_init
-host_physics.editor_session_keeps_the_games_world
-host_physics.game_toml_attach_before_init
-host_physics.no_physics_by_default
+# ---- platform (5): The test needs a desktop platform feature that iOS does not have.
+# SDL on iOS cannot init the events subsystem without video (UIKit owns the event loop).
+de_tp_smoke_sdl3.events_without_video
+# iOS has one full-screen window, created by the host: no second window, no focus loss to another window.
 input_capture_window.native_focus_start_loss_return_and_escape
 input_capture_window.native_replacement_window_and_text_handoff
-loop.host_run_frames_arg
-math.transform.golden_bitwise
-owned_game.host_owned_game.public_game_runs_and_host_releases_transferred_modules
-owned_game.host_owned_game.self_destroyed_ui_is_not_destroyed_twice
-owned_probe.host_owned_probe.source_probe_fixture_loads_exact_bytes_without_gpu
-physics2d_character.platformer_character2d_golden
-physics2d_manifold.pipeline_golden_four_workers
-physics2d_manifold.pipeline_golden_no_tasks
-physics2d_narrow.golden_vector
-physics2d_query.golden_vector
-physics2d_shapes.golden_vector
-physics2d_solver_parallel.golden_scenarios_no_tasks
-physics2d_solver_parallel.golden_scenarios_workers_1_4_8
-physics_broadphase.test_pair_vector_golden
-physics_hull.golden_vector
-physics_narrow.golden_vector
-physics_query_ray.golden_vector
-record_replay.golden_recording_checksums
-record_replay.schema_mismatch_rejected
-render_classify.classify.layout_match
-render_clustered_lights.clustered_lights.layout_match
-render_forward_transparent.forward.layout_match
-render_gpu_scene.gpu_scene.layout_match
-render_ibl_exposure.ibl.layout_match
-render_material_instances.materials.material_params_layout_match
-render_meshlet_cull.meshlet_cull.layout_match
-render_picking.picking.layout_match
-render_raster_alpha.raster_alpha.layout_and_opaque_shaders
-render_raster_compute.raster_compute.layout_match
-render_raster_mesh.raster_mesh.layout_match
-render_resolve.resolve.layout_match
-render_sss.sss.sss_layout_match
-render_vis.vis.layout_match
-rng.golden
-streaming.world_partition_open
-text.doc_multi_objects
-text.golden_all_kinds_reads_back
-text.golden_nested
-text.golden_output
-text.roundtrip_all_kinds
-text_layout.bidi.unicode_15_1_character_conformance
-text_layout.linebreak.unicode_15_1_conformance
-text_layout.linebreak.unicode_15_1_grapheme_conformance
-ui_layout.ui_style_resolve.registered_asset_blob_and_real_hot_reload_keep_old_on_error
-ui_layout.ui_stylesheet_files.asset_sheets_report_source_and_errors
-zero_alloc.frames_1000
-
-# ---- gpu-tier (28): The test needs a GPU feature the simulator GPU lacks (below the Base tier: timestamps, the renderer, Metal layer details).
-engine_window.default_surface_allows_game_owned_renderer
-owned_probe.host_owned_probe.packed_probe_fixture_loads_exact_bytes_without_gpu
-render_denoise_framework.denoise_framework.atrous_edge
-render_denoise_framework.denoise_framework.canonical_material_lookup
-render_denoise_framework.denoise_framework.changing_signal_channel_semantics_resets_history
-render_denoise_framework.denoise_framework.clamp_and_determinism
-render_denoise_framework.denoise_framework.equal_luminance_color_edges_survive_spatial_filtering
-render_denoise_framework.denoise_framework.luminance_clamp_recovers_black_and_near_black_history
-render_denoise_framework.denoise_framework.raster_jitter_reprojects_without_surface_motion
-render_denoise_framework.denoise_framework.reproject_validation
-render_denoise_framework.denoise_framework.reset_resize_views_signals
-render_denoise_framework.denoise_framework.scalar_pair_clamp_does_not_rescale_visibility_with_distance
-render_denoise_framework.denoise_framework.spatial_variance_uses_squared_weights
-render_denoise_framework.denoise_framework.temporal_converge
-render_denoise_framework.denoise_framework.variance_respects_material_and_light_identity_boundaries
-render_palette_dither.palette.output_histogram_and_static_dither
-render_pixel_art.pixel.fractional_letterbox_and_scroll_match_pixel_coverage
-render_pixel_art.pixel.fractional_minification_matches_linear_coverage
-render_pixel_art.pixel.fractional_sharp_interior_readback
-render_pixel_art.pixel.fractional_two_point_five_matches_pixel_coverage
-render_pixel_art.pixel.integer_five_letterbox_readback
-render_pixel_art.pixel.integer_four_readback
-render_pixel_art.pixel.smooth_border_residual_readback
-render_sprite_unlit.sprite_unlit.atlas_region_and_flip
-render_sprite_unlit.sprite_unlit.exact_grey_ramp_and_palette_opaque
-render_sprite_unlit.sprite_unlit.exact_grey_ramp_and_palette_translucent
-sprite_sort.bench_fifty_thousand
-surface.metal_layer_class
-
-# ---- subprocess (13): The test starts another process or tool (cmake -P, python, a second executable), which simctl spawn does not support.
-debugger.generated_formats
-debugger.native_lldb
-host_game_bad_version
-host_game_missing_callback
-host_game_missing_library
-host_game_missing_symbol
-host_game_run
-host_game_shader
-net_sim_noop_release
-net_sim_noop_shipping
-selftest.deliberate_failure
-selftest.runner_cli
-zero_alloc_selftest_names_tag
-
-# ---- platform (4): The test needs a desktop platform feature (cursor, clipboard, SDL video init, file watching).
-asset_hot_reload.hot_reload.real_watcher
-de_tp_smoke_sdl3.events_without_video
+# The simulator pasteboard does not round-trip for a process started with simctl spawn (reads return empty).
 devices.clipboard_roundtrip
+# iOS has no mouse cursor shapes (de_platform_cursor_set returns DE_ERR_UNSUPPORTED).
 devices.cursor_and_mouse_modes
 
-# ---- timing (1): Timing budget assertions that the simulator does not meet reliably.
-ui_layout.ui_style_resolve.theme_2000_node_budget_and_idle_counter
+# ---- host-only (4): The test runs host tools against the build, or an app the simulator only starts through simctl launch.
+# Python and lldb on the Mac run the visualizer generator and attach to the test binary.
+debugger.generated_formats
+debugger.native_lldb
+# A de_add_game executable is a UIKit app on iOS: simctl spawn never returns from it. The ios_sample smoke tests (ctest -L ios-sim) cover the game host on iOS.
+host_game_run
+host_game_shader
+
+# ---- known-failure (2): Fails on main too until DENG-902 lands (research is fixing it there).
+# Alloc guard: on the simulator (Debug, MPACK_DEBUG=1) the mpack writer tracking also allocates.
+editor_animation_service.busy_then_cooked_pose_and_version_elision
+# Teardown destroys the world before the asset system; the simulator run crashes in de__asset_events_detach.
+streaming.world_partition_open

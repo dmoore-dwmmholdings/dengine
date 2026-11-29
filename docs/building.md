@@ -520,11 +520,22 @@ so tests built there fail to load their libraries. This also keeps the rule that
 simulator never reads repository files by path. The build runs with `-k 0`; the tests that do not
 compile for iOS get a failing `<name>_NOT_BUILT` entry, so a newly broken test fails the run.
 
-`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 207 of the 3201
-unit tests that do not run on the simulator yet: 12 that do not compile for iOS, 149 that read
-test data from the repository by path, 28 that need a GPU feature the simulator lacks, 13 that
-start another process or tool, 4 that need a desktop platform feature and 1 timing budget.
-Remove a name when its test is ported.
+**Test data in the bundle (DENG-899).** Tests find their data through path macros
+(`DE_TEST_DATA_DIR="..."` and the like). On iOS, `de_add_test()` copies each such path that is
+under the repository into `<test>.app/test_data/<path from the repository root>` after the build,
+and rewrites the macro to point there, so the test reads its own bundle. A macro that names the
+repository root itself is left alone unless the target sets `DE_IOS_TEST_ROOT_PATHS` to the
+subpaths to copy. A test made with plain `add_executable()` calls `de_ios_test_data(<target>)`.
+Script tests (`cmake -P`) that run a test executable pass `${DE_TEST_RUN_EMULATOR_ARG}`, which
+runs it through `sim_exec.sh` in a cross build. Tests that need what the simulator does not have
+SKIP: a Base-tier GPU (`de_test_require_base_device`, `tests/support/render_device.h`), the
+in-process cooker (`DE_HAS_COOKER`), an OS file watcher (the UI hot-reload tests send the change
+notification themselves).
+
+`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 16 of the 3369
+unit tests that do not run on the simulator: 5 that do not compile for iOS (macOS-only
+frameworks or tools libraries), 5 that need a desktop platform feature, 4 host-only tests and 2
+known failures on main (DENG-902). Remove a name when its test is ported.
 
 **Smoke tests (`ios-sim` label).** `examples/ios_sample` registers them in the `ios-sim-debug`
 build (`RESOURCE_LOCK ios-sim`, so they run one at a time). Without `DE_IOS_SIM_UDIDS` each
