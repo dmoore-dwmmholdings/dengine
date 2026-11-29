@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Info.plist of a dengine iOS / iPadOS app (cmake/DeIos.cmake, DENG-886). Generated per target
-     with configure_file(@ONLY). DENG-889 adds icons, a launch storyboard and per-game keys. -->
+<!-- Info.plist of a dengine iOS / iPadOS app (cmake/DeIos.cmake, DENG-886, DENG-889). Configured
+     per target with configure_file(@ONLY); the build then merges the asset catalog's keys
+     (CFBundleIcons, from actool) into it. The bundle id, versions, display name, device family,
+     orientations and launch screen come from de_ios_bundle() arguments or their DE_IOS_* cache
+     defaults. A game can pass its own template (de_ios_bundle INFO_PLIST) with the same DE_IOS_ variables. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -21,7 +24,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>@DE_IOS_VERSION@</string>
 	<key>CFBundleVersion</key>
-	<string>@DE_IOS_VERSION@</string>
+	<string>@DE_IOS_BUILD_NUMBER@</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>@DE_IOS_PLATFORM_NAME@</string>
@@ -37,10 +40,10 @@
 		<string>arm64</string>
 		<string>metal</string>
 	</array>
-	<!-- An empty launch screen: without UILaunchScreen (or a storyboard) iOS runs the app in a
-	     letterboxed legacy screen size, not at the device's native resolution. -->
-	<key>UILaunchScreen</key>
-	<dict/>
+	<!-- The launch screen: UILaunchScreen (with the catalog's LaunchBackground colour) or
+	     UILaunchStoryboardName. Without either, iOS runs the app in a letterboxed legacy screen
+	     size, not at the device's native resolution. -->
+@DE_IOS_LAUNCH_XML@
 	<key>UIRequiresFullScreen</key>
 	<true/>
 	<key>UIStatusBarHidden</key>
@@ -48,18 +51,9 @@
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UISupportedInterfaceOrientations</key>
-	<array>
-		<string>UIInterfaceOrientationPortrait</string>
-		<string>UIInterfaceOrientationLandscapeLeft</string>
-		<string>UIInterfaceOrientationLandscapeRight</string>
-	</array>
+	<array>@DE_IOS_ORIENTATIONS_XML@</array>
 	<key>UISupportedInterfaceOrientations~ipad</key>
-	<array>
-		<string>UIInterfaceOrientationPortrait</string>
-		<string>UIInterfaceOrientationPortraitUpsideDown</string>
-		<string>UIInterfaceOrientationLandscapeLeft</string>
-		<string>UIInterfaceOrientationLandscapeRight</string>
-	</array>
+	<array>@DE_IOS_IPAD_ORIENTATIONS_XML@</array>
 	<!-- ProMotion: let CAMetalLayer drive up to 120 Hz on iPhone (iPad Pro needs no key). -->
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>

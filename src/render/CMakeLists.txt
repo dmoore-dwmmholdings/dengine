@@ -126,6 +126,21 @@ if(TARGET de_render)
     if(DE_BUILD_TOOLS AND TARGET de_tp_slang AND NOT CMAKE_CROSSCOMPILING)
         set(_de_esh_cook ON)
     endif()
+    set(_de_esh_tool de_engine_shaders_tool)
+    set(_de_esh_tool_dep de_engine_shaders_tool)
+    # DENG-893: an iOS cross build runs the host's de-engine-shaders (DE_HOST_TOOLS_DIR) with the
+    # SDK environment, so the embedded metallibs are iOS ones (cmake/DeHostTools.cmake).
+    if(NOT _de_esh_cook AND IOS)
+        include(DeHostTools)
+        de_host_tool(_de_esh_host de-engine-shaders)
+        if(_de_esh_host)
+            set(_de_esh_cook ON)
+            set(_de_esh_tool ${DE_HOST_COOK_ENV} "${_de_esh_host}")
+            set(_de_esh_tool_dep "${_de_esh_host}")
+            message(STATUS "Engine shaders: cooked by the host tool ${_de_esh_host} "
+                           "(${DE_IOS_SDK})")
+        endif()
+    endif()
     if(NOT _de_esh_cook)
         message(STATUS "Engine shaders: not cooked at build time (tools off, no Slang, or a cross "
                        "build): only Debug and Dev builds with the cooker have the renderer's own "
@@ -170,10 +185,10 @@ if(TARGET de_render)
             endif()
             add_custom_command(
                 OUTPUT "${_de_esh_dir}/${_name}.dshd"
-                COMMAND de_engine_shaders_tool --root "${DE_ROOT_DIR}/shaders"
+                COMMAND ${_de_esh_tool} --root "${DE_ROOT_DIR}/shaders"
                         --cache "${_de_esh_cache}" --name "${_name}" --source "${_source}"
                         --out "${_de_esh_dir}/${_name}.dshd" ${_args}
-                DEPENDS de_engine_shaders_tool ${_de_esh_slang}
+                DEPENDS ${_de_esh_tool_dep} ${_de_esh_slang}
                 COMMENT "Cooking engine shader ${_name} (${_source})"
                 VERBATIM)
             list(APPEND _de_esh_blobs "${_de_esh_dir}/${_name}.dshd")
