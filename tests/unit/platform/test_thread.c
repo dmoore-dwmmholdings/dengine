@@ -218,7 +218,10 @@ TEST(thread, mutex_contention) {
 
 /* ---------- rwlock ---------- */
 
-enum { RW_WRITERS = 8, RW_READERS = 8 };
+/* DENG-910: 8 writers and 8 readers on one lock cost ~1.7 s idle but scale with host load
+ * (lock-holder preemption: 12 concurrent copies take ~21 s), which reached the 60 s timeout on a
+ * loaded host. 20000 writes each still gives the torn-read check millions of read/write overlaps. */
+enum { RW_WRITERS = 8, RW_READERS = 8, RW_ITERS = 20000 };
 
 typedef struct rw_shared {
     de_rwlock l;
@@ -229,7 +232,7 @@ typedef struct rw_shared {
 
 static i32 rw_writer_fn(void *user) {
     rw_shared *s = (rw_shared *)user;
-    for (u32 i = 0; i < CONTENTION_ITERS; i++) {
+    for (u32 i = 0; i < RW_ITERS; i++) {
         de_rwlock_write_lock(&s->l);
         s->a++;
         s->b++;
@@ -293,8 +296,8 @@ TEST(thread, rwlock) {
     de_atomic_store_u32(&s.writers_done, 1, DE_ATOMIC_RELEASE);
     join_n(rd, RW_READERS);
 
-    EXPECT_EQ(s.a, (u64)RW_WRITERS * CONTENTION_ITERS);
-    EXPECT_EQ(s.b, (u64)RW_WRITERS * CONTENTION_ITERS);
+    EXPECT_EQ(s.a, (u64)RW_WRITERS * RW_ITERS);
+    EXPECT_EQ(s.b, (u64)RW_WRITERS * RW_ITERS);
     EXPECT_EQ(de_atomic_load_u64(&s.torn, DE_ATOMIC_RELAXED), 0u);
     EXPECT_GE(de_atomic_load_u64(&s.reads, DE_ATOMIC_RELAXED), (u64)RW_READERS);
     de_rwlock_destroy(&s.l);

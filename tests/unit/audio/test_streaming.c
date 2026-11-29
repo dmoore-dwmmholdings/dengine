@@ -1,15 +1,15 @@
 #include "streaming_playback.h"
 TEST(audio_streaming, opus_sixty_seconds_at_loaded_speed) {
-    streaming_playback(true, false, STREAMING_LOADED_SPEED);
+    streaming_playback(true, false, STREAMING_LOADED_SPEED, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
 TEST(audio_streaming, vorbis_sixty_seconds_at_loaded_speed) {
-    streaming_playback(false, false, STREAMING_LOADED_SPEED);
+    streaming_playback(false, false, STREAMING_LOADED_SPEED, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
-TEST(audio_streaming, opus_loop_points_without_underrun) {
-    streaming_playback(true, true, STREAMING_LOADED_SPEED);
+TEST(audio_streaming, opus_loop_points_at_loaded_speed) {
+    streaming_playback(true, true, STREAMING_LOADED_SPEED, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
-TEST(audio_streaming, vorbis_loop_points_without_underrun) {
-    streaming_playback(false, true, STREAMING_LOADED_SPEED);
+TEST(audio_streaming, vorbis_loop_points_at_loaded_speed) {
+    streaming_playback(false, true, STREAMING_LOADED_SPEED, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
 TEST(audio_streaming, worker_starvation_is_silence_and_counted) {
     de__sound_asset *asset = source_cooked(true, 48000 * 2, false);
@@ -51,10 +51,10 @@ TEST(audio_streaming, decoder_seek_uses_tables_and_matches_linear_reference) {
 }
 
 TEST(audio_streaming, opus_sixty_seconds_realtime) {
-    streaming_playback(true, false, 1u);
+    streaming_playback(true, false, 1u, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
 TEST(audio_streaming, vorbis_sixty_seconds_realtime) {
-    streaming_playback(false, false, 1u);
+    streaming_playback(false, false, 1u, STREAMING_LOADED_UNDERRUN_PERCENT);
 }
 
 static void opus_seek_cases(u32 channels, bool noise) {

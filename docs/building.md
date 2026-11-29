@@ -56,7 +56,10 @@ cmake --list-presets=all                        # the presets this host can use
 - Strict timing checks are in separate tests with the label `bench` that run only in `Release`
   and `Shipping` (`ctest -C Release -L bench` on an idle host). The default tests use a loaded
   budget. Examples: `ui_style_strict` (DENG-903) and `audio_streaming_strict`, the 8x streaming
-  pace (DENG-906).
+  pace (DENG-906) plus zero-underrun 1x playback (DENG-910; the default allows 1% underrun
+  blocks), and `text_shape_cache_strict` (DENG-910). `render_taa` drains the GPU each frame
+  in its steady-allocation loop, because the command-list pool grows while a loaded host retires
+  frames late.
 
 ## Prerequisites
 
