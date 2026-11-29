@@ -29,7 +29,7 @@ endif()
 
 # DENG-317 real retained commands, ownership and allocation/performance checks.
 if(TARGET de_ui)
- de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS ui)
+ de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS unit ui)
  target_include_directories(test_ui_draw PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 if(TARGET test_ui_draw AND TARGET de_gpu_metal)
@@ -37,6 +37,9 @@ if(TARGET test_ui_draw AND TARGET de_gpu_metal)
 endif()
 if(TARGET test_ui_draw AND DE_BUILD_TOOLS AND DE_HAS_RENDER)
  target_compile_definitions(test_ui_draw PRIVATE "DE_UI_DRAW_ASSET_ROOT=\"${DE_ROOT_DIR}\"")
+ # DENG-905: the iOS bundle copy (DENG-899) of what the asset manifests below read.
+ set_property(TARGET test_ui_draw PROPERTY DE_IOS_TEST_ROOT_PATHS
+  tests/unit/ui/assets.toml tests/golden/ui tests/data/fonts/latin)
 endif()
 
 # DENG-322 real world-root layout/ray routing and integer internal UI geometry.
