@@ -1,0 +1,6 @@
+# Project file of examples/ios_sample.
+[game]
+name = "iOS Sample"
+
+[timing]
+frame_cap_hz = 60

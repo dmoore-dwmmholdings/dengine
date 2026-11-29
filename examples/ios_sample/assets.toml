@@ -1,0 +1,5 @@
+# examples/ios_sample: the game's assets. de_add_game(ASSETS) cooks them into game.dpak (every
+# build type on iOS; Release and Shipping on desktop). Desktop Debug and Dev builds cook
+# shaders/rect.slang in-process from the copy in the game directory.
+[assets]
+"shaders/ios_sample_rect" = { type = "shader", source = "shaders/rect.slang" }
