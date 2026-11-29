@@ -307,9 +307,11 @@ function(de__game_pack game dir manifest pack)
 endfunction()
 
 # DENG-893: the iOS form of de__game_pack(), in every build type (iOS has no in-process cooker).
-# The host de-cook runs under DE_HOST_COOK_ENV so that its metallibs are for this SDK. dpak has
-# no iOS platform id yet, so the pack is cooked as `--platform macos` (Metal). Its own cache:
-# the cook cache key does not see the SDK environment.
+# The host de-cook runs under DE_HOST_COOK_ENV so that its metallibs are for this SDK. DENG-895:
+# the pack is cooked as `--platform ios` (iphoneos) or `--platform ios-simulator`
+# (iphonesimulator), with ASTC textures; the runtime rejects a pack for another platform. Each
+# SDK keeps its own cache directory (the cache key also holds the platform and the deployment
+# target).
 function(de__game_pack_ios game dir manifest pack)
     de_host_tool(host_cook de-cook)
     if(NOT host_cook)
@@ -326,12 +328,17 @@ function(de__game_pack_ios game dir manifest pack)
     set(out "${dir}/${pack}.dpak")
     set(cache "${CMAKE_CURRENT_BINARY_DIR}/${game}_decache_${DE_IOS_SDK}")
     file(MAKE_DIRECTORY "${cache}")
+    if(DE_IOS_SDK STREQUAL "iphonesimulator")
+        set(platform ios-simulator)
+    else()
+        set(platform ios)
+    endif()
     add_custom_command(
         OUTPUT "${out}"
-        COMMAND ${DE_HOST_COOK_ENV} "${host_cook}" cook "${manifest}" --platform macos
+        COMMAND ${DE_HOST_COOK_ENV} "${host_cook}" cook "${manifest}" --platform ${platform}
                 --out "${dir}" --pack-name "${pack}" --cache "${cache}" --quiet
         DEPENDS "${host_cook}" ${inputs}
-        COMMENT "Cooking ${game} assets into ${pack}.dpak (host de-cook, ${DE_IOS_SDK})"
+        COMMENT "Cooking ${game} assets into ${pack}.dpak (host de-cook, ${platform})"
         VERBATIM)
     add_custom_target(${game}_pack DEPENDS "${out}")
     set_target_properties(${game}_pack PROPERTIES FOLDER "dengine/games")

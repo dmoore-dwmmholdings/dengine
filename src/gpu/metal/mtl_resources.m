@@ -51,6 +51,12 @@ static const MTLPixelFormat k_formats[DE_FMT_COUNT_] = {
     [DE_FMT_BC6H_UFLOAT] = MTLPixelFormatBC6H_RGBUfloat,
     [DE_FMT_BC7_UNORM] = MTLPixelFormatBC7_RGBAUnorm,
     [DE_FMT_BC7_SRGB] = MTLPixelFormatBC7_RGBAUnorm_sRGB,
+    [DE_FMT_ASTC_4X4_UNORM] = MTLPixelFormatASTC_4x4_LDR,
+    [DE_FMT_ASTC_4X4_SRGB] = MTLPixelFormatASTC_4x4_sRGB,
+    [DE_FMT_ASTC_6X6_UNORM] = MTLPixelFormatASTC_6x6_LDR,
+    [DE_FMT_ASTC_6X6_SRGB] = MTLPixelFormatASTC_6x6_sRGB,
+    [DE_FMT_ASTC_8X8_UNORM] = MTLPixelFormatASTC_8x8_LDR,
+    [DE_FMT_ASTC_8X8_SRGB] = MTLPixelFormatASTC_8x8_sRGB,
 };
 
 u32 de__mtl_pixel_format(de_gpu_format f) {
@@ -84,7 +90,17 @@ static MTLTextureDescriptor *texture_descriptor(de_gpu_device *d, const de_gpu_t
                             de__gpu_format_name(desc->format));
         return nil;
     }
-    if (de__gpu_format_is_compressed(desc->format) && !dev.supportsBCTextureCompression) {
+    /* DENG-895: ASTC needs an Apple GPU (family Apple2+: every iOS device, the simulator on
+     * Apple silicon, Apple-silicon Macs); BC needs supportsBCTextureCompression. */
+    if (de__gpu_format_is_astc(desc->format)) {
+        if (![dev supportsFamily:MTLGPUFamilyApple2]) {
+            *err = de__gpu_fail(d, DE_ERR_UNSUPPORTED,
+                                "metal: texture \"%s\": the device has no ASTC texture "
+                                "compression (%s)",
+                                name, de__gpu_format_name(desc->format));
+            return nil;
+        }
+    } else if (de__gpu_format_is_compressed(desc->format) && !dev.supportsBCTextureCompression) {
         *err = de__gpu_fail(d, DE_ERR_UNSUPPORTED,
                             "metal: texture \"%s\": the device has no BC texture compression (%s)",
                             name, de__gpu_format_name(desc->format));

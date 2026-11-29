@@ -135,7 +135,19 @@ static inline bool de_cooked_texture_format_block(u32 format, de_cooked_texture_
     case DE_FMT_BC6H_UFLOAT:
     case DE_FMT_BC7_UNORM:
     case DE_FMT_BC7_SRGB:
+    case DE_FMT_ASTC_4X4_UNORM: /* DENG-895: ASTC, 16 bytes per block of any size */
+    case DE_FMT_ASTC_4X4_SRGB:
         w = h = 4;
+        b = 16;
+        break;
+    case DE_FMT_ASTC_6X6_UNORM:
+    case DE_FMT_ASTC_6X6_SRGB:
+        w = h = 6;
+        b = 16;
+        break;
+    case DE_FMT_ASTC_8X8_UNORM:
+    case DE_FMT_ASTC_8X8_SRGB:
+        w = h = 8;
         b = 16;
         break;
     default:
@@ -152,7 +164,9 @@ static inline bool de_cooked_texture_format_block(u32 format, de_cooked_texture_
 /** True for the sRGB formats. */
 static inline bool de_cooked_texture_format_is_srgb(u32 format) {
     return format == DE_FMT_RGBA8_SRGB || format == DE_FMT_BGRA8_SRGB ||
-           format == DE_FMT_BC1_SRGB || format == DE_FMT_BC3_SRGB || format == DE_FMT_BC7_SRGB;
+           format == DE_FMT_BC1_SRGB || format == DE_FMT_BC3_SRGB || format == DE_FMT_BC7_SRGB ||
+           format == DE_FMT_ASTC_4X4_SRGB || format == DE_FMT_ASTC_6X6_SRGB ||
+           format == DE_FMT_ASTC_8X8_SRGB;
 }
 
 /** Size of mip `mip` along an axis of `size` texels: max(1, size >> mip). */

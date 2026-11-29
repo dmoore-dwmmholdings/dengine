@@ -268,12 +268,28 @@ and `de-engine-shaders`). `cmake/DeHostTools.cmake` finds them (`de_host_tool()`
 `DE_HOST_COOK_ENV`, the command prefix that runs a host tool with `SDKROOT` set to the iOS SDK
 and `IPHONEOS_DEPLOYMENT_TARGET` set: Slang calls the Metal compiler without a target triple,
 so the metallibs it writes are for iOS (`air64-apple-ios17.0.0`, or `...-simulator` in a
-simulator build), not macOS. The cook cache key does not include the environment, so each
-cross build keeps its own cache (`<game>_decache_<sdk>` in its binary dir), never the host's.
+simulator build), not macOS. The cook cache key holds the platform and, for an iOS platform,
+`IPHONEOS_DEPLOYMENT_TARGET` (the Metal target; DENG-895), but not `SDKROOT`, so each cross
+build still keeps its own cache (`<game>_decache_<sdk>` in its binary dir), never the host's.
 
-- Game packs: `de_add_game(ASSETS)` cooks with the host `de-cook` (`--platform macos`: the pack
-  format has no iOS platform id yet) in every build type, because the iOS app cannot cook at
-  run time. At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
+- Game packs: `de_add_game(ASSETS)` cooks with the host `de-cook` in every build type, because
+  the iOS app cannot cook at run time: `--platform ios` for the device, `--platform
+  ios-simulator` for the simulator (DENG-895). The pack header has the platform, and an iOS app
+  refuses a pack cooked for another platform (also the other iOS one). Without `SDKROOT`,
+  `de-cook --platform ios|ios-simulator` sets it with `xcrun --sdk iphoneos|iphonesimulator`, and
+  sets `IPHONEOS_DEPLOYMENT_TARGET` to 17.0 when it is unset.
+- Textures: an iOS cook stores the compressed textures as ASTC LDR (Arm's astc-encoder,
+  `third_party/astcenc`), where a desktop cook stores BC. sRGB colour textures (BC1, BC3, BC7)
+  become ASTC sRGB; linear BC7, BC4 masks and BC5 normal maps become ASTC UNORM (BC4 stores r in
+  r, g and b; BC5 stores r and g, b 0). The block is 4x4 (8 bits a texel, about the quality of
+  BC7); the texture setting `astc_block = "6x6"` or `"8x8"` trades quality for size, and desktop
+  cooks ignore it. HDR textures and environments (BC6H on desktop) become RGBA16F, because ASTC
+  HDR is not in every Apple GPU family. Every Apple GPU from the A8 (`MTLGPUFamilyApple2`) samples
+  ASTC LDR, the iOS simulator on Apple silicon too; the Metal backend refuses an ASTC texture on
+  a GPU without it. A KTX2 source that is already BC cannot be cooked for iOS. The encode uses
+  `quality` (`fast`, `normal`, `high`: astcenc presets fast, medium, thorough) and is the same
+  for any number of cook threads. `examples/ios_sample` loads its texture as ASTC and logs
+  `ios_sample: texture ready: ASTC_4X4_SRGB ...` (CTest `ios_sim.ios_sample.astc_texture`). At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
   logs `mounted N pack(s) from game:/`.
 - Engine shaders: the renderer's Slang shaders are cooked by the host `de-engine-shaders` and
   embedded in the binary, the same as on macOS.
@@ -536,8 +552,7 @@ lines the tests look for start with `ios_sample: `.
 **CI.** GitHub Actions has no workflow for these tests; run the script on a Mac with Xcode and
 the iOS simulator runtimes.
 
-**Not yet.** Device signing and the use of the entitlements (DENG-890), an iOS platform id in
-the pack format, and ASTC textures (the cook uses the macOS formats).
+**Not yet.** Device signing and the use of the entitlements (DENG-890).
 
 ## Options
 

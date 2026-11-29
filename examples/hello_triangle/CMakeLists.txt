@@ -56,14 +56,19 @@ if(IOS)
         file(MAKE_DIRECTORY "${_ht_cache}")
         file(GLOB_RECURSE _ht_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false
              "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*" "${CMAKE_CURRENT_SOURCE_DIR}/textures/*")
-        # --platform macos: dpak has no iOS platform id (an iOS build reads macOS packs).
-        # DE_HOST_COOK_ENV (DENG-893) makes the host Metal compiler target this iOS SDK, so the
-        # metallibs are iOS (device) or iOS simulator ones, not macOS ones.
+        # --platform ios or ios-simulator (DENG-895): ASTC textures, and the pack's platform
+        # matches the build. DE_HOST_COOK_ENV (DENG-893) makes the host Metal compiler target
+        # this iOS SDK, so the metallibs are iOS (device) or iOS simulator ones.
+        if(DE_IOS_SDK STREQUAL "iphonesimulator")
+            set(_ht_platform ios-simulator)
+        else()
+            set(_ht_platform ios)
+        endif()
         add_custom_command(
             OUTPUT "${_ht_pack}"
             COMMAND ${DE_HOST_COOK_ENV} "${_ht_host_cook}" cook
                     "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml"
-                    --platform macos --out "${CMAKE_CURRENT_BINARY_DIR}/ios_pack"
+                    --platform ${_ht_platform} --out "${CMAKE_CURRENT_BINARY_DIR}/ios_pack"
                     --cache "${_ht_cache}" --pack-name hello --quiet
             DEPENDS "${_ht_host_cook}" "${CMAKE_CURRENT_SOURCE_DIR}/assets.toml" ${_ht_inputs}
             COMMENT "Cooking hello_triangle's shaders with the host de-cook (${DE_IOS_SDK})"

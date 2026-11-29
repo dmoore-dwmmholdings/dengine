@@ -2,7 +2,8 @@
  * cook_cmd.h: `de-cook cook`, the full cook of a project into a .dpak pack (SPEC §11.5, §11.7;
  * DENG-213). Tools only: the runtime never links it.
  *
- *   de-cook cook <assets.toml> --platform <windows|linux|macos> --out <dir> [options]
+ *   de-cook cook <assets.toml> --platform <windows|linux|macos|ios|ios-simulator>
+ *                --out <dir> [options]
  *
  * Steps:
  *   1. The manifest is checked with the `--check` code (check.h), with the cooker's registered

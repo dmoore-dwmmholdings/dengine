@@ -282,12 +282,12 @@ void de__vk_cmd_copy_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off, de_
 
 void de__vk_buffer_image_copy(const de__gpu_texture *t, VkImageAspectFlags aspect, u32 mip,
                               u32 layer, u64 offset, u32 row_pitch, VkBufferImageCopy *out) {
-    const bool bc = de__gpu_format_is_compressed(t->format);
+    const u32 bw = de__gpu_format_block_w(t->format);
     const u32 block = de__gpu_format_block_bytes(t->format);
     memset(out, 0, sizeof *out);
     out->bufferOffset = offset;
-    /* In texels: a BC row of blocks is 4 texel rows. */
-    out->bufferRowLength = block ? row_pitch / block * (bc ? 4u : 1u) : 0u;
+    /* In texels: a row of blocks is block-width texels per block. */
+    out->bufferRowLength = block ? row_pitch / block * bw : 0u;
     out->bufferImageHeight = 0; /* tightly packed rows of the mip */
     /* Copies touch one aspect: the depth of a depth-stencil texture. */
     out->imageSubresource.aspectMask =

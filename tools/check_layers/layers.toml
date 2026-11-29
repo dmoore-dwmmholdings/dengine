@@ -376,7 +376,11 @@ why = "physics, audio and anim never include each other (DENG-2); put the code i
 # Files under examples/ include only public headers (<dengine/de_*.h>), like a game. These
 # entries exempt one file each, with the reason. Remove an entry when its file no longer needs
 # engine internals (the check fails on an entry whose file is gone). None today: DENG-409 gave
-# hello_triangle's shader_glue.c a public API (de_shader.h) and removed it.
+# hello_triangle's shader_glue.c a public API (de_shader.h) and removed it. ios_sample's sample_texture.c is exempt (DENG-895).
+
+[[example_internal]]
+file = "examples/ios_sample/sample_texture.c"
+why = "iOS has no renderer below the Base tier, so ios_sample parses the cooked DTEX blob itself with the header-only render/formats/de_cooked_texture.h to prove the pack holds ASTC (DENG-895). Remove when a public cooked-texture API exists."
 
 [[allow]]
 from = "text"

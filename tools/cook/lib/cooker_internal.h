@@ -36,6 +36,10 @@ struct de_cooker {
     const de_allocator *alloc;
     de_task_system *tasks;
     de_cook_platform platform; /**< resolved */
+    /** DENG-895: iOS platforms only, the Metal deployment target the shader compiler sees
+     * (IPHONEOS_DEPLOYMENT_TARGET at create, "" when unset). Part of the cache key, so a cache
+     * never hands out metallibs for another target. "" on every other platform. */
+    char metal_target[32];
     bool verify;
     char *cache_dir; /**< copy, or NULL */
     size_t cache_dir_size;

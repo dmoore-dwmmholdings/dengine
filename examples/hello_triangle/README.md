@@ -79,6 +79,9 @@ build/dev/tools/cook/de-cook cook examples/hello_triangle/assets.toml --platform
 build/dev/examples/hello_triangle/hello_triangle --scene quad --pack build/hello_pack/hello.dpak
 ```
 
+An iOS build cooks its pack with the host `de-cook` at build time, as `--platform ios` (device)
+or `--platform ios-simulator` (DENG-895). A pack cooked for another platform does not load.
+
 ## Tests
 
 CTest runs each scene on each backend that the build has: `example_hello_triangle_<backend>` and

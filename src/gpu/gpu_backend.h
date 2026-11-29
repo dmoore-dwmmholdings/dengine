@@ -673,8 +673,13 @@ de_result de__gpu_fail(de_gpu_device *d, de_result r, const char *fmt, ...) DE_P
 bool de__gpu_format_is_depth(de_gpu_format f);
 bool de__gpu_format_is_compressed(de_gpu_format f);
 bool de__gpu_format_is_srgb(de_gpu_format f);
-/** Bytes per texel, or per 4x4 block for block-compressed formats; 0 for UNKNOWN. */
+/** Bytes per texel, or per block for block-compressed formats; 0 for UNKNOWN. */
 u32 de__gpu_format_block_bytes(de_gpu_format f);
+/** Block width and height in texels: 1 for uncompressed formats, 4 for BC, 4/6/8 for ASTC. */
+u32 de__gpu_format_block_w(de_gpu_format f);
+u32 de__gpu_format_block_h(de_gpu_format f);
+/** DENG-895: one of the DE_FMT_ASTC_* formats. */
+bool de__gpu_format_is_astc(de_gpu_format f);
 const char *de__gpu_format_name(de_gpu_format f);
 const char *de__gpu_kind_name(de__gpu_kind k);
 

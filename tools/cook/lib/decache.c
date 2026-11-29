@@ -196,6 +196,8 @@ static void key_compute(const de_cooker *c, const de__decache_probe *p, const u8
     key_u32(&s, DE__DECACHE_FORMAT);
     key_u32(&s, (u32)ZSTD_VERSION_NUMBER);
     key_u32(&s, (u32)c->platform);
+    if (c->platform == DE_COOK_PLATFORM_IOS || c->platform == DE_COOK_PLATFORM_IOS_SIMULATOR)
+        key_str(&s, c->metal_target); /* DENG-895; desktop keys are unchanged */
     key_u32(&s, p->importer_version);
     key_u64(&s, p->settings_hash);
     key_str(&s, p->type);

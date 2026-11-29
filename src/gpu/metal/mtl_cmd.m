@@ -269,7 +269,8 @@ de__mtl_copy_region de__mtl_copy_region_of(const de__gpu_texture *t, u32 mip, u3
         r.depth = dz ? dz : 1u;
         r.slice = 0;
     }
-    const u32 rows = de__gpu_format_is_compressed(t->format) ? (r.height + 3u) / 4u : r.height;
+    const u32 bh = de__gpu_format_block_h(t->format);
+    const u32 rows = (r.height + bh - 1u) / bh;
     r.bytes_per_row = row_pitch;
     r.bytes_per_image = row_pitch * rows;
     return r;

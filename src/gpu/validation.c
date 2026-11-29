@@ -19,37 +19,44 @@
 typedef struct fmt_info {
     const char *name;
     bool depth, compressed, srgb;
-    u32 block_bytes; /* per texel, or per 4x4 block when compressed */
+    u32 block_bytes; /* per texel, or per block when compressed */
+    u8 block_w, block_h; /* texels per block: 1x1 uncompressed, 4x4 BC, NxN ASTC */
 } fmt_info;
 
 static const fmt_info k_formats[DE_FMT_COUNT_] = {
-    [DE_FMT_UNKNOWN] = {"DE_FMT_UNKNOWN", false, false, false, 0},
-    [DE_FMT_R8_UNORM] = {"DE_FMT_R8_UNORM", false, false, false, 1},
-    [DE_FMT_RG8_UNORM] = {"DE_FMT_RG8_UNORM", false, false, false, 2},
-    [DE_FMT_RGBA8_UNORM] = {"DE_FMT_RGBA8_UNORM", false, false, false, 4},
-    [DE_FMT_RGBA8_SRGB] = {"DE_FMT_RGBA8_SRGB", false, false, true, 4},
-    [DE_FMT_BGRA8_UNORM] = {"DE_FMT_BGRA8_UNORM", false, false, false, 4},
-    [DE_FMT_BGRA8_SRGB] = {"DE_FMT_BGRA8_SRGB", false, false, true, 4},
-    [DE_FMT_R16_FLOAT] = {"DE_FMT_R16_FLOAT", false, false, false, 2},
-    [DE_FMT_RG16_FLOAT] = {"DE_FMT_RG16_FLOAT", false, false, false, 4},
-    [DE_FMT_RGBA16_FLOAT] = {"DE_FMT_RGBA16_FLOAT", false, false, false, 8},
-    [DE_FMT_R32_UINT] = {"DE_FMT_R32_UINT", false, false, false, 4},
-    [DE_FMT_RG32_UINT] = {"DE_FMT_RG32_UINT", false, false, false, 8},
-    [DE_FMT_R32_FLOAT] = {"DE_FMT_R32_FLOAT", false, false, false, 4},
-    [DE_FMT_RG32_FLOAT] = {"DE_FMT_RG32_FLOAT", false, false, false, 8},
-    [DE_FMT_RGB32_FLOAT] = {"DE_FMT_RGB32_FLOAT", false, false, false, 12},
-    [DE_FMT_RGBA32_FLOAT] = {"DE_FMT_RGBA32_FLOAT", false, false, false, 16},
-    [DE_FMT_R11G11B10_FLOAT] = {"DE_FMT_R11G11B10_FLOAT", false, false, false, 4},
-    [DE_FMT_RGB10A2_UNORM] = {"DE_FMT_RGB10A2_UNORM", false, false, false, 4},
-    [DE_FMT_D32_FLOAT] = {"DE_FMT_D32_FLOAT", true, false, false, 4},
-    [DE_FMT_D32_FLOAT_S8] = {"DE_FMT_D32_FLOAT_S8", true, false, false, 8},
-    [DE_FMT_BC1_SRGB] = {"DE_FMT_BC1_SRGB", false, true, true, 8},
-    [DE_FMT_BC3_SRGB] = {"DE_FMT_BC3_SRGB", false, true, true, 16},
-    [DE_FMT_BC4_UNORM] = {"DE_FMT_BC4_UNORM", false, true, false, 8},
-    [DE_FMT_BC5_UNORM] = {"DE_FMT_BC5_UNORM", false, true, false, 16},
-    [DE_FMT_BC6H_UFLOAT] = {"DE_FMT_BC6H_UFLOAT", false, true, false, 16},
-    [DE_FMT_BC7_UNORM] = {"DE_FMT_BC7_UNORM", false, true, false, 16},
-    [DE_FMT_BC7_SRGB] = {"DE_FMT_BC7_SRGB", false, true, true, 16},
+    [DE_FMT_UNKNOWN] = {"DE_FMT_UNKNOWN", false, false, false, 0, 1, 1},
+    [DE_FMT_R8_UNORM] = {"DE_FMT_R8_UNORM", false, false, false, 1, 1, 1},
+    [DE_FMT_RG8_UNORM] = {"DE_FMT_RG8_UNORM", false, false, false, 2, 1, 1},
+    [DE_FMT_RGBA8_UNORM] = {"DE_FMT_RGBA8_UNORM", false, false, false, 4, 1, 1},
+    [DE_FMT_RGBA8_SRGB] = {"DE_FMT_RGBA8_SRGB", false, false, true, 4, 1, 1},
+    [DE_FMT_BGRA8_UNORM] = {"DE_FMT_BGRA8_UNORM", false, false, false, 4, 1, 1},
+    [DE_FMT_BGRA8_SRGB] = {"DE_FMT_BGRA8_SRGB", false, false, true, 4, 1, 1},
+    [DE_FMT_R16_FLOAT] = {"DE_FMT_R16_FLOAT", false, false, false, 2, 1, 1},
+    [DE_FMT_RG16_FLOAT] = {"DE_FMT_RG16_FLOAT", false, false, false, 4, 1, 1},
+    [DE_FMT_RGBA16_FLOAT] = {"DE_FMT_RGBA16_FLOAT", false, false, false, 8, 1, 1},
+    [DE_FMT_R32_UINT] = {"DE_FMT_R32_UINT", false, false, false, 4, 1, 1},
+    [DE_FMT_RG32_UINT] = {"DE_FMT_RG32_UINT", false, false, false, 8, 1, 1},
+    [DE_FMT_R32_FLOAT] = {"DE_FMT_R32_FLOAT", false, false, false, 4, 1, 1},
+    [DE_FMT_RG32_FLOAT] = {"DE_FMT_RG32_FLOAT", false, false, false, 8, 1, 1},
+    [DE_FMT_RGB32_FLOAT] = {"DE_FMT_RGB32_FLOAT", false, false, false, 12, 1, 1},
+    [DE_FMT_RGBA32_FLOAT] = {"DE_FMT_RGBA32_FLOAT", false, false, false, 16, 1, 1},
+    [DE_FMT_R11G11B10_FLOAT] = {"DE_FMT_R11G11B10_FLOAT", false, false, false, 4, 1, 1},
+    [DE_FMT_RGB10A2_UNORM] = {"DE_FMT_RGB10A2_UNORM", false, false, false, 4, 1, 1},
+    [DE_FMT_D32_FLOAT] = {"DE_FMT_D32_FLOAT", true, false, false, 4, 1, 1},
+    [DE_FMT_D32_FLOAT_S8] = {"DE_FMT_D32_FLOAT_S8", true, false, false, 8, 1, 1},
+    [DE_FMT_BC1_SRGB] = {"DE_FMT_BC1_SRGB", false, true, true, 8, 4, 4},
+    [DE_FMT_BC3_SRGB] = {"DE_FMT_BC3_SRGB", false, true, true, 16, 4, 4},
+    [DE_FMT_BC4_UNORM] = {"DE_FMT_BC4_UNORM", false, true, false, 8, 4, 4},
+    [DE_FMT_BC5_UNORM] = {"DE_FMT_BC5_UNORM", false, true, false, 16, 4, 4},
+    [DE_FMT_BC6H_UFLOAT] = {"DE_FMT_BC6H_UFLOAT", false, true, false, 16, 4, 4},
+    [DE_FMT_BC7_UNORM] = {"DE_FMT_BC7_UNORM", false, true, false, 16, 4, 4},
+    [DE_FMT_BC7_SRGB] = {"DE_FMT_BC7_SRGB", false, true, true, 16, 4, 4},
+    [DE_FMT_ASTC_4X4_UNORM] = {"DE_FMT_ASTC_4X4_UNORM", false, true, false, 16, 4, 4},
+    [DE_FMT_ASTC_4X4_SRGB] = {"DE_FMT_ASTC_4X4_SRGB", false, true, true, 16, 4, 4},
+    [DE_FMT_ASTC_6X6_UNORM] = {"DE_FMT_ASTC_6X6_UNORM", false, true, false, 16, 6, 6},
+    [DE_FMT_ASTC_6X6_SRGB] = {"DE_FMT_ASTC_6X6_SRGB", false, true, true, 16, 6, 6},
+    [DE_FMT_ASTC_8X8_UNORM] = {"DE_FMT_ASTC_8X8_UNORM", false, true, false, 16, 8, 8},
+    [DE_FMT_ASTC_8X8_SRGB] = {"DE_FMT_ASTC_8X8_SRGB", false, true, true, 16, 8, 8},
 };
 
 static bool fmt_ok(de_gpu_format f) {
@@ -66,6 +73,15 @@ bool de__gpu_format_is_srgb(de_gpu_format f) {
 }
 u32 de__gpu_format_block_bytes(de_gpu_format f) {
     return fmt_ok(f) ? k_formats[f].block_bytes : 0u;
+}
+u32 de__gpu_format_block_w(de_gpu_format f) {
+    return fmt_ok(f) && k_formats[f].block_w != 0 ? k_formats[f].block_w : 1u;
+}
+u32 de__gpu_format_block_h(de_gpu_format f) {
+    return fmt_ok(f) && k_formats[f].block_h != 0 ? k_formats[f].block_h : 1u;
+}
+bool de__gpu_format_is_astc(de_gpu_format f) {
+    return (u32)f >= (u32)DE_FMT_ASTC_4X4_UNORM && (u32)f <= (u32)DE_FMT_ASTC_8X8_SRGB;
 }
 const char *de__gpu_format_name(de_gpu_format f) {
     return fmt_ok(f) ? k_formats[f].name : "(invalid format)";
