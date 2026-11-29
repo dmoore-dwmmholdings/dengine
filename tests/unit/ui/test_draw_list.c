@@ -5,6 +5,7 @@
 #include "gpu/gpu_backend.h"
 #include "render/loaders/render_assets.h"
 #include "de_alloc_guard.h"
+#include "render_device.h"
 #include <stdio.h>
 static DeUiStyle *style(ui_fx *f, de_entity entity, de_vec4 color, f32 opacity) {
     DeUiStyle *s = de_entity_add(f->world, entity, f->ui->ids.style);
@@ -148,9 +149,11 @@ static void draw_renderer(ui_fx *f, de_gpu_backend backend) {
     de_fp_env_init_thread();
     de_ui_destroy(f->ui);
     f->ui = NULL;
-    ASSERT_EQ(de_gpu_device_create(
-                  &(de_gpu_device_desc){.backend = backend, .pipeline_cache_dir = ""}, &f->device),
-              DE_OK);
+    de_result device_result = de_gpu_device_create(
+        &(de_gpu_device_desc){.backend = backend, .pipeline_cache_dir = ""}, &f->device);
+    if (backend != DE_GPU_NULL) /* e.g. the iOS simulator GPU, which is below the Base tier */
+        de_test_require_base_device(device_result, f->device);
+    ASSERT_EQ(device_result, DE_OK);
     ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device,
                                                      .assets = f->assets,
                                                      .types = f->types,
