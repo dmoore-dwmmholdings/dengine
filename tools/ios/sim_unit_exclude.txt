@@ -36,9 +36,3 @@ debugger.native_lldb
 # A de_add_game executable is a UIKit app on iOS: simctl spawn never returns from it. The ios_sample smoke tests (ctest -L ios-sim) cover the game host on iOS.
 host_game_run
 host_game_shader
-
-# ---- known-failure (2): Fails on main too until DENG-902 lands (research is fixing it there).
-# Alloc guard: on the simulator (Debug, MPACK_DEBUG=1) the mpack writer tracking also allocates.
-editor_animation_service.busy_then_cooked_pose_and_version_elision
-# Teardown destroys the world before the asset system; the simulator run crashes in de__asset_events_detach.
-streaming.world_partition_open

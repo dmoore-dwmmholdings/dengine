@@ -532,10 +532,9 @@ SKIP: a Base-tier GPU (`de_test_require_base_device`, `tests/support/render_devi
 in-process cooker (`DE_HAS_COOKER`), an OS file watcher (the UI hot-reload tests send the change
 notification themselves).
 
-`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 16 of the 3369
+`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 14 of the 3369
 unit tests that do not run on the simulator: 5 that do not compile for iOS (macOS-only
-frameworks or tools libraries), 5 that need a desktop platform feature, 4 host-only tests and 2
-known failures on main (DENG-902). Remove a name when its test is ported.
+frameworks or tools libraries), 5 that need a desktop platform feature and 4 host-only tests. Remove a name when its test is ported.
 
 **Smoke tests (`ios-sim` label).** `examples/ios_sample` registers them in the `ios-sim-debug`
 build (`RESOURCE_LOCK ios-sim`, so they run one at a time). Without `DE_IOS_SIM_UDIDS` each
