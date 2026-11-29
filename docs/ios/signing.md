@@ -52,7 +52,9 @@ signing, so with `DE_IOS_DEVELOPMENT_TEAM` set, each device bundle is signed aft
    entitlements Xcode signed with (`application-identifier`, the team identifier,
    `get-task-allow`) and the SHA-1 of the signing certificate to
    `<build>/ios-provision/<bundle id>/`. The results are reused while the profile is valid for
-   more than one more day; `provision.sh --force` asks Xcode again.
+   more than one more day; `provision.sh --force` asks Xcode again. The script keeps xcodebuild's DerivedData in its own
+   temporary directory (`<build>/ios-provision/<bundle id>/xcode/derived`) and removes it on exit, so
+   nothing is left in `~/Library/Developer/Xcode/DerivedData`.
 3. `sign_bundle.sh` adds the game's entitlements (`de_ios_bundle(ENTITLEMENTS)`, the target
    property `DE_IOS_ENTITLEMENTS`) to the profile's, copies the profile into the bundle, signs
    nested code and then the bundle, and runs `codesign --verify --strict`.

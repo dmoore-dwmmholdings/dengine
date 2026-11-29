@@ -266,7 +266,7 @@ stub project ([`ios/signing.md`](ios/signing.md), DENG-890).
   main function returns (SDL3 alone would leave the app running with no loop).
 - `de_ios_bundle()` (`cmake/DeIos.cmake`) makes any executable a bundle: an `Info.plist` from
   `cmake/ios/Info.plist.in`, a compiled asset catalog (the app icon), the launch screen, an
-  entitlements file, the `RESOURCES` files at the bundle root, and the signature. See
+  entitlements file, the `RESOURCES` files at the bundle root, the `RESOURCE_DIRS` trees, and the signature. See
   "iOS packaging" below.
 - With `ASSETS`, `de_add_game()` cooks the manifest with the host `de-cook` in every iOS build
   type and puts `<PACK_NAME>.dpak` and the manifest in the bundle. Pass bundle options with
@@ -356,6 +356,19 @@ de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml ASSETS assets.toml
             IOS_BUNDLE DISPLAY_NAME "My Game" DEVICE_FAMILY both
                        ORIENTATIONS portrait landscape_left landscape_right
                        LAUNCH_STORYBOARD "${DE_ROOT_DIR}/cmake/ios/LaunchScreen.storyboard")
+```
+
+**Resource directories (DENG-916).** `RESOURCES` copies files flat to the bundle root. A game that
+reads `game:/data/layout.toml` or `game:/assets/...`, as on desktop, uses `RESOURCE_DIRS <dir>...`
+(in `IOS_BUNDLE` too): each directory tree is copied into the bundle root after the link and
+before signing, so the signature covers it and no second signing step is needed. A relative
+directory keeps its path (`data/strings` becomes `<app>/data/strings`); an absolute directory is
+copied under its last name (`/x/staged/data` becomes `<app>/data`). Files added or removed need a
+CMake re-run, a changed file relinks. The CTest check `ios_resource_dirs` (label `check`, macOS)
+builds a tiny simulator bundle and verifies the nested files and the signature; it launches nothing.
+
+```cmake
+de_add_game(NAME my_game SOURCES game.c IOS_BUNDLE RESOURCE_DIRS data assets)
 ```
 
 | `de_ios_bundle` option | Default | `Info.plist` key |

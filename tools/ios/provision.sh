@@ -74,6 +74,12 @@ fi
 
 work="$out/xcode"
 rm -rf "$work"
+# DENG-890 follow-up: xcodebuild keeps its DerivedData (module cache, index, build logs) in
+# ~/Library/Developer/Xcode/DerivedData by default and leaves a stub there on every run. Keep it
+# in the script's own directory, and remove that directory on every exit, also on failure (the
+# log and the results are outside it).
+derived="$work/derived"
+trap 'rm -rf "$work"' EXIT
 log="$out/xcodebuild.log"
 if ! cmake -G Xcode -S "$here/provision" -B "$work" -DCMAKE_SYSTEM_NAME=iOS \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -87,6 +93,7 @@ set +e
 "$here/run_limited.sh" "$limit" xcodebuild -project "$work/de_provision.xcodeproj" \
     -target de_provision_stub -configuration Debug -sdk iphoneos \
     -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    -derivedDataPath "$derived" \
     OBJROOT="$work/obj" build > "$log" 2>&1
 rc=$?
 set -e
