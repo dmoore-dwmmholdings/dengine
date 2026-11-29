@@ -84,9 +84,10 @@ static void st_fx_teardown(st_fx *f) {
     for (u32 i = 0; i < f->editor.reset_count; ++i)
         f->editor.resets[i](&f->editor);
     de__ed_stream_shutdown(&f->editor);
-    de_world_destroy(f->engine.world);
+    /* The asset system first: it removes its ECS system and resource from the world. */
     if (f->engine.assets != NULL)
         de_asset_system_destroy(f->engine.assets);
+    de_world_destroy(f->engine.world);
     if (f->engine.tasks != NULL)
         de_task_system_destroy(f->engine.tasks);
     de_type_registry_destroy(f->engine.types);
