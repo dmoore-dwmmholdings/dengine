@@ -41,48 +41,53 @@ if(IOS AND DE_IOS_SDK STREQUAL "iphonesimulator")
         set(_tools "${DE_ROOT_DIR}/tools/ios")
         set(_out "${CMAKE_BINARY_DIR}/ios-sim-tests")
         set(_app "$<TARGET_BUNDLE_DIR:ios_sample>")
+        # DENG-907: each smoke test runs under tools/ios/sim_guard.sh, which turns a hang into a
+        # FAIL after _limit seconds (HANG.txt in the test's output directory, the app terminated).
+        # The CTest TIMEOUT below is only the backstop for the guard itself.
+        set(_guard "${_tools}/sim_guard.sh")
+        set(_limit 300)
         # Launch, the cooked shader from game.dpak, the safe-area HUD and an injected tap on the
         # button (the tap reaches the game through SDL, de_input and de_gestures).
         add_test(NAME ios_sim.ios_sample.launch_touch
-                 COMMAND "${_tools}/sim_smoke.sh" --app "${_app}" --frames 360
+                 COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/sim_smoke.sh" --app "${_app}" --frames 360
                          --args "+sample.tap 120" --expect "ios_sample: button pressed (1)"
                          --out "${_out}/launch_touch")
         # Rotation: landscape at frame 600, portrait at 1200; a screenshot of each.
         add_test(NAME ios_sim.ios_sample.rotate
-                 COMMAND "${_tools}/sim_smoke.sh" --app "${_app}" --frames 1900 --rotate 600
+                 COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/sim_smoke.sh" --app "${_app}" --frames 1900 --rotate 600
                          --args "+sample.rotate 600" --timeout 180
                          --expect "ios_sample: done .*rotations 2" --out "${_out}/rotate")
         # Background and foreground through simctl.
         add_test(NAME ios_sim.ios_sample.lifecycle
-                 COMMAND "${_tools}/lifecycle_smoke.sh" --app "${_app}" --out "${_out}/lifecycle")
+                 COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/lifecycle_smoke.sh" --app "${_app}" --out "${_out}/lifecycle")
         # The iOS pack's texture is ASTC and the simulator GPU takes it (DENG-895).
         add_test(NAME ios_sim.ios_sample.astc_texture
-                 COMMAND "${_tools}/sim_smoke.sh" --app "${_app}" --frames 240
+                 COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/sim_smoke.sh" --app "${_app}" --frames 240
                          --expect "ios_sample: texture ready: ASTC_4X4_SRGB"
                          --out "${_out}/astc_texture")
         set(_tests ios_sim.ios_sample.launch_touch ios_sim.ios_sample.rotate
                    ios_sim.ios_sample.lifecycle ios_sim.ios_sample.astc_texture)
         if(TARGET hello_triangle)
             add_test(NAME ios_sim.hello_triangle
-                     COMMAND "${_tools}/sim_smoke.sh" --app "$<TARGET_BUNDLE_DIR:hello_triangle>"
+                     COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/sim_smoke.sh" --app "$<TARGET_BUNDLE_DIR:hello_triangle>"
                              --out "${_out}/hello_triangle")
             list(APPEND _tests ios_sim.hello_triangle)
         endif()
         if(TARGET packed_game)
             add_test(NAME ios_sim.packed_game
-                     COMMAND "${_tools}/sim_smoke.sh" --app "$<TARGET_BUNDLE_DIR:packed_game>"
+                     COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/sim_smoke.sh" --app "$<TARGET_BUNDLE_DIR:packed_game>"
                              --frames 300 --expect "packed_game: shader ready"
                              --out "${_out}/packed_game")
             list(APPEND _tests ios_sim.packed_game)
         endif()
         if(TARGET audio_tone)
             add_test(NAME ios_sim.audio_tone
-                     COMMAND "${_tools}/audio_smoke.sh" --app "$<TARGET_BUNDLE_DIR:audio_tone>"
+                     COMMAND "${_guard}" --limit ${_limit} -- "${_tools}/audio_smoke.sh" --app "$<TARGET_BUNDLE_DIR:audio_tone>"
                              --out "${_out}/audio_tone")
             list(APPEND _tests ios_sim.audio_tone)
         endif()
         set_tests_properties(${_tests} PROPERTIES LABELS "ios-sim" RESOURCE_LOCK ios-sim
-                                                  TIMEOUT 600)
+                                                  TIMEOUT 900)
     endfunction()
     cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _de_ios_sample_sim_tests)
 endif()
