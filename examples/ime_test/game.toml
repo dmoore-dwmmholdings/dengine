@@ -1,0 +1,10 @@
+# Project file of examples/ime_test (DENG-1002). Portrait only: the on-screen keyboard must leave
+# room for the log.
+[game]
+name = "IME Test"
+
+[window]
+orientations = ["portrait"]
+
+[timing]
+frame_cap_hz = 60
