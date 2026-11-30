@@ -67,6 +67,12 @@ radius = 0
 opacity = 0.6
 [style."text:disabled"]
 opacity = 0.6
+[style."text.ui_field_valid"]
+text_color = "#4caf50"
+[style."text.ui_field_warning"]
+text_color = "#e0a030"
+[style."text.ui_field_error"]
+text_color = "#e5484d"
 [style."image:disabled"]
 opacity = 0.6
 
