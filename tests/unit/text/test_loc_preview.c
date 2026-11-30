@@ -159,6 +159,7 @@ TEST(loc_preview, state_reports_pseudo_requested_and_published) {
     wrapper.loc = f.loc;
     ASSERT_TRUE(loc_ready(&f, 1));
     u64 generation = de_loc_generation(&wrapper);
+    (void)generation; /* only read when DE_NAME_LOOKUP is on */
     de_loc_locale_state state;
     ASSERT_EQ(de_loc_get_locale_state(&wrapper, &state), DE_OK);
     EXPECT_FALSE(state.pseudo);
