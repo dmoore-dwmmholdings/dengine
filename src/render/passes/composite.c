@@ -1,6 +1,7 @@
 /*
  * composite.c: the view composite (SPEC §12.4, §12.9; DENG-176). A graphics pass that draws
- * sampled textures (view outputs) into pixel rectangles of a destination with bilinear filtering:
+ * sampled textures (view outputs) into pixel rectangles of a destination with bilinear filtering
+ * (a box filter of bilinear taps when the source is larger, render_scale above 1: DENG-1113):
  * the output graph composites every swapchain view, and a render-to-texture view composites its
  * output into its target. Declared in views_internal.h.
  *

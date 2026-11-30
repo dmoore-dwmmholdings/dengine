@@ -94,6 +94,7 @@ typedef enum de__render_cvar_id {
     DE__RCV_PATH_TRACER,
     DE__RCV_PATH_BOUNCES,
     DE__RCV_GI_MODE,
+    DE__RCV_AA, /**< r.aa (DENG-1113) */
     DE__RCV_COUNT
 } de__render_cvar_id;
 
@@ -214,6 +215,16 @@ bool de__render_rt_allowed(const de_gpu_caps *caps, const de_gpu_tier_report *re
 /** Clamps `s` to the device (the rules of de_renderer_set_settings). Pure. */
 void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report *report,
                                de_render_settings *s);
+/** Internal pixels allowed when supersampling (render_scale above 1; DENG-1113): 7680 x 4320 (8K
+ * UHD, a 4K output at 2 x 2), half that on devices that report less than 8 GiB of GPU memory. */
+#define DE__RENDER_SUPERSAMPLE_PIXELS (7680.0 * 4320.0)
+/**
+ * The render scale a `width` x `height` viewport renders at (DENG-1113). `scale` (already clamped)
+ * at or below 1 comes back unchanged. Above 1 it is lowered, keeping the aspect ratio, until the
+ * internal size fits 16384 per side and the supersampling pixel budget of `caps` (NULL: the full
+ * budget), and never below 1. Pure.
+ */
+f32 de__render_supersample_scale(const de_gpu_caps *caps, u32 width, u32 height, f32 scale);
 /**
  * The caps-only auto selection: caps in, (tier, quality) out. S20 (DENG-276) routes
  * de_render_settings_auto to a GPU benchmark and keeps this as its fallback. Pure.

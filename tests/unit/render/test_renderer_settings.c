@@ -197,6 +197,63 @@ TEST(renderer, settings_clamp_caps) {
 
 /* ---- Presets --------------------------------------------------------------------------------- */
 
+/* DENG-1113: supersampling (render_scale above 1) and the opt-in spatial AA. */
+TEST(renderer, settings_render_scale_supersample) {
+    const de_gpu_caps caps = base_caps(0x10DEu, 0x1C03u, "NVIDIA GeForce GTX 1060");
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    EXPECT_EQ(s.aa, DE_AA_NONE); /* defaults unchanged */
+    s.upscaler = DE_UPSCALE_NONE;
+    s.render_scale = 2.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).render_scale, 2.0f, 0.0);
+    s.render_scale = 1.5f;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).render_scale, 1.5f, 0.0);
+    s.render_scale = 3.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).render_scale, DE_RENDER_SCALE_MAX, 0.0);
+    /* A temporal upscaler's input is never larger than its output. */
+    s.upscaler = DE_UPSCALE_AUTO;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).render_scale, 1.0f, 0.0);
+    s.upscaler = DE_UPSCALE_TAA;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).render_scale, 1.0f, 0.0);
+    /* aa: in range stays, out of range is off; it is part of equality. */
+    s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    de_render_settings a = s;
+    a.aa = DE_AA_FXAA;
+    EXPECT_EQ(clamped(&caps, a).aa, DE_AA_FXAA);
+    EXPECT_FALSE(de__render_settings_equal(&s, &a));
+    EXPECT_FALSE(de_render_settings_is_preset(&a));
+    a.aa = (de_antialias)9;
+    EXPECT_EQ(clamped(&caps, a).aa, DE_AA_NONE);
+    for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
+        for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q)
+            EXPECT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).aa, DE_AA_NONE);
+}
+
+TEST(renderer, settings_render_scale_budget) {
+    /* At or below 1: unchanged, bit for bit. */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 0.67f), 0.67f, 0.0);
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 1.0f), 1.0f, 0.0);
+    /* Within the budget (4K at 2x is exactly 8K UHD). */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 1920, 1080, 2.0f), 2.0f, 0.0);
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 2.0f), 2.0f, 0.0);
+    /* 5K at 2x is over: 1.5x fills the budget. */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 5120, 2880, 2.0f), 1.5f, 1e-5);
+    /* 16384 per side. */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 10000, 100, 2.0f), 1.6384f, 1e-5);
+    /* Never below 1. */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 8000, 8000, 2.0f), 1.0f, 0.0);
+    /* Less than 8 GiB of GPU memory: half the pixels. */
+    de_gpu_caps small = {0};
+    small.dedicated_vram = 4ull << 30;
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(&small, 3840, 2160, 2.0f), 1.41421356f, 1e-5);
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(&small, 1920, 1080, 2.0f), 2.0f, 0.0);
+    de_gpu_caps unified = {0};
+    unified.unified_memory = true;
+    unified.shared_memory = 16ull << 30;
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(&unified, 3840, 2160, 2.0f), 2.0f, 0.0);
+    unified.shared_memory = 0; /* unknown: the full budget */
+    EXPECT_FLOAT_EQ(de__render_supersample_scale(&unified, 3840, 2160, 2.0f), 2.0f, 0.0);
+}
+
 TEST(renderer, presets_roundtrip) {
     for (int t = DE_TIER_BASE; t <= DE_TIER_RT; ++t) {
         u32 prev_rt = 0;
@@ -1170,6 +1227,31 @@ TEST_F(renderer, set_settings_clamps, rfx) {
     ASSERT_EQ(de_renderer_render_frame(f->r), DE_OK);
     EXPECT_TRUE(same(de_renderer_get_settings(f->r), low)); /* the frame did not undo it */
     EXPECT_TRUE(same(f->r->frame, low));
+}
+
+/* DENG-1113: r.aa and r.render_scale above 1 by cvar. */
+TEST_F(renderer, settings_aa_cvar, rfx) {
+    start(f, DE_GPU_NULL, false);
+    de_renderer *r = f->r;
+    ASSERT_TRUE(r->cvars.owner);
+    EXPECT_STREQ(cvar_text("r.aa"), "none");
+    set_cvar("r.aa", "fxaa");
+    set_cvar("r.upscaler", "none");
+    set_cvar("r.render_scale", "2");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    de_render_settings g = de_renderer_get_settings(r);
+    EXPECT_EQ(g.aa, DE_AA_FXAA);
+    EXPECT_EQ(g.upscaler, DE_UPSCALE_NONE);
+    EXPECT_FLOAT_EQ(g.render_scale, 2.0f, 0.0);
+    /* Set through the API: written back to the cvar. */
+    g.aa = DE_AA_NONE;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.aa"), "none");
+    /* A temporal upscaler: the scale is clamped to 1 and written back. */
+    set_cvar("r.upscaler", "taa");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(r).render_scale, 1.0f, 0.0);
+    EXPECT_FLOAT_EQ(de_cvar_float(de_cvar_find("r.render_scale")), 1.0, 0.0);
 }
 
 TEST_F(renderer, cvars_apply, rfx) {

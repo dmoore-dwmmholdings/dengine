@@ -98,6 +98,7 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.dynamic_res_target_ms = 0.0f;
     s.path_tracer = false;
     s.path_max_bounces = PRESET_PATH_BOUNCES;
+    s.aa = DE_AA_NONE;
     return s;
 }
 
@@ -111,7 +112,7 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->render_scale == b->render_scale &&
            a->dynamic_res_target_ms == b->dynamic_res_target_ms &&
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
-           a->gi_mode == b->gi_mode && a->ui_output.hdr == b->ui_output.hdr &&
+           a->gi_mode == b->gi_mode && a->aa == b->aa && a->ui_output.hdr == b->ui_output.hdr &&
            a->ui_output.ui_white_nits == b->ui_output.ui_white_nits &&
            a->ui_output.paper_white_nits == b->ui_output.paper_white_nits;
 }
@@ -173,14 +174,42 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
         s->render_scale = 1.0f;
     if (s->render_scale < 0.33f)
         s->render_scale = 0.33f;
-    if (s->render_scale > 1.0f)
-        s->render_scale = 1.0f;
+    /* Above 1.0 is supersampling (DENG-1113): only without a temporal upscaler, whose input is
+     * never larger than its output. */
+    const f32 max_scale = s->upscaler == DE_UPSCALE_NONE ? DE_RENDER_SCALE_MAX : 1.0f;
+    if (s->render_scale > max_scale)
+        s->render_scale = max_scale;
+    if ((u32)s->aa > (u32)DE_AA_FXAA)
+        s->aa = DE_AA_NONE;
     if (isnan(s->dynamic_res_target_ms) || s->dynamic_res_target_ms < 0.0f)
         s->dynamic_res_target_ms = 0.0f;
     if (s->path_max_bounces < 1u)
         s->path_max_bounces = 1u;
     if (s->path_max_bounces > 64u)
         s->path_max_bounces = 64u;
+}
+
+f32 de__render_supersample_scale(const de_gpu_caps *caps, u32 width, u32 height, f32 scale) {
+    if (!(scale > 1.0f) || width == 0 || height == 0)
+        return scale;
+    f64 budget = DE__RENDER_SUPERSAMPLE_PIXELS;
+    if (caps != NULL) {
+        /* Unified memory reports the shared pool; a discrete GPU its own VRAM. 0: unknown. */
+        const u64 memory = caps->unified_memory || caps->dedicated_vram == 0
+                               ? caps->shared_memory
+                               : caps->dedicated_vram;
+        if (memory != 0 && memory < (8ull << 30))
+            budget *= 0.5;
+    }
+    f64 s = scale;
+    const f64 area = (f64)width * (f64)height;
+    if (area * s * s > budget)
+        s = sqrt(budget / area);
+    if ((f64)width * s > 16384.0)
+        s = 16384.0 / (f64)width;
+    if ((f64)height * s > 16384.0)
+        s = 16384.0 / (f64)height;
+    return s > 1.0 ? (f32)s : 1.0f;
 }
 
 /* ---------- Auto selection (caps only; DENG-276 adds the benchmark) ---------- */
@@ -225,6 +254,7 @@ static const char *const k_quality_sel_names[] = {"auto", "low",   "medium",
 static const char *const k_quality_names[] = {"off", "low", "medium", "high", "ultra"};
 static const char *const k_gi_mode_names[] = {"static_probes", "screen_space", "rt"};
 static const char *const k_upscaler_names[] = {"none", "taa", "fsr", "metalfx", "auto"};
+static const char *const k_aa_names[] = {"none", "fxaa"};
 
 _Static_assert(sizeof k_tier_names / sizeof k_tier_names[0] == DE__RENDER_TIER_SEL_COUNT,
                "r.tier names");
@@ -235,6 +265,8 @@ _Static_assert(sizeof k_quality_names / sizeof k_quality_names[0] == DE_QUALITY_
                "quality names follow de_quality");
 _Static_assert(sizeof k_upscaler_names / sizeof k_upscaler_names[0] == DE_UPSCALE_AUTO + 1,
                "upscaler names follow de_upscaler");
+_Static_assert(sizeof k_aa_names / sizeof k_aa_names[0] == DE_AA_FXAA + 1,
+               "aa names follow de_antialias");
 
 /* The renderer that reads and writes the cvars. */
 static de_atomic_ptr g_cvar_owner;
@@ -297,8 +329,10 @@ void de__render_cvars_init(de_renderer *r) {
     h[DE__RCV_UPSCALER] = reg_enum("r.upscaler", "Upscaler: none, taa, fsr, metalfx, auto",
                                    k_upscaler_names, DE_UPSCALE_AUTO + 1, "auto");
     h[DE__RCV_RENDER_SCALE] =
-        reg_number("r.render_scale", "Internal resolution as a fraction of the output, 0.33 to 1",
-                   DE_CVAR_FLOAT, 1.0, 0.33, 1.0);
+        reg_number("r.render_scale",
+                   "Internal resolution as a fraction of the output, 0.33 to 1 (to 2 with "
+                   "r.upscaler none: supersampling)",
+                   DE_CVAR_FLOAT, 1.0, 0.33, (f64)DE_RENDER_SCALE_MAX);
     h[DE__RCV_DYN_RES_MS] = reg_number("r.dynamic_res_target_ms",
                                        "Dynamic resolution GPU frame-time target in ms (0 = off)",
                                        DE_CVAR_FLOAT, 0.0, 0.0, 1000.0);
@@ -308,6 +342,9 @@ void de__render_cvars_init(de_renderer *r) {
     h[DE__RCV_GI_MODE] =
         reg_enum("r.gi_mode", "Diffuse GI: static_probes, screen_space, rt (reserved)",
                  k_gi_mode_names, 3, "screen_space");
+    h[DE__RCV_AA] = reg_enum("r.aa",
+                             "Spatial anti-aliasing when no temporal upscaler runs: none, fxaa",
+                             k_aa_names, DE_AA_FXAA + 1, "none");
     void *expected = NULL;
     r->cvars.owner =
         de_atomic_cas_ptr(&g_cvar_owner, &expected, r, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE);
@@ -388,6 +425,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.dynamic_res_target_ms = (f32)s->v[DE__RCV_DYN_RES_MS];
     o.path_tracer = s->v[DE__RCV_PATH_TRACER] != 0.0;
     o.path_max_bounces = (u32)s->v[DE__RCV_PATH_BOUNCES];
+    o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
     return o;
 }
 
@@ -495,5 +533,7 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     char bounces[16];
     snprintf(bounces, sizeof bounces, "%u", s->path_max_bounces);
     put(r, DE__RCV_PATH_BOUNCES, (f64)s->path_max_bounces, bounces);
+    const u32 aa = (u32)s->aa <= (u32)DE_AA_FXAA ? (u32)s->aa : DE_AA_NONE;
+    put(r, DE__RCV_AA, (f64)aa, k_aa_names[aa]);
     read_snapshot(r, &r->cvars.seen);
 }

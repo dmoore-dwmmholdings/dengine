@@ -141,6 +141,7 @@ typedef struct de__views {
     u32 last_order_count;
     de__composite *composite;
     de__pixel *pixel;
+    de__fxaa *fxaa; /**< DENG-1113: "post.fxaa" */
     de_window_insets test_safe; /**< DENG-917 de__views_test_safe_area (lock) */
     bool test_safe_set;
     u32 out_w, out_h;
@@ -863,6 +864,14 @@ static u32 round_px(f32 x, u32 lo, u32 hi) {
     return u;
 }
 
+/* The internal size of a `vw` x `vh` viewport at `scale`. Above 1 (supersampling, DENG-1113) the
+ * scale first drops to fit the memory budget; at or below 1 it is the size it always was. */
+static void internal_px(const de_renderer *r, u32 vw, u32 vh, f32 scale, u32 *w, u32 *h) {
+    const f32 s = de__render_supersample_scale(&r->caps, vw, vh, scale);
+    *w = round_px((f32)vw * s, 1u, 16384u);
+    *h = round_px((f32)vh * s, 1u, 16384u);
+}
+
 /* The viewport of `vp` (normalised) in a `w` x `h` target, in whole pixels, at least 1 x 1. */
 static void viewport_px(const f32 vp[4], u32 w, u32 h, u32 out[4]) {
     const u32 x0 = round_px(vp[0] * (f32)w, 0, w - 1u);
@@ -1022,8 +1031,8 @@ void de__views_freeze(de_renderer *r, de__render_world_frame *world) {
                              .excluded_light_mask = m->excluded_light_mask,
                              .display = m->display};
         viewport_px(m->viewport, tw, th, vf.viewport_px);
-        vf.width = round_px(vf.viewport_px[2] * eff.render_scale, 1, 16384);
-        vf.height = round_px(vf.viewport_px[3] * eff.render_scale, 1, 16384);
+        internal_px(r, vf.viewport_px[2], vf.viewport_px[3], eff.render_scale, &vf.width,
+                    &vf.height);
         vf.output_width = vf.width;
         vf.output_height = vf.height;
         if (de__upscaler_policy(&eff, &m->display, m->pixel_art, m->capture)) {
@@ -1090,8 +1099,8 @@ bool de_view_layout_info(de_renderer *r, de_view view, de_view_frame_info *out) 
                          .display = m->display};
     viewport_px(m->viewport, width, height, vf.viewport_px);
     settings = effective_settings(r, m, &settings);
-    vf.width = round_px(vf.viewport_px[2] * settings.render_scale, 1, 16384);
-    vf.height = round_px(vf.viewport_px[3] * settings.render_scale, 1, 16384);
+    internal_px(r, vf.viewport_px[2], vf.viewport_px[3], settings.render_scale, &vf.width,
+                &vf.height);
     vf.output_width = vf.width;
     vf.output_height = vf.height;
     if (de__upscaler_policy(&settings, &m->display, m->pixel_art, m->capture)) {
@@ -1312,8 +1321,7 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
         return;
     s->eff = effective_settings(r, &s->copy, &r->frame);
     viewport_px(s->copy.viewport, tw, th, s->vp);
-    s->w = round_px((f32)s->vp[2] * s->eff.render_scale, 1u, 16384u);
-    s->h = round_px((f32)s->vp[3] * s->eff.render_scale, 1u, 16384u);
+    internal_px(r, s->vp[2], s->vp[3], s->eff.render_scale, &s->w, &s->h);
     if (s->copy.pixel_art) {
         u32 border = s->copy.pixel.smooth_subpixel_scroll ? 2 : 0;
         s->w = s->copy.pixel.internal_width + border;
@@ -1793,6 +1801,10 @@ de_result de__views_create(de_renderer *r) {
     res = de__output_basic_create(r, vs->lighting, &vs->output_basic);
     if (res != DE_OK)
         return res;
+    /* DENG-1113: opt-in FXAA registers "post.fxaa" (after the tonemapper). */
+    res = de__fxaa_create(r, &vs->fxaa);
+    if (res != DE_OK)
+        return res;
     return de__upscalers_create(r);
 }
 
@@ -1800,6 +1812,7 @@ void de__views_destroy(de_renderer *r) {
     de__views *vs = r->views;
     if (vs == NULL)
         return;
+    de__fxaa_destroy(r, vs->fxaa);              /* DENG-1113 */
     de__output_basic_destroy(vs->output_basic); /* DENG-304 */
     de__forward_destroy(vs->forward);           /* DENG-305 */
     de__sss_destroy(vs->sss);                   /* DENG-306 */
