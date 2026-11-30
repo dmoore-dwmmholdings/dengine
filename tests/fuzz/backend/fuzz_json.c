@@ -27,7 +27,7 @@ static void check(int ok, const char *what) {
     abort();
 }
 
-static void validate(const de_backend_json *v, u32 depth, u32 max_depth) {
+static void validate(const de_json *v, u32 depth, u32 max_depth) {
     switch (v->type) {
     case DE_BACKEND_JSON_NULL:
     case DE_BACKEND_JSON_FALSE:
@@ -65,7 +65,7 @@ static void validate(const de_backend_json *v, u32 depth, u32 max_depth) {
     }
 }
 
-static void write_value(de_backend_jw *jw, const de_backend_json *v) {
+static void write_value(de_backend_jw *jw, const de_json *v) {
     switch (v->type) {
     case DE_BACKEND_JSON_NULL:
         de_backend_jw_null(jw);
@@ -104,7 +104,7 @@ static void write_value(de_backend_jw *jw, const de_backend_json *v) {
     }
 }
 
-static void same(const de_backend_json *a, const de_backend_json *b) {
+static void same(const de_json *a, const de_json *b) {
     check(a->type == b->type, "round trip changed a type");
     switch (a->type) {
     case DE_BACKEND_JSON_NUMBER:
@@ -165,12 +165,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
     check(root != NULL, "no root");
-    validate(root, 0, max_depth);
+    validate(de__bjson(root), 0, max_depth);
 
-    /* Round trip through the writer (its own stack holds DE__JW_STACK_MAX levels). */
+    /* Round trip through the writer (its own stack holds DE_JSON_DEPTH_MAX levels). */
     de_backend_jw *jw = NULL;
     check(de_backend_jw_create(de_heap_allocator(), &jw) == DE_OK, "writer create");
-    write_value(jw, root);
+    write_value(jw, de__bjson(root));
     de_str out = {NULL, 0};
     check(de_backend_jw_text(jw, &out) == DE_OK, "writer failed on a parsed document");
     char *copy = (char *)malloc(out.len ? out.len : 1);
@@ -186,7 +186,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     de_backend_json_error err2 = {0, NULL};
     check(de__json_parse(&arena2, (de_str){copy, copy_len}, max_depth, &root2, &err2) == DE_OK,
           "the writer's text does not parse");
-    same(root, root2);
+    same(de__bjson(root), de__bjson(root2));
 
     free(copy);
     de__barena_reset(&arena2);
