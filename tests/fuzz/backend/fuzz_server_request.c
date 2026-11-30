@@ -6,7 +6,8 @@
  *
  * Byte 0: bit 0 picks the setup, bits 1-2 the client address, bits 3-7 the read size.
  *   setup 0: the real auth module (Apple, Steam and device sign-in, refresh, logout, credentials)
- *            with rate limits and the health route; tenant "cards" takes every provider.
+ *            with rate limits and the health route; tenant "cards" takes every provider. Tenancy
+ *            (DENG-949) adds the admin and role routes and tenant "racer" from a config.
  *   setup 1: an auth hook that accepts "Bearer ok" (and "Bearer admin" for admin routes), rate
  *            limits, and echo handlers that read path parameters, the query, headers and a JSON
  *            body and write them back.
@@ -275,7 +276,7 @@ static void check_output(de_str out) {
 /* ---------- target ---------- */
 
 static de_backend_server *make_server(bool echo, de_backend_auth **auth,
-                                      de_backend_ratelimit **rl) {
+                                      de_backend_ratelimit **rl, de_backend_tenancy **tc) {
     de_backend_server_desc d = {0};
     d.enable_health = true;
     d.log = on_log;
@@ -330,6 +331,20 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
     rd.clock = mono_clock;
     rd.max_entries = 64;
     check(de_backend_ratelimit_create(srv, &rd, rl) == DE_OK, "rate limits");
+    if (!echo) { /* tenancy (DENG-949): admin and role routes, and a tenant added from config */
+        de_backend_tenancy_desc tdc = {0};
+        tdc.auth = *auth;
+        tdc.ratelimit = *rl;
+        tdc.clock = wall_clock;
+        check(de_backend_tenancy_create(srv, &tdc, tc) == DE_OK, "tenancy create");
+        check(de_backend_tenancy_load(*tc) == DE_OK, "tenancy load");
+        check(de_backend_tenancy_apply(
+                  *tc,
+                  DE_STR("{\"id\":\"racer\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                         "\"rate_limits\":{\"api\":{\"account\":{\"burst\":3}}}}"),
+                  false, NULL) == DE_OK,
+              "tenancy apply");
+    }
     /* Every route is authenticated (or public GET, or sign-in), scoped and limited. */
     check(de_backend_server_audit_routes(srv, NULL, NULL) == 0, "route audit");
     return srv;
@@ -358,7 +373,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     de_backend_auth *auth = NULL;
     de_backend_ratelimit *rl = NULL;
-    de_backend_server *srv = make_server(echo, &auth, &rl);
+    de_backend_tenancy *tc = NULL;
+    de_backend_server *srv = make_server(echo, &auth, &rl, &tc);
     de_strbuf out;
     de_strbuf_init(&out, de_heap_allocator());
     check(de__backend_server_feed(srv, peer, data + 1, size - 1, chunk, 1000000000ull, &out) ==
@@ -366,6 +382,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
           "feed failed");
     check_output(de_strbuf_view(&out));
     de_strbuf_free(&out);
+    de_backend_tenancy_destroy(tc);
     de_backend_ratelimit_destroy(rl);
     if (auth)
         de_backend_auth_destroy(auth);

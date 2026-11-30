@@ -712,6 +712,16 @@ de_result de_backend_ratelimit_set_tenant_json(de_backend_ratelimit *rl, const c
     return apply_tenant(rl, tenant, &cfg, "de_backend_ratelimit_set_tenant_json");
 }
 
+de_result de__rl_validate_tenant_json(const de_backend_ratelimit *rl, de_str json,
+                                      const char **reason) {
+    de_backend_rate_config cfg;
+    *reason = "";
+    const de_result r = de__rl_parse_config(rl->alloc, json, &cfg, reason);
+    if (r != DE_OK)
+        return r;
+    return de__rl_check_config(&cfg, &rl->ceiling, reason);
+}
+
 de_result de_backend_ratelimit_effective(const de_backend_ratelimit *rl, const char *tenant,
                                          de_backend_rate_config *out) {
     if (!rl || !out)

@@ -54,6 +54,8 @@ typedef struct tenant {
     size_t id_len;
     u32 max_body_bytes;
     void *user;
+    bool suspended; /* answers 503 tenant_suspended (DBE-R11) */
+    bool removed;   /* kept until destroy: a request in flight may still point at it */
 } tenant;
 
 typedef enum conn_state { CS_READ_HEAD, CS_READ_BODY, CS_WRITE, CS_DRAIN, CS_DEAD } conn_state;
@@ -124,9 +126,11 @@ struct de_backend_server {
     de__backend_limit_fn limiter; /* rate limits (DENG-940) */
     void *limiter_user;
     de_log_category log_cat;
-    route *routes;
+    /* Pointer arrays: a request keeps `rt` and `tn` while its body arrives, and adding a route or
+     * a tenant during traffic must not move them (DBE-R11.AC1). */
+    route **routes;
     u32 route_count, route_cap;
-    tenant *tenants;
+    tenant **tenants; /* removed tenants stay here (flagged) until destroy */
     u32 tenant_count, tenant_cap;
     conn **conns;
     u32 conn_count;
@@ -292,12 +296,16 @@ void de_backend_server_destroy(de_backend_server *srv) {
     if (srv->pollset)
         DE_FREE(a, srv->pollset, sizeof(de__bpoll) * (srv->limits.max_connections + 1));
     de__bs_close(srv->listener);
-    for (u32 i = 0; i < srv->route_count; ++i)
-        DE_FREE(a, srv->routes[i].text, srv->routes[i].text_size);
+    for (u32 i = 0; i < srv->route_count; ++i) {
+        DE_FREE(a, srv->routes[i]->text, srv->routes[i]->text_size);
+        DE_FREE(a, srv->routes[i], sizeof(route));
+    }
     if (srv->routes)
-        DE_FREE(a, srv->routes, sizeof(route) * srv->route_cap);
+        DE_FREE(a, srv->routes, sizeof(route *) * srv->route_cap);
+    for (u32 i = 0; i < srv->tenant_count; ++i)
+        DE_FREE(a, srv->tenants[i], sizeof(tenant));
     if (srv->tenants)
-        DE_FREE(a, srv->tenants, sizeof(tenant) * srv->tenant_cap);
+        DE_FREE(a, srv->tenants, sizeof(tenant *) * srv->tenant_cap);
     de_backend_db_close(srv->db);
     if (srv->sockets_started)
         de__bs_cleanup();
@@ -407,7 +415,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     }
     /* Same method, scope, tenant and shape (literals equal, parameters in the same places). */
     for (u32 k = 0; r == DE_OK && k < srv->route_count; ++k) {
-        const route *o = &srv->routes[k];
+        const route *o = srv->routes[k];
         if (o->method != rt.method || o->scope != rt.scope || o->seg_count != rt.seg_count)
             continue;
         if ((o->tenant == NULL) != (rt.tenant == NULL) ||
@@ -425,13 +433,20 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
                         k_method_names[rt.method], d->pattern);
     }
     if (r == DE_OK && !grow(srv->alloc, (void **)&srv->routes, &srv->route_cap,
-                            srv->route_count + 1, sizeof(route), srv->tag))
+                            srv->route_count + 1, sizeof(route *), srv->tag))
         r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "add_route: no memory");
+    route *slot = NULL;
+    if (r == DE_OK) {
+        slot = (route *)DE_ALLOC(srv->alloc, sizeof(route), DE_ALIGNOF(route), srv->tag);
+        if (!slot)
+            r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "add_route: no memory");
+    }
     if (r != DE_OK) {
         DE_FREE(srv->alloc, rt.text, rt.text_size);
         return r;
     }
-    srv->routes[srv->route_count++] = rt;
+    *slot = rt; /* the segments point into rt.text (heap), so the copy keeps them valid */
+    srv->routes[srv->route_count++] = slot;
     return DE_OK;
 }
 
@@ -441,12 +456,27 @@ de_result de_backend_server_add_route(de_backend_server *srv, const de_backend_r
     return add_route_internal(srv, desc);
 }
 
-static const tenant *find_tenant(const de_backend_server *srv, de_str id) {
+static tenant *find_tenant(const de_backend_server *srv, de_str id) {
     for (u32 i = 0; i < srv->tenant_count; ++i) {
-        if (de_str_eq((de_str){srv->tenants[i].id, srv->tenants[i].id_len}, id))
-            return &srv->tenants[i];
+        tenant *t = srv->tenants[i];
+        if (!t->removed && de_str_eq((de_str){t->id, t->id_len}, id))
+            return t;
     }
     return NULL;
+}
+
+static de_result tenant_row(de_backend_server *srv, const char *id) {
+    de_backend_stmt *st;
+    DE_TRY(de_backend_db_prepare(srv->db,
+                                 "INSERT OR IGNORE INTO de_tenant(id, created_at) VALUES(?1, ?2)",
+                                 &st));
+    de_result r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(id));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, (i64)time(NULL));
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, NULL);
+    de_backend_stmt_finalize(st);
+    return r;
 }
 
 de_result de_backend_server_add_tenant(de_backend_server *srv, const de_backend_tenant_desc *desc) {
@@ -461,27 +491,87 @@ de_result de_backend_server_add_tenant(de_backend_server *srv, const de_backend_
         return DE_FAIL(DE_ERR_ALREADY_EXISTS, "de_backend_server_add_tenant: '%s' exists",
                        desc->id);
     if (!grow(srv->alloc, (void **)&srv->tenants, &srv->tenant_cap, srv->tenant_count + 1,
-              sizeof(tenant), srv->tag))
+              sizeof(tenant *), srv->tag))
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_server_add_tenant: no memory");
-    de_backend_stmt *st;
-    DE_TRY(de_backend_db_prepare(srv->db,
-                                 "INSERT OR IGNORE INTO de_tenant(id, created_at) VALUES(?1, ?2)",
-                                 &st));
-    de_result r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(desc->id));
-    if (r == DE_OK)
-        r = de_backend_stmt_bind_i64(st, 2, (i64)time(NULL));
-    if (r == DE_OK)
-        r = de_backend_stmt_step(st, NULL);
-    de_backend_stmt_finalize(st);
-    if (r != DE_OK)
-        return r;
-    tenant *t = &srv->tenants[srv->tenant_count++];
+    DE_TRY(tenant_row(srv, desc->id));
+    tenant *t = (tenant *)DE_ALLOC(srv->alloc, sizeof(tenant), DE_ALIGNOF(tenant), srv->tag);
+    if (!t)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_server_add_tenant: no memory");
     memset(t, 0, sizeof *t);
     t->id_len = strlen(desc->id);
     memcpy(t->id, desc->id, t->id_len + 1);
     t->max_body_bytes = desc->max_body_bytes;
     t->user = desc->user;
+    srv->tenants[srv->tenant_count++] = t;
     return DE_OK;
+}
+
+de_result de_backend_server_update_tenant(de_backend_server *srv,
+                                          const de_backend_tenant_desc *desc) {
+    if (!srv || !desc || !desc->id)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_update_tenant: NULL argument");
+    tenant *t = find_tenant(srv, de_str_from_cstr(desc->id));
+    if (!t)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_server_update_tenant: no tenant '%s'",
+                       desc->id);
+    t->max_body_bytes = desc->max_body_bytes;
+    t->user = desc->user;
+    return DE_OK;
+}
+
+de_result de_backend_server_set_tenant_state(de_backend_server *srv, const char *id,
+                                             de_backend_tenant_state state) {
+    if (!srv || !id || (unsigned)state > DE_BACKEND_TENANT_SUSPENDED)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_set_tenant_state: bad argument");
+    tenant *t = find_tenant(srv, de_str_from_cstr(id));
+    if (!t)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_server_set_tenant_state: no tenant '%s'", id);
+    t->suspended = state == DE_BACKEND_TENANT_SUSPENDED;
+    return DE_OK;
+}
+
+de_result de_backend_server_remove_tenant(de_backend_server *srv, const char *id) {
+    if (!srv || !id)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_remove_tenant: NULL argument");
+    tenant *t = find_tenant(srv, de_str_from_cstr(id));
+    if (!t)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_server_remove_tenant: no tenant '%s'", id);
+    de_backend_stmt *st;
+    DE_TRY(de_backend_db_prepare(srv->db, "DELETE FROM de_tenant WHERE id = ?1", &st));
+    de_result r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(id));
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, NULL);
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK)
+        return r;
+    t->removed = true; /* the memory stays until destroy (requests in flight) */
+    return DE_OK;
+}
+
+u32 de_backend_server_tenant_count(const de_backend_server *srv) {
+    u32 n = 0;
+    for (u32 i = 0; srv && i < srv->tenant_count; ++i)
+        n += srv->tenants[i]->removed ? 0u : 1u;
+    return n;
+}
+
+de_result de_backend_server_tenant_info(const de_backend_server *srv, u32 index,
+                                        de_backend_tenant_info *out) {
+    if (!srv || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_tenant_info: NULL argument");
+    for (u32 i = 0; i < srv->tenant_count; ++i) {
+        const tenant *t = srv->tenants[i];
+        if (t->removed)
+            continue;
+        if (index-- == 0) {
+            out->id = t->id;
+            out->state = t->suspended ? DE_BACKEND_TENANT_SUSPENDED : DE_BACKEND_TENANT_ACTIVE;
+            out->max_body_bytes = t->max_body_bytes;
+            out->user = t->user;
+            return DE_OK;
+        }
+    }
+    return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_tenant_info: bad index");
 }
 
 /* ---------- Listening ---------- */
@@ -941,7 +1031,7 @@ static route_outcome route_request(de_backend_server *srv, de_backend_request *r
     const route *best = NULL;
     u32 best_score = 0;
     for (u32 r = 0; r < srv->route_count; ++r) {
-        const route *rt = &srv->routes[r];
+        const route *rt = srv->routes[r];
         if (rt->scope != req->scope || rt->seg_count != req->seg_count)
             continue;
         if (rt->tenant && (!req->tn || strcmp(rt->tenant, req->tn->id) != 0))
@@ -1063,7 +1153,17 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     const size_t body_limit = c->body_len < 65536 ? 65536 : c->body_len;
     req->arena.cap = body_limit * 64 + (size_t)1024 * 1024;
     bool run = true;
-    if (req->rt->scope != DE_BACKEND_SCOPE_PUBLIC && !req->rt->skip_auth) {
+    /* The tenant may have been removed or suspended while the body arrived (DBE-R11). */
+    if (req->tn && req->tn->removed) {
+        run = false;
+        de_backend_respond_error(resp, 404, "tenant_not_found", "no such tenant",
+                                 (de_str){NULL, 0});
+    } else if (req->tn && req->tn->suspended) {
+        run = false;
+        de_backend_respond_error(resp, 503, "tenant_suspended", "the tenant is suspended",
+                                 (de_str){NULL, 0});
+    }
+    if (run && req->rt->scope != DE_BACKEND_SCOPE_PUBLIC && !req->rt->skip_auth) {
         if (srv->auth) {
             run = srv->auth(req, resp, req->rt->scope, srv->auth_user);
             if (!run && !resp->written)
@@ -1100,6 +1200,10 @@ static void on_head(de_backend_server *srv, conn *c, u64 now, i64 used) {
     const route_outcome ro = route_request(srv, req, &allow);
     if (ro == RO_TENANT_NOT_FOUND) {
         early_error(srv, c, now, 404, "tenant_not_found", "no such tenant", cl > 0);
+        return;
+    }
+    if (req->tn && req->tn->suspended) { /* DBE-R11: a suspended tenant serves nothing */
+        early_error(srv, c, now, 503, "tenant_suspended", "the tenant is suspended", cl > 0);
         return;
     }
     if (ro == RO_NOT_FOUND) {
@@ -1494,7 +1598,7 @@ de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
                                        de_backend_route_info *out) {
     if (!srv || !out || index >= srv->route_count)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_route_info: bad index");
-    const route *rt = &srv->routes[index];
+    const route *rt = srv->routes[index];
     memset(out, 0, sizeof *out);
     out->method = rt->method;
     out->scope = rt->scope;
