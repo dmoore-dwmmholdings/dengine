@@ -20,6 +20,9 @@
 # matchmaking and join tickets; leaderboard.c keeps periodic boards; saves.c keeps cloud save slots
 # with compare-and-set versions. play_common.h holds their shared query helpers.
 #
+# Profiles (DENG-950, DBE-R3): profile.c keeps one profile per account and tenant (display name,
+# avatar item, reflected extra fields), created at the first sign-in to the tenant.
+#
 # Client library (DENG-954, DBE-R22..R26): game_config.c reads the game.toml [backend] block and
 # writes the tenant config, dev.c runs the whole backend in one loopback process with the "dev"
 # sign-in provider, and client.c is the game-side C API (include/dengine/de_backend_client.h).
@@ -52,6 +55,7 @@ de_add_module(
         lobby.c
         leaderboard.c
         saves.c
+        profile.c
         admin_cli.c
         game_config.c
         dev.c

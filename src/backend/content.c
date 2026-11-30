@@ -46,7 +46,7 @@
 #define DEFAULT_VERSION  1048576u
 #define SMALL_BODY       16384u
 #define META_FIELDS_MAX  DE_BACKEND_CONTENT_META_FIELDS_MAX
-#define META_NAME_MAX    47u
+#define META_NAME_MAX    DE__META_NAME_MAX
 #define META_TEXT_MAX    4096u
 #define META_SIG_MAX     (META_FIELDS_MAX * (META_NAME_MAX + 12u))
 #define FILTERS_MAX      4u
@@ -64,16 +64,13 @@
 typedef enum rating_mode { RATE_ANY = 0, RATE_HOOK, RATE_OFF } rating_mode;
 
 /* Metadata field kinds (DBE-R24). */
-typedef enum mkind { MK_BOOL = 0, MK_INT, MK_NUMBER, MK_STRING } mkind;
-
-typedef struct mfield {
-    char name[META_NAME_MAX + 1];
-    mkind kind;
-    u32 flags;     /* de_field_flags */
-    bool ranged;   /* min/max apply */
-    f64 min, max;
-    u32 max_len;   /* MK_STRING */
-} mfield;
+/* The field kinds and fields live in backend_internal.h: profiles (DENG-950) share them. */
+typedef de__mkind mkind;
+typedef de__meta_field mfield;
+#define MK_BOOL   DE__MK_BOOL
+#define MK_INT    DE__MK_INT
+#define MK_NUMBER DE__MK_NUMBER
+#define MK_STRING DE__MK_STRING
 
 typedef struct ctype {
     char id[TYPE_ID_MAX + 1];
@@ -703,7 +700,7 @@ static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limit
 
 /* ---------- Metadata schema (DBE-R24) ---------- */
 
-static const char *mkind_name(mkind k) {
+const char *de__meta_kind_name(de__mkind k) {
     switch (k) {
     case MK_BOOL: return "boolean";
     case MK_INT: return "integer";
@@ -711,6 +708,8 @@ static const char *mkind_name(mkind k) {
     default: return "string";
     }
 }
+
+#define mkind_name de__meta_kind_name
 
 static const mfield *meta_field(const ctype *t, de_str name) {
     for (u32 i = 0; i < t->meta_count; ++i) {
@@ -720,29 +719,24 @@ static const mfield *meta_field(const ctype *t, de_str name) {
     return NULL;
 }
 
-/* Derives the metadata fields of `t` from its reflected struct. */
-static de_result derive_schema(ctype *t, const de_backend_content_type_desc *d) {
-    if (!d->registry && !d->schema_type)
-        return DE_OK;
-    if (!d->registry || !d->schema_type)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
-                       "de_backend_content_register_type: registry and schema_type go together");
-    const de_type_id id = de_type_find(d->registry, d->schema_type);
-    const de_type_desc *td = de_type_get(d->registry, id);
+de_result de__meta_derive(const struct de_type_registry *registry, const char *type_name,
+                          const char *who, de__meta_field *out, u32 cap, u32 *count,
+                          u32 *version) {
+    *count = 0;
+    const de_type_id id = de_type_find(registry, type_name);
+    const de_type_desc *td = de_type_get(registry, id);
     if (!td)
-        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_content_register_type: no reflected type '%s'",
-                       d->schema_type);
+        return DE_FAIL(DE_ERR_NOT_FOUND, "%s: no reflected type '%s'", who, type_name);
     u32 n = 0;
-    const de_field_info *f = de_type_fields(d->registry, id, &n);
+    const de_field_info *f = de_type_fields(registry, id, &n);
     for (u32 i = 0; i < n; ++i) {
         if (!(f[i].flags & DE_FIELD_SERIALIZE))
             continue;
-        if (t->meta_count >= META_FIELDS_MAX || strlen(f[i].name) > META_NAME_MAX)
+        if (*count >= cap || strlen(f[i].name) > META_NAME_MAX)
             return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
-                           "de_backend_content_register_type: '%s' has too many fields or a "
-                           "name over 47 bytes",
-                           d->schema_type);
-        mfield *m = &t->meta[t->meta_count];
+                           "%s: '%s' has too many fields or a name over 47 bytes", who,
+                           type_name);
+        mfield *m = &out[*count];
         memset(m, 0, sizeof *m);
         snprintf(m->name, sizeof m->name, "%s", f[i].name);
         m->flags = f[i].flags;
@@ -772,19 +766,30 @@ static de_result derive_schema(ctype *t, const de_backend_content_type_desc *d) 
             break;
         default:
             return DE_FAIL(DE_ERR_UNSUPPORTED,
-                           "de_backend_content_register_type: field '%s.%s' is not a bool, "
-                           "number or char[N]",
-                           d->schema_type, f[i].name);
+                           "%s: field '%s.%s' is not a bool, number or char[N]", who, type_name,
+                           f[i].name);
         }
         if (f[i].attrs.min < f[i].attrs.max && (m->kind == MK_INT || m->kind == MK_NUMBER)) {
             m->ranged = true;
             m->min = f[i].attrs.min;
             m->max = f[i].attrs.max;
         }
-        t->meta_count++;
+        (*count)++;
     }
+    *version = td->version ? td->version : 1u;
+    return DE_OK;
+}
+
+/* Derives the metadata fields of `t` from its reflected struct. */
+static de_result derive_schema(ctype *t, const de_backend_content_type_desc *d) {
+    if (!d->registry && !d->schema_type)
+        return DE_OK;
+    if (!d->registry || !d->schema_type)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_content_register_type: registry and schema_type go together");
+    DE_TRY(de__meta_derive(d->registry, d->schema_type, "de_backend_content_register_type",
+                           t->meta, META_FIELDS_MAX, &t->meta_count, &t->schema_version));
     t->has_schema = true;
-    t->schema_version = td->version ? td->version : 1u;
     return DE_OK;
 }
 
@@ -832,8 +837,8 @@ static bool sig_compatible(de_str old, const char *now) {
 }
 
 /* Checks `m` against the schema. On failure names the field and the expected type. */
-static bool meta_valid(const ctype *t, const de_backend_json *m, de_str *field,
-                       const char **expected) {
+bool de__meta_valid(const de__meta_field *fields, u32 count, const de_backend_json *m,
+                    de_str *field, const char **expected) {
     *field = (de_str){NULL, 0};
     if (!is_object(m)) {
         *expected = "object";
@@ -842,7 +847,11 @@ static bool meta_valid(const ctype *t, const de_backend_json *m, de_str *field,
     for (u32 i = 0; i < de_backend_json_count(m); ++i) {
         const de_str key = de_backend_json_key_at(m, i);
         const de_backend_json *v = de_backend_json_at(m, i);
-        const mfield *f = meta_field(t, key);
+        const mfield *f = NULL;
+        for (u32 j = 0; j < count && !f; ++j) {
+            if (de_str_eq(key, de_str_from_cstr(fields[j].name)))
+                f = &fields[j];
+        }
         *field = key;
         if (!f) {
             *expected = "no such field";
@@ -880,6 +889,11 @@ static bool meta_valid(const ctype *t, const de_backend_json *m, de_str *field,
     }
     *field = (de_str){NULL, 0};
     return true;
+}
+
+static bool meta_valid(const ctype *t, const de_backend_json *m, de_str *field,
+                       const char **expected) {
+    return de__meta_valid(t->meta, t->meta_count, m, field, expected);
 }
 
 /* 422 invalid_metadata {"field","expected"} (DBE-R24.AC1). */
@@ -1384,6 +1398,49 @@ static void fail_hook(de_backend_content *c, de_backend_response *resp, const ho
     de_backend_respond_error(resp, status, code, msg, text);
     de_backend_jw_destroy(jw);
     de_error_clear();
+}
+
+/* ---------- Shared with profiles (DENG-950, DBE-R3) ---------- */
+
+bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn fn, void *user,
+                             const char *tenant, i64 account, de_str text,
+                             de_backend_response *resp, const char *code, const char *msg) {
+    if (!fn)
+        return true;
+    de_backend_content_ctx x;
+    memset(&x, 0, sizeof x);
+    x.tenant = tenant;
+    x.type = "";
+    x.account_id = account;
+    x.text = text;
+    x.metadata = DE_STR("{}");
+    hook_run h;
+    run_hook(c, fn, &x, user, false, &h);
+    if (h.result == DE_BACKEND_HOOK_ALLOW)
+        return true;
+    fail_hook(c, resp, &h, 422, code, msg);
+    return false;
+}
+
+de_result de__content_item_brief(de_backend_content *c, de_str tenant, i64 id, bool *found,
+                                 i64 *owner, char type[33], de_backend_listing *state) {
+    *found = false;
+    de_backend_stmt *st = NULL;
+    const arg args[] = {AI(id)};
+    DE_TRY(tstmt(c->db, "SELECT owner, type, state FROM content_item WHERE tenant = ?1 AND id = ?2",
+                 tenant, args, 1, &st));
+    bool row = false;
+    const de_result r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row) {
+        *found = true;
+        *owner = de_backend_stmt_column_i64(st, 0);
+        const de_str t = de_backend_stmt_column_text(st, 1);
+        if (!to_cstr(t, type, 33))
+            type[0] = '\0';
+        *state = (de_backend_listing)de_backend_stmt_column_i64(st, 2);
+    }
+    de_backend_stmt_finalize(st);
+    return r;
 }
 
 /* ---------- Items ---------- */

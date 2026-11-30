@@ -86,6 +86,8 @@ struct de_backend_auth {
     bool allow_dev; /* the dev provider may be enabled (dev mode only, DBE-R26) */
     de__auth_ban_fn ban_fn; /* tenant bans (DENG-951) */
     void *ban_user;
+    de__auth_join_fn join_fn; /* profiles (DENG-950) */
+    void *join_user;
 };
 
 typedef struct principal_box {
@@ -887,6 +889,8 @@ static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_resp
           "INSERT OR IGNORE INTO account_tenant(account_id, tenant, first_seen) VALUES(?,?,?)",
           mem, 3, NULL, 0, NULL) != DE_OK)
         goto db_error;
+    if (a->join_fn && a->join_fn(a->db, account, tenant, now, a->join_user) != DE_OK)
+        goto db_error;
     const arg fam[] = {AI(account), AS(tenant), AI(now)};
     /* Family ids are never reused, even after a tenant's families are purged: the next id is
      * above both the live rows and the purge's floor, so a removed tenant's tokens stay dead. */
@@ -1624,6 +1628,13 @@ void de__auth_set_ban_check(de_backend_auth *a, de__auth_ban_fn fn, void *user) 
         return;
     a->ban_fn = fn;
     a->ban_user = fn ? user : NULL;
+}
+
+void de__auth_set_join_hook(de_backend_auth *a, de__auth_join_fn fn, void *user) {
+    if (!a)
+        return;
+    a->join_fn = fn;
+    a->join_user = fn ? user : NULL;
 }
 
 de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
