@@ -650,7 +650,7 @@ TEST(backend_auth, refresh_rotates_and_reuse_revokes_family) {
     /* A refresh token is bound to its tenant. */
     snprintf(body, sizeof body, "{\"refresh_token\":\"%s\"}", refresh);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/refresh", NULL, body, &e.r));
-    EXPECT_EQ(e.r.status, 401);
+    EXPECT_EQ(e.r.status, 403 /* DBE-R10.AC2 */);
     EXPECT_STREQ(code_of(&e.r, buf), "tenant_mismatch");
     /* After 30 days it is expired. */
     g_net.now += 2592000;
@@ -670,7 +670,7 @@ TEST(backend_auth, access_token_scope_expiry_and_logout) {
 
     /* One tenant per access token; account routes accept any tenant's token. */
     ASSERT_TRUE(at_request(e.srv, "GET", "/v1/racer/auth/session", access, NULL, &e.r));
-    EXPECT_EQ(e.r.status, 401);
+    EXPECT_EQ(e.r.status, 403 /* DBE-R10.AC2 */);
     EXPECT_STREQ(code_of(&e.r, buf), "tenant_mismatch");
     ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", access, NULL, &e.r));
     EXPECT_EQ(e.r.status, 200);

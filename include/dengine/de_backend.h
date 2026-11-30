@@ -327,6 +327,44 @@ DE_API de_result de_backend_server_set_auth(de_backend_server *srv, de_backend_a
 DE_API de_result de_backend_server_add_tenant(de_backend_server *srv,
                                               const de_backend_tenant_desc *desc);
 
+/** A tenant's lifecycle state (DENG-949, DBE-R11). */
+typedef enum de_backend_tenant_state {
+    DE_BACKEND_TENANT_ACTIVE = 0,
+    DE_BACKEND_TENANT_SUSPENDED /**< its routes answer 503 tenant_suspended */
+} de_backend_tenant_state;
+
+/**
+ * Changes a tenant's body limit and user pointer while the server runs (no restart).
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT or DE_ERR_NOT_FOUND.
+ */
+DE_API de_result de_backend_server_update_tenant(de_backend_server *srv,
+                                                 const de_backend_tenant_desc *desc);
+/** Suspends or resumes a tenant. Requests already past the head get the new state too.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT or DE_ERR_NOT_FOUND. */
+DE_API de_result de_backend_server_set_tenant_state(de_backend_server *srv, const char *id,
+                                                    de_backend_tenant_state state);
+/**
+ * Removes a tenant and its de_tenant row: its routes answer 404 tenant_not_found from the next
+ * request (a request already reading its body gets 404 too). Its data in other tables belongs to
+ * the modules that wrote it; de_backend_tenancy removes it (DBE-R11). The tenant can be added
+ * again later. @return DE_OK, DE_ERR_INVALID_ARGUMENT, DE_ERR_NOT_FOUND or a database error.
+ */
+DE_API de_result de_backend_server_remove_tenant(de_backend_server *srv, const char *id);
+
+/** One registered tenant. `id` belongs to the server and stays valid until destroy. */
+typedef struct de_backend_tenant_info {
+    const char *id;
+    de_backend_tenant_state state;
+    u32 max_body_bytes;
+    void *user;
+} de_backend_tenant_info;
+
+/** The number of tenants (removed ones are not counted). */
+DE_API u32 de_backend_server_tenant_count(const de_backend_server *srv);
+/** Tenant `index` (0 .. count-1, in the order they were added). */
+DE_API de_result de_backend_server_tenant_info(const de_backend_server *srv, u32 index,
+                                               de_backend_tenant_info *out);
+
 /** One registered route, for the route audit and for docs (DBE-R34.AC2). The strings belong to
  * the server and live until it is destroyed. */
 typedef struct de_backend_route_info {
@@ -465,11 +503,12 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  * "expires_in","refresh_token","refresh_expires_in"}.
  *
  * Every other non-public route then needs `Authorization: Bearer <access token>` for the request's
- * tenant (account routes take a token of any tenant). Admin routes get 403 until operator roles
- * exist. Error codes: invalid_request, provider_disabled (403), invalid_credential (401),
+ * tenant (account routes take a token of any tenant); a valid token of another tenant gets 403
+ * tenant_mismatch (DBE-R10.AC2). Admin routes get 403 unless de_backend_tenancy gives operator
+ * roles, then 403 operator_required for any account that is not an operator. Error codes: invalid_request, provider_disabled (403), invalid_credential (401),
  * provider_unavailable (503), provider_banned (403), unauthenticated, invalid_access_token,
- * token_expired, tenant_mismatch, token_revoked, invalid_refresh_token, refresh_token_reused (all
- * 401), credential_in_use and last_credential (409).
+ * token_expired, token_revoked, invalid_refresh_token, refresh_token_reused (all 401),
+ * tenant_mismatch (403), credential_in_use and last_credential (409).
  *
  * Device keys are Monocypher EdDSA keys (BLAKE2b, crypto_eddsa_*). The device signs the bytes
  * DE_BACKEND_DEVICE_SIGN_PREFIX followed by the challenge string.
@@ -543,6 +582,10 @@ typedef struct de_backend_auth_tenant_desc {
 /** Sets (or replaces) a tenant's config. */
 DE_API de_result de_backend_auth_set_tenant(de_backend_auth *auth,
                                             const de_backend_auth_tenant_desc *desc);
+
+/** Drops a tenant's sign-in config (the tenant then accepts no provider). DE_OK when it had
+ * none. */
+DE_API de_result de_backend_auth_remove_tenant(de_backend_auth *auth, const char *tenant);
 
 /** Loads Apple's public keys from a JWKS document (instead of, or before, fetching them). */
 DE_API de_result de_backend_auth_set_apple_keys(de_backend_auth *auth, de_str jwks_json);
@@ -689,6 +732,203 @@ typedef struct de_backend_ratelimit_stats {
 
 DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
                                            de_backend_ratelimit_stats *out);
+
+/* ---------- Multi-tenancy (DENG-949, Disegno DBE-R10, DBE-R11, DBE-R12, DBE-R41) ---------- */
+
+/*
+ * de_backend_tenancy runs the tenants of one deployment from their config files: an operator adds,
+ * updates, suspends or removes a tenant through the admin routes (and the `de-backend-admin` CLI)
+ * with no rebuild and no restart. A config is checked as a whole first; an invalid one is refused
+ * with a list of errors and changes nothing.
+ *
+ * Config (JSON; unknown keys are errors):
+ *   {"id": "cards", "version": 1, "max_body_bytes": 1048576,
+ *    "auth": {"providers": ["apple", "steam", "device"], "apple_audiences": ["com.x.cards"],
+ *             "steam_app_id": 480, "steam_identity": "cards"},
+ *    "rate_limits": {...as de_backend_ratelimit_set_tenant_json...},
+ *    ...one key per section that a module adds with de_backend_tenancy_add_section}
+ *
+ * Roles (DBE-R12): every account signed in to a tenant is a "player" there; "creator",
+ * "moderator" and "admin" are granted per account per tenant, and "admin" holds every tenant role.
+ * A role in one tenant gives nothing in another. The deployment operator is a separate role,
+ * held per account and never given by a tenant role: only operators reach the admin scope.
+ *
+ * Admin routes (operator only; 403 operator_required otherwise):
+ *   GET    /v1/_admin/tenants                       {"tenants":[{"id","state","managed"}]}
+ *   GET    /v1/_admin/tenants/{id}                  {"id","state","config"}
+ *   PUT    /v1/_admin/tenants/{id}[?dry_run=true]   body = config; 200 {"id","created","applied"}
+ *                                                   or 422 invalid_config, details {"errors":
+ *                                                   [{"path","message"}]}
+ *   POST   /v1/_admin/tenants/{id}/suspend|resume   200 {"id","state"}
+ *   POST   /v1/_admin/tenants/{id}/export           200 {"tenant","exported_at","config","roles",
+ *                                                   "data":{...},"removal_code","removal_expires_in"}
+ *   DELETE /v1/_admin/tenants/{id}?confirm=<code>   204; the code comes from an export in the last
+ *                                                   10 minutes (409 confirmation_required)
+ *   PUT|DELETE /v1/_admin/tenants/{id}/roles/{account_id}/{role}    204
+ *   PUT|DELETE /v1/_admin/operators/{account_id}                    204 (409 last_operator)
+ * Tenant routes:
+ *   GET    /v1/{tenant}/roles/me                    {"account_id","roles":[...]}
+ *   PUT|DELETE /v1/{tenant}/roles/{account_id}/{role}   tenant admin only; 204
+ * A role grant answers 404 account_not_found for an account that has not signed in to this
+ * tenant, whatever it holds elsewhere (DBE-R10.AC3).
+ *
+ * Tenant data stays inside its tenant (DBE-R10, DBE-R41): handlers read and write it only through
+ * de_backend_request_prepare(), which binds the request's tenant as ?1, and blobs live under
+ * de_backend_tenant_blob_path(). Each module that keeps tenant data adds an export and a purge
+ * with de_backend_tenancy_add_data(), so removing a tenant exports, then deletes all of it.
+ *
+ * Not here yet: running hooks in worker processes with CPU, memory and time limits
+ * (DBE-R12.AC1); see DENG-922's follow-up.
+ */
+
+typedef struct de_backend_tenancy de_backend_tenancy;
+
+typedef enum de_backend_role {
+    DE_BACKEND_ROLE_PLAYER = 0,
+    DE_BACKEND_ROLE_CREATOR,
+    DE_BACKEND_ROLE_MODERATOR,
+    DE_BACKEND_ROLE_ADMIN,
+    DE_BACKEND_ROLE_COUNT_
+} de_backend_role;
+
+/** "player", "creator", "moderator", "admin", or "" for a bad value. */
+DE_API const char *de_backend_role_name(de_backend_role role);
+
+typedef struct de_backend_tenancy_desc {
+    de_backend_auth *auth;           /**< required: roles need the caller's account */
+    de_backend_ratelimit *ratelimit; /**< NULL: a config with "rate_limits" is refused */
+    de_backend_clock_fn clock;       /**< NULL = time() */
+    void *clock_user;
+} de_backend_tenancy_desc;
+
+/**
+ * Adds tenancy to `srv`: applies the "tenancy" schema, registers the routes above and gives the
+ * auth module its operator check. Call de_backend_tenancy_load() after the sections are added.
+ * Destroy it before `auth`, the rate limits and the server.
+ */
+DE_API de_result de_backend_tenancy_create(de_backend_server *srv,
+                                           const de_backend_tenancy_desc *desc,
+                                           de_backend_tenancy **out);
+DE_API void de_backend_tenancy_destroy(de_backend_tenancy *tc);
+
+/** Collects config errors during validation. */
+typedef struct de_backend_config_errors de_backend_config_errors;
+/** Adds an error; `path` is like "auth.providers[1]". */
+DE_API void de_backend_config_error(de_backend_config_errors *errs, const char *path,
+                                    const char *message);
+
+/** A config section that a module owns (the key of the same name in a tenant config). */
+typedef struct de_backend_tenant_section_desc {
+    const char *key; /**< `^[a-z][a-z0-9_]{0,31}$`, not a built-in key */
+    /** Checks `value`; adds errors (paths start with the key). Must not change anything. */
+    void (*validate)(const char *tenant, const de_backend_json *value,
+                     de_backend_config_errors *errs, void *user);
+    /** Applies a validated `value`; NULL when the config has no such key. */
+    de_result (*apply)(const char *tenant, const de_backend_json *value, void *user);
+    /** The tenant was removed. May be NULL. */
+    void (*remove)(const char *tenant, void *user);
+    void *user;
+} de_backend_tenant_section_desc;
+
+DE_API de_result de_backend_tenancy_add_section(de_backend_tenancy *tc,
+                                                const de_backend_tenant_section_desc *desc);
+
+/** Tenant data that a module keeps (DBE-R41): exported, then purged when a tenant is removed. */
+typedef struct de_backend_tenant_data_desc {
+    const char *name; /**< the key under "data" in an export */
+    /** Writes exactly one JSON value with the tenant's data. */
+    de_result (*export_fn)(de_backend_db *db, const char *tenant, de_backend_jw *jw, void *user);
+    /** Deletes the tenant's data; runs inside the removal's transaction. */
+    de_result (*purge_fn)(de_backend_db *db, const char *tenant, void *user);
+    void *user;
+} de_backend_tenant_data_desc;
+
+DE_API de_result de_backend_tenancy_add_data(de_backend_tenancy *tc,
+                                             const de_backend_tenant_data_desc *desc);
+
+/** Applies every stored tenant config (at service start). DE_ERR_PARSE names the first tenant
+ * whose stored config no longer validates; the others are still applied. */
+DE_API de_result de_backend_tenancy_load(de_backend_tenancy *tc);
+
+/**
+ * Checks `config` and, unless `dry_run`, applies and stores it (adding the tenant when it is new).
+ * `errors`, when not NULL, always gets one array of {"path","message"} objects (at most 64),
+ * empty when the config is valid. On DE_ERR_PARSE nothing changed.
+ */
+DE_API de_result de_backend_tenancy_apply(de_backend_tenancy *tc, de_str config, bool dry_run,
+                                          de_backend_jw *errors);
+
+/** Whether `account_id` holds `role` in `tenant` (admin holds every role; player = has signed in
+ * to the tenant). */
+DE_API de_result de_backend_tenancy_has_role(de_backend_tenancy *tc, const char *tenant,
+                                             i64 account_id, de_backend_role role, bool *out);
+/**
+ * For a handler: true when the request's caller holds `role` in the request's tenant; else
+ * writes 403 role_required (details {"role"}) or 401 and returns false.
+ */
+DE_API bool de_backend_tenancy_require_role(de_backend_tenancy *tc, de_backend_request *req,
+                                            de_backend_response *resp, de_backend_role role);
+DE_API de_result de_backend_tenancy_grant_role(de_backend_tenancy *tc, const char *tenant,
+                                               i64 account_id, de_backend_role role);
+DE_API de_result de_backend_tenancy_revoke_role(de_backend_tenancy *tc, const char *tenant,
+                                                i64 account_id, de_backend_role role);
+DE_API de_result de_backend_tenancy_is_operator(de_backend_tenancy *tc, i64 account_id, bool *out);
+/** Grants the deployment operator role straight on a database, before the service runs: the
+ * service host makes the first operator with it (later ones use PUT /v1/_admin/operators/{id}).
+ * Applies the "tenancy" schema first. */
+DE_API de_result de_backend_tenancy_grant_operator_db(de_backend_db *db, i64 account_id);
+
+/**
+ * The tenant data-access layer (DBE-R10). Prepares `sql` and binds the tenant to ?1; other
+ * parameters start at ?2. `sql` must filter on "tenant = ?1", or be an INSERT whose column list
+ * starts with "(tenant" and whose values start with "VALUES(?1". DE_ERR_INVALID_ARGUMENT
+ * otherwise, or when the tenant is not a valid tenant id.
+ */
+DE_API de_result de_backend_tenant_prepare(de_backend_db *db, const char *sql, de_str tenant,
+                                           de_backend_stmt **out);
+/** de_backend_tenant_prepare() with the request's own tenant (tenant scope only). */
+DE_API de_result de_backend_request_prepare(de_backend_request *req, const char *sql,
+                                            de_backend_stmt **out);
+/**
+ * The storage key of a tenant blob: "t/<tenant>/<key>". `key` is 1..400 bytes of
+ * [A-Za-z0-9._/-] with no empty segment and no "." or ".." segment.
+ * @return DE_OK, or DE_ERR_INVALID_ARGUMENT (bad tenant or key, or `cap` too small).
+ */
+DE_API de_result de_backend_tenant_blob_path(de_str tenant, de_str key, char *out, size_t cap);
+
+/* ---------- Admin CLI (DENG-949, DBE-R11) ---------- */
+
+/** What the admin CLI needs from its host; tests run it in-process. */
+typedef struct de_backend_admin_io {
+    /** One HTTP request to the service; writes the reply body (up to `cap` bytes). */
+    de_result (*send)(void *user, const char *method, const char *path, const char *token,
+                      de_str body, u16 *status, char *reply, size_t cap, size_t *reply_len);
+    /** Reads a whole file into `*data` (freed with free_file). */
+    de_result (*read_file)(void *user, const char *path, char **data, size_t *len);
+    void (*free_file)(void *user, char *data, size_t len);
+    de_result (*write_file)(void *user, const char *path, de_str data);
+    void (*out)(void *user, const char *text); /**< stdout */
+    void (*err)(void *user, const char *text); /**< stderr */
+    /** The access token (never printed): $DE_BACKEND_ADMIN_TOKEN or --token-file; NULL = none. */
+    const char *token;
+    void *user;
+} de_backend_admin_io;
+
+/**
+ * Runs one `de-backend-admin` command (argv[0] is the program name):
+ *   validate <config.json> | apply <config.json> | list | show <id> | suspend <id> | resume <id>
+ *   remove <id> --export <file> [--yes] | remove <id> --confirm <code>
+ *   grant-role|revoke-role <tenant> <account_id> <role>
+ *   grant-operator|revoke-operator <account_id>
+ * @return the exit code: 0 done, 1 refused or failed, 2 usage.
+ */
+DE_API int de_backend_admin_run(int argc, const char *const *argv, const de_backend_admin_io *io);
+
+/** A send function for de_backend_admin_io: plain HTTP/1.1 to `user`, a "host:port" string (the
+ * admin listener is on a private network; TLS is the deployment's proxy). */
+DE_API de_result de_backend_admin_http_send(void *user, const char *method, const char *path,
+                                            const char *token, de_str body, u16 *status,
+                                            char *reply, size_t cap, size_t *reply_len);
 
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

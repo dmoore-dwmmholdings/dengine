@@ -81,6 +81,8 @@ struct de_backend_auth {
     u32 tenant_count;
     u32 tenant_cap;
     char *fetch_buf; /* DE_BACKEND_FETCH_MAX + 1 */
+    de__auth_operator_fn operator_fn; /* admin scope: is this account an operator? (DENG-949) */
+    void *operator_user;
 };
 
 typedef struct principal_box {
@@ -541,15 +543,17 @@ static const char *check_access(de_backend_auth *a, de__barena *arena, de_str to
     return NULL;
 }
 
-/* Family still live and the account not deleted. */
-static de_result family_live(de_backend_auth *a, i64 family, i64 account, bool *live) {
+/* Family still live, of this tenant, and the account not deleted. The tenant is checked too:
+ * a removed tenant's family ids can be reused, and its old tokens must stay dead (DBE-R11.AC3). */
+static de_result family_live(de_backend_auth *a, i64 family, i64 account, de_str tenant,
+                             bool *live) {
     i64 cols[2];
     bool found = false;
-    const arg args[] = {AI(family), AI(account)};
+    const arg args[] = {AI(family), AI(account), AS(tenant)};
     DE_TRY(q(a->db,
              "SELECT f.revoked_at, a.deleted_at FROM auth_family f JOIN account a"
-             " ON a.id = f.account_id WHERE f.id = ? AND f.account_id = ?",
-             args, 2, cols, 2, &found));
+             " ON a.id = f.account_id WHERE f.id = ? AND f.account_id = ? AND f.tenant = ?",
+             args, 3, cols, 2, &found));
     *live = found && cols[0] == INT64_MIN && cols[1] == INT64_MIN;
     return DE_OK;
 }
@@ -846,8 +850,14 @@ static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_resp
           mem, 3, NULL, 0, NULL) != DE_OK)
         goto db_error;
     const arg fam[] = {AI(account), AS(tenant), AI(now)};
-    if (q(a->db, "INSERT INTO auth_family(account_id, tenant, created_at) VALUES(?,?,?)", fam, 3,
-          NULL, 0, NULL) != DE_OK)
+    /* Family ids are never reused, even after a tenant's families are purged: the next id is
+     * above both the live rows and the purge's floor, so a removed tenant's tokens stay dead. */
+    if (q(a->db,
+          "INSERT INTO auth_family(id, account_id, tenant, created_at) VALUES(1 + max("
+          "coalesce((SELECT max(id) FROM auth_family), 0),"
+          " coalesce((SELECT CAST(value AS INTEGER) FROM auth_meta WHERE key = 'family_floor'),"
+          " 0)), ?, ?, ?)",
+          fam, 3, NULL, 0, NULL) != DE_OK)
         goto db_error;
     const i64 family = de_backend_db_last_insert_id(a->db);
     char refresh[64], access[ACCESS_TOKEN_MAX];
@@ -979,7 +989,7 @@ static void h_refresh(de_backend_request *req, de_backend_response *resp, void *
     }
     if (code) {
         (void)de_backend_db_rollback(a->db);
-        fail(resp, 401, code, msg);
+        fail(resp, strcmp(code, "tenant_mismatch") == 0 ? 403 : 401, code, msg); /* DBE-R10.AC2 */
         return;
     }
     const arg use[] = {AI(now), AB(hash, 32)};
@@ -1203,7 +1213,7 @@ db_error:
 static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_backend_scope scope,
                       void *user) {
     de_backend_auth *a = user;
-    if (scope == DE_BACKEND_SCOPE_ADMIN) {
+    if (scope == DE_BACKEND_SCOPE_ADMIN && !a->operator_fn) {
         fail(resp, 403, "forbidden", "operator roles are not set up");
         return false;
     }
@@ -1233,16 +1243,33 @@ static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_bac
     }
     if (!code) {
         bool live = false;
-        if (family_live(a, box->p.family_id, box->p.account_id, &live) != DE_OK) {
+        if (family_live(a, box->p.family_id, box->p.account_id, box->p.tenant, &live) != DE_OK) {
             fail_db(a, resp, false);
             return false;
         }
         if (!live)
             code = "token_revoked";
     }
+    if (code && strcmp(code, "tenant_mismatch") == 0) {
+        /* A valid token of another tenant: refused, never 404, never data (DBE-R10.AC2). */
+        fail(resp, 403, code, "the token is for another tenant");
+        return false;
+    }
+    if (!code && scope == DE_BACKEND_SCOPE_ADMIN) {
+        /* Operators are deployment accounts with their own role; a tenant role is not enough
+         * (DBE-R12.AC3). A token of any tenant identifies the account. */
+        bool op = false;
+        if (a->operator_fn(box->p.account_id, &op, a->operator_user) != DE_OK) {
+            fail_db(a, resp, false);
+            return false;
+        }
+        if (!op) {
+            fail(resp, 403, "operator_required", "the deployment operator role is required");
+            return false;
+        }
+    }
     if (code) {
         const char *msg = strcmp(code, "token_expired") == 0     ? "the access token expired"
-                          : strcmp(code, "tenant_mismatch") == 0 ? "the token is for another tenant"
                           : strcmp(code, "token_revoked") == 0   ? "the token was revoked"
                                                                  : "the access token is invalid";
         (void)de_backend_response_header(resp, "WWW-Authenticate", "Bearer error=\"invalid_token\"");
@@ -1508,4 +1535,84 @@ de_result de_backend_auth_set_apple_keys(de_backend_auth *a, de_str jwks_json) {
 
 const char *de_backend_auth_deployment_id(const de_backend_auth *a) {
     return a ? a->deployment : "";
+}
+
+/* ---------- Tenancy hooks (DENG-949, DBE-R10, DBE-R11, DBE-R12) ---------- */
+
+de_result de_backend_auth_remove_tenant(de_backend_auth *a, const char *tenant) {
+    if (!a || !tenant)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_remove_tenant: NULL argument");
+    auth_tenant *t = (auth_tenant *)find_tenant(a, de_str_from_cstr(tenant));
+    if (!t)
+        return DE_OK;
+    const u32 i = (u32)(t - a->tenants);
+    free_tenant(a, t);
+    if (i + 1 < a->tenant_count)
+        memmove(&a->tenants[i], &a->tenants[i + 1], sizeof(auth_tenant) * (a->tenant_count - i - 1));
+    a->tenant_count--;
+    return DE_OK;
+}
+
+void de__auth_set_operator_check(de_backend_auth *a, de__auth_operator_fn fn, void *user) {
+    if (!a)
+        return;
+    a->operator_fn = fn;
+    a->operator_user = fn ? user : NULL;
+}
+
+de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
+                                     bool *found) {
+    const arg args[] = {AI(account), AC(tenant)};
+    return q(a->db, "SELECT 1 FROM account_tenant WHERE account_id = ?1 AND tenant = ?2", args, 2,
+             NULL, 0, found);
+}
+
+de_result de__auth_tenant_export(de_backend_db *db, const char *tenant, de_backend_jw *jw,
+                                 void *user) {
+    (void)user;
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(db,
+                                 "SELECT account_id, first_seen FROM account_tenant"
+                                 " WHERE tenant = ?1 ORDER BY account_id",
+                                 &st));
+    de_result r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(tenant));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("accounts"));
+    de_backend_jw_array_begin(jw);
+    bool row = r == DE_OK;
+    while (r == DE_OK && row) {
+        r = de_backend_stmt_step(st, &row);
+        if (r != DE_OK || !row)
+            break;
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("account_id"));
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
+        de_backend_jw_key(jw, DE_STR("first_seen"));
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 1));
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_array_end(jw);
+    de_backend_jw_object_end(jw);
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *user) {
+    (void)user;
+    const arg args[] = {AC(tenant)};
+    /* Sessions first (they reference families), then the tenant link. Accounts and credentials
+     * are deployment-wide (DBE-R40) and stay: the account still signs in elsewhere. */
+    DE_TRY(q(db,
+             "DELETE FROM auth_refresh WHERE family_id IN"
+             " (SELECT id FROM auth_family WHERE tenant = ?1)",
+             args, 1, NULL, 0, NULL));
+    /* Keep the highest family id so it is not handed out again (see sign_in). */
+    DE_TRY(q(db,
+             "INSERT INTO auth_meta(key, value) SELECT 'family_floor', CAST(max(id) AS TEXT)"
+             " FROM auth_family WHERE true HAVING max(id) IS NOT NULL"
+             " ON CONFLICT(key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER),"
+             " CAST(excluded.value AS INTEGER)) AS TEXT)",
+             NULL, 0, NULL, 0, NULL));
+    DE_TRY(q(db, "DELETE FROM auth_family WHERE tenant = ?1", args, 1, NULL, 0, NULL));
+    return q(db, "DELETE FROM account_tenant WHERE tenant = ?1", args, 1, NULL, 0, NULL);
 }

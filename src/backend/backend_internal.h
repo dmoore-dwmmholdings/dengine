@@ -291,6 +291,26 @@ const char *de__auth_verify_apple(de__barena *arena, de_str token, const de__app
 const char *de__auth_parse_steam_reply(de__barena *arena, de_str body, char steamid[24],
                                        bool *banned);
 
+/* ---------- Tenancy hooks (DENG-949) ---------- */
+
+/* Answers whether `account_id` holds the deployment operator role. */
+typedef de_result (*de__auth_operator_fn)(i64 account_id, bool *is_operator, void *user);
+/* With `fn` set, admin-scope requests need a valid access token (any tenant) of an operator;
+ * without it they all get 403. */
+void de__auth_set_operator_check(de_backend_auth *a, de__auth_operator_fn fn, void *user);
+/* Whether the account has signed in to `tenant` (an account_tenant row). */
+de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
+                                     bool *found);
+/* The auth module's tenant data: export writes one JSON object; purge deletes the tenant's
+ * sessions and account links (the accounts themselves are deployment-wide). */
+de_result de__auth_tenant_export(de_backend_db *db, const char *tenant, de_backend_jw *jw,
+                                 void *user);
+de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *user);
+/* Checks a tenant's JSON rate config like de_backend_ratelimit_set_tenant_json, ceiling included,
+ * without applying it. */
+de_result de__rl_validate_tenant_json(const de_backend_ratelimit *rl, de_str json,
+                                      const char **reason);
+
 /* ---------- Database ---------- */
 
 /* Core schema of the server (component "core"). */

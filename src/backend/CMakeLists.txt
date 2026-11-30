@@ -32,6 +32,8 @@ de_add_module(
         crypto.c
         auth.c
         ratelimit.c
+        tenancy.c
+        admin_cli.c
         sock_${_de_backend_os}.c
     DEPS core platform
     OPTIONAL_OPTION DE_WITH_BACKEND

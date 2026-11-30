@@ -1,0 +1,17 @@
+xGET /v1/_admin/tenants HTTP/1.1
+Host: x
+Authorization: Bearer dea1.k1.x.y
+
+PUT /v1/racer/roles/1/admin HTTP/1.1
+Host: x
+Content-Length: 0
+
+GET /v1/racer/roles/me HTTP/1.1
+Host: x
+
+POST /v1/racer/auth/device/challenge HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 2
+
+{}
