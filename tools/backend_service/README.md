@@ -28,9 +28,10 @@ Targets (DBE-R46):
 
 Current limits (follow-ups under DENG-922):
 
-- Windows has no secret-file check yet. Thus `run` cannot read `--signing-key-file` on Windows.
-  It stops with `DE_ERR_UNSUPPORTED` until the Windows secret store follow-up is done. Until then,
-  use the Linux host for production.
+- The Windows secret-file check (DENG-1074) and the Credential Manager reader (DENG-1054) are
+  compiled and their rules are unit-tested, but they have not yet run on a real Windows server
+  (owner task DENG-1084). Until that run passes, use the Linux host for production. The Linux
+  libsecret reader also waits for a native run (DENG-1085).
 - Hook workers (DENG-1030) and session host pools (DENG-953) do not exist yet. When they are
   built, they use the same service loop (`de_backend_service_run`) and the same recovery settings.
 
@@ -50,6 +51,62 @@ C:\de_backend\
 
 Linux uses `/opt/de_backend/releases/<version>/` and `/var/lib/de_backend/` in the same way.
 
+## Signing key (DBE-R31)
+
+`run` reads the signing key (32 to 64 bytes) from one of two places. Give exactly one option:
+
+- `--signing-key-file <file>`: a file that only the service account can read.
+- `--signing-key-store <name>`: an item in the OS secret store of the service account.
+
+The service never prints the key. It does not start when the key is missing, too short or too
+long, or when other accounts can read the file. Trailing newlines are not part of the key.
+
+### Key file
+
+- Linux and macOS: the owner is the service user, and the mode is 600. Group and other bits stop
+  the service. A symbolic link stops the service.
+- Windows: all of these must be true, or the service does not start:
+  - The file is not a reparse point (a symbolic link or a junction).
+  - The owner is the service account (for example `NT SERVICE\de_backend`).
+  - The DACL is present. It gives access only to the service account, `SYSTEM` and
+    `Administrators`. Deny entries are allowed. Any other allow entry, and any other entry type,
+    stops the service.
+
+  Set the owner and the DACL in an administrator PowerShell:
+
+  ```
+  icacls C:\de_backend\secrets\signing.key /setowner "NT SERVICE\de_backend"
+  icacls C:\de_backend\secrets\signing.key /inheritance:r /grant:r "NT SERVICE\de_backend:R" `
+      "SYSTEM:F" "Administrators:F"
+  icacls C:\de_backend\secrets\signing.key
+  ```
+
+  The last command must show only those three accounts. The check looks at the file itself, not
+  at the folders above it. Thus keep `secrets\` free of links and junctions too.
+
+### OS secret store
+
+The item belongs to the service account, because each account has its own store.
+
+| OS | Store | Item |
+| :- | :- | :- |
+| macOS | Keychain | Generic password whose service is `<name>` |
+| Windows | Credential Manager | Generic credential whose target is `<name>` |
+| Linux | libsecret (Secret Service) | Item with the attribute `service` = `<name>` |
+
+- macOS: `security add-generic-password -s <name> -a de_backend -w` (it asks for the key). The
+  keychain must be unlocked, and the item must let the service read it without a dialog. If a
+  dialog is necessary, the read fails. The service never shows a dialog.
+- Windows: as the service account, `cmdkey /generic:<name> /user:de_backend /pass` (it asks for
+  the key). Credential Manager keeps text as UTF-16. The service changes ASCII text back to its
+  bytes, so use a text key, for example 43 or more base64 characters. A virtual account
+  (`NT SERVICE\...`) cannot sign in to run `cmdkey`. For a virtual account, use the key file.
+- Linux: `secret-tool store --label="de_backend signing key" service <name>` (it asks for the
+  key). The Secret Service needs a D-Bus session and an unlocked collection for the service user.
+  On most servers, the key file is simpler. The store is available only if the build found
+  `libsecret-1` with pkg-config. Without it, `--signing-key-store` stops with
+  `DE_ERR_UNSUPPORTED`.
+
 ## Install (Windows, administrator PowerShell)
 
 1. Copy the release to `C:\de_backend\releases\<version>\`.
@@ -64,7 +121,8 @@ Linux uses `/opt/de_backend/releases/<version>/` and `/var/lib/de_backend/` in t
 
    The install command sets these:
    - The account is `NT SERVICE\de_backend` (a virtual account). Give it full control of `data\`
-     and read access to `secrets\`. Do not give access to other accounts.
+     and read access to `secrets\`. Do not give access to other accounts. Set the owner and the
+     DACL of the key file as "Signing key" tells you.
    - Start type is automatic (delayed start). The service depends on Tcpip.
    - Recovery: restart after 5 s on the first, second and later failures. The failure count
      resets after 1 day. Recovery also runs when the process stops with an error but did not

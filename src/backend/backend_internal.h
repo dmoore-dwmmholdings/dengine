@@ -455,4 +455,54 @@ de_result de__backup_decrypt(const u8 key[32], de__backup_read_fn rd, void *rd_u
 /* Retention: whether a backup taken at `t` survives a prune at `now`. */
 bool de__backup_keep(i64 t, i64 now, u32 keep_all_hours, u32 retention_days, bool first_of_day);
 
+/* ---------- Secrets (secrets.c, DENG-1074, DENG-1054, DBE-R31) ---------- */
+
+/* The Windows secret-file rules run on facts gathered from the file handle, so tests can run them
+ * on every host with synthetic ACLs. Each SID is classified against the process token user. */
+typedef enum de__secret_sid {
+    DE__SECRET_SID_OTHER = 0, /* any other account or group (Everyone, Users, CREATOR OWNER...) */
+    DE__SECRET_SID_SELF,      /* the service account: the process token user */
+    DE__SECRET_SID_SYSTEM,    /* NT AUTHORITY\SYSTEM */
+    DE__SECRET_SID_ADMINS,    /* BUILTIN\Administrators */
+} de__secret_sid;
+
+typedef enum de__secret_ace_kind {
+    DE__SECRET_ACE_ALLOW = 0, /* ACCESS_ALLOWED_ACE_TYPE */
+    DE__SECRET_ACE_DENY,      /* ACCESS_DENIED_ACE_TYPE */
+    DE__SECRET_ACE_OTHER,     /* object, callback or any other ACE type */
+} de__secret_ace_kind;
+
+typedef struct de__secret_ace {
+    de__secret_ace_kind kind;
+    de__secret_sid sid;
+    u32 mask;
+    bool inherit_only; /* INHERIT_ONLY_ACE: does not apply to the file itself */
+} de__secret_ace;
+
+typedef struct de__secret_acl_facts {
+    bool reparse_point; /* FILE_ATTRIBUTE_REPARSE_POINT (symbolic link, junction, ...) */
+    bool directory;
+    bool owner_known;
+    de__secret_sid owner;
+    bool has_dacl; /* false for a NULL DACL, which grants everyone full access */
+    const de__secret_ace *aces;
+    u32 ace_count;
+} de__secret_acl_facts;
+
+/* DE_OK when the file passes: not a reparse point or directory, owned by SELF, a DACL present,
+ * and every allow ACE that applies names SELF, SYSTEM or ADMINS. Deny ACEs only narrow access, so
+ * they pass. Anything else fails with DE_ERR_INVALID_ARGUMENT; the message names the path and the
+ * reason, never the content. */
+de_result de__secret_acl_check(const char *path, const de__secret_acl_facts *f);
+
+/* Strips trailing CR and LF (an editor or shell artefact, not part of the secret). */
+u32 de__secret_trim(const u8 *buf, u32 len);
+
+#if defined(__APPLE__)
+/* Keychain read. keychain_path NULL searches the user's default keychain list; a path searches
+ * only that keychain file (tests use a temporary one). Never prompts. */
+de_result de__secret_keychain_read(const char *keychain_path, const char *name, u8 *out, u32 cap,
+                                   u32 *len);
+#endif
+
 #endif /* DE_BACKEND_INTERNAL_H */

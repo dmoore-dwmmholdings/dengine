@@ -1,7 +1,8 @@
 /*
  * main.c: `de-backend-service`, the reference host for de_backend (DENG-995, Disegno DBE-R46).
  *
- *   de-backend-service run --db <file> --signing-key-file <file> [--kid <id>] [--bind <addr>]
+ *   de-backend-service run --db <file> (--signing-key-file <file> | --signing-key-store <name>)
+ *                          [--kid <id>] [--bind <addr>]
  *                          [--port <n>] [--admin-network <cidr>]... [--trusted-proxy <addr>]...
  *                          [--name <service>]
  *   de-backend-service install --name <service> --exe <path> [--display-name <text>]
@@ -14,7 +15,8 @@
  * profiles, lobbies, leaderboards, saves and the admin routes, then hands the process to
  * de_backend_service_run: the service control manager on Windows, SIGTERM/SIGINT elsewhere.
  * install, reconfigure and uninstall are Windows only (README.md is the runbook). The signing key
- * is read with de_backend_secret_file_read and never printed.
+ * is read with de_backend_secret_file_read, or from the OS secret store with
+ * de_backend_secret_store_read (DENG-1054, DBE-R31), and never printed.
  */
 #define _CRT_SECURE_NO_WARNINGS /* strncpy */
 #include <stdio.h>
@@ -29,6 +31,7 @@ typedef struct host_opts {
     const char *name;
     const char *db;
     const char *key_file;
+    const char *key_store;
     const char *kid;
     const char *bind;
     u16 port;
@@ -53,7 +56,8 @@ typedef struct host {
 } host;
 
 static void usage(void) {
-    fputs("usage: de-backend-service run --db <file> --signing-key-file <file> [--kid <id>]\n"
+    fputs("usage: de-backend-service run --db <file>\n"
+          "           (--signing-key-file <file> | --signing-key-store <name>) [--kid <id>]\n"
           "           [--bind <addr>] [--port <n>] [--admin-network <cidr>]...\n"
           "           [--trusted-proxy <addr>]... [--name <service>]\n"
           "       de-backend-service install --name <service> --exe <path>\n"
@@ -93,7 +97,10 @@ static de_result host_start(void *user) {
     host *h = (host *)user;
     u8 secret[64];
     u32 secret_len = 0;
-    DE_TRY(de_backend_secret_file_read(h->o.key_file, secret, sizeof secret, &secret_len));
+    if (h->o.key_store)
+        DE_TRY(de_backend_secret_store_read(h->o.key_store, secret, sizeof secret, &secret_len));
+    else
+        DE_TRY(de_backend_secret_file_read(h->o.key_file, secret, sizeof secret, &secret_len));
     if (secret_len < 32) {
         memset(secret, 0, sizeof secret);
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "the signing key must be 32 to 64 bytes");
@@ -199,8 +206,10 @@ static bool parse_run(int argc, char **argv, host_opts *o) {
         ++i;
         if (strcmp(a, "--db") == 0) {
             o->db = v;
-        } else if (strcmp(a, "--signing-key-file") == 0) {
+        } else if (strcmp(a, "--signing-key-file") == 0 && !o->key_file) {
             o->key_file = v;
+        } else if (strcmp(a, "--signing-key-store") == 0 && !o->key_store) {
+            o->key_store = v;
         } else if (strcmp(a, "--kid") == 0) {
             o->kid = v;
         } else if (strcmp(a, "--bind") == 0) {
@@ -224,8 +233,9 @@ static bool parse_run(int argc, char **argv, host_opts *o) {
             return false;
         }
     }
-    if (!o->db || !o->key_file) {
-        fprintf(stderr, "de-backend-service: run needs --db and --signing-key-file\n");
+    if (!o->db || (!o->key_file == !o->key_store)) {
+        fprintf(stderr, "de-backend-service: run needs --db and one of --signing-key-file or "
+                        "--signing-key-store\n");
         return false;
     }
     return true;
