@@ -73,7 +73,8 @@ typedef enum de_ui_widget_type {
     DE_UI_WIDGET_LIST,
     DE_UI_WIDGET_TABS,
     DE_UI_WIDGET_TREE,
-    DE_UI_WIDGET_CANVAS
+    DE_UI_WIDGET_CANVAS,
+    DE_UI_WIDGET_COLOR_PICKER /**< DeUiColorPicker root and its area/hue parts (DENG-931). */
 } de_ui_widget_type;
 typedef struct DeUiWidgetType {
     de_ui_widget_type type;
@@ -494,7 +495,10 @@ typedef enum de_ui_event_kind {
     DE_UI_EV_FOCUS,
     DE_UI_EV_BLUR,
     DE_UI_EV_HOVER,
-    DE_UI_EV_BIND_ITEM /**< target is pooled row, value is the newly visible item index. */
+    DE_UI_EV_BIND_ITEM, /**< target is pooled row, value is the newly visible item index. */
+    /** target is a DeUiColorPicker whose eyedropper was pressed. Answer with
+     * de_ui_color_picker_sample(). */
+    DE_UI_EV_EYEDROPPER
 } de_ui_event_kind;
 typedef struct de_ui_event {
     de_ui_event_kind kind;
@@ -502,6 +506,87 @@ typedef struct de_ui_event {
     de_name action;
     f32 value;
 } de_ui_event;
+
+/* ---------- Colour conversion and picker (DENG-931) ----------
+ * A packed colour is 0xRRGGBBAA: sRGB-encoded 8-bit channels with straight (not premultiplied)
+ * alpha, the form a stylesheet hex value uses. All conversions are pure, thread-safe and
+ * allocation-free. Round trips are exact (PFL-R86.AC3):
+ *   de_ui_hsv_to_rgba(de_ui_rgba_to_hsv(c), c & 0xFF) == c for every 8-bit RGBA value, and
+ *   de_ui_color_from_hex() of de_ui_color_to_hex(c, true) gives c back. */
+/** Bytes a hex buffer needs: "#RRGGBBAA" and the NUL terminator. */
+#define DE_UI_HEX_MAX 10u
+/** h in degrees [0, 360); s and v in [0, 1]. Grey has s == 0 and h == 0; black has v == 0. */
+typedef struct de_ui_hsv {
+    f32 h, s, v;
+} de_ui_hsv;
+DE_API de_ui_hsv de_ui_rgba_to_hsv(u32 rgba);
+/** h wraps modulo 360; s and v clamp to [0, 1]; NaN components count as 0. Channels round to the
+ * nearest 8-bit value. */
+DE_API u32 de_ui_hsv_to_rgba(de_ui_hsv hsv, u8 alpha);
+/** Write canonical upper-case "#RRGGBB", or "#RRGGBBAA" when `alpha` is true, and a NUL into
+ * `out` (at least DE_UI_HEX_MAX bytes). @return the length without the NUL: 7 or 9. */
+DE_API u32 de_ui_color_to_hex(u32 rgba, bool alpha, char *out);
+/** Parse an optional '#' and 3 (RGB), 4 (RGBA), 6 (RRGGBB) or 8 (RRGGBBAA) hex digits in any
+ * case, with surrounding ASCII white space allowed. Short forms repeat each digit; a missing
+ * alpha is 0xFF. @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL `rgba`) or DE_ERR_PARSE;
+ * `*rgba` is written only on DE_OK. */
+DE_API de_result de_ui_color_from_hex(de_str text, u32 *rgba);
+/** The linear float colour that UI fills and DeUiStyle use (the stylesheet's sRGB decode). */
+DE_API de_vec4 de_ui_color_linear(u32 rgba);
+
+#define DE_UI_COLOR_SWATCH_MAX 16u
+/** Colour picker widget: a saturation/value area, a hue strip, a preview, a hex field, an
+ * optional alpha field (0-255), an optional eyedropper button and a swatch row. The picker
+ * spawns and owns these parts as children; give the root a DeUiNode (and a DeUiText for the
+ * fields' font). `rgba` is authoritative: writing it re-derives hue/saturation/value, keeping
+ * hue (and saturation) where the colour has none. Writing only hue/saturation/value applies
+ * them. Every user change sends DE_UI_EV_CHANGED with target = the picker and value =
+ * (f32)(rgba >> 8), which is exact. Mouse, touch (pointer emulation) and pen drive the area and
+ * the hue strip by drag; a cancelled drag restores the colour it started from. */
+typedef struct DeUiColorPicker {
+    u32 rgba;
+    f32 hue, saturation, value;
+    u32 swatches[DE_UI_COLOR_SWATCH_MAX];
+    u32 swatch_count;
+    bool alpha;      /**< Show the alpha field. Hidden alpha is still kept in `rgba`. */
+    bool eyedropper; /**< Show the eyedropper button. */
+} DeUiColorPicker;
+/** Answer a DE_UI_EV_EYEDROPPER request. `rgba` (its alpha is ignored; the picker keeps its own)
+ * is the colour the host sampled, or NULL when sampling was cancelled. Sends CHANGED when the
+ * colour changes. The engine itself never captures the screen. Main thread.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `picker` is not a live colour picker) or
+ *         DE_ERR_BUSY (the picker has no eyedropper request pending). */
+DE_API de_result de_ui_color_picker_sample(de_ui *ui, de_entity picker, const u32 *rgba);
+/** True while `picker` waits for de_ui_color_picker_sample(). */
+DE_API bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker);
+
+/* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
+ * The UI routes the mouse (and touch through de_input pointer emulation) by itself each
+ * PreUpdate. A host with its own touch or pen (Apple Pencil) source injects events here instead;
+ * a host that injects touch should turn pointer emulation off so a touch is not routed twice. */
+typedef enum de_ui_pointer_kind {
+    DE_UI_POINTER_MOUSE,
+    DE_UI_POINTER_TOUCH,
+    DE_UI_POINTER_PEN
+} de_ui_pointer_kind;
+typedef enum de_ui_pointer_phase {
+    DE_UI_POINTER_MOVE,
+    DE_UI_POINTER_DOWN,
+    DE_UI_POINTER_UP,
+    DE_UI_POINTER_CANCEL /**< Release without activation; a drag restores its start value. */
+} de_ui_pointer_phase;
+typedef struct de_ui_pointer_input {
+    de_ui_pointer_kind kind;
+    de_ui_pointer_phase phase;
+    de_vec2 position; /**< Window logical points, like de_mouse_position(). */
+    f32 pressure;     /**< 0..1 for a pen; 0 when unknown. Recorded, not used for routing. */
+} de_ui_pointer_input;
+/** Route one pointer event now, as the PreUpdate pointer pass does. While an injected pointer is
+ * down, the PreUpdate mouse pass leaves the capture alone. Main thread, outside a running
+ * schedule. @return true when the UI consumed the event (it hit UI or UI holds the capture). */
+DE_API bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input);
+/** The most recent injected pointer event (kind, phase, position, pressure); zero before any. */
+DE_API de_ui_pointer_input de_ui_pointer_last(const de_ui *ui);
 
 /** UI action context policy. NONE releases the context; NON_MODAL passes bindings through;
  * MODAL consumes bound inputs. A visible modal popup temporarily enforces MODAL. */

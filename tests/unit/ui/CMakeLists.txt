@@ -120,3 +120,12 @@ if(TARGET test_ui_stylesheet_fuzz_ownership)
   "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/fuzz")
 endif()
 endif()
+
+# DENG-931 colour conversions (exhaustive 8-bit round trips) and the colour picker under
+# synthetic mouse, touch and pen input. Headless.
+if(TARGET de_ui)
+ de_add_test(NAME ui_color SOURCES test_color.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_color)
+  target_include_directories(test_ui_color PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+endif()
