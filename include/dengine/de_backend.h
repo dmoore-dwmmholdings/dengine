@@ -1769,6 +1769,18 @@ typedef struct de_backend_lobbies de_backend_lobbies;
 typedef i64 (*de_backend_assign_host_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
                                          u32 count, void *user);
 
+/** A lobby's content (DENG-1095): the item and version the host chose at create or patch. `item`
+ * is 0 for a lobby without content (`version` is then 0 too). */
+typedef struct de_backend_lobby_content {
+    i64 item;
+    i64 version;
+} de_backend_lobby_content;
+
+/** Like de_backend_assign_host_fn, with the lobby's content. `content` is never NULL. */
+typedef i64 (*de_backend_assign_host_ex_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
+                                            u32 count, const de_backend_lobby_content *content,
+                                            void *user);
+
 /** Maps a started lobby's session host (the value assign_host chose) to the public address clients
  * connect to. Writes a NUL-terminated address (the session_address characters, at most
  * DE_BACKEND_SESSION_ADDRESS_MAX) to `out` (`cap` bytes) and returns its length; 0 = no address
@@ -1784,6 +1796,10 @@ typedef struct de_backend_lobbies_desc {
     de_backend_content *content; /**< NULL = content versions are not pinned at start */
     de_backend_assign_host_fn assign_host; /**< NULL = the lobby host */
     void *assign_host_user;
+    /** Optional, additive (DENG-1095): when set it is called instead of assign_host and also gets
+     * the lobby's content item and version (item 0 = no content). NULL = assign_host. */
+    de_backend_assign_host_ex_fn assign_host_ex;
+    void *assign_host_ex_user;
     de_backend_clock_fn clock; /**< NULL = time() */
     void *clock_user;
     /** DE_BACKEND_CONNECT_KEY_BYTES bytes, copied: the session hosts' server key. NULL = the
@@ -1879,6 +1895,12 @@ DE_API void de_backend_leaderboards_destroy(de_backend_leaderboards *lb);
 DE_API de_result de_backend_leaderboards_submit(de_backend_leaderboards *lb, const char *tenant,
                                                 const char *board, i64 content_item,
                                                 i64 account_id, i64 score);
+/** Whether `board` is per content item (DENG-1095): a score for it needs a content item, and a
+ * score for any other board must not have one. DE_ERR_NOT_FOUND when the tenant has no such
+ * board. */
+DE_API de_result de_backend_leaderboards_per_content(de_backend_leaderboards *lb,
+                                                     const char *tenant, const char *board,
+                                                     bool *per_content);
 /** The start of the period that holds `at` (0 for a board that never resets). */
 DE_API de_result de_backend_leaderboards_period(de_backend_leaderboards *lb, const char *tenant,
                                                 const char *board, i64 at, i64 *start,

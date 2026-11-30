@@ -62,6 +62,8 @@ struct de_backend_lobbies {
     de_backend_content *content;
     de_backend_assign_host_fn assign_host;
     void *assign_host_user;
+    de_backend_assign_host_ex_fn assign_host_ex;
+    void *assign_host_ex_user;
     de_backend_clock_fn clock;
     void *clock_user;
     bool connect;                                 /* connect tokens are issued */
@@ -1206,8 +1208,12 @@ static void h_start(de_backend_request *req, de_backend_response *resp, void *us
         return;
     }
     i64 session_host = lb.host;
-    if (l->assign_host) {
-        const i64 pick = l->assign_host(tc, lb.id, accounts, n, l->assign_host_user);
+    if (l->assign_host || l->assign_host_ex) {
+        const de_backend_lobby_content lc = {.item = lb.item > 0 ? lb.item : 0,
+                                             .version = lb.item > 0 ? lb.version : 0};
+        const i64 pick = l->assign_host_ex
+                             ? l->assign_host_ex(tc, lb.id, accounts, n, &lc, l->assign_host_ex_user)
+                             : l->assign_host(tc, lb.id, accounts, n, l->assign_host_user);
         for (u32 i = 0; i < n; ++i) {
             if (accounts[i] == pick)
                 session_host = pick;
@@ -1660,6 +1666,8 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
     l->content = desc->content;
     l->assign_host = desc->assign_host;
     l->assign_host_user = desc->assign_host_user;
+    l->assign_host_ex = desc->assign_host_ex;
+    l->assign_host_ex_user = desc->assign_host_ex_user;
     l->clock = desc->clock;
     l->clock_user = desc->clock_user;
     if (desc->connect_key) {

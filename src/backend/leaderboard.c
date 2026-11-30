@@ -350,6 +350,20 @@ static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, 
 
 /* ---------- Trusted API ---------- */
 
+de_result de_backend_leaderboards_per_content(de_backend_leaderboards *lb, const char *tenant,
+                                              const char *board_id, bool *per_content) {
+    if (!lb || !tenant || !board_id || !per_content)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_leaderboards_per_content: bad argument");
+    board b;
+    bool found = false;
+    DE_TRY(board_load(lb, de_str_from_cstr(tenant), de_str_from_cstr(board_id), &b, &found));
+    if (!found)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_leaderboards_per_content: no board '%s'",
+                       board_id);
+    *per_content = b.per_content;
+    return DE_OK;
+}
+
 de_result de_backend_leaderboards_submit(de_backend_leaderboards *lb, const char *tenant,
                                          const char *board_id, i64 content_item, i64 account_id,
                                          i64 score) {

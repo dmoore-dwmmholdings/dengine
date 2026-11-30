@@ -52,6 +52,7 @@ typedef struct sp_match {
     u32 worker;
     u32 session_id;
     u32 seats;
+    i64 content_item; /* the lobby's content item, 0 = none (DENG-1095) */
     bool joined;
     u32 age_ms;
     i64 accounts[DE_SESSION_SEATS_MAX];
@@ -66,6 +67,8 @@ struct sp_tenant {
     u32 config_size;
     char *content_version;
     char *leaderboard;
+    de_session_pool_content_fn content;
+    void *content_user;
     u32 sessions_per_worker;
     u32 worker_count;
     sp_worker *workers;
@@ -298,8 +301,18 @@ static void finish_match(sp_tenant *t, u32 at, const de_session_report *rep, boo
     if (rep->reason == DE_SESSION_END_FINISHED && t->leaderboard && p->desc.leaderboards &&
         rep->scores) {
         const u32 n = rep->seats < m.seats ? rep->seats : m.seats;
+        /* A per content board takes the lobby's item; any other board takes 0 (DENG-1095). */
+        i64 item = 0;
+        bool per_content = false;
+        if (m.content_item > 0 &&
+            de_backend_leaderboards_per_content(p->desc.leaderboards, t->name, t->leaderboard,
+                                                &per_content) == DE_OK &&
+            per_content)
+            item = m.content_item;
+        else
+            de_error_clear();
         for (u32 s = 0; s < n; ++s) {
-            if (de_backend_leaderboards_submit(p->desc.leaderboards, t->name, t->leaderboard, 0,
+            if (de_backend_leaderboards_submit(p->desc.leaderboards, t->name, t->leaderboard, item,
                                                m.accounts[s], rep->scores[s]) == DE_OK)
                 ++submitted;
             else
@@ -370,21 +383,24 @@ static de_result w_check(sp_worker *w, de_result r) {
     return r;
 }
 
-static de_result w_create(sp_worker *w, u32 seats, u32 *out_id) {
+static de_result w_create(sp_worker *w, u32 seats, const void *config, u32 config_size,
+                          const char *content_version, u32 *out_id) {
     sp_tenant *t = w->tenant;
     de_session_pool *p = w->pool;
     if (w->host) {
         const de_session_desc sd = {.plugin = t->plugin,
                                     .seats = seats,
-                                    .config = t->config,
-                                    .config_size = t->config_size,
+                                    .config = config ? config : t->config,
+                                    .config_size = config ? config_size : t->config_size,
                                     .seed = p->test_seeded ? p->test_seed : NULL,
-                                    .content_version = t->content_version};
+                                    .content_version =
+                                        content_version ? content_version : t->content_version};
         return de_session_create(w->host, &sd, out_id);
     }
     if (!de__sw_alive(w->proc))
         return DE_FAIL(DE_ERR_IO, "worker %u is down", w->index);
-    return w_check(w, de__sw_create(w->proc, seats, pool_now(p), out_id));
+    return w_check(w, de__sw_create(w->proc, seats, config, config_size, content_version,
+                                          pool_now(p), out_id));
 }
 
 static de_result w_admit(sp_worker *w, u32 sid, u32 seat, u64 conn) {
@@ -850,6 +866,8 @@ de_result de_session_pool_add_tenant(de_session_pool *p, const de_session_pool_t
     t->name = dup_str(a, td->tenant);
     t->content_version = dup_str(a, td->content_version ? td->content_version : "");
     t->leaderboard = td->leaderboard ? dup_str(a, td->leaderboard) : NULL;
+    t->content = td->content;
+    t->content_user = td->content_user;
     if (td->config_size) {
         t->config = DE_ALLOC(a, td->config_size, 16, DE_MEM_NET);
         if (t->config) {
@@ -881,6 +899,12 @@ de_result de_session_pool_add_tenant(de_session_pool *p, const de_session_pool_t
 
 i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i64 *accounts, u32 count,
                                 void *user) {
+    return de_session_pool_assign_host_ex(tenant, lobby_id, accounts, count, NULL, user);
+}
+
+i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *accounts,
+                                   u32 count, const de_backend_lobby_content *content,
+                                   void *user) {
     de_session_pool *p = (de_session_pool *)user;
     if (!p)
         return 0;
@@ -918,8 +942,29 @@ i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i64 *acc
         DE_WARN(p->log_cat, "lobby %lld (tenant %s): out of memory", (long long)lobby_id, t->name);
         return 0;
     }
+    /* The lobby's content picks the session's config and log header version (DENG-1095). */
+    const i64 item = content && content->item > 0 ? content->item : 0;
+    de_session_pool_content sc = {0};
+    char version[256];
+    if (item && t->content && t->content(t->name, item, content->version, t->content_user, &sc)) {
+        if (sc.content_version) {
+            const size_t n = strlen(sc.content_version);
+            if (n > 255u) {
+                DE_WARN(p->log_cat, "lobby %lld (tenant %s): content version too long",
+                        (long long)lobby_id, t->name);
+                return 0;
+            }
+            memcpy(version, sc.content_version, n + 1u);
+            sc.content_version = version;
+        }
+        if (sc.config && !sc.config_size)
+            sc.config = NULL;
+    } else {
+        sc = (de_session_pool_content){0};
+    }
     u32 sid = 0;
-    if (w_create(&t->workers[best], count, &sid) != DE_OK) {
+    if (w_create(&t->workers[best], count, sc.config, sc.config_size, sc.content_version,
+                 &sid) != DE_OK) {
         warn_error(p, "session create failed", t->name, lobby_id);
         reap(p);
         return 0;
@@ -930,6 +975,7 @@ i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i64 *acc
     m->worker = best;
     m->session_id = sid;
     m->seats = count;
+    m->content_item = item;
     memcpy(m->accounts, accounts, sizeof(i64) * count);
     DE_INFO(p->log_cat, "lobby %lld (tenant %s): session %u on worker %u", (long long)lobby_id,
             t->name, sid, best);
