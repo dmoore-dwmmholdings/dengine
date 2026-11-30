@@ -99,6 +99,7 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.path_tracer = false;
     s.path_max_bounces = PRESET_PATH_BOUNCES;
     s.aa = DE_AA_NONE;
+    s.max_anisotropy = 1.0f;
     return s;
 }
 
@@ -112,7 +113,8 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->render_scale == b->render_scale &&
            a->dynamic_res_target_ms == b->dynamic_res_target_ms &&
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
-           a->gi_mode == b->gi_mode && a->aa == b->aa && a->ui_output.hdr == b->ui_output.hdr &&
+           a->gi_mode == b->gi_mode && a->aa == b->aa &&
+           a->max_anisotropy == b->max_anisotropy && a->ui_output.hdr == b->ui_output.hdr &&
            a->ui_output.ui_white_nits == b->ui_output.ui_white_nits &&
            a->ui_output.paper_white_nits == b->ui_output.paper_white_nits;
 }
@@ -181,12 +183,42 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
         s->render_scale = max_scale;
     if ((u32)s->aa > (u32)DE_AA_FXAA)
         s->aa = DE_AA_NONE;
+    if (!(s->max_anisotropy >= 1.0f)) /* also NaN */
+        s->max_anisotropy = 1.0f;
+    if (s->max_anisotropy > 16.0f)
+        s->max_anisotropy = 16.0f;
     if (isnan(s->dynamic_res_target_ms) || s->dynamic_res_target_ms < 0.0f)
         s->dynamic_res_target_ms = 0.0f;
     if (s->path_max_bounces < 1u)
         s->path_max_bounces = 1u;
     if (s->path_max_bounces > 64u)
         s->path_max_bounces = 64u;
+}
+
+f32 de__render_material_aniso(const de_renderer *r) {
+    if (r == NULL)
+        return 1.0f;
+    const f32 a = r->frame.max_anisotropy;
+    return a >= 1.0f ? (a < 16.0f ? a : 16.0f) : 1.0f;
+}
+
+bool de__material_sampler_sync(de_gpu_device *dev, f32 aniso, de_gpu_sampler *sampler,
+                               u32 *bindless, f32 *applied) {
+    if (DE_HANDLE_VALID(*sampler) && *applied == aniso)
+        return true;
+    const de_gpu_sampler made = de_gpu_sampler_create(dev, &(de_gpu_sampler_desc){
+                                                               .min = DE_FILTER_LINEAR,
+                                                               .mag = DE_FILTER_LINEAR,
+                                                               .mip = DE_FILTER_LINEAR,
+                                                               .max_aniso = aniso});
+    if (!DE_HANDLE_VALID(made))
+        return DE_HANDLE_VALID(*sampler);
+    if (DE_HANDLE_VALID(*sampler))
+        de_gpu_sampler_destroy(dev, *sampler);
+    *sampler = made;
+    *bindless = de_gpu_sampler_bindless(dev, made);
+    *applied = aniso;
+    return true;
 }
 
 f32 de__render_supersample_scale(const de_gpu_caps *caps, u32 width, u32 height, f32 scale) {
@@ -345,6 +377,9 @@ void de__render_cvars_init(de_renderer *r) {
     h[DE__RCV_AA] = reg_enum("r.aa",
                              "Spatial anti-aliasing when no temporal upscaler runs: none, fxaa",
                              k_aa_names, DE_AA_FXAA + 1, "none");
+    h[DE__RCV_ANISOTROPY] =
+        reg_number("r.anisotropy", "Maximum anisotropy of the material samplers, 1 (off) to 16",
+                   DE_CVAR_FLOAT, 1.0, 1.0, 16.0);
     void *expected = NULL;
     r->cvars.owner =
         de_atomic_cas_ptr(&g_cvar_owner, &expected, r, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE);
@@ -368,6 +403,7 @@ static f64 cvar_number(de_cvar cv, de__render_cvar_id id) {
     case DE__RCV_PATH_TRACER:
         return de_cvar_bool(cv) ? 1.0 : 0.0;
     case DE__RCV_RENDER_SCALE:
+    case DE__RCV_ANISOTROPY:
     case DE__RCV_DYN_RES_MS:
         return de_cvar_float(cv);
     default:
@@ -426,6 +462,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.path_tracer = s->v[DE__RCV_PATH_TRACER] != 0.0;
     o.path_max_bounces = (u32)s->v[DE__RCV_PATH_BOUNCES];
     o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
+    o.max_anisotropy = (f32)s->v[DE__RCV_ANISOTROPY];
     return o;
 }
 
@@ -535,5 +572,6 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     put(r, DE__RCV_PATH_BOUNCES, (f64)s->path_max_bounces, bounces);
     const u32 aa = (u32)s->aa <= (u32)DE_AA_FXAA ? (u32)s->aa : DE_AA_NONE;
     put(r, DE__RCV_AA, (f64)aa, k_aa_names[aa]);
+    put_float(r, DE__RCV_ANISOTROPY, s->max_anisotropy);
     read_snapshot(r, &r->cvars.seen);
 }

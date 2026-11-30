@@ -36,6 +36,7 @@
  * The render thread reads only GPU tables, never asset records.
  */
 #include "render/passes/vis/vis_stages.h"
+#include "render/renderer_internal.h"
 
 #include "render/materials/material_models.h"
 #include "render/materials/material_params.h"
@@ -87,6 +88,7 @@ typedef struct rs_state {
     u32 standard_count;
     de_gpu_sampler sampler;
     u32 sampler_bindless;
+    f32 sampler_aniso; /**< the max_aniso `sampler` has (DENG-1114) */
     u32 feedback_capacity;
     u64 entry_bytes; /**< one readback entry */
     rs_view views[DE__VIEW_MAX];
@@ -155,15 +157,12 @@ de_result de__vis_resolve_init(de__vis_shared *s) {
     st->feedback_capacity =
         max_tex > 0 && max_tex < DE__VIS_FEEDBACK_MAX ? max_tex : DE__VIS_FEEDBACK_MAX;
     st->entry_bytes = (RS_COUNTER_BYTES + (u64)st->feedback_capacity * 4u + 255u) & ~(u64)255u;
-    st->sampler = de_gpu_sampler_create(s->dev, &(de_gpu_sampler_desc){.min = DE_FILTER_LINEAR,
-                                                                       .mag = DE_FILTER_LINEAR,
-                                                                       .mip = DE_FILTER_LINEAR,
-                                                                       .max_aniso = 1.0f});
-    de_result r = DE_HANDLE_VALID(st->sampler)
+    de_result r = de__material_sampler_sync(s->dev, de__render_material_aniso(s->renderer),
+                                            &st->sampler, &st->sampler_bindless,
+                                            &st->sampler_aniso)
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "vis: resolve sampler");
     if (r == DE_OK) {
-        st->sampler_bindless = de_gpu_sampler_bindless(s->dev, st->sampler);
         /* DENG-302: every Standard permutation is made now (pre-warmed), so a material's
          * features crossing to another permutation never creates a pipeline. */
         u32 nperm = 0;
@@ -445,6 +444,9 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     if (!DE_HANDLE_VALID(feedback) || !DE_HANDLE_VALID(counters))
         return;
 
+    /* DENG-1114: r.anisotropy / max_anisotropy changed: a new sampler (the old one is retired). */
+    (void)de__material_sampler_sync(s->dev, de__render_material_aniso(s->renderer), &st->sampler,
+                                    &st->sampler_bindless, &st->sampler_aniso);
     const u32 ring = (u32)(vc->frame_index % DE__VIS_FRAME_RING);
     rs_pass base = {.dev = s->dev,
                     .st = st,
