@@ -14,12 +14,12 @@
 static void construct_buoyancy(void *obj) {
     DeBuoyancy *b = (DeBuoyancy *)obj;
     memset(b, 0, sizeof *b);
-    /* As the mock engine: the four bottom corners of a 1 m box. */
+    /* As the mock engine: the four bottom corners (z = -0.5, Z-up) of a 1 m box. */
     b->count = 4;
     b->probes[0] = (de_vec3){-0.5f, -0.5f, -0.5f};
     b->probes[1] = (de_vec3){0.5f, -0.5f, -0.5f};
-    b->probes[2] = (de_vec3){-0.5f, -0.5f, 0.5f};
-    b->probes[3] = (de_vec3){0.5f, -0.5f, 0.5f};
+    b->probes[2] = (de_vec3){-0.5f, 0.5f, -0.5f};
+    b->probes[3] = (de_vec3){0.5f, 0.5f, -0.5f};
     b->radius = 0.25f;
 }
 
@@ -74,7 +74,7 @@ void de__water_body(const DeWater *c, de_vec3 origin, const de_spline_poly *rive
     out->wind = c->wind;
     out->choppiness = clampf(c->choppiness, 0.0f, 2.0f);
     out->origin = origin;
-    out->level = origin.y + c->surface_height;
+    out->level = origin.z + c->surface_height;
     out->extent = c->extent;
     out->width = c->width > 0.0f ? c->width : 0.0f;
     out->flow_speed = c->flow_speed;
@@ -91,7 +91,7 @@ f32 de__water_wave_height(const de_water_body *b) {
     return k * 0.21f * u2 / DE_WATER_GRAVITY;
 }
 
-static f32 wave(const de_water_body *b, f32 x, f32 z, f32 t) {
+static f32 wave(const de_water_body *b, f32 x, f32 y, f32 t) {
     const f32 hs = de__water_wave_height(b);
     if (hs <= 0.0f)
         return b->level;
@@ -107,55 +107,56 @@ static f32 wave(const de_water_body *b, f32 x, f32 z, f32 t) {
     for (u32 i = 0; i < 4; ++i) {
         const f32 k = kp * k_waves[i][0], a = 0.5f * hs * k_waves[i][1];
         const f32 s = sinf(dir + k_waves[i][2]), c = cosf(dir + k_waves[i][2]);
-        const f32 theta = k * (c * x + s * z) - sqrtf(DE_WATER_GRAVITY * k) * t;
+        const f32 theta = k * (c * x + s * y) - sqrtf(DE_WATER_GRAVITY * k) * t;
         /* A second harmonic sharpens the crests with choppiness. */
         h += a * (cosf(theta) + 0.5f * b->choppiness * k * a * cosf(2.0f * theta));
     }
     return b->level + h;
 }
 
-/* The nearest point of the curve across the ground: distance, point, unit tangent (x, z). */
-static f32 nearest(const de_spline_poly *p, f32 x, f32 z, de_vec3 *at, f32 tan[2]) {
+/* The nearest point of the curve across the ground (x, y): distance, point, unit tangent (x, y).
+ * The point's z is the curve's height there. */
+static f32 nearest(const de_spline_poly *p, f32 x, f32 y, de_vec3 *at, f32 tan[2]) {
     f32 best = INFINITY;
     *at = p->p[0];
     tan[0] = 1.0f;
     tan[1] = 0.0f;
     for (u32 i = 1; i < p->n; ++i) {
         const de_vec3 a = p->p[i - 1], b = p->p[i];
-        const f32 dx = b.x - a.x, dz = b.z - a.z, l2 = dx * dx + dz * dz;
-        const f32 t = l2 > 0.0f ? clampf(((x - a.x) * dx + (z - a.z) * dz) / l2, 0.0f, 1.0f) : 0.0f;
-        const de_vec3 q = {a.x + dx * t, a.y + (b.y - a.y) * t, a.z + dz * t};
-        const f32 d = hypotf(x - q.x, z - q.z);
+        const f32 dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+        const f32 t = l2 > 0.0f ? clampf(((x - a.x) * dx + (y - a.y) * dy) / l2, 0.0f, 1.0f) : 0.0f;
+        const de_vec3 q = {a.x + dx * t, a.y + dy * t, a.z + (b.z - a.z) * t};
+        const f32 d = hypotf(x - q.x, y - q.y);
         if (d < best) {
             const f32 l = l2 > 1e-12f ? sqrtf(l2) : 1e-6f;
             best = d;
             *at = q;
             tan[0] = dx / l;
-            tan[1] = dz / l;
+            tan[1] = dy / l;
         }
     }
     return best;
 }
 
-bool de__water_surface_at(const de_water_body *b, f32 x, f32 z, f32 t, f32 *y) {
+bool de__water_surface_at(const de_water_body *b, f32 x, f32 y, f32 t, f32 *z) {
     switch (b->kind) {
     case DE_WATER_OCEAN:
-        *y = wave(b, x, z, t);
+        *z = wave(b, x, y, t);
         return true;
     case DE_WATER_LAKE:
         if (fabsf(x - b->origin.x) > b->extent.x * 0.5f ||
-            fabsf(z - b->origin.z) > b->extent.z * 0.5f)
+            fabsf(y - b->origin.y) > b->extent.y * 0.5f)
             return false;
-        *y = b->level;
+        *z = b->level;
         return true;
     default: {
         if (b->river == NULL)
             return false;
         de_vec3 q;
         f32 tan[2];
-        if (nearest(b->river, x, z, &q, tan) > b->width * 0.5f)
+        if (nearest(b->river, x, y, &q, tan) > b->width * 0.5f)
             return false;
-        *y = q.y + b->level - b->origin.y;
+        *z = q.z + b->level - b->origin.z;
         return true;
     }
     }
@@ -171,9 +172,9 @@ bool de__water_flow_map(const de_water_body *b, u32 resolution, f32 *flow, de_wa
     f32 lo[2] = {INFINITY, INFINITY}, hi[2] = {-INFINITY, -INFINITY};
     for (u32 i = 0; i < p->n; ++i) {
         lo[0] = fminf(lo[0], p->p[i].x - pad);
-        lo[1] = fminf(lo[1], p->p[i].z - pad);
+        lo[1] = fminf(lo[1], p->p[i].y - pad);
         hi[0] = fmaxf(hi[0], p->p[i].x + pad);
-        hi[1] = fmaxf(hi[1], p->p[i].z + pad);
+        hi[1] = fmaxf(hi[1], p->p[i].y + pad);
     }
     const f32 size[2] = {fmaxf(hi[0] - lo[0], 0.01f), fmaxf(hi[1] - lo[1], 0.01f)};
     const f32 texel = fmaxf(size[0], size[1]) / (f32)resolution;
@@ -182,10 +183,10 @@ bool de__water_flow_map(const de_water_body *b, u32 resolution, f32 *flow, de_wa
     f32 max_speed = 0.0f;
     for (u32 j = 0; j < h; ++j)
         for (u32 i = 0; i < w; ++i) {
-            const f32 x = lo[0] + ((f32)i + 0.5f) * texel, z = lo[1] + ((f32)j + 0.5f) * texel;
+            const f32 x = lo[0] + ((f32)i + 0.5f) * texel, y = lo[1] + ((f32)j + 0.5f) * texel;
             de_vec3 q;
             f32 tan[2];
-            const f32 d = nearest(p, x, z, &q, tan);
+            const f32 d = nearest(p, x, y, &q, tan);
             const f32 s =
                 pad > 0.0f && d <= pad ? b->flow_speed * (1.0f - (d / pad) * (d / pad)) : 0.0f;
             max_speed = fmaxf(max_speed, s);

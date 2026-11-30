@@ -16091,8 +16091,8 @@ void de_ep_write_water_surface_params(mpack_writer_t *w, const de_ep_water_surfa
     mpack_write_u64(w, v->entity);
     mpack_write_cstr(w, "x");
     mpack_write_float(w, v->x);
-    mpack_write_cstr(w, "z");
-    mpack_write_float(w, v->z);
+    mpack_write_cstr(w, "y");
+    mpack_write_float(w, v->y);
     mpack_write_cstr(w, "size");
     mpack_write_float(w, v->size);
     mpack_write_cstr(w, "resolution");
@@ -16113,9 +16113,9 @@ void de_ep_read_water_surface_params(mpack_reader_t *r, de_ep_arena *a, de_ep_wa
         } else if (de_ep_str_eq(k, "x")) {
             seen |= (uint64_t)1 << 1;
             out->x = mpack_expect_float(r);
-        } else if (de_ep_str_eq(k, "z")) {
+        } else if (de_ep_str_eq(k, "y")) {
             seen |= (uint64_t)1 << 2;
-            out->z = mpack_expect_float(r);
+            out->y = mpack_expect_float(r);
         } else if (de_ep_str_eq(k, "size")) {
             seen |= (uint64_t)1 << 3;
             out->size = mpack_expect_float(r);

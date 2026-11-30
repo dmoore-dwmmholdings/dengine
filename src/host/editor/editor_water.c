@@ -158,10 +158,10 @@ static void water_surface(de__editor *ed, const de_ep_request *req, de_ep_arena 
     const DeWater *c = water_of(ed, w, req->id, q.entity, "water.surface", &ids);
     if (c == NULL)
         return;
-    if (!isfinite(q.x) || !isfinite(q.z) || !isfinite(q.size) || q.size <= 0.0f ||
+    if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.size) || q.size <= 0.0f ||
         q.resolution < 2 || q.resolution > DE_WATER_MAX_SURFACE) {
         de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS,
-                     "water.surface: x and z must be finite, size above 0 and resolution 2 to %u",
+                     "water.surface: x and y must be finite, size above 0 and resolution 2 to %u",
                      DE_WATER_MAX_SURFACE);
         return;
     }
@@ -176,13 +176,14 @@ static void water_surface(de__editor *ed, const de_ep_request *req, de_ep_arena 
     u64 rev;
     body_of(ed, &ids, (de_entity){q.entity}, c, poly, &b, &rev);
     const f32 t = game_time(ed, world_of(ed));
-    const f32 step = q.size / (f32)(n - 1), x0 = q.x - q.size * 0.5f, z0 = q.z - q.size * 0.5f;
+    const f32 step = q.size / (f32)(n - 1), x0 = q.x - q.size * 0.5f, y0 = q.y - q.size * 0.5f;
+    /* Heights are world z, rows along +y, each row along +x (protocol 1.29). */
     for (u32 j = 0; j < n; ++j)
         for (u32 i = 0; i < n; ++i) {
-            f32 y;
-            if (!de__water_surface_at(&b, x0 + (f32)i * step, z0 + (f32)j * step, t, &y))
-                y = b.level; /* no water here: the body's level */
-            h[j * n + i] = y;
+            f32 z;
+            if (!de__water_surface_at(&b, x0 + (f32)i * step, y0 + (f32)j * step, t, &z))
+                z = b.level; /* no water here: the body's level */
+            h[j * n + i] = z;
         }
     de_ep_water_surface r;
     memset(&r, 0, sizeof r);
@@ -307,11 +308,11 @@ static void sample(de__editor *ed, const water_ids *ids, de_spline_poly *poly, p
         de_water_body b;
         body_of(ed, ids, e, c, poly, &b, NULL);
         for (u32 k = 0; k < p->n; ++k) {
-            f32 y;
-            if (!de__water_surface_at(&b, (f32)p->pos[k].x, (f32)p->pos[k].z, t, &y))
+            f32 z;
+            if (!de__water_surface_at(&b, (f32)p->pos[k].x, (f32)p->pos[k].y, t, &z))
                 continue;
-            if (!p->wet[k] || y > p->level[k])
-                p->level[k] = y;
+            if (!p->wet[k] || z > p->level[k])
+                p->level[k] = z;
             p->wet[k] = true;
         }
     }
@@ -370,7 +371,7 @@ static void water_probes(de__editor *ed, const de_ep_request *req, de_ep_arena *
         pos[3 * k] = (float)p.pos[k].x;
         pos[3 * k + 1] = (float)p.pos[k].y;
         pos[3 * k + 2] = (float)p.pos[k].z;
-        depth[k] = p.wet[k] ? p.level[k] - (f32)p.pos[k].y : 0.0f;
+        depth[k] = p.wet[k] ? p.level[k] - (f32)p.pos[k].z : 0.0f; /* along +z */
         force[k] = p.wet[k] ? de__water_probe_force(p.radius[k], depth[k]) : 0.0f;
     }
     de_ep_buoyancy_probes r;
@@ -424,7 +425,7 @@ u32 de__ed_water_marks(de__editor *ed, de__ed_probe_mark *out, u32 max) {
         out[n].p = pos[k];
         out[n].radius = radius[k];
         out[n].wet = wet[k];
-        out[n].depth = wet[k] ? level[k] - (f32)pos[k].y : 0.0f;
+        out[n].depth = wet[k] ? level[k] - (f32)pos[k].z : 0.0f;
     }
     return n;
 }

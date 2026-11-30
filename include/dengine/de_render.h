@@ -1499,10 +1499,10 @@ typedef struct DeWater {
     de_water_kind kind;
     de_material material;
     de_wave_spectrum spectrum;
-    de_vec2 wind;       /* m/s over the ground (x, z); its length is the wind speed */
+    de_vec2 wind;       /* m/s over the ground (x, y); its length is the wind speed */
     f32 choppiness;     /* 0 to 2 */
-    f32 surface_height; /* m above the entity's origin */
-    de_vec3 extent;     /* m, a lake's volume */
+    f32 surface_height; /* m above the entity's origin, along +z */
+    de_vec3 extent;     /* m, a lake's volume: x, y across the ground, z vertical */
     de_entity spline;   /* a river's centre line */
     f32 width;          /* m, a river's width */
     f32 flow_speed;     /* m/s at a river's centre */
@@ -1546,7 +1546,7 @@ typedef struct DeWater {
  *   0 ("Ground"), every layer tiling 4 m and sharpness 0.5, order 0..3, no rules enabled.
  * - DeFoliage: an empty palette, no instances; every rule slot empty (id 0) with layer -1,
  *   min_weight 0.5, noise_threshold 0.5 and density 0.1 /m2.
- * - DeWater: ocean, Pierson-Moskowitz, wind (5, 0) m/s, choppiness 1, extent 64 x 8 x 64 m, width 4 m, flow_speed 1 m/s,
+ * - DeWater: ocean, Pierson-Moskowitz, wind (5, 0) m/s, choppiness 1, extent 64 x 64 x 8 m, width 4 m, flow_speed 1 m/s,
  *   fog_color (0.05, 0.2, 0.25, 1), fog_density 0.1 /m.
  *
  * Idempotent per world: a second call on the same world (de_renderer_attach after a world

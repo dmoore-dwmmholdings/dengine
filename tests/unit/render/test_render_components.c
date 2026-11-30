@@ -591,6 +591,10 @@ TEST_F(render_components, defaults, cfx) {
         EXPECT_FLOAT_EQ(wt.wind.x, 5.0, 0);
         EXPECT_FLOAT_EQ(wt.wind.y, 0.0, 0);
         EXPECT_FLOAT_EQ(wt.choppiness, 1.0, 0);
+        /* Z-up (DENG-1083): 64 x 64 m of ground, 8 m deep. */
+        EXPECT_FLOAT_EQ(wt.extent.x, 64.0, 0);
+        EXPECT_FLOAT_EQ(wt.extent.y, 64.0, 0);
+        EXPECT_FLOAT_EQ(wt.extent.z, 8.0, 0);
     }
 
     /* The ECS runs the hooks too. */

@@ -919,12 +919,12 @@ static de_result reg_foliage_page(de_world *w, de_component *out) {
 static void construct_water(void *obj) {
     DeWater *wt = (DeWater *)obj;
     memset(wt, 0, sizeof *wt);
-    /* As the DIDE mock engine (mock-engine/src/water.rs, protocol 1.13). */
+    /* As the DIDE mock engine (mock-engine/src/water.rs, protocol 1.29). */
     wt->kind = DE_WATER_OCEAN;
     wt->spectrum = DE_WAVE_PIERSON_MOSKOWITZ;
     wt->wind = (de_vec2){5.0f, 0.0f};
     wt->choppiness = 1.0f;
-    wt->extent = (de_vec3){64.0f, 8.0f, 64.0f};
+    wt->extent = (de_vec3){64.0f, 64.0f, 8.0f}; /* Z-up: 64 x 64 m of ground, 8 m deep */
     wt->width = 4.0f;
     wt->flow_speed = 1.0f;
     wt->fog_color = (de_vec4){0.05f, 0.2f, 0.25f, 1.0f};
