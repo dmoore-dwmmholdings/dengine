@@ -240,10 +240,24 @@ static VOID WINAPI de__mdns_on_resolve(DWORD status, PVOID ctx, PDNS_SERVICE_INS
             it->kind = DE__MDNS_Q_RESOLVED;
             it->browse_id = k->browse_id;
             memcpy(it->name, k->name, sizeof it->name);
-            if (status == ERROR_SUCCESS && inst != NULL && inst->ip4Address != NULL) {
-                const u8 *b = (const u8 *)inst->ip4Address;
-                snprintf(it->address, sizeof it->address, "%u.%u.%u.%u:%u", b[0], b[1], b[2],
-                         b[3], (unsigned)inst->wPort);
+            if (status == ERROR_SUCCESS && inst != NULL &&
+                (inst->ip4Address != NULL || inst->ip6Address != NULL)) {
+                /* IPv4 is preferred; with none, the IPv6 address (DENG-1111). The system gives
+                 * the interface index, which is the scope of a link-local address. */
+                de__mdns_ip ip;
+                memset(&ip, 0, sizeof ip);
+                if (inst->ip4Address != NULL) {
+                    ip.family = 4;
+                    memcpy(ip.addr, inst->ip4Address, 4);
+                } else {
+                    ip.family = 6;
+                    memcpy(ip.addr, inst->ip6Address->IP6Byte, 16);
+                    ip.scope = (u32)inst->dwInterfaceIndex;
+                }
+                if (!de__mdns_format_address(&ip, (u16)inst->wPort, it->address,
+                                             sizeof it->address) ||
+                    de__mdns_ip_rank(&ip) == 0)
+                    it->address[0] = 0;
                 it->txt_len = de__mdns_txt_from(inst, it->txt);
             }
         }
@@ -562,7 +576,7 @@ static void de__mdns_poll(void *user) {
         } else if (in != NULL) { /* RESOLVED */
             in->resolve_key = 0;
             if (it->address[0] == 0)
-                continue; /* no IPv4 address: tried again on the next round */
+                continue; /* no usable address: tried again on the next round */
             in->found = true;
             de_mdns_event ev = {DE_MDNS_FOUND, in->name, it->address, it->txt, it->txt_len};
             br->fn(br->fn_user, &ev);

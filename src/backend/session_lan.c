@@ -72,7 +72,8 @@ static bool parse_u32(de_str s, u32 *out) {
     return true;
 }
 
-/* A numeric `ip:port` or `[ipv6]:port` with a port of 1..65535. */
+/* A numeric `ip:port` or `[ipv6]:port` with a port of 1..65535. An IPv6 address may end in
+ * `%scope`, a decimal interface index (DENG-1111): `[fe80::1%4]:7777`. */
 static bool address_parse(const char *s, size_t n, u16 *out_port) {
     if (!s || n == 0 || n >= DE_MDNS_ADDRESS_MAX)
         return false;
@@ -92,6 +93,14 @@ static bool address_parse(const char *s, size_t n, u16 *out_port) {
         host = (de_str){host.ptr + 1, host.len - 2};
         if (!memchr(host.ptr, ':', host.len))
             return false;
+        const char *pct = memchr(host.ptr, '%', host.len);
+        if (pct) {
+            u32 scope = 0;
+            const size_t keep = (size_t)(pct - host.ptr);
+            if (!parse_u32((de_str){pct + 1, host.len - keep - 1}, &scope) || keep == 0)
+                return false;
+            host.len = keep;
+        }
     } else if (memchr(host.ptr, ':', host.len)) {
         return false;
     }

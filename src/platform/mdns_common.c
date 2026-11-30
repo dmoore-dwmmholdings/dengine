@@ -2,6 +2,7 @@
  * shared by every DNS-SD backend (DENG-1088). */
 #include "platform/mdns_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static bool de__mdns_lower(char c) { return c >= 'a' && c <= 'z'; }
@@ -153,4 +154,113 @@ void de_mdns_backend_destroy(de_mdns_backend *b) {
     if (b->destroy != NULL)
         b->destroy(b->user);
     memset(b, 0, sizeof *b);
+}
+
+/* ---- address choice and format (DENG-1111) ---- */
+
+static bool de__mdns_v6_zero(const u8 *a, u32 n) {
+    for (u32 i = 0; i < n; i++)
+        if (a[i] != 0)
+            return false;
+    return true;
+}
+
+u32 de__mdns_ip_rank(const de__mdns_ip *ip) {
+    if (ip == NULL)
+        return 0;
+    const u8 *a = ip->addr;
+    if (ip->family == 4) {
+        if (a[0] == 0 || a[0] == 127 || a[0] >= 224)
+            return 0;
+        return (a[0] == 169 && a[1] == 254) ? 90u : 100u;
+    }
+    if (ip->family != 6)
+        return 0;
+    if (de__mdns_v6_zero(a, 15) && (a[15] == 0 || a[15] == 1))
+        return 0; /* :: and ::1 */
+    if (a[0] == 0xff)
+        return 0; /* multicast */
+    if (de__mdns_v6_zero(a, 10) && a[10] == 0xff && a[11] == 0xff)
+        return 0; /* IPv4-mapped: it is an IPv4 address in disguise */
+    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) /* fe80::/10 */
+        return ip->scope != 0 ? 40u : 0u;
+    return 50u;
+}
+
+bool de__mdns_pick_address(const de__mdns_ip *ips, u32 n, de__mdns_ip *best) {
+    u32 top = 0;
+    u32 at = 0;
+    for (u32 i = 0; ips != NULL && i < n; i++) {
+        u32 r = de__mdns_ip_rank(&ips[i]);
+        if (r > top) {
+            top = r;
+            at = i;
+        }
+    }
+    if (top == 0)
+        return false;
+    if (best != NULL)
+        *best = ips[at];
+    return true;
+}
+
+bool de__mdns_format_address(const de__mdns_ip *ip, u16 port, char *buf, size_t cap) {
+    if (ip == NULL || buf == NULL || cap == 0)
+        return false;
+    char tmp[DE_MDNS_ADDRESS_MAX];
+    size_t n = 0;
+    int w;
+    if (ip->family == 4) {
+        w = snprintf(tmp, sizeof tmp, "%u.%u.%u.%u:%u", ip->addr[0], ip->addr[1], ip->addr[2],
+                     ip->addr[3], (unsigned)port);
+        if (w < 0 || (size_t)w >= sizeof tmp)
+            return false;
+        n = (size_t)w;
+    } else if (ip->family == 6) {
+        u16 g[8];
+        for (u32 i = 0; i < 8; i++)
+            g[i] = (u16)((ip->addr[2 * i] << 8) | ip->addr[2 * i + 1]);
+        /* RFC 5952: "::" replaces the longest run of two or more zero groups (the first on a tie). */
+        int run_at = -1, run_len = 0;
+        for (int i = 0; i < 8;) {
+            if (g[i] != 0) {
+                i++;
+                continue;
+            }
+            int j = i;
+            while (j < 8 && g[j] == 0)
+                j++;
+            if (j - i > run_len) {
+                run_len = j - i;
+                run_at = i;
+            }
+            i = j;
+        }
+        if (run_len < 2)
+            run_at = -1;
+        tmp[n++] = '[';
+        for (int i = 0; i < 8; i++) {
+            if (i == run_at) {
+                tmp[n++] = ':';
+                tmp[n++] = ':';
+                i += run_len - 1;
+                continue;
+            }
+            if (n > 1 && tmp[n - 1] != ':')
+                tmp[n++] = ':';
+            n += (size_t)snprintf(tmp + n, sizeof tmp - n, "%x", (unsigned)g[i]);
+        }
+        if (ip->scope != 0 && de__mdns_ip_rank(ip) == 40u)
+            n += (size_t)snprintf(tmp + n, sizeof tmp - n, "%%%u", (unsigned)ip->scope);
+        w = snprintf(tmp + n, sizeof tmp - n, "]:%u", (unsigned)port);
+        if (w < 0 || n + (size_t)w >= sizeof tmp)
+            return false;
+        n += (size_t)w;
+    } else {
+        return false;
+    }
+    if (n >= cap)
+        return false;
+    memcpy(buf, tmp, n + 1);
+    return true;
 }
