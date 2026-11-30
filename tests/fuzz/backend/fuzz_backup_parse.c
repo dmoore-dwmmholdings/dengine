@@ -37,7 +37,7 @@ static void fuzz_config(const u8 *p, size_t n) {
     check(c.destination_count >= 1 && c.destination_count <= DE_BACKEND_BACKUP_DESTINATIONS_MAX,
           "destination count");
     check(c.database[0] != '\0' && c.work_dir[0] != '\0', "empty path");
-    check(c.interval_minutes >= 5 && c.interval_minutes <= 1440, "interval range");
+    check(c.interval_minutes >= 5 && c.interval_minutes <= 60, "interval range");
     check(c.keep_all_hours <= c.retention_days * 24u, "keep_all_hours over retention");
 }
 

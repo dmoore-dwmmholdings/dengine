@@ -2,7 +2,8 @@
 
 `de-backend-service` runs de_backend as a Windows service, or as a systemd unit on Linux. It
 restarts after a failure, and it serves a health route that the reverse proxy checks. This file
-is the install, upgrade and rollback runbook (DENG-995, Disegno DBE-R46).
+is the install, upgrade, rollback and disaster-restore runbook (DENG-995, Disegno DBE-R46;
+DENG-996, DBE-R47).
 
 Targets (DBE-R46):
 
@@ -139,6 +140,58 @@ migration):
    made after the backup are lost. Write down the time window in the incident log.
 3. Point the service back to the old release with `reconfigure`, then start it and check
    `/v1/_health`.
+
+## Backups and restore to a new server (DBE-R47)
+
+Targets (DENG-996, Disegno DBE-R47):
+
+- Recovery point objective (RPO): a restore loses at most 1 h of database writes. The blob store
+  and the audit log are in the same database, so they meet the same 1 h (the spec asks 24 h).
+- Recovery time objective (RTO): the whole deployment runs on a new server less than 4 h after
+  the start of the restore, from the off-site copy, with this runbook.
+- After a restore, every account reference of every tenant names an account in the restored
+  account store (AC2). `de-backend-admin backup restore` checks this, and refuses a restore that
+  fails it. The test is `backend_backup.restore_to_new_server_keeps_accounts_and_tenants_consistent`.
+
+### Schedule
+
+1. Use a `backup.toml` with two destinations: the second disk and the off-site copy. Keep
+   `interval_minutes` at the default of 55. The parser refuses values above 60.
+2. Run `de-backend-admin backup tick --config backup.toml --key-file <backup key>` every 5 minutes (Task Scheduler or
+   cron), as the service account. `tick` makes a backup only when one is due, then prunes.
+3. Monitor `de-backend-admin backup status --config backup.toml`. It returns 0 when every
+   destination holds a backup that is not older than 1 h, and 3 when the RPO is missed (it
+   prints `rpo: missed`). Alert on exit code 3.
+4. Keep the backup key and the signing key in the owner's password manager too, not only on the
+   server. Without the backup key, the off-site copy cannot be read. Without the signing key,
+   every player must sign in again.
+
+### Restore to a new server (target: less than 4 h)
+
+Write down the start time. Write each step's time in the incident log.
+
+1. Install the release on the new server (see Install). Do not start the service yet.
+2. Copy the newest `.debk` file from the off-site copy to the new server.
+3. Copy the backup key and the signing key from the password manager to the new server. Give
+   access only to the service account (Linux: mode 600).
+4. Check the backup: `de-backend-admin backup verify --from <file.debk> --key-file <backup key>`. It decrypts the file,
+   runs `integrity_check` and the account consistency check. If it fails, use the next older
+   backup and write down the extra data loss.
+5. Restore: `de-backend-admin backup restore --from <file.debk> --to <data dir>/backend.db --key-file <backup key>`. The
+   target must not exist.
+6. Start the service and check `/v1/_health`.
+7. Move the public DNS name or the reverse proxy to the new server.
+8. Do one sign-in and one read for each tenant. Run `de-backend-conformance` against the server.
+9. Start the backup schedule on the new server, and check that `backup status` returns 0 after
+   the first `tick`.
+10. Write down the end time, and the time of the backup you restored (the data loss window).
+
+### Yearly restore drill (AC1)
+
+Once a year, do the restore steps above on a clean server, from the off-site copy, while the
+production server continues to run. Do not move DNS (step 7). Use a test host name. The drill
+passes when step 8 is complete less than 4 h after the start. Record the times and the result
+on the DEngine issue for the drill.
 
 ## Remove
 

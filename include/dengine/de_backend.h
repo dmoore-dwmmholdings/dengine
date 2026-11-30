@@ -1173,6 +1173,10 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
 #define DE_BACKEND_BACKUP_PREFIX_MAX 32u       /**< bytes of a backup name prefix */
 #define DE_BACKEND_BACKUP_NAME_MAX 64u         /**< bytes of a backup file name, with the NUL */
 #define DE_BACKEND_BACKUP_KEY_BYTES 32u        /**< backup encryption key (64 hex digits) */
+/** Recovery point objective (DBE-R47): at most 1 h of database writes may be lost, so every
+ * destination must hold a backup no older than this. The blob store and the audit log live in
+ * the same database, so they meet it too (the spec asks only 24 h for them). */
+#define DE_BACKEND_BACKUP_RPO_SECONDS 3600
 
 /** Operator backup config, the `[backup]` table of backup.toml. Holds no secrets: the key comes
  * from an owner-only key file or the environment. `(desc){0}` is not a valid config; parse one. */
@@ -1182,7 +1186,8 @@ typedef struct de_backend_backup_config {
     char destinations[DE_BACKEND_BACKUP_DESTINATIONS_MAX][DE_BACKEND_BACKUP_PATH_MAX];
     u32 destination_count;                     /**< 1..4 (a second disk and an off-site copy) */
     char prefix[DE_BACKEND_BACKUP_PREFIX_MAX + 1]; /**< file name prefix, default "de_backend" */
-    u32 interval_minutes; /**< schedule: a backup is due this long after the last (default 60) */
+    u32 interval_minutes; /**< a backup is due this long after the last: 5..60, default 55, so
+                           * a `tick` every 5 min keeps every copy inside the 1 h RPO (DBE-R47) */
     u32 keep_all_hours;   /**< keep every backup this long (default 48) */
     u32 retention_days;   /**< then one per UTC day, up to this age (default 30) */
 } de_backend_backup_config;
@@ -1229,6 +1234,12 @@ typedef struct de_backend_backup_status {
     de_backend_backup_destination_status destinations[DE_BACKEND_BACKUP_DESTINATIONS_MAX];
     u32 destination_count;
     bool due; /**< some destination is unreachable, empty, or older than interval_minutes */
+    /** DBE-R47: every destination is reachable and holds a backup no older than
+     * DE_BACKEND_BACKUP_RPO_SECONDS. */
+    bool rpo_met;
+    /** Age in seconds of the oldest of the destinations' newest backups (the data a restore from
+     * the worst copy would lose); -1 when a destination is unreachable or empty. */
+    i64 rpo_age;
 } de_backend_backup_status;
 
 /** Lists the destinations. @return DE_OK (an unreachable destination is reported, not failed)
@@ -1242,9 +1253,12 @@ DE_API de_result de_backend_backup_status_get(const de_backend_backup_config *cf
 DE_API de_result de_backend_backup_prune(const de_backend_backup_config *cfg, i64 now,
                                          u32 *removed);
 
-/** Decrypts `backup` into the new database file `out_db` (which must not exist) and checks it.
- * @return DE_OK; DE_ERR_ALREADY_EXISTS; DE_ERR_NOT_FOUND; DE_ERR_PARSE (wrong key, damaged or
- * cut file, integrity_check failed); DE_ERR_IO; DE_ERR_INVALID_ARGUMENT. */
+/** Decrypts `backup` into the new database file `out_db` (which must not exist) and checks it
+ * with PRAGMA integrity_check and de_backend_backup_consistency_check (DBE-R47.AC2), so a
+ * restored deployment never holds a tenant record whose account is missing. On failure `out_db`
+ * is removed. @return DE_OK; DE_ERR_ALREADY_EXISTS; DE_ERR_NOT_FOUND; DE_ERR_PARSE (wrong key,
+ * damaged or cut file, integrity_check or the consistency check failed); DE_ERR_IO;
+ * DE_ERR_INVALID_ARGUMENT. */
 DE_API de_result de_backend_backup_restore(const u8 key[DE_BACKEND_BACKUP_KEY_BYTES],
                                            const char *backup, const char *out_db);
 
@@ -1253,8 +1267,8 @@ DE_API de_result de_backend_backup_restore(const u8 key[DE_BACKEND_BACKUP_KEY_BY
  * `tenant`, that tenant's de_tenant row, the accounts and credentials those rows name, and the
  * deployment metadata (schema versions, auth_meta). Refresh tokens, challenges, the sign-in
  * audit, operators and audit anchors stay empty. A table with no `tenant` column and no rule
- * fails the restore (DE_ERR_UNSUPPORTED) so new tables cannot leak other tenants' data.
- * @return DE_OK; DE_ERR_NOT_FOUND (no such tenant in the backup); DE_ERR_UNSUPPORTED; the errors
+ * fails the restore (DE_ERR_UNSUPPORTED) so new tables cannot leak other tenants' data. The
+ * result passes de_backend_backup_consistency_check. @return DE_OK; DE_ERR_NOT_FOUND (no such tenant in the backup); DE_ERR_UNSUPPORTED; the errors
  * of de_backend_backup_restore. */
 DE_API de_result de_backend_backup_restore_tenant(const u8 key[DE_BACKEND_BACKUP_KEY_BYTES],
                                                   const char *backup, const char *tenant,
@@ -1263,12 +1277,29 @@ DE_API de_result de_backend_backup_restore_tenant(const u8 key[DE_BACKEND_BACKUP
 /** Runs PRAGMA integrity_check on a database file. @return DE_OK, DE_ERR_PARSE or DE_ERR_IO. */
 DE_API de_result de_backend_backup_integrity_check(const char *db_path);
 
+/** Result of de_backend_backup_consistency_check. */
+typedef struct de_backend_backup_consistency {
+    u32 tables;      /**< tables with account references that were checked */
+    u64 references;  /**< non-NULL account references checked */
+    u64 orphans;     /**< references with no row in the account store */
+    char first_orphan_table[DE_BACKEND_BACKUP_NAME_MAX]; /**< "" when there are none */
+} de_backend_backup_consistency;
+
+/** Checks that the account store and the tenants agree (DBE-R47.AC2): every non-NULL account
+ * reference (each table's `account_id` column, and content_item.owner) names a row of `account`.
+ * A database with account references and no `account` table fails. Read-only. `out` may be
+ * NULL. @return DE_OK; DE_ERR_PARSE (orphan references; the message names the first table);
+ * DE_ERR_IO; DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_backend_backup_consistency_check(const char *db_path,
+                                                     de_backend_backup_consistency *out);
+
 /** `de-backend-admin backup ...`: run | tick | status | prune --config <f>; restore --from <b>
  * --to <db>; restore-tenant --from <b> --tenant <id> --to <db>; verify --from <b>. The key is
  * read from `--key-file` (owner-only file, POSIX) or `key_hex` (the caller passes
  * $DE_BACKEND_BACKUP_KEY); it is never printed. `argv[0]` is "backup". `now` is Unix seconds.
- * `tick` runs a backup only when one is due, for a cron job every few minutes.
- * @return 0, 1 (failed) or 2 (usage). */
+ * `tick` runs a backup only when one is due, for a cron job every 5 minutes. `status` prints
+ * the RPO state and returns 3 when the RPO is missed (DBE-R47), for monitoring. `verify` also
+ * runs the consistency check. @return 0, 1 (failed), 2 (usage) or 3 (status: RPO missed). */
 DE_API int de_backend_backup_cli(int argc, const char *const *argv, const de_backend_admin_io *io,
                                  const char *key_hex, i64 now);
 
