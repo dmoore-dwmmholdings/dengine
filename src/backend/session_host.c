@@ -39,6 +39,7 @@
 #define LOG_ACTION 2u
 #define LOG_TICK   3u
 #define LOG_END    4u
+#define LOG_CLOCK  5u
 
 typedef struct sh_seat {
     u64 conn;          /* 0 = no live connection */
@@ -60,6 +61,7 @@ typedef struct sh_session {
     u32 actions;
     u32 version;
     u64 time_ms; /* session time */
+    u32 clock_ms; /* session clock left (DENG-1091); 0 = none */
     bool log_failed;
     u8 seed[DE_SESSION_SEED_BYTES];
     u8 commitment[DE_SESSION_HASH_BYTES];
@@ -320,6 +322,17 @@ static bool log_tick(de_session_host *h, sh_session *s, u32 dt_ms) {
     put_u32(b + 1, dt_ms);
     put_u64(b + 5, s->time_ms);
     return log_commit(h, s, 13u);
+}
+
+static bool log_clock(de_session_host *h, sh_session *s) {
+    u8 *b = log_begin(h, 9u);
+    if (!b) {
+        s->log_failed = true;
+        return false;
+    }
+    b[0] = (u8)LOG_CLOCK;
+    put_u64(b + 1, s->time_ms);
+    return log_commit(h, s, 9u);
 }
 
 static void log_end(de_session_host *h, sh_session *s, de_session_end_reason reason,
@@ -629,6 +642,10 @@ typedef enum applied { APPLIED_REJECTED, APPLIED_OK, APPLIED_ENDED } applied;
 static void take_timer(sh_session *s, const de_session_plugin_result *res) {
     if (res->timer_seat < s->seats)
         s->seat[res->timer_seat].timer_ms = res->timer_ms;
+    if (res->clock_ms == DE_SESSION_CLOCK_CLEAR)
+        s->clock_ms = 0;
+    else if (res->clock_ms && s->api->clock)
+        s->clock_ms = res->clock_ms;
 }
 
 /*
@@ -793,6 +810,37 @@ static bool run_timers(de_session_host *h, sh_session *s, u32 dt_ms) {
     return false;
 }
 
+/* The session clock (DBE-R21): true when the session ended. An expiry is logged, then clock() runs
+ * once; the clock stays stopped unless clock() starts it again. Replay calls clock() at the logged
+ * point, so it needs no timer of its own. */
+static bool run_clock(de_session_host *h, sh_session *s, u32 dt_ms) {
+    if (!s->clock_ms)
+        return false;
+    if (s->clock_ms > dt_ms) {
+        s->clock_ms -= dt_ms;
+        return false;
+    }
+    s->clock_ms = 0;
+    if (h->desc.log && !log_clock(h, s)) {
+        end_session(h, s, DE_SESSION_END_ABORTED, NULL);
+        return true;
+    }
+    de_session_plugin_result res;
+    memset(&res, 0, sizeof res);
+    res.timer_seat = DE_SESSION_NO_SEAT;
+    s->api->clock(s->state, &res);
+    take_timer(s, &res);
+    if (res.status == DE_SESSION_APPLY_ACCEPTED) {
+        ++s->version;
+        broadcast_views(h, s);
+    }
+    if (res.ended) {
+        end_session(h, s, DE_SESSION_END_FINISHED, res.scores);
+        return true;
+    }
+    return false;
+}
+
 /* Bot seats (DBE-R21): true when the session ended. */
 static bool run_bots(de_session_host *h, sh_session *s) {
     for (u32 k = 0; k < s->seats; ++k) {
@@ -832,7 +880,8 @@ void de_session_host_update(de_session_host *h, u32 dt_ms) {
         if (!s)
             continue;
         s->time_ms += dt_ms;
-        if (run_grace(h, s, dt_ms) || run_timers(h, s, dt_ms) || run_bots(h, s))
+        if (run_grace(h, s, dt_ms) || run_timers(h, s, dt_ms) || run_clock(h, s, dt_ms) ||
+            run_bots(h, s))
             continue;
         if (s->api->tick && dt_ms) {
             if (h->desc.log && !log_tick(h, s, dt_ms)) {
@@ -865,6 +914,7 @@ de_result de_session_get_info(const de_session_host *h, u32 session_id, de_sessi
     *out = (de_session_info){.seats = s->seats, .actions = s->actions,
                              .state_version = s->version};
     out->time_ms = s->time_ms;
+    out->clock_ms = s->clock_ms;
     for (u32 i = 0; i < s->seats; ++i) {
         out->connected += s->seat[i].conn ? 1u : 0u;
         out->bots += s->seat[i].bot ? 1u : 0u;

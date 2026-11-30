@@ -1806,6 +1806,34 @@ static void pc_probe(pc *p, void *st, const u8 *seed, const de_session_plugin_re
         pc_fail(p, PC_TIMEOUTS, "game %u step %u: timer for seat %u of %u", game, step,
                 res->timer_seat, p->cfg.seats);
     }
+    /* timeouts, session clock (DENG-1091): a clock needs clock(), and clock() on the same state
+     * twice gives the same state and result */
+    if (res && res->clock_ms && res->clock_ms != DE_SESSION_CLOCK_CLEAR) {
+        p->c[PC_TIMEOUTS].ran = true;
+        if (!api->clock) {
+            pc_fail(p, PC_TIMEOUTS, "game %u step %u: the plug-in set a session clock but has "
+                    "no clock function", game, step);
+        } else {
+            void *c1 = pc_copy(p, st), *c2 = pc_copy(p, st);
+            if (c1 && c2) {
+                de_session_plugin_result r1, r2;
+                pc_result_init(&r1);
+                pc_result_init(&r2);
+                api->clock(c1, &r1);
+                api->clock(c2, &r2);
+                u32 n1 = pc_bytes(p, c1, PC_FAIL, 0), n2 = pc_bytes(p, c2, PC_FAIL, 1);
+                if (r1.status != r2.status || r1.ended != r2.ended ||
+                    r1.clock_ms != r2.clock_ms || n1 == PC_FAIL || n1 != n2 ||
+                    memcmp(p->buf[0], p->buf[1], n1) != 0)
+                    pc_fail(p, PC_TIMEOUTS, "game %u step %u: the session clock gives another "
+                            "state or result for the same state", game, step);
+            }
+            if (c1)
+                api->destroy(c1);
+            if (c2)
+                api->destroy(c2);
+        }
+    }
     /* rejected_unchanged: a rejected action leaves the state as it was */
     copy = pc_copy(p, st);
     if (copy) {
@@ -1854,7 +1882,7 @@ static void pc_lockstep(pc *p, u32 game) {
             pc_result_init(&rb);
             p->api->apply(b, seat, p->act, n, &rb);
             if (rb.status != ra.status || rb.ended != ra.ended || rb.timer_seat != ra.timer_seat ||
-                rb.timer_ms != ra.timer_ms) {
+                rb.timer_ms != ra.timer_ms || rb.clock_ms != ra.clock_ms) {
                 pc_fail(p, PC_DETERMINISM, "game %u step %u: the same action gives another "
                         "result", game, step);
                 break;

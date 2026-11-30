@@ -12,7 +12,8 @@
  * DBE-R19.AC2 log_replays_to_final_hash
  * DBE-R20.AC2 crash_cut_log_replays_to_last_action, file_log_survives_without_end
  * DBE-R21.AC1 reconnect_in_grace_resumes_same_view, bot_hands_seat_back
- * DBE-R21.AC2 expired_timer_applies_default_once
+ * DBE-R21.AC2 expired_timer_applies_default_once, session_clock_expires_once_and_replays
+ * (the session clock, DENG-1091)
  * also: single-use and expiring tickets, rule rejections, seat cap, hidden views, reconnects,
  * abandonment, the finished-game report and LAN mode. */
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
@@ -873,6 +874,53 @@ TEST(session, expired_timer_applies_default_once) {
     EXPECT_EQ(sources[0], (u32)DE_SESSION_SOURCE_PLAYER);
     EXPECT_EQ(sources[1], (u32)DE_SESSION_SOURCE_TIMER);
     EXPECT_EQ(sources[2], (u32)DE_SESSION_SOURCE_PLAYER);
+    fx_close(&f);
+}
+
+TEST(session, session_clock_expires_once_and_replays) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    const u8 cfg = 1; /* count21 runs a 90 s round clock */
+    de_session_desc d = {.plugin = f.plugin, .seats = 2, .seed = k_seed, .config = &cfg,
+                         .config_size = 1};
+    u32 sid = 0;
+    ASSERT_EQ(de_session_create(f.host, &d, &sid), DE_OK);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    de_session_info info;
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.clock_ms, 0u);
+    act(&f, c[0], 1, 1); /* the first action starts the clock; the seat timers are separate */
+    drain(&f, c[0], NULL);
+    drain(&f, c[1], NULL);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.clock_ms, 90000u);
+    EXPECT_EQ(info.timers, 1u);
+    de_session_host_update(f.host, 30000); /* seat 1's turn timer fires; the clock keeps running */
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.clock_ms, 60000u);
+    EXPECT_EQ(info.actions, 2u);
+    de_session_host_update(f.host, 59999);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.clock_ms, 1u);
+    EXPECT_EQ(f.rep.count, 0u);
+    de_session_host_update(f.host, 1); /* the clock expires: the game ends */
+    ASSERT_EQ(f.rep.count, 1u);
+    EXPECT_EQ(f.rep.reason, DE_SESSION_END_FINISHED);
+    de_session_host_update(f.host, 100000);
+    EXPECT_EQ(f.rep.count, 1u); /* once only */
+    u32 clocks = 0, at = 0;
+    while (at < f.log.size) {
+        if (f.log.data[at + 4] == 5u)
+            ++clocks;
+        at += rd32(f.log.data + at) + 4u;
+    }
+    EXPECT_EQ(clocks, 1u);
+    de_session_replay_result r;
+    ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, NULL, &r), DE_OK);
+    EXPECT_TRUE(r.ended);
+    EXPECT_EQ(r.clocks, 1u);
+    EXPECT_MEMEQ(r.final_state_hash, f.hashes.final_hash, DE_SESSION_HASH_BYTES);
     fx_close(&f);
 }
 
