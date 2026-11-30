@@ -5,9 +5,12 @@
  *
  * DBE-R16.AC1 no_ticket_gets_nothing, bad_ticket_gets_nothing (over the network: the host sends
  *             zero bytes to a client without a valid JOIN ticket)
+ * DENG-1105  create_from_ticket_ipv4, create_from_ticket_ipv6, create_from_ticket_malformed
+ *             (the client helper that turns a lobby ticket reply into a joined client)
  * DBE-R16     full_game_over_udp (JOIN, ACTION, VIEW, END: every message reliable and ordered),
  *             connect_token_required, route_by_token, client_close_reaches_host,
  *             oversized_message_ends_connection, per_connection_memory, bad_desc_refused */
+#include <stdio.h>
 #include <string.h>
 
 #include <dengine/de_memory.h>
@@ -70,6 +73,10 @@ static void on_report(void *user, const de_session_report *r) {
     rep->reason = r->reason;
 }
 
+/* Optional ticket check for the hosts fx_open_desc makes (online-style text tickets). */
+static de_session_ticket_fn g_check;
+static void *g_check_user;
+
 static void fx_open_desc(fx *f, de_session_udp_desc *d, u32 hosts) {
     memset(f, 0, sizeof *f);
     de_session_transport t;
@@ -77,6 +84,8 @@ static void fx_open_desc(fx *f, de_session_udp_desc *d, u32 hosts) {
     for (u32 i = 0; i < hosts; ++i) {
         const de_session_host_desc hd = {.mode = DE_SESSION_MODE_LOCAL,
                                          .transport = t,
+                                         .check_ticket = g_check,
+                                         .check_ticket_user = g_check_user,
                                          .report = on_report,
                                          .report_user = &f->rep,
                                          .grace_ms = 5000,
@@ -405,6 +414,204 @@ TEST(session_udp, bad_desc_refused) {
     de_session_udp_client_desc cd = {.server_address = "127.0.0.1"}; /* no port */
     EXPECT_EQ(de_session_udp_client_create(&cd, &c), DE_ERR_PARSE);
     EXPECT_TRUE(c == NULL);
+}
+
+/* ---- DENG-1105: lobby ticket reply -> joined client ---- */
+
+#define TEXT_TICKET "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCde" /* 43 characters */
+
+typedef struct text_check {
+    u32 session_id, used;
+} text_check;
+
+static de_result text_ticket_check(void *user, const u8 *ticket, u32 size,
+                                   de_session_ticket_info *out) {
+    text_check *tc = (text_check *)user;
+    if (size != sizeof TEXT_TICKET - 1u || memcmp(ticket, TEXT_TICKET, size) != 0 || tc->used)
+        return DE_ERR_NOT_FOUND;
+    tc->used = 1;
+    *out = (de_session_ticket_info){.session_id = tc->session_id, .seat = 0, .account_id = 0};
+    return DE_OK;
+}
+
+static size_t b64url(const u8 *in, size_t n, char *out) {
+    static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        const u32 v = ((u32)in[i] << 16) | (i + 1 < n ? (u32)in[i + 1] << 8 : 0u) |
+                      (i + 2 < n ? (u32)in[i + 2] : 0u);
+        out[o++] = a[(v >> 18) & 63u];
+        out[o++] = a[(v >> 12) & 63u];
+        if (i + 1 < n)
+            out[o++] = a[(v >> 6) & 63u];
+        if (i + 2 < n)
+            out[o++] = a[v & 63u];
+    }
+    out[o] = '\0';
+    return o;
+}
+
+/* Builds the reply of POST lobbies/{id}/ticket for `token`. */
+static size_t reply_json(char *out, size_t cap, const u8 *token, const char *address,
+                         const char *ticket) {
+    char tok[256];
+    b64url(token, DE_NET_CONNECT_TOKEN_BYTES, tok);
+    const int n = snprintf(out, cap,
+                           "{\"ticket\":\"%s\",\"expires_in\":60,\"lobby_id\":1,\"session_host\":0,"
+                           "\"seat\":0,\"connect_token\":\"%s\",\"connect_expires_in\":300,"
+                           "\"session_address\":\"%s\"}",
+                           ticket, tok, address);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static bool all_zero(const char *p, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (p[i])
+            return false;
+    return true;
+}
+
+/* Runs a full join through the helper on `bind` ("127.0.0.1:0" or "[::1]:0"). */
+static void ticket_join(const char *bind, bool ipv6) {
+    fx f;
+    text_check tc = {0};
+    g_check = text_ticket_check;
+    g_check_user = &tc;
+    de_session_udp_desc d = {.bind_address = bind, .require_connect_token = true};
+    for (u32 i = 0; i < sizeof d.server_key; ++i)
+        d.server_key[i] = (u8)(0x31u + i);
+    memset(&f, 0, sizeof f);
+    de_session_transport t;
+    if (de_session_udp_create(&d, &f.udp, &t) != DE_OK) {
+        de_error_clear();
+        g_check = NULL;
+        g_check_user = NULL;
+        ASSERT_TRUE(ipv6); /* only IPv6 may be missing on a host */
+        return;
+    }
+    de_session_udp_destroy(f.udp);
+    fx_open_desc(&f, &d, 1);
+    g_check = NULL;
+    g_check_user = NULL;
+    tc.session_id = start(&f, 0, 2);
+
+    const u16 port = de_session_udp_port(f.udp);
+    char addr[48];
+    snprintf(addr, sizeof addr, ipv6 ? "[::1]:%u" : "127.0.0.1:%u", (unsigned)port);
+    u8 token[DE_NET_CONNECT_TOKEN_BYTES];
+    ASSERT_EQ(de_net_connect_token_generate(d.server_key, 77, 4102444800ull, 0, token), DE_OK);
+    char reply[1024];
+    const size_t n = reply_json(reply, sizeof reply, token, addr, TEXT_TICKET);
+    ASSERT_GT(n, 0u);
+    char tok_text[256];
+    b64url(token, sizeof token, tok_text);
+    EXPECT_TRUE(strstr(reply, tok_text) != NULL);
+
+    de_session_udp_ticket_desc td = {.response = reply, .response_len = n, .wipe_response = true};
+    ASSERT_EQ(de_session_udp_client_create_from_ticket(&td, &f.client[0]), DE_OK);
+    EXPECT_TRUE(all_zero(reply, n)); /* the token is gone from the reply buffer */
+    u8 m[128];
+    ASSERT_EQ(wait_msg(&f, f.client[0], m, sizeof m), 42u); /* JOIN was sent: WELCOME */
+    EXPECT_EQ(m[0], 0x81);
+    EXPECT_EQ(rd32(m + 6), tc.session_id);
+    ASSERT_EQ(wait_msg(&f, f.client[0], m, sizeof m), 25u);
+    EXPECT_EQ(m[0], 0x82);
+    EXPECT_EQ(de_session_udp_get_stats(f.udp).accepted, 1u);
+    fx_close(&f);
+}
+
+TEST(session_udp, create_from_ticket_ipv4) {
+    ticket_join("127.0.0.1:0", false);
+}
+
+TEST(session_udp, create_from_ticket_ipv6) {
+    ticket_join("[::1]:0", true);
+}
+
+static de_result from_reply(char *reply, size_t n, de_session_udp_client **c) {
+    de_session_udp_ticket_desc td = {.response = reply, .response_len = n, .wipe_response = true};
+    return de_session_udp_client_create_from_ticket(&td, c);
+}
+
+TEST(session_udp, create_from_ticket_malformed) {
+    u8 token[DE_NET_CONNECT_TOKEN_BYTES];
+    for (u32 i = 0; i < sizeof token; ++i)
+        token[i] = (u8)(i + 1u);
+    char tok[256];
+    b64url(token, sizeof token, tok);
+    char reply[1024];
+    char big[8192];
+    de_session_udp_client *c = NULL;
+    const char *addr = "127.0.0.1:9";
+    size_t n;
+
+    /* bad tokens: not base64url, too short, too long, not a string */
+    const char *bad_tokens[] = {"!!!notbase64!!!", "AAAA", ""};
+    for (u32 i = 0; i < 3; ++i) {
+        n = (size_t)snprintf(reply, sizeof reply,
+                             "{\"ticket\":\"" TEXT_TICKET "\",\"connect_token\":\"%s\","
+                             "\"session_address\":\"%s\"}", bad_tokens[i], addr);
+        EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+        EXPECT_TRUE(c == NULL);
+        EXPECT_TRUE(all_zero(reply, n));
+    }
+    n = (size_t)snprintf(reply, sizeof reply,
+                         "{\"ticket\":\"" TEXT_TICKET "\",\"connect_token\":%d,"
+                         "\"session_address\":\"%s\"}", 5, addr);
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    n = (size_t)snprintf(reply, sizeof reply,
+                         "{\"ticket\":\"" TEXT_TICKET "\",\"connect_token\":\"%sAA\","
+                         "\"session_address\":\"%s\"}", tok, addr); /* 130 bytes */
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+
+    /* a missing field, one at a time */
+    const char *fmt[] = {
+        "{\"connect_token\":\"%s\",\"session_address\":\"%s\"}",
+        "{\"ticket\":\"" TEXT_TICKET "\",\"session_address\":\"%s%s\"}",
+        "{\"ticket\":\"" TEXT_TICKET "\",\"connect_token\":\"%s%s\"}"};
+    n = (size_t)snprintf(reply, sizeof reply, fmt[0], tok, addr);
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    n = (size_t)snprintf(reply, sizeof reply, fmt[1], addr, "");
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    n = (size_t)snprintf(reply, sizeof reply, fmt[2], tok, "");
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    EXPECT_TRUE(c == NULL);
+
+    /* oversized values */
+    char longaddr[128];
+    memset(longaddr, '1', sizeof longaddr - 1u);
+    longaddr[sizeof longaddr - 1u] = '\0';
+    n = reply_json(reply, sizeof reply, token, longaddr, TEXT_TICKET);
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    n = reply_json(reply, sizeof reply, token, addr,
+                   TEXT_TICKET "0123456789012345678901"); /* 65 characters */
+    EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+    memset(big, 'A', sizeof big);
+    n = (size_t)snprintf(big, sizeof big, "{\"ticket\":\"x\",\"connect_token\":\"");
+    memset(big + n, 'A', 4000);
+    n += 4000;
+    n += (size_t)snprintf(big + n, sizeof big - n, "\",\"session_address\":\"%s\"}", addr);
+    EXPECT_EQ(from_reply(big, n, &c), DE_ERR_PARSE); /* a token value of 4000 characters */
+    EXPECT_TRUE(all_zero(big, n));
+    memset(big, ' ', sizeof big);
+    EXPECT_EQ(from_reply(big, sizeof big, &c), DE_ERR_INVALID_ARGUMENT); /* reply over the cap */
+    EXPECT_TRUE(c == NULL);
+
+    /* not JSON, not an object, bad addresses, NULL arguments */
+    char junk[] = "not json at all";
+    EXPECT_EQ(from_reply(junk, sizeof junk - 1u, &c), DE_ERR_PARSE);
+    char arr[] = "[1,2,3]";
+    EXPECT_EQ(from_reply(arr, sizeof arr - 1u, &c), DE_ERR_PARSE);
+    const char *bad_addr[] = {"127.0.0.1", "127.0.0.1:0", "[::1]", "localhost:80", "[::1:80"};
+    for (u32 i = 0; i < 5; ++i) {
+        n = reply_json(reply, sizeof reply, token, bad_addr[i], TEXT_TICKET);
+        EXPECT_EQ(from_reply(reply, n, &c), DE_ERR_PARSE);
+        EXPECT_TRUE(c == NULL);
+    }
+    de_session_udp_ticket_desc td = {0};
+    EXPECT_EQ(de_session_udp_client_create_from_ticket(&td, &c), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_udp_client_create_from_ticket(NULL, &c), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_udp_client_create_from_ticket(&td, NULL), DE_ERR_INVALID_ARGUMENT);
 }
 
 #else

@@ -197,5 +197,44 @@ DE_API u32 de_session_udp_client_recv(de_session_udp_client *c, void *buf, u32 c
 /** Closes the connection (the host sees on_disconnect). */
 DE_API void de_session_udp_client_close(de_session_udp_client *c);
 
+/** Largest ticket response de_session_udp_client_create_from_ticket() reads. */
+#define DE_SESSION_UDP_TICKET_RESPONSE_MAX 4096u
+
+/** de_session_udp_client_create_from_ticket() settings. */
+typedef struct de_session_udp_ticket_desc {
+    const struct de_allocator *allocator; /**< NULL = de_heap_allocator() */
+    /** The body of the 201 reply of POST lobbies/{id}/ticket (DENG-1097): a JSON object with
+     * "ticket", "connect_token" and "session_address". Not NUL-terminated; `response_len` bytes. */
+    char *response;
+    size_t response_len; /**< 1 to DE_SESSION_UDP_TICKET_RESPONSE_MAX */
+    /** True = the helper overwrites `response` (the connect token is in it) before it returns,
+     * on success and on failure. The buffer must then be writable. */
+    bool wipe_response;
+    u64 protocol_id;         /**< 0 = DE_SESSION_UDP_PROTOCOL_ID */
+    bool disable_encryption; /**< Dev and Debug builds only; see de_session_udp_desc */
+    u32 connect_timeout_ms, idle_timeout_ms, keepalive_ms; /**< 0 = the cvars */
+} de_session_udp_ticket_desc;
+
+/**
+ * One call from a lobby ticket reply to a client that joins. It parses "connect_token" (base64url,
+ * 128 bytes), "session_address" (`1.2.3.4:7777` or `[::1]:7777`, at most
+ * DE_BACKEND_SESSION_ADDRESS_MAX bytes) and "ticket" (1 to DE_SESSION_TICKET_MAX characters),
+ * opens the client like de_session_udp_client_create(), and sends JOIN with the ticket as soon as
+ * the handshake completes (inside de_session_udp_client_poll()). The game then polls the client
+ * and pops WELCOME, VIEW, REJECT and END as usual.
+ *
+ * The connect token is wiped from every buffer the helper owns (parsed copy, decoded bytes, the
+ * client settings) before it returns, with a wipe the compiler cannot remove; the connection layer
+ * wipes its own copy after the handshake. The ticket is wiped after JOIN is sent. With
+ * `wipe_response` the reply buffer is wiped too.
+ *
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL argument, empty or oversized response);
+ *         DE_ERR_PARSE (not a JSON object, a field missing, not a string or oversized, a token
+ *         that is not 128 bytes of base64url, a bad address, a bad ticket); and the errors of
+ *         de_session_udp_client_create(). `*out` is NULL on failure.
+ */
+DE_API de_result de_session_udp_client_create_from_ticket(const de_session_udp_ticket_desc *desc,
+                                                          de_session_udp_client **out);
+
 DE_EXTERN_C_END
 #endif
