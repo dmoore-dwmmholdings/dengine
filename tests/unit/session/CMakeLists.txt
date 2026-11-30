@@ -24,4 +24,9 @@ if(TARGET de_backend)
         target_compile_definitions(test_session PRIVATE
             "DE_SESSION_TEST_TMP=\"${CMAKE_CURRENT_BINARY_DIR}/session_tmp\"")
     endif()
+    # DENG-1086: the session host over the encrypted UDP transport (127.0.0.1, ephemeral ports).
+    de_add_test(NAME session_udp
+        SOURCES test_session_udp.c count21_plugin.c
+        LIBS de_backend
+        TIMEOUT 120)
 endif()
