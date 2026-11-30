@@ -340,6 +340,12 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
             return;
         break;
 
+    case SDL_EVENT_SENSOR_UPDATE:
+        /* Device sensors are not part of the raw stream: keep the sample and its times for
+         * de_platform_sensor_read_ex() and the motion fusion (DENG-1004). */
+        de__platform_sdl_sensor_update(dv, &ev->sensor, e.time_ns);
+        return;
+
     default:
         /* Joystick (non-gamepad), pinch, pen, clipboard, device-sensor and
          * keyboard/mouse hot-plug events are not part of the raw stream. Device sensors are read

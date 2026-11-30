@@ -28,6 +28,9 @@ if(WIN32)
     list(APPEND _de_platform_libs dbghelp) # MiniDumpWriteDump (crash_win32.c, DENG-251)
 endif()
 if(WIN32)
+    list(APPEND _de_platform_libs user32) # SystemParametersInfoW (motion_win32.c, DENG-1004)
+endif()
+if(WIN32)
     list(APPEND _de_platform_libs dnsapi) # DnsServiceRegister/Browse/Resolve (mdns_win32.c, DENG-1088)
 endif()
 
@@ -179,6 +182,38 @@ if(TARGET de_platform)
         set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_haptics_frameworks})
     else()
         target_sources(de_platform PRIVATE haptics_stub.c)
+    endif()
+endif()
+
+# ---- Device motion and Reduce Motion (DENG-1004) ----
+# motion_common.c (sensor fusion, the Reduce Motion cache the pump reports) on every platform.
+# Device motion: motion_uikit.m (CoreMotion) on iOS and iPadOS, sdl/sensor_sdl.c plus the fusion
+# elsewhere, sdl/devices_headless.c (DE_ERR_UNSUPPORTED) in headless builds. The Reduce Motion
+# query: motion_uikit.m (UIAccessibility), motion_appkit.m (NSWorkspace), motion_win32.c
+# (SPI_GETCLIENTAREAANIMATION), or motion_stub.c (false) on Linux, Android and headless builds.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE motion_internal.h motion_common.c)
+    if(DE_HEADLESS)
+        target_sources(de_platform PRIVATE motion_stub.c)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE motion_uikit.m)
+        set_source_files_properties(motion_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_motion_frameworks "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>"
+                                  "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
+                                  "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_motion_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_motion_frameworks})
+    elseif(APPLE)
+        target_sources(de_platform PRIVATE motion_appkit.m)
+        set_source_files_properties(motion_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_motion_frameworks "$<LINK_LIBRARY:FRAMEWORK,AppKit>"
+                                  "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_motion_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_motion_frameworks})
+    elseif(WIN32)
+        target_sources(de_platform PRIVATE motion_win32.c) # user32: _de_platform_libs above
+    else()
+        target_sources(de_platform PRIVATE motion_stub.c)
     endif()
 endif()
 

@@ -2,6 +2,7 @@
  * input layer (SPEC §6, §17; DENG-245). */
 #include "platform/sdl/sdl_internal.h"
 
+#include "platform/motion_internal.h"
 #include "platform/native_internal.h"
 #include "platform/notify_internal.h"
 
@@ -262,6 +263,12 @@ u32 de_platform_pump(de_app_event *events, u32 max_events) {
     /* Notification taps (DENG-982): UIKit reported them while SDL pumped the run loop above. */
     n += de__notify_take_opened(events ? events + n : NULL, max_events ? max_events - n : 0,
                                 max_events == 0, st->paths);
+    /* Reduce Motion changes (DENG-1004): an OS notification or a poll since the last pump. With
+     * `events` full, the change waits for the next pump. */
+    if (max_events == 0)
+        de__reduce_motion_take_event(NULL, 0, true);
+    else if (n < max_events)
+        n += de__reduce_motion_take_event(events + n, max_events - n, false);
     /* File dialogs that finished since the last pump (DENG-246, dialog_sdl.c). */
     de__platform_sdl_dialogs_dispatch();
     return n;
