@@ -190,6 +190,7 @@ struct de_renderer {
      * it). */
     struct de__material_models *material_models;
     struct de__tonemappers *tonemappers;
+    struct de__r2d *r2d; /* DENG-985: 2D materials and quads (sprite/material_2d.c) */
     struct de__upscalers *upscalers;
 
     /* DENG-299: the Standard model's energy LUT (materials/brdf_luts.h), made at create;

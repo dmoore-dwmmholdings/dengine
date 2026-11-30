@@ -688,7 +688,7 @@ TEST_F(vk, pipeline_validation, pipe_fx) {
     expect_refused(f->d, &pd, "SV_Target0");
     /* The same pipeline with its color format, and an empty entry name (the first entry point),
      * is fine; so are all four blend modes and cull modes. */
-    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_ADD; ++blend) {
+    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_SCREEN; ++blend) {
         pd.color_count = 1;
         pd.color_formats[0] = DE_FMT_RGBA8_UNORM;
         pd.blend[0] = (de_gpu_blend)blend;

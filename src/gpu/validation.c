@@ -425,7 +425,7 @@ de_result de__gpu_validate_pipeline_desc(de_gpu_device *d, const de_gpu_pipeline
                                 "%s(\"%s\"): color_formats[%u] is %s, not a renderable color "
                                 "format",
                                 F, n, i, de__gpu_format_name(f));
-        if ((u32)desc->blend[i] > DE_BLEND_ADD)
+        if ((u32)desc->blend[i] > DE_BLEND_SCREEN)
             return de__gpu_fail(d, DE_ERR_INVALID_ARGUMENT,
                                 "%s(\"%s\"): blend[%u] is not a de_gpu_blend value", F, n, i);
     }

@@ -914,6 +914,118 @@ typedef struct de_pixel_art_settings {
 DE_API void de_view_set_pixel_art(de_renderer *r, de_view v, const de_pixel_art_settings *s);
 DE_API void de_render_set_2d_plane(de_renderer *r, de_plane_2d plane);
 
+/* ---------- 2D materials (DENG-985) ----------
+ * Screen-space 2D quads (sprites, UI panels, effects) drawn with a material: a fragment shader,
+ * up to DE_MATERIAL_2D_MAX_PARAM_BYTES of parameters, up to DE_MATERIAL_2D_MAX_TEXTURES extra
+ * textures and a blend mode. They draw straight onto the view's colour on every backend:
+ * DE_2D_STAGE_SCENE after the transparent pass (HDR scene colour, before tonemapping),
+ * DE_2D_STAGE_OVERLAY with the UI (after tonemapping, at the UI's white level). Quads that share
+ * (view, stage) draw in (layer, submission) order; neighbouring quads with the same material are
+ * one instanced draw, so a material change or a post breaks the batch.
+ *
+ * A custom shader imports "sprite2d/sprite2d_common" and has `vs_main` (one line that returns
+ * de_sprite2d_vertex) and a fragment entry (desc.ps_entry) that returns premultiplied colour;
+ * the module's header documents the ABI. Its push-constant block is at most 112 bytes. The
+ * built-in shader (desc.shader zero) draws the quad's texture x its colour x texture slot 0.
+ *
+ * A post (de_render_2d_post) runs a material once over the whole view: the material reads a copy
+ * of the view colour so far (de_sprite2d_scene) and blends its result back onto the view.
+ *
+ * Threads: main thread. Draws and posts are collected until the next frame's kick and drawn in
+ * that frame only (immediate mode); call them again each frame. No heap allocation per frame:
+ * the quad buffers are created with the first material.
+ */
+#define DE_MATERIAL_2D_MAX_PARAM_BYTES 64u
+#define DE_MATERIAL_2D_MAX_TEXTURES    4u
+#define DE_MATERIAL_2D_MAX             64u   /**< live materials per renderer */
+#define DE_RENDER_2D_MAX_QUADS         16384u /**< quads per frame; more are dropped and counted */
+#define DE_RENDER_2D_MAX_BATCHES       1024u  /**< draw/post calls per frame; more are dropped */
+
+/** How a 2D material's premultiplied colour (c, a) combines with the target (d, da). */
+typedef enum de_blend_2d {
+    DE_BLEND_2D_ALPHA,    /**< c + d*(1-a): premultiplied "over" (the default) */
+    DE_BLEND_2D_ADD,      /**< c + d */
+    DE_BLEND_2D_MULTIPLY, /**< c*d + d*(1-a) */
+    DE_BLEND_2D_SCREEN,   /**< c + d*(1-c) */
+    DE_BLEND_2D_OPAQUE,   /**< c */
+    DE_BLEND_2D_COUNT
+} de_blend_2d;
+
+/** Where 2D quads draw in the view's frame. */
+typedef enum de_2d_stage {
+    DE_2D_STAGE_SCENE,   /**< DE_HOOK_AFTER_TRANSPARENT: scene colour, tonemapped with the scene */
+    DE_2D_STAGE_OVERLAY, /**< DE_HOOK_UI: the output, at ui_white_multiplier */
+    DE_2D_STAGE_COUNT
+} de_2d_stage;
+
+/** `(de_material_2d_desc){0}` is valid: the built-in shader, premultiplied alpha, no params. */
+typedef struct de_material_2d_desc {
+    de_shader shader;     /**< zero: the built-in "sprite2d" shader */
+    const char *ps_entry; /**< NULL: "ps_main"; the vertex entry is always "vs_main" */
+    de_blend_2d blend;
+    u32 param_bytes;      /**< 0..64, a multiple of 4 */
+    const void *params;   /**< param_bytes initial bytes; NULL: zeros */
+    de_gpu_texture textures[DE_MATERIAL_2D_MAX_TEXTURES]; /**< zero: empty (samples white) */
+    bool nearest;         /**< point-sample the material's textures and quads (pixel art) */
+    const char *name;     /**< for messages and the GPU debugger; copied; NULL: "material2d" */
+} de_material_2d_desc;
+DE_HANDLE(de_material_2d);
+
+/** Creates a 2D material and its pipeline. A custom shader is pinned until destroy. Errors:
+ * INVALID_ARGUMENT (bad desc, shader without the entries, push block over 112 bytes), BUSY
+ * (DE_MATERIAL_2D_MAX live). Zero handle on failure (error context set). Main thread. */
+DE_API de_material_2d de_material_2d_create(de_renderer *r, const de_material_2d_desc *desc);
+/** Waits for in-flight rendering, then frees the material. Queued draws with it are dropped.
+ * Stale and zero handles are ignored. Main thread; never from a render hook. */
+DE_API void de_material_2d_destroy(de_renderer *r, de_material_2d m);
+/** Copies `bytes` into the material's parameters at `offset` (both multiples of 4, inside
+ * param_bytes). Draws already queued this frame use the new values. Main thread. */
+DE_API de_result de_material_2d_set_params(de_renderer *r, de_material_2d m, u32 offset,
+                                           const void *data, u32 bytes);
+/** Sets texture `slot` (< DE_MATERIAL_2D_MAX_TEXTURES); zero clears it. The texture must stay
+ * alive while frames that use it are in flight. Main thread. */
+DE_API de_result de_material_2d_set_texture(de_renderer *r, de_material_2d m, u32 slot,
+                                            de_gpu_texture texture);
+
+/** One 2D quad, in the view's output pixels (origin top left, y down). */
+typedef struct de_quad_2d {
+    de_vec4 rect;           /**< x, y, width, height; width and height > 0 */
+    de_vec4 uv;             /**< u0, v0, u1, v1; all zero: 0, 0, 1, 1 */
+    de_vec4 color;          /**< straight alpha; multiplies the texture */
+    de_vec4 custom;         /**< passed to the shader as is (Sprite2DVertex.custom) */
+    f32 rotation;           /**< radians about the rect's centre, clockwise on screen */
+    de_gpu_texture texture; /**< zero: white */
+    bool nearest;           /**< point-sample `texture` even if the material does not */
+} de_quad_2d;
+
+typedef struct de_draw_2d {
+    de_view view; /**< zero: the main view */
+    de_2d_stage stage;
+    i32 layer;    /**< lower layers draw first; equal layers in submission order */
+    de_material_2d material; /**< zero: a built-in default material (ALPHA) */
+    const de_quad_2d *quads;
+    u32 count;
+} de_draw_2d;
+
+/** Queues quads for the next frame. Quads past DE_RENDER_2D_MAX_QUADS are dropped (counted in
+ * de_render_2d_stats.dropped). Errors: INVALID_ARGUMENT (NULL, bad stage, stale material,
+ * non-finite or empty rect). Main thread. */
+DE_API de_result de_render_2d_draw(de_renderer *r, const de_draw_2d *draw);
+/** Queues a full-view post with `material` at (view, stage, layer): it sees everything drawn
+ * before it in that stage. Main thread. */
+DE_API de_result de_render_2d_post(de_renderer *r, de_view view, de_2d_stage stage, i32 layer,
+                                   de_material_2d material);
+
+typedef struct de_render_2d_stats {
+    u32 quads;      /**< quads in the last kicked frame */
+    u32 batches;    /**< batches (draws plus posts) after merging */
+    u32 posts;      /**< posts in the last kicked frame */
+    u32 dropped;    /**< quads or calls dropped at the limits in the last kicked frame */
+    u32 draw_calls; /**< GPU draws recorded in the last rendered frame */
+    u32 materials;  /**< live 2D materials */
+} de_render_2d_stats;
+DE_API de_render_2d_stats de_render_2d_get_stats(de_renderer *r);
+
 /* ---------- Viewport and safe area (DENG-917) ----------
  * Two ways to keep a pixel-art image clear of notches, rounded corners and the home indicator:
  *

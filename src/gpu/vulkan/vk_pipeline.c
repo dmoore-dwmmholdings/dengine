@@ -382,6 +382,20 @@ static void blend_state(de_gpu_blend b, VkPipelineColorBlendAttachmentState *out
         out->srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         out->dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         break;
+    case DE_BLEND_MULTIPLY: /* DENG-985 */
+        out->blendEnable = VK_TRUE;
+        out->srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+        out->dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        out->srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        out->dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        break;
+    case DE_BLEND_SCREEN: /* DENG-985 */
+        out->blendEnable = VK_TRUE;
+        out->srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        out->dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        out->srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        out->dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        break;
     case DE_BLEND_OPAQUE:
     default:
         out->blendEnable = VK_FALSE;

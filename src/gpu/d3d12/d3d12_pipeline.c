@@ -1025,6 +1025,20 @@ static void blend_rt(de_gpu_blend b, D3D12_RENDER_TARGET_BLEND_DESC *o) {
         o->SrcBlendAlpha = D3D12_BLEND_ONE;
         o->DestBlendAlpha = D3D12_BLEND_ONE;
         break;
+    case DE_BLEND_MULTIPLY: /* DENG-985 */
+        o->BlendEnable = TRUE;
+        o->SrcBlend = D3D12_BLEND_DEST_COLOR;
+        o->DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        o->SrcBlendAlpha = D3D12_BLEND_ONE;
+        o->DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        break;
+    case DE_BLEND_SCREEN: /* DENG-985 */
+        o->BlendEnable = TRUE;
+        o->SrcBlend = D3D12_BLEND_ONE;
+        o->DestBlend = D3D12_BLEND_INV_SRC_COLOR;
+        o->SrcBlendAlpha = D3D12_BLEND_ONE;
+        o->DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        break;
     case DE_BLEND_OPAQUE:
     default:
         o->SrcBlend = D3D12_BLEND_ONE;

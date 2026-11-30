@@ -421,6 +421,20 @@ static void set_blend(MTLRenderPipelineColorAttachmentDescriptor *a, de_gpu_blen
         a.sourceAlphaBlendFactor = MTLBlendFactorOne;
         a.destinationAlphaBlendFactor = MTLBlendFactorOne;
         break;
+    case DE_BLEND_MULTIPLY: /* DENG-985 */
+        a.blendingEnabled = YES;
+        a.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+        a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        a.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        a.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        break;
+    case DE_BLEND_SCREEN: /* DENG-985 */
+        a.blendingEnabled = YES;
+        a.sourceRGBBlendFactor = MTLBlendFactorOne;
+        a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+        a.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        a.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        break;
     default:
         a.blendingEnabled = NO;
         break;
