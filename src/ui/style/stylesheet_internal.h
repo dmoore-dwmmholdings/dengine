@@ -158,4 +158,10 @@ de_result de_ui__tween_field(de_ui_style_system *state, de_entity entity, de_com
                              bool stylesheet);
 void de_ui__style_tween_sample(de_ui_style_system *state, de_entity entity, de_component component,
                                u32 offset, f32 value);
+/* Widgets that draw their own quads read colours from the stylesheet through this: the rules for
+ * widget type `widget` (de_ui_widget_type) with class `class_name`. Each non-NULL colour is
+ * overwritten only when a rule sets it, so the caller's value is its fallback. Returns true if any
+ * was set. */
+bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de_vec4 *background,
+                               de_vec4 *border_color, de_vec4 *text_color);
 #endif

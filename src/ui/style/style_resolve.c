@@ -308,6 +308,33 @@ static void resolve(de_ui_style_system *state, de_entity entity) {
                target(property, &node, &style, &text), property_size(property));
     }
 }
+bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de_vec4 *background,
+                               de_vec4 *border_color, de_vec4 *text_color) {
+    if (!ui || !ui->style || !class_name)
+        return false;
+    const de_ui_style_cascade *cascade =
+        cascade_for(ui->style, widget, de_name_from(class_name), 0);
+    DeUiNode node = {0};
+    DeUiStyle style = {.opacity = 1, .text_color = {1, 1, 1, 1}};
+    de_text_style text = {0};
+    bool any = false;
+    for (u32 pending = cascade->mask; pending; pending &= pending - 1u) {
+        const u32 p = de__bitset_ctz64(pending);
+        const de_ui_style_property *property = &de_ui__style_properties[p];
+        if (property->target != DE_UI_TARGET_STYLE || property->kind != DE_UI_PROP_COLOR)
+            continue;
+        de_vec4 *out = !strcmp(property->name, "background")     ? background
+                       : !strcmp(property->name, "border_color") ? border_color
+                       : !strcmp(property->name, "text_color")   ? text_color
+                                                                 : NULL;
+        if (!out)
+            continue;
+        apply_value(ui, property, &cascade->winning[p], &node, &style, &text);
+        memcpy(out, target(property, &node, &style, &text), sizeof *out);
+        any = true;
+    }
+    return any;
+}
 void de_ui__style_tick(de_system_ctx *ctx) {
     de_ui_style_system *state = ctx->user;
     state->entities_restyled = 0;

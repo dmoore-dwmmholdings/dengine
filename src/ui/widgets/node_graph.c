@@ -4,6 +4,7 @@
  * culls them to its rect, hit-tests them and sends de_ui_graph_edit callbacks. It stores only the
  * view (DeUiNodeGraph) and the gesture in progress (de_ui_graph_state). */
 #include "advanced_internal.h"
+#include "ui/style/stylesheet_internal.h"
 #include "ui/world/world_internal.h"
 #include <dengine/de_platform.h>
 #include <math.h>
@@ -942,8 +943,11 @@ static void label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
         DeUiText *t = de_entity_get(ui->world, label, ui->ids.text);
         t->style = *font;
         t->style.size_px = base * v->zoom;
-        if (!(t->style.color.w > 0))
+        if (!(t->style.color.w > 0)) {
             t->style.color = (de_vec4){.92f, .94f, 1, 1};
+            de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_title", NULL, NULL,
+                                      &t->style.color);
+        }
     }
     de_vec2 o = {(n->position.x + 8 - v->pan.x) * v->zoom,
                  (n->position.y + 4 - v->pan.y) * v->zoom};
@@ -1039,7 +1043,51 @@ typedef struct graph_draw {
     de_ui_draw_emitter *em;
     u32 quads, limit;
     bool truncated;
+    struct graph_palette *pal;
 } graph_draw;
+/* Colours, read from the stylesheet once per draw (default_style.toml, node_graph classes
+ * ui_graph_*). The values here are the fallbacks when no sheet sets them. */
+typedef struct graph_palette {
+    de_vec4 canvas, grid, node, header, border, selected, hot, error, port_in, port_out, port_line,
+        edge, wire, wire_valid, wire_invalid, marquee_fill, marquee_line, title;
+} graph_palette;
+static void style_color(de_ui *ui, const char *cls, de_vec4 *bg, de_vec4 *line, de_vec4 *text) {
+    de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, cls, bg, line, text);
+}
+static void load_palette(de_ui *ui, graph_palette *p) {
+    *p = (graph_palette){.canvas = {.08f, .085f, .1f, 1},
+                         .grid = {1, 1, 1, .05f},
+                         .node = {.13f, .14f, .17f, .96f},
+                         .header = {.25f, .35f, .55f, 1},
+                         .border = {.3f, .32f, .38f, 1},
+                         .selected = {.95f, .75f, .3f, 1},
+                         .hot = {.6f, .65f, .75f, 1},
+                         .error = {.95f, .3f, .3f, 1},
+                         .port_in = {.55f, .7f, .95f, 1},
+                         .port_out = {.55f, .85f, .55f, 1},
+                         .port_line = {.1f, .1f, .12f, 1},
+                         .edge = {.7f, .74f, .82f, .9f},
+                         .wire = {.85f, .88f, .95f, 1},
+                         .wire_valid = {.35f, .9f, .45f, 1},
+                         .wire_invalid = {.95f, .3f, .3f, 1},
+                         .marquee_fill = {.45f, .65f, 1, .12f},
+                         .marquee_line = {.45f, .65f, 1, .8f},
+                         .title = {.92f, .94f, 1, 1}};
+    style_color(ui, "ui_graph_canvas", &p->canvas, &p->grid, NULL);
+    style_color(ui, "ui_graph_node", &p->node, &p->border, NULL);
+    style_color(ui, "ui_graph_header", &p->header, NULL, NULL);
+    style_color(ui, "ui_graph_selected", &p->selected, NULL, NULL);
+    style_color(ui, "ui_graph_hot", NULL, &p->hot, NULL);
+    style_color(ui, "ui_graph_error", NULL, &p->error, NULL);
+    style_color(ui, "ui_graph_port_in", &p->port_in, &p->port_line, NULL);
+    style_color(ui, "ui_graph_port_out", &p->port_out, NULL, NULL);
+    style_color(ui, "ui_graph_edge", &p->edge, NULL, NULL);
+    style_color(ui, "ui_graph_wire", &p->wire, NULL, NULL);
+    style_color(ui, "ui_graph_wire_valid", &p->wire_valid, NULL, NULL);
+    style_color(ui, "ui_graph_wire_invalid", &p->wire_invalid, NULL, NULL);
+    style_color(ui, "ui_graph_marquee", &p->marquee_fill, &p->marquee_line, NULL);
+    style_color(ui, "ui_graph_title", NULL, NULL, &p->title);
+}
 static bool room(graph_draw *d, u32 n) {
     if (d->quads + n > d->limit) {
         d->truncated = true;
@@ -1070,7 +1118,7 @@ static void draw_grid(graph_draw *d, const DeUiNodeGraph *g, const graph_view *v
         step *= 4, spacing *= 4;
     if (step < 8 * scale)
         return;
-    de_vec4 none = {0}, color = {1, 1, 1, .05f};
+    de_vec4 none = {0}, color = d->pal->grid;
     f32 x0 = floorf(v->pan.x / spacing) * spacing, y0 = floorf(v->pan.y / spacing) * spacing;
     f32 w = fmaxf(1.f, scale);
     for (f32 x = to_screen(v, (de_vec2){x0, 0}).x; x < v->rect.x + v->rect.z; x += step)
@@ -1082,20 +1130,21 @@ static void draw_grid(graph_draw *d, const DeUiNodeGraph *g, const graph_view *v
 }
 static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node *n, bool hot) {
     de_vec4 r = screen_rect(v, de_ui_node_graph_node_rect(n)), none = {0};
-    de_vec4 header = n->color.w > 0 ? n->color : (de_vec4){.25f, .35f, .55f, 1};
+    const graph_palette *pal = d->pal;
+    de_vec4 header = n->color.w > 0 ? n->color : pal->header;
     bool selected = (n->flags & DE_UI_GRAPH_NODE_SELECTED) != 0;
     bool error = (n->flags & DE_UI_GRAPH_NODE_ERROR) != 0;
     f32 scale = v->k / v->zoom;
     if (v->zoom < LOD_PLAIN) {
-        quad(d, r, selected ? (de_vec4){.95f, .75f, .3f, 1} : header, none, 0, 0);
+        quad(d, r, selected ? pal->selected : header, none, 0, 0);
         return;
     }
-    de_vec4 border = error      ? (de_vec4){.95f, .3f, .3f, 1}
-                     : selected ? (de_vec4){.95f, .75f, .3f, 1}
-                     : hot      ? (de_vec4){.6f, .65f, .75f, 1}
-                                : (de_vec4){.3f, .32f, .38f, 1};
+    de_vec4 border = error      ? pal->error
+                     : selected ? pal->selected
+                     : hot      ? pal->hot
+                                : pal->border;
     f32 radius = 6 * v->k, bw = (selected || error ? 2.f : 1.f) * scale;
-    quad(d, r, (de_vec4){.13f, .14f, .17f, .96f}, border, bw, radius);
+    quad(d, r, pal->node, border, bw, radius);
     quad(d, (de_vec4){r.x + bw, r.y + bw, r.z - 2 * bw, HEADER * v->k - bw}, header, none, 0,
          fmaxf(radius - bw, 0));
     if (v->zoom < LOD_DETAIL)
@@ -1107,8 +1156,7 @@ static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node
             if (!inside(grow(v->rect, pr), p))
                 continue;
             quad(d, (de_vec4){p.x - pr, p.y - pr, 2 * pr, 2 * pr},
-                 side ? (de_vec4){.55f, .85f, .55f, 1} : (de_vec4){.55f, .7f, .95f, 1},
-                 (de_vec4){.1f, .1f, .12f, 1}, scale, pr);
+                 side ? pal->port_out : pal->port_in, pal->port_line, scale, pr);
         }
 }
 void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em) {
@@ -1120,9 +1168,11 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     graph_view v = view_of(ui, e);
     v.rect = r;
     /* Edges get two thirds of the budget, so a dense graph drops edges before it drops nodes. */
-    graph_draw d = {.em = em, .limit = DE_UI_GRAPH_QUAD_BUDGET / 3 * 2};
+    graph_palette pal;
+    load_palette(ui, &pal);
+    graph_draw d = {.em = em, .limit = DE_UI_GRAPH_QUAD_BUDGET / 3 * 2, .pal = &pal};
     de_vec4 none = {0};
-    quad(&d, r, (de_vec4){.08f, .085f, .1f, 1}, none, 0, 0);
+    quad(&d, r, pal.canvas, none, 0, 0);
     if (!(g->flags & DE_UI_GRAPH_NO_GRID))
         draw_grid(&d, g, &v);
     u32 nodes = node_count(&src), visible_nodes = 0, visible_edges = 0;
@@ -1139,9 +1189,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
             continue;
         ++visible_edges;
         bool selected = (ed.flags & DE_UI_GRAPH_EDGE_SELECTED) != 0;
-        de_vec4 color = selected       ? (de_vec4){.95f, .75f, .3f, 1}
-                        : ed.color.w > 0 ? ed.color
-                                         : (de_vec4){.7f, .74f, .82f, .9f};
+        de_vec4 color = selected ? pal.selected : ed.color.w > 0 ? ed.color : pal.edge;
         draw_curve(&d, &v, &c, selected ? width * 1.6f : width, color);
     }
     bool edges_cut = d.truncated;
@@ -1161,14 +1209,13 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
         de_vec2 fixed = de_ui_node_graph_port_position(&n, output, s->wire_from.port);
         de_vec2 free = from_screen(&v, s->wire_end);
         curve c = output ? curve_of(fixed, free) : curve_of(free, fixed);
-        de_vec4 color = s->wire_target.kind == DE_UI_GRAPH_HIT_NONE ? (de_vec4){.85f, .88f, .95f, 1}
-                        : s->wire_valid                         ? (de_vec4){.35f, .9f, .45f, 1}
-                                                                : (de_vec4){.95f, .3f, .3f, 1};
+        de_vec4 color = s->wire_target.kind == DE_UI_GRAPH_HIT_NONE ? pal.wire
+                        : s->wire_valid                         ? pal.wire_valid
+                                                                : pal.wire_invalid;
         draw_curve(&d, &v, &c, width, color);
     }
     if (s->mode == MODE_MARQUEE)
-        quad(&d, marquee_rect(s), (de_vec4){.45f, .65f, 1, .12f}, (de_vec4){.45f, .65f, 1, .8f},
-             scale, 0);
+        quad(&d, marquee_rect(s), pal.marquee_fill, pal.marquee_line, scale, 0);
     de_ui_graph_state *w = state_of(ui, e);
     w->stats.visible_nodes = visible_nodes;
     w->stats.visible_edges = visible_edges;

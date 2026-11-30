@@ -149,3 +149,63 @@ padding = [4, 8]
 background = "$primary"
 radius = 0
 padding = [4, 8]
+
+# Data grid (DENG-967). The grid draws its own quads, so these classes supply their colours:
+# background is the fill, border_color the outline, text_color the sort arrow.
+# The root keeps square corners; colour rules must stay on the classes, because a rule on the
+# bare widget type would also match every class lookup.
+[style.data_grid]
+radius = 0
+[style."data_grid.ui_grid_header"]
+background = "#242938"
+border_color = "#40475a"
+text_color = "#ccd9f2"
+[style."data_grid.ui_grid_cell"]
+background = "#00000000"
+border_color = "#00000000"
+[style."data_grid.ui_grid_selected"]
+background = "#3359998c"
+[style."data_grid.ui_grid_cursor"]
+border_color = "#73a6ff"
+[style."data_grid.ui_grid_error"]
+border_color = "#e64d4d"
+[style."data_grid.ui_grid_editor"]
+background = "#0f121a"
+
+# Node graph (DENG-972). background is the fill, border_color the outline or grid line,
+# text_color the node title. Classes: canvas (background, grid lines), node (body, outline),
+# header, selected, hot, error, port_in/port_out, edge, wire, wire_valid, wire_invalid, marquee.
+[style.node_graph]
+radius = 0
+[style."node_graph.ui_graph_canvas"]
+background = "#14161a"
+border_color = "#ffffff0d"
+[style."node_graph.ui_graph_node"]
+background = "#212430f5"
+border_color = "#4d525e"
+[style."node_graph.ui_graph_header"]
+background = "#405a8c"
+[style."node_graph.ui_graph_selected"]
+background = "#f2bf4d"
+[style."node_graph.ui_graph_hot"]
+border_color = "#99a6bf"
+[style."node_graph.ui_graph_error"]
+border_color = "#f24d4d"
+[style."node_graph.ui_graph_port_in"]
+background = "#8cb3f2"
+border_color = "#1a1a1f"
+[style."node_graph.ui_graph_port_out"]
+background = "#8cd98c"
+[style."node_graph.ui_graph_edge"]
+background = "#b3bdd1e6"
+[style."node_graph.ui_graph_wire"]
+background = "#d9e0f2"
+[style."node_graph.ui_graph_wire_valid"]
+background = "#59e673"
+[style."node_graph.ui_graph_wire_invalid"]
+background = "#f24d4d"
+[style."node_graph.ui_graph_marquee"]
+background = "#73a6ff1f"
+border_color = "#73a6ffcc"
+[style."node_graph.ui_graph_title"]
+text_color = "#ebf0ff"
