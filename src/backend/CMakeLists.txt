@@ -11,6 +11,10 @@
 #
 # Rate limits (DENG-940, DBE-R35): ratelimit.c keeps token buckets per IP, account and tenant
 # for each route class and refuses with 429 before the auth hook or the body run.
+#
+# Content (DENG-951, DBE-R5, R6, R8, R9): content.c keeps immutable item versions, listing
+# states with publish and validation hooks, ratings, reports, the moderation queue, takedowns,
+# tenant bans and the moderation audit log.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher ws2_32)
@@ -33,6 +37,7 @@ de_add_module(
         auth.c
         ratelimit.c
         tenancy.c
+        content.c
         admin_cli.c
         sock_${_de_backend_os}.c
     DEPS core platform

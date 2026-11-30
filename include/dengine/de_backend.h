@@ -930,5 +930,167 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
                                             const char *token, de_str body, u16 *status,
                                             char *reply, size_t cap, size_t *reply_len);
 
+/* ---------- Content, publishing and moderation (DENG-951, DBE-R5, R6, R8, R9) ---------- */
+
+/*
+ * de_backend_content stores user-generated items of the content types a game registers, with
+ * immutable versions, generic listing states, ratings, reports, a per-tenant moderation queue,
+ * takedowns and tenant bans. It never parses game data: a content type's hooks decide whether a
+ * version is valid (validator), whether a listing may go out (publish: allow, deny or review),
+ * whether review text is acceptable (text filter) and who may rate (eligibility).
+ *
+ * Hooks run in-process on the poll thread for now; running them in a tenant's sandboxed worker
+ * with CPU, memory and time limits is DBE-R12.AC1 (a DENG-922 follow-up). A hook that returns
+ * DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as accepted.
+ *
+ * Versions (DBE-R5): every POST of a version adds version N+1 with its SHA-256, size and
+ * changelog; a stored version's bytes never change. The bytes travel as base64url in JSON until
+ * the resumable upload and blob store of DBE-R4 lands. A version is kept while it is the latest
+ * or the listed version, while a queue entry refers to it, while the item is taken down, and
+ * while a holder pins it (de_backend_content_pin: a session, a save, a dependent item).
+ * de_backend_content_collect() drops the bytes of every other version (410 version_collected).
+ *
+ * Listing states (DBE-R6): draft (no listing yet), private, link_shared (only with the item's
+ * share code, never in browse lists), pending_review, public and taken_down. Publishing to
+ * link_shared or public runs the validator hook, then the publish hook; "review", or a state the
+ * tenant config marks for review, puts the item in pending_review and in the moderation queue.
+ * Other players see only the listed version (the one that was published or approved).
+ *
+ * Routes (tenant scope, all need a token; ids are per deployment but every query is scoped to the
+ * request's tenant, so another tenant's id is 404):
+ *   POST  items                         {"type","title","description"?,"tags"?:[...]}  201 item
+ *   GET   items[?type=&sort=new|top&limit=&before=]  public items only (browse; search is DBE-R7)
+ *   GET   items/mine                    the caller's items in every state
+ *   GET   items/{id}[?share=<code>]     the item (owner: also "share_code" and "latest")
+ *   PATCH items/{id}                    owner: {"title"?,"description"?,"tags"?}
+ *   POST  items/{id}/versions           owner: {"changelog","data":<base64url>}  201 {"version",
+ *                                       "hash","size"}; 422 invalid_content {"reasons"}
+ *   GET   items/{id}/versions           [{"version","hash","size","changelog","created_at"}]
+ *   GET   items/{id}/versions/{n|latest}[?share=]  the version with "data"; 451 taken_down,
+ *                                       410 version_collected
+ *   POST  items/{id}/publish            owner: {"state":"private"|"link_shared"|"public",
+ *                                       "version"?}  200 {"state","version"} or 202 pending_review;
+ *                                       422 publish_denied / invalid_content {"reasons":[...]},
+ *                                       422 state_not_allowed, 409 taken_down
+ *   PUT   items/{id}/rating             {"stars":1..5,"review"?}  one per account per item
+ *   DELETE items/{id}/rating            204
+ *   GET   items/{id}/ratings            {"average","count","ratings":[...]}
+ *   POST  items/{id}/reports            {"reason":<code>,"note"?}  201 {"id"} (class reports)
+ *   GET   notices                       the caller's moderation notices (takedowns, rejections)
+ * Moderator routes (moderator or admin role in the tenant; 403 role_required otherwise):
+ *   GET   moderation/queue[?status=open|resolved]
+ *   POST  moderation/queue/{entry}/approve|reject|dismiss|takedown   {"reason"}
+ *   POST  moderation/items/{id}/takedown|restore                     {"reason"}
+ *   POST  moderation/accounts/{account_id}/ban|unban                 {"reason"}
+ *   GET   moderation/audit              actor, action, target, reason and time of every action
+ * A tenant ban answers 403 account_banned on that tenant's routes and sign-ins only; the account
+ * still works in every other tenant (DBE-R9.AC4).
+ *
+ * Tenant config section "content" (de_backend_tenancy):
+ *   "content": {"types": {"<type>": {"states": ["private","link_shared","public"],
+ *                                    "review": ["public"], "max_version_bytes": 1048576,
+ *                                    "rating": "any"|"hook"|"off"}}}
+ * A type left out keeps the defaults of its registration.
+ */
+
+typedef struct de_backend_content de_backend_content;
+
+typedef enum de_backend_listing {
+    DE_BACKEND_LISTING_DRAFT = 0,
+    DE_BACKEND_LISTING_PRIVATE,
+    DE_BACKEND_LISTING_LINK_SHARED,
+    DE_BACKEND_LISTING_PENDING_REVIEW,
+    DE_BACKEND_LISTING_PUBLIC,
+    DE_BACKEND_LISTING_TAKEN_DOWN,
+    DE_BACKEND_LISTING_COUNT_
+} de_backend_listing;
+
+/** "draft", "private", "link_shared", "pending_review", "public", "taken_down", or "". */
+DE_API const char *de_backend_listing_name(de_backend_listing state);
+
+typedef enum de_backend_hook_result {
+    DE_BACKEND_HOOK_ALLOW = 0,
+    DE_BACKEND_HOOK_DENY,   /**< refused; the reasons go back to the client */
+    DE_BACKEND_HOOK_REVIEW, /**< publish hook only: a moderator decides */
+    DE_BACKEND_HOOK_ERROR   /**< the hook failed: the request is refused (503 hook_failed) */
+} de_backend_hook_result;
+
+/** What a hook sees. Strings are valid during the call only. */
+typedef struct de_backend_content_ctx {
+    const char *tenant;
+    const char *type;
+    i64 item_id;
+    i64 account_id;            /**< the caller */
+    i64 version;               /**< 0 when the call is not about a version */
+    de_str data;               /**< validator and publish hooks: the version's bytes */
+    de_str changelog;
+    de_backend_listing target; /**< publish hook: the state asked for */
+    de_str text;               /**< text filter hook: the review text */
+} de_backend_content_ctx;
+
+/** Collects a hook's reasons (at most 16, each cut to 200 bytes). */
+typedef struct de_backend_hook_reasons de_backend_hook_reasons;
+DE_API void de_backend_hook_reason(de_backend_hook_reasons *reasons, const char *reason);
+
+typedef de_backend_hook_result (*de_backend_content_hook_fn)(const de_backend_content_ctx *ctx,
+                                                             de_backend_hook_reasons *reasons,
+                                                             void *user);
+
+#define DE_BACKEND_CONTENT_VERSION_MAX 4194304u /**< ceiling of max_version_bytes (4 MiB) */
+
+typedef struct de_backend_content_type_desc {
+    const char *id;     /**< `^[a-z][a-z0-9_.-]{0,31}$`, for example "pf.game" */
+    const char *tenant; /**< the one tenant that has the type; NULL = every tenant */
+    de_backend_content_hook_fn validate;      /**< NULL: every version is valid */
+    de_backend_content_hook_fn publish;       /**< NULL: allow */
+    de_backend_content_hook_fn text_filter;   /**< NULL: every review text passes */
+    de_backend_content_hook_fn rate_eligible; /**< used when "rating" is "hook" */
+    void *user;
+    /** Defaults that the tenant config can change. 0 = 1 MiB. */
+    u32 max_version_bytes;
+    /** Bit mask of (1u << state) among private, link_shared and public; 0 = all three. */
+    u32 allowed_states;
+    /** States that always go through review; 0 = none. */
+    u32 review_states;
+    /** True: rating eligibility comes from the rate_eligible hook by default. */
+    bool rating_hook;
+} de_backend_content_type_desc;
+
+typedef struct de_backend_content_desc {
+    de_backend_auth *auth;       /**< required: the caller's account and tenant bans */
+    de_backend_tenancy *tenancy; /**< required: moderator roles, config, export and purge */
+    de_backend_clock_fn clock;   /**< NULL = time() */
+    void *clock_user;
+} de_backend_content_desc;
+
+/**
+ * Adds content to `srv`: applies the "content" schema, registers the routes above, the "content"
+ * config section and the tenant data, and the tenant-ban check in the auth hook. Create it before
+ * de_backend_tenancy_load(); destroy it before the tenancy, the auth module and the server.
+ */
+DE_API de_result de_backend_content_create(de_backend_server *srv,
+                                           const de_backend_content_desc *desc,
+                                           de_backend_content **out);
+DE_API void de_backend_content_destroy(de_backend_content *c);
+
+/** Registers a content type. DE_ERR_ALREADY_EXISTS for the same id and tenant twice. */
+DE_API de_result de_backend_content_register_type(de_backend_content *c,
+                                                  const de_backend_content_type_desc *desc);
+
+/**
+ * Pins a version for `holder` (1..64 bytes, for example "session:42"), so it is not collected
+ * while the holder runs (DBE-R5.AC2). DE_ERR_NOT_FOUND when the version does not exist or was
+ * collected. Pinning twice is fine.
+ */
+DE_API de_result de_backend_content_pin(de_backend_content *c, const char *tenant, i64 item_id,
+                                        i64 version, const char *holder);
+DE_API de_result de_backend_content_unpin(de_backend_content *c, const char *tenant, i64 item_id,
+                                          i64 version, const char *holder);
+/** Drops the bytes of every version that nothing keeps (see above). `removed` may be NULL. */
+DE_API de_result de_backend_content_collect(de_backend_content *c, u32 *removed);
+/** Whether `account_id` is banned in `tenant`. */
+DE_API de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant,
+                                              i64 account_id, bool *out);
+
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

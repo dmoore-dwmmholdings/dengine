@@ -1,0 +1,741 @@
+/* de_backend content, publishing and moderation over a loopback socket (DENG-951, Disegno DBE-R5,
+ * DBE-R6, DBE-R8, DBE-R9). Sign-ins use the device provider; the clock is fixed.
+ *
+ * DBE-R5.AC1 versions_are_immutable           DBE-R5.AC2 pinned_version_is_not_collected
+ * DBE-R6.AC1 link_shared_never_listed         DBE-R6.AC2 review_result_is_pending_not_public
+ * DBE-R6.AC3 deny_returns_reasons             DBE-R8.AC1 one_rating_per_account
+ * DBE-R8.AC2 report_creates_queue_entry       DBE-R9.AC1 takedown_answers_451_at_once
+ * DBE-R9.AC2 queue_needs_moderator_of_tenant  DBE-R9.AC3 every_action_is_audited
+ * DBE-R9.AC4 tenant_ban_is_scoped             also: route audit, tenant isolation, config. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <monocypher.h>
+
+#include "auth_test_support.h"
+#include "backend/backend_internal.h"
+#include "de_test.h"
+
+#define T0 1700000100
+
+static i64 g_now;
+
+static i64 fake_clock(void *user) {
+    (void)user;
+    return g_now;
+}
+
+static de_result no_fetch(const char *url, char *body, size_t cap, size_t *len, u16 *status,
+                          void *user) {
+    (void)url, (void)body, (void)cap, (void)len, (void)status, (void)user;
+    return DE_FAIL(DE_ERR_NETWORK, "no network in this test");
+}
+
+static const u8 k_secret[32] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3,
+                                2, 3, 8, 4, 6, 2, 6, 4, 3, 3, 8, 3, 2, 7, 9, 5};
+
+/* ---------- hooks ---------- */
+
+static de_backend_hook_result g_publish = DE_BACKEND_HOOK_ALLOW;
+static de_backend_hook_result g_validate = DE_BACKEND_HOOK_ALLOW;
+static de_backend_hook_result g_eligible = DE_BACKEND_HOOK_ALLOW;
+static i64 g_publish_calls;
+
+static de_backend_hook_result h_validate(const de_backend_content_ctx *x,
+                                         de_backend_hook_reasons *r, void *user) {
+    (void)user;
+    if (x->data.len >= 3 && memcmp(x->data.ptr, "bad", 3) == 0) {
+        de_backend_hook_reason(r, "the level has no exit");
+        return DE_BACKEND_HOOK_DENY;
+    }
+    return g_validate;
+}
+
+static de_backend_hook_result h_publish(const de_backend_content_ctx *x,
+                                        de_backend_hook_reasons *r, void *user) {
+    (void)x, (void)user;
+    ++g_publish_calls;
+    if (g_publish == DE_BACKEND_HOOK_DENY) {
+        de_backend_hook_reason(r, "name_reserved");
+        de_backend_hook_reason(r, "needs \"two\" players");
+    }
+    return g_publish;
+}
+
+static de_backend_hook_result h_filter(const de_backend_content_ctx *x,
+                                       de_backend_hook_reasons *r, void *user) {
+    (void)user;
+    if (strstr(x->text.ptr ? x->text.ptr : "", "rude")) {
+        de_backend_hook_reason(r, "language");
+        return DE_BACKEND_HOOK_DENY;
+    }
+    return DE_BACKEND_HOOK_ALLOW;
+}
+
+static de_backend_hook_result h_eligible(const de_backend_content_ctx *x,
+                                         de_backend_hook_reasons *r, void *user) {
+    (void)x, (void)user;
+    if (g_eligible == DE_BACKEND_HOOK_DENY)
+        de_backend_hook_reason(r, "play it first");
+    return g_eligible;
+}
+
+/* ---------- the environment ---------- */
+
+typedef struct device {
+    u8 sk[64];
+    u8 pk[32];
+} device;
+
+typedef struct env {
+    de_backend_server *srv;
+    de_backend_auth *auth;
+    de_backend_ratelimit *rl;
+    de_backend_tenancy *tc;
+    de_backend_content *ct;
+    bt_resp r;
+    device owner_dev, player_dev, mod_dev;
+    char owner[512], player[512], mod[512];
+    i64 owner_acc, player_acc, mod_acc;
+} env;
+
+static void device_make(device *d, u8 seed_byte) {
+    u8 seed[32];
+    memset(seed, seed_byte, sizeof seed);
+    crypto_eddsa_key_pair(d->sk, d->pk, seed);
+}
+
+static int sign_in(env *e, const char *tenant, const device *d, char access[512], i64 *account) {
+    char path[96], ch[64];
+    snprintf(path, sizeof path, "/v1/%s/auth/device/challenge", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, "{}", &e->r));
+    if (e->r.status != 200)
+        return e->r.status;
+    at_str(e->r.body, "challenge", ch, sizeof ch);
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s%s", DE_BACKEND_DEVICE_SIGN_PREFIX, ch);
+    u8 sig[64];
+    crypto_eddsa_sign(sig, d->sk, (const u8 *)msg, strlen(msg));
+    char pk64[64], sig64[96], body[512];
+    de__b64url_encode(d->pk, 32, pk64);
+    de__b64url_encode(sig, 64, sig64);
+    snprintf(body, sizeof body, "{\"public_key\":\"%s\",\"challenge\":\"%s\",\"signature\":\"%s\"}",
+             pk64, ch, sig64);
+    snprintf(path, sizeof path, "/v1/%s/auth/device", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, body, &e->r));
+    if (access)
+        at_str(e->r.body, "access_token", access, 512);
+    if (account)
+        *account = at_int(e->r.body, "account_id");
+    return e->r.status;
+}
+
+static const char *code_of(const bt_resp *r, char *buf) {
+    return at_str(r->body, "code", buf, 64);
+}
+
+/* `revision` only labels failures: the config schema version is always 1. */
+static de_result apply_config(env *e, const char *id, int revision, const char *content,
+                              char *errors, size_t cap) {
+    char cfg[1024];
+    snprintf(cfg, sizeof cfg,
+             "{\"id\":\"%s\",\"version\":1,\"auth\":{\"providers\":[\"device\"]}%s%s}", id,
+             content ? ",\"content\":" : "", content ? content : "");
+    de_backend_jw *jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    const de_result r = de_backend_tenancy_apply(e->tc, de_str_from_cstr(cfg), false, jw);
+    de_str text = {NULL, 0};
+    const bool have = de_backend_jw_text(jw, &text) == DE_OK;
+    if (errors) {
+        errors[0] = '\0';
+        if (have)
+            snprintf(errors, cap, "%.*s", (int)text.len, text.ptr);
+    } else if (r != DE_OK && have) {
+        fprintf(stderr, "config %s #%d refused: %.*s\n", id, revision, (int)text.len, text.ptr);
+    }
+    de_backend_jw_destroy(jw);
+    de_error_clear();
+    return r;
+}
+
+static void env_open(env *e) {
+    memset(e, 0, sizeof *e);
+    g_now = T0;
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    g_validate = DE_BACKEND_HOOK_ALLOW;
+    g_eligible = DE_BACKEND_HOOK_ALLOW;
+    g_publish_calls = 0;
+    de_backend_server_desc d = {0};
+    ASSERT_EQ(de_backend_server_create(&d, &e->srv), DE_OK);
+    de_backend_ratelimit_desc rd = {0};
+    for (u32 c = 0; c < DE_BACKEND_CLASS_COUNT_; ++c)
+        for (u32 s = 0; s < DE_BACKEND_RATE_SCOPE_COUNT_; ++s) {
+            rd.defaults.rules[c][s].per_minute = 100000;
+            rd.defaults.rules[c][s].burst = 100000;
+        }
+    ASSERT_EQ(de_backend_ratelimit_create(e->srv, &rd, &e->rl), DE_OK);
+    const de_backend_signing_key key = {"k1", k_secret, sizeof k_secret};
+    de_backend_auth_desc ad = {0};
+    ad.keys = &key;
+    ad.key_count = 1;
+    ad.clock = fake_clock;
+    ad.fetch = no_fetch;
+    ASSERT_EQ(de_backend_auth_create(e->srv, &ad, &e->auth), DE_OK);
+    de_backend_tenancy_desc td = {0};
+    td.auth = e->auth;
+    td.ratelimit = e->rl;
+    td.clock = fake_clock;
+    ASSERT_EQ(de_backend_tenancy_create(e->srv, &td, &e->tc), DE_OK);
+    de_backend_content_desc cd = {0};
+    cd.auth = e->auth;
+    cd.tenancy = e->tc;
+    cd.clock = fake_clock;
+    ASSERT_EQ(de_backend_content_create(e->srv, &cd, &e->ct), DE_OK);
+    de_backend_content_type_desc level = {0};
+    level.id = "pf.level";
+    level.validate = h_validate;
+    level.publish = h_publish;
+    level.text_filter = h_filter;
+    level.rate_eligible = h_eligible;
+    level.max_version_bytes = 64;
+    ASSERT_EQ(de_backend_content_register_type(e->ct, &level), DE_OK);
+    EXPECT_EQ(de_backend_content_register_type(e->ct, &level), DE_ERR_ALREADY_EXISTS);
+    de_error_clear();
+    de_backend_content_type_desc skin = {0};
+    skin.id = "pf.skin";
+    skin.tenant = "beta";
+    ASSERT_EQ(de_backend_content_register_type(e->ct, &skin), DE_OK);
+    ASSERT_EQ(de_backend_tenancy_load(e->tc), DE_OK);
+    ASSERT_EQ(de_backend_server_listen(e->srv), DE_OK);
+    ASSERT_EQ(apply_config(e, "alpha", 1, NULL, NULL, 0), DE_OK);
+    ASSERT_EQ(apply_config(e, "beta", 1, NULL, NULL, 0), DE_OK);
+    device_make(&e->owner_dev, 11);
+    device_make(&e->player_dev, 22);
+    device_make(&e->mod_dev, 33);
+    ASSERT_EQ(sign_in(e, "alpha", &e->owner_dev, e->owner, &e->owner_acc), 200);
+    ASSERT_EQ(sign_in(e, "alpha", &e->player_dev, e->player, &e->player_acc), 200);
+    ASSERT_EQ(sign_in(e, "alpha", &e->mod_dev, e->mod, &e->mod_acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e->tc, "alpha", e->mod_acc, DE_BACKEND_ROLE_MODERATOR),
+              DE_OK);
+}
+
+static void env_close(env *e) {
+    de_backend_content_destroy(e->ct);
+    de_backend_tenancy_destroy(e->tc);
+    de_backend_auth_destroy(e->auth);
+    de_backend_ratelimit_destroy(e->rl);
+    de_backend_server_destroy(e->srv);
+}
+
+/* Sends `method /v1/alpha/<path>`; returns the status. */
+static int req(env *e, const char *method, const char *path, const char *token, const char *json) {
+    char full[256];
+    snprintf(full, sizeof full, "/v1/alpha/%s", path);
+    ASSERT_TRUE(at_request(e->srv, method, full, token, json, &e->r));
+    return e->r.status;
+}
+
+static int reqf(env *e, const char *method, const char *token, const char *json, const char *fmt,
+                i64 a, i64 b) {
+    char path[192];
+    snprintf(path, sizeof path, fmt, (long long)a, (long long)b);
+    return req(e, method, path, token, json);
+}
+
+/* A new item of the owner's with one version per `data` (base64url) entry. */
+static i64 make_item(env *e, const char *const *data, u32 n) {
+    ASSERT_EQ(req(e, "POST", "items", e->owner,
+                  "{\"type\":\"pf.level\",\"title\":\"Cave\",\"tags\":[\"hard\",\"co-op\"]}"),
+              201);
+    const i64 id = at_int(e->r.body, "id");
+    for (u32 i = 0; i < n; ++i) {
+        char body[256];
+        snprintf(body, sizeof body, "{\"data\":\"%s\",\"changelog\":\"v%u\"}", data[i], i + 1);
+        ASSERT_EQ(reqf(e, "POST", e->owner, body, "items/%lld/versions", id, 0), 201);
+        EXPECT_EQ(at_int(e->r.body, "version"), (i64)i + 1);
+    }
+    return id;
+}
+
+static int publish(env *e, i64 id, const char *state) {
+    char body[64];
+    snprintf(body, sizeof body, "{\"state\":\"%s\"}", state);
+    return reqf(e, "POST", e->owner, body, "items/%lld/publish", id, 0);
+}
+
+static bool listed(env *e, i64 id) {
+    ASSERT_EQ(req(e, "GET", "items?limit=100", e->player, NULL), 200);
+    char needle[48];
+    snprintf(needle, sizeof needle, "\"id\":%lld,", (long long)id);
+    return strstr(e->r.body, needle) != NULL;
+}
+
+/* "YWFh" = "aaa", "YmJi" = "bbb", "Y2Nj" = "ccc", "YmFk" = "bad". */
+static const char *const k_three[] = {"YWFh", "YmJi", "Y2Nj"};
+
+/* ---------- general ---------- */
+
+TEST(backend_content, route_audit_clean) {
+    env e;
+    env_open(&e);
+    EXPECT_EQ(de_backend_server_audit_routes(e.srv, NULL, NULL), 0u);
+    env_close(&e);
+}
+
+TEST(backend_content, listing_names) {
+    EXPECT_STREQ(de_backend_listing_name(DE_BACKEND_LISTING_PUBLIC), "public");
+    EXPECT_STREQ(de_backend_listing_name(DE_BACKEND_LISTING_TAKEN_DOWN), "taken_down");
+    EXPECT_STREQ(de_backend_listing_name(DE_BACKEND_LISTING_COUNT_), "");
+}
+
+TEST(backend_content, other_tenant_cannot_see_item) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    char tok[512];
+    ASSERT_EQ(sign_in(&e, "beta", &e.player_dev, tok, NULL), 200);
+    char path[96];
+    snprintf(path, sizeof path, "/v1/beta/items/%lld", (long long)id);
+    ASSERT_TRUE(at_request(e.srv, "GET", path, tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    /* A type registered for beta only is unknown in alpha. */
+    EXPECT_EQ(req(&e, "POST", "items", e.owner, "{\"type\":\"pf.skin\",\"title\":\"x\"}"), 422);
+    env_close(&e);
+}
+
+TEST(backend_content, owner_only_changes_and_size_limit) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    char code[64];
+    EXPECT_EQ(reqf(&e, "PATCH", e.player, "{\"title\":\"Mine\"}", "items/%lld", id, 0), 403);
+    EXPECT_EQ(reqf(&e, "PATCH", e.owner, "{\"title\":\"Deep cave\"}", "items/%lld", id, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "Deep cave") != NULL);
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"data\":\"YWFh\"}", "items/%lld/versions", id, 0), 403);
+    /* 65 bytes: over the type's 64-byte limit. */
+    char qs[88], big[256];
+    memset(qs, 'Q', 87);
+    qs[87] = '\0';
+    snprintf(big, sizeof big, "{\"data\":\"%s\"}", qs);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, big, "items/%lld/versions", id, 0), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "version_too_large");
+    /* The validator's refusal carries its reasons. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YmFk\"}", "items/%lld/versions", id, 0), 422);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_content");
+    EXPECT_TRUE(strstr(e.r.body, "the level has no exit") != NULL);
+    g_validate = DE_BACKEND_HOOK_ERROR;
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWFh\"}", "items/%lld/versions", id, 0), 503);
+    EXPECT_STREQ(code_of(&e.r, code), "hook_failed");
+    env_close(&e);
+}
+
+/* ---------- DBE-R5 ---------- */
+
+TEST(backend_content, versions_are_immutable) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    char hash1[80], data[64];
+    ASSERT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/1", id, 0), 200);
+    at_str(e.r.body, "hash", hash1, sizeof hash1);
+    EXPECT_EQ(strlen(hash1), 64u);
+    /* Publishing new versions never changes the bytes of the earlier one. */
+    ASSERT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YmJi\"}", "items/%lld/versions", id, 0), 201);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"Y2Nj\"}", "items/%lld/versions", id, 0), 201);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/1", id, 0), 200);
+    char hash1b[80];
+    EXPECT_STREQ(at_str(e.r.body, "hash", hash1b, sizeof hash1b), hash1);
+    EXPECT_STREQ(at_str(e.r.body, "data", data, sizeof data), "YWFh");
+    /* Others get the listed version (2) for "latest"; the owner gets the newest (3). */
+    ASSERT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/latest", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "data", data, sizeof data), "YmJi");
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/latest", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "data", data, sizeof data), "Y2Nj");
+    /* Version 3 was never published: others cannot read it. */
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/3", id, 0), 404);
+    env_close(&e);
+}
+
+TEST(backend_content, pinned_version_is_not_collected) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 3); /* private: no listed version */
+    ASSERT_EQ(de_backend_content_pin(e.ct, "alpha", id, 1, "session:77"), DE_OK);
+    EXPECT_NE(de_backend_content_pin(e.ct, "beta", id, 1, "session:77"), DE_OK);
+    de_error_clear();
+    u32 removed = 99;
+    ASSERT_EQ(de_backend_content_collect(e.ct, &removed), DE_OK);
+    EXPECT_EQ(removed, 1u); /* version 2 only */
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/1", id, 0), 200);
+    char code[64];
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/2", id, 0), 410);
+    EXPECT_STREQ(code_of(&e.r, code), "version_collected");
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/3", id, 0), 200);
+    ASSERT_EQ(de_backend_content_unpin(e.ct, "alpha", id, 1, "session:77"), DE_OK);
+    ASSERT_EQ(de_backend_content_collect(e.ct, &removed), DE_OK);
+    EXPECT_EQ(removed, 1u);
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/1", id, 0), 410);
+    /* A collected version cannot be pinned or published. */
+    EXPECT_NE(de_backend_content_pin(e.ct, "alpha", id, 1, "s"), DE_OK);
+    de_error_clear();
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"state\":\"public\",\"version\":1}",
+                   "items/%lld/publish", id, 0),
+              410);
+    env_close(&e);
+}
+
+/* ---------- DBE-R6 ---------- */
+
+TEST(backend_content, link_shared_never_listed) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "link_shared"), 200);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    char share[48];
+    at_str(e.r.body, "share_code", share, sizeof share);
+    EXPECT_TRUE(strlen(share) > 10);
+    EXPECT_FALSE(listed(&e, id));
+    ASSERT_EQ(req(&e, "GET", "items?type=pf.level&sort=top", e.player, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "Cave") == NULL);
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", id, 0), 404);
+    char path[160];
+    snprintf(path, sizeof path, "items/%lld?share=%s", (long long)id, share);
+    EXPECT_EQ(req(&e, "GET", path, e.player, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "share_code") == NULL); /* only the owner sees the code */
+    snprintf(path, sizeof path, "items/%lld/versions/latest?share=%s", (long long)id, share);
+    EXPECT_EQ(req(&e, "GET", path, e.player, NULL), 200);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    EXPECT_TRUE(listed(&e, id));
+    env_close(&e);
+}
+
+TEST(backend_content, review_result_is_pending_not_public) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    char state[32], code[64];
+    ASSERT_EQ(publish(&e, id, "public"), 202);
+    EXPECT_STREQ(at_str(e.r.body, "state", state, sizeof state), "pending_review");
+    const i64 entry = at_int(e.r.body, "queue_entry");
+    EXPECT_TRUE(entry > 0);
+    EXPECT_FALSE(listed(&e, id));
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", id, 0), 404);
+    EXPECT_EQ(publish(&e, id, "public"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "pending_review");
+    /* A report action does not fit a listing entry. */
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"ok\"}", "moderation/queue/%lld/dismiss", entry,
+                   0),
+              409);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"looks fine\"}",
+                   "moderation/queue/%lld/approve", entry, 0),
+              200);
+    EXPECT_TRUE(listed(&e, id));
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"again\"}", "moderation/queue/%lld/approve",
+                   entry, 0),
+              409);
+    EXPECT_STREQ(code_of(&e.r, code), "already_resolved");
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "listing_approved") != NULL);
+    /* A tenant config can force review of public listings; a reject goes back. */
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    ASSERT_EQ(apply_config(&e, "alpha", 2, "{\"types\":{\"pf.level\":{\"review\":[\"public\"]}}}",
+                           NULL, 0),
+              DE_OK);
+    const i64 id2 = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id2, "public"), 202);
+    const i64 entry2 = at_int(e.r.body, "queue_entry");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"spam\"}", "moderation/queue/%lld/reject",
+                   entry2, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id2, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", state, sizeof state), "draft");
+    EXPECT_FALSE(listed(&e, id2));
+    env_close(&e);
+}
+
+TEST(backend_content, deny_returns_reasons) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    g_publish = DE_BACKEND_HOOK_DENY;
+    char code[64];
+    EXPECT_EQ(publish(&e, id, "public"), 422);
+    EXPECT_STREQ(code_of(&e.r, code), "publish_denied");
+    EXPECT_TRUE(strstr(e.r.body, "\"reasons\":[\"name_reserved\",\"needs \\\"two\\\" players\"]") !=
+                NULL);
+    g_publish = DE_BACKEND_HOOK_ERROR;
+    EXPECT_EQ(publish(&e, id, "public"), 503);
+    EXPECT_STREQ(code_of(&e.r, code), "hook_failed");
+    /* Going private runs no hook. */
+    g_publish_calls = 0;
+    EXPECT_EQ(publish(&e, id, "private"), 200);
+    EXPECT_EQ(g_publish_calls, 0);
+    EXPECT_FALSE(listed(&e, id));
+    /* No version yet. */
+    ASSERT_EQ(req(&e, "POST", "items", e.owner, "{\"type\":\"pf.level\",\"title\":\"Empty\"}"),
+              201);
+    EXPECT_EQ(publish(&e, at_int(e.r.body, "id"), "public"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "no_version");
+    env_close(&e);
+}
+
+/* ---------- DBE-R8 ---------- */
+
+TEST(backend_content, one_rating_per_account) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    char code[64];
+    EXPECT_EQ(reqf(&e, "PUT", e.owner, "{\"stars\":5}", "items/%lld/rating", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "own_item");
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":6}", "items/%lld/rating", id, 0), 400);
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":2,\"review\":\"so rude\"}", "items/%lld/rating",
+                   id, 0),
+              422);
+    EXPECT_STREQ(code_of(&e.r, code), "review_rejected");
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":2,\"review\":\"meh\"}", "items/%lld/rating", id,
+                   0),
+              200);
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":4,\"review\":\"better\"}", "items/%lld/rating",
+                   id, 0),
+              200);
+    EXPECT_EQ(reqf(&e, "PUT", e.mod, "{\"stars\":2}", "items/%lld/rating", id, 0), 200);
+    ASSERT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/ratings", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "count"), 2);
+    EXPECT_TRUE(strstr(e.r.body, "\"average\":3") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "better") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "meh") == NULL);
+    EXPECT_EQ(reqf(&e, "DELETE", e.mod, NULL, "items/%lld/rating", id, 0), 204);
+    EXPECT_EQ(reqf(&e, "DELETE", e.mod, NULL, "items/%lld/rating", id, 0), 404);
+    /* Eligibility from the hook, and ratings switched off, by tenant config. */
+    ASSERT_EQ(apply_config(&e, "alpha", 2, "{\"types\":{\"pf.level\":{\"rating\":\"hook\"}}}", NULL,
+                           0),
+              DE_OK);
+    g_eligible = DE_BACKEND_HOOK_DENY;
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":1}", "items/%lld/rating", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_eligible");
+    EXPECT_TRUE(strstr(e.r.body, "play it first") != NULL);
+    ASSERT_EQ(apply_config(&e, "alpha", 3, "{\"types\":{\"pf.level\":{\"rating\":\"off\"}}}", NULL,
+                           0),
+              DE_OK);
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":1}", "items/%lld/rating", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "rating_disabled");
+    env_close(&e);
+}
+
+TEST(backend_content, report_creates_queue_entry) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 2);
+    ASSERT_EQ(publish(&e, id, "public"), 200); /* lists version 2 */
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"Bad Reason\"}", "items/%lld/reports", id,
+                   0),
+              400);
+    ASSERT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"offensive\",\"note\":\"see the sign\"}",
+                   "items/%lld/reports", id, 0),
+              201);
+    const i64 entry = at_int(e.r.body, "id");
+    EXPECT_EQ(req(&e, "GET", "moderation/queue", e.player, NULL), 403);
+    ASSERT_EQ(req(&e, "GET", "moderation/queue", e.mod, NULL), 200);
+    char buf[64];
+    EXPECT_EQ(at_int(e.r.body, "id"), entry);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "report");
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    EXPECT_EQ(at_int(e.r.body, "reporter"), e.player_acc);
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "offensive");
+    EXPECT_STREQ(at_str(e.r.body, "note", buf, sizeof buf), "see the sign");
+    /* A reason is required; a report is dismissed, not approved. */
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{}", "moderation/queue/%lld/dismiss", entry, 0), 400);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/queue/%lld/approve", entry,
+                   0),
+              409);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"no issue\"}", "moderation/queue/%lld/dismiss",
+                   entry, 0),
+              200);
+    ASSERT_EQ(req(&e, "GET", "moderation/queue", e.mod, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"entries\":[]") != NULL);
+    ASSERT_EQ(req(&e, "GET", "moderation/queue?status=resolved", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "resolution", buf, sizeof buf), "dismissed");
+    env_close(&e);
+}
+
+/* ---------- DBE-R9 ---------- */
+
+TEST(backend_content, takedown_answers_451_at_once) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"stolen_art\"}", "items/%lld/reports", id,
+                   0),
+              201);
+    const i64 entry = at_int(e.r.body, "id");
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"copyright claim\"}",
+                   "moderation/queue/%lld/takedown", entry, 0),
+              200);
+    /* The same clock second: no cache delay. */
+    char code[64];
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/1", id, 0), 451);
+    EXPECT_STREQ(code_of(&e.r, code), "taken_down");
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/latest", id, 0), 451);
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", id, 0), 451);
+    EXPECT_FALSE(listed(&e, id));
+    EXPECT_EQ(publish(&e, id, "public"), 409);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWFh\"}", "items/%lld/versions", id, 0), 409);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "copyright claim") != NULL);
+    /* Kept for appeal: collect does not drop a taken-down item's bytes. */
+    u32 removed = 9;
+    ASSERT_EQ(de_backend_content_collect(e.ct, &removed), DE_OK);
+    EXPECT_EQ(removed, 0u);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"twice\"}", "moderation/items/%lld/takedown",
+                   id, 0),
+              409);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"appeal upheld\"}",
+                   "moderation/items/%lld/restore", id, 0),
+              200);
+    EXPECT_TRUE(listed(&e, id));
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/1", id, 0), 200);
+    env_close(&e);
+}
+
+TEST(backend_content, queue_needs_moderator_of_tenant) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    /* A moderator of beta only, signed in to alpha as a player. */
+    device other;
+    device_make(&other, 44);
+    char alpha_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &other, NULL, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "beta", acc, DE_BACKEND_ROLE_MODERATOR), DE_OK);
+    ASSERT_EQ(sign_in(&e, "alpha", &other, alpha_tok, NULL), 200);
+    EXPECT_EQ(req(&e, "GET", "moderation/queue", alpha_tok, NULL), 403);
+    EXPECT_EQ(reqf(&e, "POST", alpha_tok, "{\"reason\":\"x\"}", "moderation/items/%lld/takedown",
+                   id, 0),
+              403);
+    EXPECT_EQ(req(&e, "GET", "moderation/audit", alpha_tok, NULL), 403);
+    EXPECT_EQ(req(&e, "GET", "moderation/queue", NULL, NULL), 401);
+    /* An admin of alpha holds the moderator role. */
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", acc, DE_BACKEND_ROLE_ADMIN), DE_OK);
+    EXPECT_EQ(req(&e, "GET", "moderation/queue", alpha_tok, NULL), 200);
+    /* An item id of alpha is not found through beta's moderation routes. */
+    char beta_tok[512];
+    ASSERT_EQ(sign_in(&e, "beta", &other, beta_tok, NULL), 200);
+    char path[128];
+    snprintf(path, sizeof path, "/v1/beta/moderation/items/%lld/takedown", (long long)id);
+    ASSERT_TRUE(at_request(e.srv, "POST", path, beta_tok, "{\"reason\":\"x\"}", &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    env_close(&e);
+}
+
+TEST(backend_content, every_action_is_audited) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    g_now = T0 + 50;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"rule 4\"}", "moderation/items/%lld/takedown",
+                   id, 0),
+              200);
+    g_now = T0 + 60;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"spam ring\"}",
+                   "moderation/accounts/%lld/ban", e.player_acc, 0),
+              200);
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    /* Newest first: the ban, then the takedown. */
+    char buf[64];
+    EXPECT_EQ(at_int(e.r.body, "at"), T0 + 60);
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.mod_acc);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "ban");
+    EXPECT_STREQ(at_str(e.r.body, "target_kind", buf, sizeof buf), "account");
+    EXPECT_EQ(at_int(e.r.body, "target"), e.player_acc);
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "spam ring");
+    const char *second = strstr(e.r.body, "},{");
+    ASSERT_TRUE(second != NULL);
+    EXPECT_EQ(at_int(second, "at"), T0 + 50);
+    EXPECT_STREQ(at_str(second, "action", buf, sizeof buf), "takedown");
+    EXPECT_EQ(at_int(second, "target"), id);
+    EXPECT_STREQ(at_str(second, "reason", buf, sizeof buf), "rule 4");
+    env_close(&e);
+}
+
+TEST(backend_content, tenant_ban_is_scoped) {
+    env e;
+    env_open(&e);
+    char beta_tok[512], code[64];
+    ASSERT_EQ(sign_in(&e, "beta", &e.player_dev, beta_tok, NULL), 200);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/accounts/%lld/ban", 999999,
+                   0),
+              404);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"cheating\"}", "moderation/accounts/%lld/ban",
+                   e.player_acc, 0),
+              200);
+    bool banned = false;
+    ASSERT_EQ(de_backend_content_is_banned(e.ct, "alpha", e.player_acc, &banned), DE_OK);
+    EXPECT_TRUE(banned);
+    ASSERT_EQ(de_backend_content_is_banned(e.ct, "beta", e.player_acc, &banned), DE_OK);
+    EXPECT_FALSE(banned);
+    /* The old alpha token stops working; a new alpha sign-in is refused. */
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "account_banned");
+    EXPECT_EQ(sign_in(&e, "alpha", &e.player_dev, NULL, NULL), 403);
+    /* Beta is untouched. */
+    EXPECT_EQ(sign_in(&e, "beta", &e.player_dev, beta_tok, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"appeal\"}", "moderation/accounts/%lld/unban",
+                   e.player_acc, 0),
+              200);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    env_close(&e);
+}
+
+/* ---------- tenant config ---------- */
+
+TEST(backend_content, config_is_validated_and_applied) {
+    env e;
+    env_open(&e);
+    char errors[2048];
+    EXPECT_NE(apply_config(&e, "alpha", 2,
+                           "{\"types\":{\"pf.skin\":{},\"pf.level\":{\"states\":[\"draft\"],"
+                           "\"max_version_bytes\":0,\"rating\":\"stars\",\"colour\":1}},"
+                           "\"extra\":1}",
+                           errors, sizeof errors),
+              DE_OK);
+    EXPECT_TRUE(strstr(errors, "content.types.pf.skin") != NULL);
+    EXPECT_TRUE(strstr(errors, "content.types.pf.level.states") != NULL);
+    EXPECT_TRUE(strstr(errors, "content.types.pf.level.max_version_bytes") != NULL);
+    EXPECT_TRUE(strstr(errors, "content.types.pf.level.rating") != NULL);
+    EXPECT_TRUE(strstr(errors, "\"content\"") != NULL || strstr(errors, "content\"") != NULL);
+    /* pf.skin is registered for beta. */
+    EXPECT_EQ(apply_config(&e, "beta", 2, "{\"types\":{\"pf.skin\":{\"states\":[\"private\"]}}}",
+                           errors, sizeof errors),
+              DE_OK);
+    /* alpha allows private only. */
+    ASSERT_EQ(apply_config(&e, "alpha", 2,
+                           "{\"types\":{\"pf.level\":{\"states\":[\"private\"],"
+                           "\"max_version_bytes\":3}}}",
+                           NULL, 0),
+              DE_OK);
+    const i64 id = make_item(&e, k_three, 1);
+    char code[64];
+    EXPECT_EQ(publish(&e, id, "public"), 422);
+    EXPECT_STREQ(code_of(&e.r, code), "state_not_allowed");
+    EXPECT_EQ(publish(&e, id, "private"), 200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWFhYQ\"}", "items/%lld/versions", id, 0),
+              413);
+    /* Dropping the section restores the defaults. */
+    ASSERT_EQ(apply_config(&e, "alpha", 3, NULL, NULL, 0), DE_OK);
+    EXPECT_EQ(publish(&e, id, "public"), 200);
+    env_close(&e);
+}
