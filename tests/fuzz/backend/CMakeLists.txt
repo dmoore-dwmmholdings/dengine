@@ -1,7 +1,9 @@
 # tests/fuzz/backend: fuzz targets of module `backend` (DENG-939, Disegno DBE-R2). auth_parse
 # runs the Apple identity token verifier, the JWKS parser and the Steam reply parser on untrusted
 # bytes; ratelimit_parse (DENG-940, DBE-R35) the tenant rate config, X-Forwarded-For and address
-# parsers. Each target runs its seed corpus under CTest (label `fuzz`); see cmake/DeTesting.cmake
+# parsers. DENG-941 (DBE-R34.AC1) adds http_head (request head parser and percent decoder), json
+# (JSON parser and writer round trip) and server_request (whole requests through routing, auth,
+# rate limits and handlers over an in-process connection). Each target runs its seed corpus under CTest (label `fuzz`); see cmake/DeTesting.cmake
 # for real fuzzing with libFuzzer. Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_fuzz_target(NAME auth_parse SOURCES fuzz_auth_parse.c LIBS de_backend de_core de_platform
@@ -14,4 +16,11 @@ if(TARGET de_backend)
     if(TARGET fuzz_ratelimit_parse)
         target_include_directories(fuzz_ratelimit_parse PRIVATE "${DE_ROOT_DIR}/src")
     endif()
+    foreach(t http_head json server_request)
+        de_add_fuzz_target(NAME ${t} SOURCES fuzz_${t}.c LIBS de_backend de_core de_platform
+                           CORPUS corpus/${t})
+        if(TARGET fuzz_${t})
+            target_include_directories(fuzz_${t} PRIVATE "${DE_ROOT_DIR}/src")
+        endif()
+    endforeach()
 endif()

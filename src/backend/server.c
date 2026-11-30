@@ -1212,7 +1212,8 @@ static void process_input(de_backend_server *srv, conn *c, u64 now) {
 /* After a response is fully sent. */
 static void after_write(de_backend_server *srv, conn *c, u64 now) {
     if (c->close_after) {
-        de__bs_shutdown_write(c->sock);
+        if (c->sock != DE__BSOCK_INVALID) /* not for de__backend_server_feed */
+            de__bs_shutdown_write(c->sock);
         c->state = CS_DRAIN;
         c->last_io_ns = now;
         de_strbuf_clear(&c->in);
@@ -1415,4 +1416,141 @@ de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
     }
     srv->conn_count = w;
     return DE_OK;
+}
+
+/* ---------- In-process feed (fuzz targets and tests, DBE-R34) ---------- */
+
+de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], const void *data,
+                                  size_t len, size_t chunk, u64 now_ns, de_strbuf *out) {
+    if (!srv || (!data && len) || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__backend_server_feed: bad argument");
+    conn *c = conn_new(srv, DE__BSOCK_INVALID, now_ns);
+    if (!c)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de__backend_server_feed: out of memory");
+    if (peer)
+        memcpy(c->peer, peer, sizeof c->peer);
+    request_reset(c);
+    if (chunk == 0 || chunk > READ_CHUNK)
+        chunk = READ_CHUNK;
+    const char *p = (const char *)data;
+    size_t off = 0;
+    de_result r = DE_OK;
+    for (;;) {
+        /* Hand over what a socket would have sent; after_write may answer a pipelined request. */
+        while (c->state == CS_WRITE) {
+            if (r == DE_OK && c->out.len)
+                r = de_strbuf_append(out, de_strbuf_view(&c->out));
+            de_strbuf_clear(&c->out);
+            c->out_off = 0;
+            after_write(srv, c, now_ns);
+        }
+        if (c->state != CS_READ_HEAD && c->state != CS_READ_BODY)
+            break;
+        size_t room;
+        if (c->state == CS_READ_HEAD) {
+            const size_t cap = (size_t)srv->limits.max_header_bytes + READ_CHUNK;
+            room = c->in.len >= cap ? 0 : cap - c->in.len;
+        } else {
+            const size_t need = c->head_len + c->body_len;
+            room = c->in.len >= need ? 0 : need - c->in.len;
+        }
+        if (room > chunk)
+            room = chunk;
+        if (room > len - off)
+            room = len - off;
+        if (room == 0) {
+            /* The client stalls: the timeouts answer what is outstanding. */
+            if (c->in.len || c->state == CS_READ_BODY) {
+                check_timeouts(srv, c, now_ns + (u64)3600u * 1000000000u);
+                if (c->state == CS_WRITE)
+                    continue;
+            }
+            break;
+        }
+        if (de_strbuf_reserve(&c->in, room) != DE_OK) {
+            de_error_clear();
+            break;
+        }
+        memcpy(c->in.ptr + c->in.len, p + off, room);
+        off += room;
+        c->in.len += room;
+        c->in.ptr[c->in.len] = 0;
+        c->bytes_in += (u64)room;
+        process_input(srv, c, now_ns);
+    }
+    if (r == DE_OK && c->out.len)
+        r = de_strbuf_append(out, de_strbuf_view(&c->out));
+    conn_free(srv, c);
+    return r;
+}
+
+/* ---------- Route audit (DBE-R34.AC2) ---------- */
+
+u32 de_backend_server_route_count(const de_backend_server *srv) {
+    return srv ? srv->route_count : 0;
+}
+
+de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
+                                       de_backend_route_info *out) {
+    if (!srv || !out || index >= srv->route_count)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_route_info: bad index");
+    const route *rt = &srv->routes[index];
+    memset(out, 0, sizeof *out);
+    out->method = rt->method;
+    out->scope = rt->scope;
+    out->pattern = rt->text;
+    out->name = rt->name;
+    out->tenant = rt->tenant;
+    out->max_body_bytes = rt->max_body_bytes;
+    out->skip_auth = rt->skip_auth;
+    out->route_class = rt->route_class;
+    /* As dispatch decides: public and skip_auth routes never call the hook. */
+    out->authenticated =
+        rt->scope != DE_BACKEND_SCOPE_PUBLIC && !rt->skip_auth && srv->auth != NULL;
+    out->rate_limited = srv->limiter != NULL;
+    return DE_OK;
+}
+
+const char *de_backend_audit_problem_name(de_backend_audit_problem p) {
+    switch (p) {
+    case DE_BACKEND_AUDIT_NO_AUTH:
+        return "no_auth";
+    case DE_BACKEND_AUDIT_NO_RATE_LIMIT:
+        return "no_rate_limit";
+    case DE_BACKEND_AUDIT_SKIP_AUTH_CLASS:
+        return "skip_auth_class";
+    case DE_BACKEND_AUDIT_PUBLIC_WRITE:
+        return "public_write";
+    case DE_BACKEND_AUDIT_COUNT_:
+        break;
+    }
+    return "";
+}
+
+u32 de_backend_server_audit_routes(const de_backend_server *srv, de_backend_audit_fn fn,
+                                   void *user) {
+    u32 problems = 0;
+    const u32 n = de_backend_server_route_count(srv);
+    for (u32 i = 0; i < n; ++i) {
+        de_backend_route_info info;
+        if (de_backend_server_route_info(srv, i, &info) != DE_OK)
+            continue;
+        bool bad[DE_BACKEND_AUDIT_COUNT_] = {false};
+        if (info.scope == DE_BACKEND_SCOPE_PUBLIC) {
+            bad[DE_BACKEND_AUDIT_PUBLIC_WRITE] = info.method != DE_BACKEND_GET;
+        } else if (info.skip_auth) {
+            bad[DE_BACKEND_AUDIT_SKIP_AUTH_CLASS] = info.route_class != DE_BACKEND_CLASS_AUTH;
+        } else {
+            bad[DE_BACKEND_AUDIT_NO_AUTH] = !info.authenticated;
+        }
+        bad[DE_BACKEND_AUDIT_NO_RATE_LIMIT] = !info.rate_limited;
+        for (u32 p = 0; p < DE_BACKEND_AUDIT_COUNT_; ++p) {
+            if (!bad[p])
+                continue;
+            ++problems;
+            if (fn)
+                fn(&info, (de_backend_audit_problem)p, user);
+        }
+    }
+    return problems;
 }

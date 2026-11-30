@@ -1,0 +1,18 @@
+/GET /v1/_echo/z HTTP/1.1
+Host: x
+
+GET /v1/_admin/stats/1 HTTP/1.1
+Host: x
+Authorization: Bearer ok
+
+PUT /v1/account/profile HTTP/1.1
+Host: x
+Authorization: Bearer admin
+Expect: 100-continue
+Content-Type: application/json
+Content-Length: 2
+
+{}GET /nope HTTP/1.1
+Host: x
+Connection: close
+

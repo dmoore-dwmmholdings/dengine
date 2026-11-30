@@ -29,3 +29,11 @@
     "7M50m7olXWA6_7S_5M-6t6ZpSwdj_SgghBHhEIsacVCVTCh4B8Jqkt7ODJM5RNH0" \
     "I44k4jPnm7291VNRZ7S84DGBNF1OjE9LBGKQuYxmjvEcZjEdrSe__dXWVQyrV6t-" \
     "P7avUEMR8dt7P1fFGxBABJp_QMC3lWukkMe1w"
+
+/* Test-only HMAC signing secret for access tokens (DENG-941 audit tests). Never used outside tests.
+ */
+#define BT_HMAC_TEST_SECRET                                                                        \
+    {                                                                                              \
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b,                          \
+        0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56,                          \
+        0x57, 0x58, 0x59, 0x5a, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66}

@@ -427,9 +427,14 @@ const char *de__auth_parse_steam_reply(de__barena *arena, de_str body, char stea
     const de_str id = json_str(params, "steamid");
     if (!id.ptr || id.len == 0 || id.len > 20)
         return "malformed";
+    u64 v = 0; /* a SteamID64: decimal digits of a u64 (DENG-941 fuzz finding) */
     for (size_t i = 0; i < id.len; ++i) {
         if (id.ptr[i] < '0' || id.ptr[i] > '9')
             return "malformed";
+        const u64 d = (u64)(id.ptr[i] - '0');
+        if (v > (UINT64_MAX - d) / 10u)
+            return "malformed";
+        v = v * 10u + d;
     }
     memcpy(steamid, id.ptr, id.len);
     steamid[id.len] = 0;

@@ -218,6 +218,14 @@ bool de__backend_request_needs_auth(const de_backend_request *req);
  * second forwarded header after a client's own one is read correctly this way. */
 de_str de__backend_request_last_header(const de_backend_request *req, const char *name);
 
+/* Runs `len` bytes of client input through one in-process connection of `srv` (no socket), as
+ * if they arrived `chunk` bytes at a time (0: the server's read size), and appends every byte the
+ * server would send to `out`. When the input ends before a request is complete, the head and body
+ * timeouts answer it. For fuzz targets and tests (DBE-R34); the server need not be listening.
+ * DE_ERR_INVALID_ARGUMENT, DE_ERR_OUT_OF_MEMORY. */
+de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], const void *data,
+                                  size_t len, size_t chunk, u64 now_ns, de_strbuf *out);
+
 /* ---------- Rate-limit parsers (ratelimit.c), exposed for unit tests and the fuzz target ------ */
 
 /* The client address of a request: `peer`, or, when `peer` is trusted, the rightmost address of

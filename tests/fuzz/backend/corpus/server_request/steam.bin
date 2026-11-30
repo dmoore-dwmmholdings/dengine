@@ -1,0 +1,6 @@
+LPOST /v1/cards/auth/steam HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 18
+
+{"ticket":"00ff"}
