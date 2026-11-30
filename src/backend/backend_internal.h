@@ -370,6 +370,16 @@ typedef de_result (*de__auth_join_fn)(de_backend_db *db, i64 account_id, de_str 
                                       void *user);
 void de__auth_set_join_hook(de_backend_auth *a, de__auth_join_fn fn, void *user);
 
+/* Called inside a merge's transaction (DENG-993, DBE-R42) for each tenant where the surviving
+ * account `to` has no account_tenant row: moves `from`'s records there to `to`. The auth module
+ * then moves the account_tenant row itself. A result other than DE_OK fails the merge. */
+typedef de_result (*de__auth_merge_fn)(de_backend_db *db, const char *tenant, i64 from, i64 to,
+                                       void *user);
+void de__auth_set_merge_hook(de_backend_auth *a, de__auth_merge_fn fn, void *user);
+/* The accounts merged into `account` and not deleted, by id (at most `cap`). */
+de_result de__auth_merged_accounts(de_backend_db *db, i64 account, i64 *out, u32 cap, u32 *count);
+#define DE__AUTH_MERGED_MAX 16u
+
 /* ---------- Reflected field schemas (content.c; content metadata and profiles) ---------- */
 
 #define DE__META_NAME_MAX 47u

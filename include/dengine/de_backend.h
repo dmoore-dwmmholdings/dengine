@@ -554,7 +554,8 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  *   POST /v1/{tenant}/auth/logout            revokes the caller's token family
  *   GET  /v1/{tenant}/auth/session           {"account_id","tenant","expires_at"}
  *   GET  /v1/account/credentials             the account's linked providers
- *   POST /v1/account/credentials             {"provider", ...that provider's sign-in fields}
+ *   POST /v1/account/credentials             {"provider", ...that provider's sign-in fields,
+ *                                            "merge"?: true}
  *   DELETE /v1/account/credentials/{id}      unlinks one (never the last)
  * A sign-in answers 200 {"account_id","created","access_token","token_type":"Bearer",
  * "expires_in","refresh_token","refresh_expires_in"}.
@@ -562,10 +563,25 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  * Every other non-public route then needs `Authorization: Bearer <access token>` for the request's
  * tenant (account routes take a token of any tenant); a valid token of another tenant gets 403
  * tenant_mismatch (DBE-R10.AC2). Admin routes get 403 unless de_backend_tenancy gives operator
- * roles, then 403 operator_required for any account that is not an operator. Error codes: invalid_request, provider_disabled (403), invalid_credential (401),
- * provider_unavailable (503), provider_banned (403), unauthenticated, invalid_access_token,
- * token_expired, token_revoked, invalid_refresh_token, refresh_token_reused (all 401),
- * tenant_mismatch (403), credential_in_use and last_credential (409).
+ * roles, then 403 operator_required for any account that is not an operator. Error codes:
+ * invalid_request, provider_disabled (403), invalid_credential (401), provider_unavailable (503),
+ * provider_banned (403), unauthenticated, invalid_access_token, token_expired, token_revoked,
+ * invalid_refresh_token, refresh_token_reused (all 401), tenant_mismatch (403), credential_in_use,
+ * last_credential, operator_account and merge_limit (409), account_banned (403).
+ *
+ * Linked credentials and merges (DENG-993, DBE-R40, DBE-R42): one account store serves every
+ * tenant of the deployment, and a credential belongs to one account. Linking a credential that
+ * another account owns answers 409 credential_in_use and changes nothing; its details are
+ * {"merge_possible":true,"conflicts":[tenant...]}. The same request with "merge": true merges that
+ * account into the caller's: the caller's token proves the one account and the freshly verified
+ * credential proves the other. Every credential of the other account moves to the caller, its
+ * sessions are revoked, and in every tenant only the other account used its data moves over. In a
+ * tenant both accounts used ("conflicts"), the caller's data stays in use and the other account's
+ * data is kept, still covered by the caller's export and deletion. Refused for an operator
+ * account (409 operator_account), an account banned in any tenant (403 account_banned) and past
+ * 16 merged accounts (409 merge_limit). The reply is 200 {"id","provider","linked_at","merged":
+ * {"account_id","moved":[tenant...],"conflicts":[tenant...]}}. Link, unlink and merge each write
+ * an auth audit record and an audit-log record.
  *
  * Device keys are Monocypher EdDSA keys (BLAKE2b, crypto_eddsa_*). The device signs the bytes
  * DE_BACKEND_DEVICE_SIGN_PREFIX followed by the challenge string.
@@ -859,6 +875,8 @@ DE_API de_result de_backend_secret_file_read(const char *path, u8 *out, u32 cap,
  *   DELETE /v1/account                204; deletes the account everywhere and revokes every token
  *                                     at once. The same credential then creates a new, empty
  *                                     account. 409 operator_account for an operator.
+ * Records an account kept for a tenant both accounts of a merge used (DBE-R42) are part of these
+ * too: the exports list them under "merged_accounts" and the deletions remove them.
  * Each request and each completion writes an audit record. Modules give the per-account parts
  * through account_export_fn and account_purge_fn in de_backend_tenant_data_desc.
  *
@@ -942,6 +960,12 @@ typedef struct de_backend_tenant_data_desc {
      * records kept only to hold the account to tenant rules (bans) may go as well. */
     de_result (*account_purge_fn)(de_backend_db *db, const char *tenant, i64 account_id,
                                   bool whole_account, void *user);
+    /** Optional (DBE-R42): gives every record of `from_account` in `tenant` to `to_account`,
+     * inside the merge's transaction. Called only for a tenant `to_account` has not used. NULL:
+     * the source's records stay with the merged account, still covered by the surviving
+     * account's export and deletion. */
+    de_result (*account_merge_fn)(de_backend_db *db, const char *tenant, i64 from_account,
+                                  i64 to_account, void *user);
 } de_backend_tenant_data_desc;
 
 DE_API de_result de_backend_tenancy_add_data(de_backend_tenancy *tc,

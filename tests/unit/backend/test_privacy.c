@@ -6,6 +6,9 @@
  * DBE-R43.AC2..AC4 tenant_delete_*             DBE-R44.AC1 account_export_*
  * DBE-R44.AC2, AC3 account_delete_*
  * DBE-R30.AC1 json_deeper_than_32_is_refused
+ * DBE-R40.AC2 second_tenant_uses_the_same_account
+ * DBE-R42.AC2 merge_needs_confirmation_*        DBE-R42.AC3 merge_moves_data_*
+ * DBE-R42.AC4 merge_moves_data_* (audit rows), merge_is_refused_*
  * also: an operator cannot delete itself, the "deleted_user_content" content rule. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -474,6 +477,176 @@ TEST(backend_privacy, operator_cannot_delete_own_account) {
     char code[64];
     EXPECT_STREQ(code_of(&e.r, code), "operator_account");
     EXPECT_EQ(req(&e, 0, "GET", "me/profile", NULL), 200);
+    env_close(&e);
+}
+
+/* ---------- DBE-R40, DBE-R42: one account, linked credentials, merges ---------- */
+
+/* Body that links `d` to the caller's account (challenge from `tenant`), with "merge" if set. */
+static void device_link_body(env *e, const char *tenant, const device *d, bool merge, char *out,
+                             size_t cap) {
+    char path[96], ch[64];
+    snprintf(path, sizeof path, "/v1/%s/auth/device/challenge", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, "{}", &e->r));
+    ASSERT_EQ(e->r.status, 200);
+    at_str(e->r.body, "challenge", ch, sizeof ch);
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s%s", DE_BACKEND_DEVICE_SIGN_PREFIX, ch);
+    u8 sig[64];
+    crypto_eddsa_sign(sig, d->sk, (const u8 *)msg, strlen(msg));
+    char pk64[64], sig64[96];
+    de__b64url_encode(d->pk, 32, pk64);
+    de__b64url_encode(sig, 64, sig64);
+    snprintf(out, cap,
+             "{\"provider\":\"device\",\"public_key\":\"%s\",\"challenge\":\"%s\","
+             "\"signature\":\"%s\"%s}",
+             pk64, ch, sig64, merge ? ",\"merge\":true" : "");
+}
+
+static int link_dev1(env *e, bool merge) {
+    char body[600];
+    device_link_body(e, "alpha", &e->dev[1], merge, body, sizeof body);
+    ASSERT_TRUE(at_request(e->srv, "POST", "/v1/account/credentials", e->tok[0], body, &e->r));
+    return e->r.status;
+}
+
+TEST(backend_privacy, second_tenant_uses_the_same_account) {
+    env e;
+    env_open(&e);
+    const i64 accounts = count_rows(&e, "SELECT count(*) FROM account", 0, NULL);
+    char beta_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &e.dev[0], beta_tok, NULL, &acc), 200);
+    /* DBE-R40.AC2: no second account; the account gains a link to the second tenant. */
+    EXPECT_EQ(acc, e.acc[0]);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":false") != NULL);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM account", 0, NULL), accounts);
+    EXPECT_EQ(
+        count_rows(&e, "SELECT count(*) FROM account_tenant WHERE account_id = ?1", e.acc[0], NULL),
+        2);
+    env_close(&e);
+}
+
+TEST(backend_privacy, merge_needs_confirmation_and_names_conflicts) {
+    env e;
+    env_open(&e);
+    char beta_tok[512];
+    ASSERT_EQ(sign_in(&e, "beta", &e.dev[1], beta_tok, NULL, NULL), 200);
+    /* DBE-R42.AC2: the device of account 1, linked from account 0 without "merge". */
+    ASSERT_EQ(link_dev1(&e, false), 409);
+    char code[64];
+    EXPECT_STREQ(code_of(&e.r, code), "credential_in_use");
+    EXPECT_TRUE(strstr(e.r.body, "\"merge_possible\":true") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"conflicts\":[\"alpha\"]") != NULL);
+    /* Nothing changed: both accounts keep their credential and their sessions. */
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM account_credential WHERE account_id = ?1",
+                         e.acc[1], NULL),
+              1);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM account WHERE merged_into IS NOT NULL", 0, NULL),
+              0);
+    EXPECT_EQ(req(&e, 1, "GET", "me/profile", NULL), 200);
+    EXPECT_EQ(treq(&e, "beta", beta_tok, "GET", "me/profile", NULL), 200);
+    env_close(&e);
+}
+
+TEST(backend_privacy, merge_moves_data_and_keeps_conflicts_exportable) {
+    env e;
+    env_open(&e);
+    char beta_tok[512];
+    ASSERT_EQ(sign_in(&e, "beta", &e.dev[1], beta_tok, NULL, NULL), 200);
+    make_data(&e, "alpha", e.tok[0], "zebra", "public");
+    make_data(&e, "alpha", e.tok[1], "okapi", "public");
+    make_data(&e, "beta", beta_tok, "lemur", NULL);
+
+    ASSERT_EQ(link_dev1(&e, true), 200);
+    char want[96];
+    snprintf(want, sizeof want, "\"merged\":{\"account_id\":%lld,\"moved\":[\"beta\"]",
+             (long long)e.acc[1]);
+    EXPECT_TRUE(strstr(e.r.body, want) != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"conflicts\":[\"alpha\"]") != NULL);
+
+    /* DBE-R42.AC3: the device now signs in to account 0, in beta with the moved data. */
+    char tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &e.dev[1], tok, NULL, &acc), 200);
+    EXPECT_EQ(acc, e.acc[0]);
+    ASSERT_EQ(treq(&e, "beta", tok, "GET", "saves/main", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "lemur.save") != NULL);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_item WHERE owner = ?1 AND tenant = ?2",
+                         e.acc[0], "beta"),
+              1);
+    /* Account 1's sessions end. */
+    EXPECT_EQ(treq(&e, "beta", beta_tok, "GET", "me/profile", NULL), 401);
+    char body[320];
+    snprintf(body, sizeof body, "{\"refresh_token\":\"%s\"}", e.refresh[1]);
+    EXPECT_EQ(treq(&e, "alpha", NULL, "POST", "auth/refresh", body), 401);
+    /* The conflicting alpha data stays on account 1 and is in account 0's export. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/export", e.tok[0], NULL, &e.r));
+    ASSERT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"merged_accounts\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "okapi") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "zebra") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "lemur") != NULL);
+
+    /* DBE-R42.AC4: both accounts have an auth record, and the audit log has the merge. */
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM auth_audit WHERE account_id = ?1 AND event = ?2",
+                         e.acc[0], "merge"),
+              1);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM auth_audit WHERE account_id = ?1 AND event = ?2",
+                         e.acc[1], "merged_into"),
+              1);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM audit_log WHERE actor = ?1 AND action = ?2",
+                         e.acc[0], "auth:merge"),
+              1);
+
+    /* Deleting account 0 also deletes the account merged into it. */
+    ASSERT_TRUE(at_request(e.srv, "DELETE", "/v1/account", e.tok[0], NULL, &e.r));
+    ASSERT_EQ(e.r.status, 204);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_item WHERE owner = ?1", e.acc[1], NULL),
+              0);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_item WHERE owner = ?1", e.acc[0], NULL),
+              0);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM account_credential WHERE account_id = ?1",
+                         e.acc[0], NULL),
+              0);
+    env_close(&e);
+}
+
+TEST(backend_privacy, merge_is_refused_for_operators_bans_and_long_chains) {
+    env e;
+    env_open(&e);
+    char code[64], sql[256];
+    de_backend_db *db = de_backend_server_db(e.srv);
+    ASSERT_EQ(de_backend_tenancy_grant_operator_db(db, e.acc[1]), DE_OK);
+    EXPECT_EQ(link_dev1(&e, true), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "operator_account");
+    env_close(&e);
+
+    env_open(&e);
+    db = de_backend_server_db(e.srv);
+    snprintf(sql, sizeof sql,
+             "INSERT INTO tenant_ban(tenant, account_id, reason, banned_by, at)"
+             " VALUES('beta', %lld, 'cheat', 1, 1)",
+             (long long)e.acc[1]);
+    ASSERT_EQ(de_backend_db_exec(db, sql), DE_OK);
+    EXPECT_EQ(link_dev1(&e, true), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "account_banned");
+    env_close(&e);
+
+    env_open(&e);
+    db = de_backend_server_db(e.srv);
+    for (int i = 0; i < 16; ++i) {
+        snprintf(sql, sizeof sql, "INSERT INTO account(created_at, merged_into) VALUES(1, %lld)",
+                 (long long)e.acc[1]);
+        ASSERT_EQ(de_backend_db_exec(db, sql), DE_OK);
+    }
+    EXPECT_EQ(link_dev1(&e, true), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "merge_limit");
+    /* No refusal changes anything. */
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM account_credential WHERE account_id = ?1",
+                         e.acc[1], NULL),
+              1);
+    EXPECT_EQ(req(&e, 1, "GET", "me/profile", NULL), 200);
     env_close(&e);
 }
 

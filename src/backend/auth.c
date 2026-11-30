@@ -88,6 +88,8 @@ struct de_backend_auth {
     void *ban_user;
     de__auth_join_fn join_fn; /* profiles (DENG-950) */
     void *join_user;
+    de__auth_merge_fn merge_fn; /* tenant data of a merge (DENG-993, DBE-R42) */
+    void *merge_user;
 };
 
 typedef struct principal_box {
@@ -122,6 +124,9 @@ static const de_backend_migration k_auth_migrations[] = {
         "CREATE TABLE auth_challenge(challenge TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
         "CREATE TABLE auth_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, account_id INTEGER,"
         " event TEXT NOT NULL, provider TEXT);"},
+    /* DENG-993, DBE-R42: the account another account was merged into. */
+    {2, "ALTER TABLE account ADD COLUMN merged_into INTEGER;"
+        "CREATE INDEX account_by_merged_into ON account(merged_into);"},
 };
 
 /* ---------- Small helpers ---------- */
@@ -269,6 +274,20 @@ static de_result audit(de_backend_auth *a, i64 account, const char *event, const
                         AC(event), provider ? AC(provider) : (arg){A_NULL, 0, {NULL, 0}}};
     return q(a->db, "INSERT INTO auth_audit(at, account_id, event, provider) VALUES(?,?,?,?)",
              args, 4, NULL, 0, NULL);
+}
+
+/* The same event in the hash-chained audit log (DBE-R37), inside the caller's transaction. */
+static de_result audit_log(de_backend_auth *a, i64 account, const char *event, const char *detail) {
+    char target[32], action[32];
+    (void)snprintf(target, sizeof target, "account:%lld", (long long)account);
+    (void)snprintf(action, sizeof action, "auth:%s", event);
+    de_backend_auditlog_entry e = {0};
+    e.actor = account;
+    e.target = de_str_from_cstr(target);
+    e.action = de_str_from_cstr(action);
+    e.detail = detail ? de_str_from_cstr(detail) : (de_str){NULL, 0};
+    e.at = now_s(a);
+    return de_backend_auditlog_append(a->db, &e);
 }
 
 /* ---------- Parsers (exposed for tests and fuzzing) ---------- */
@@ -1126,6 +1145,150 @@ static void h_cred_list(de_backend_request *req, de_backend_response *resp, void
     de_backend_jw_object_end(w);
 }
 
+/* ---------- Account merge (DENG-993, DBE-R42) ---------- */
+
+/* The registered tenants each account of a merge has used, as server-owned ids. */
+typedef struct merge_plan {
+    const char **moved;     /* only `from` used it: its data moves */
+    const char **conflicts; /* both used it: `to` keeps its data, `from` keeps its own */
+    const char **other;     /* only `to`, or neither: the merge hook still runs (roles) */
+    u32 moved_n, conflict_n, other_n;
+} merge_plan;
+
+static de_result plan_merge(de_backend_auth *a, de_backend_request *req, i64 from, i64 to,
+                            merge_plan *mp) {
+    memset(mp, 0, sizeof *mp);
+    const u32 n = a->srv ? de_backend_server_tenant_count(a->srv) : 0;
+    if (n == 0)
+        return DE_OK;
+    const char **ids = (const char **)de_backend_request_alloc(req, 3u * n * sizeof *ids);
+    if (!ids)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "plan_merge: out of memory");
+    mp->moved = ids;
+    mp->conflicts = ids + n;
+    mp->other = ids + 2u * n;
+    for (u32 i = 0; i < n; ++i) {
+        de_backend_tenant_info info;
+        if (de_backend_server_tenant_info(a->srv, i, &info) != DE_OK) {
+            de_error_clear();
+            continue;
+        }
+        bool from_in = false, to_in = false;
+        DE_TRY(de__auth_account_in_tenant(a, from, info.id, &from_in));
+        DE_TRY(de__auth_account_in_tenant(a, to, info.id, &to_in));
+        if (from_in && to_in)
+            mp->conflicts[mp->conflict_n++] = info.id;
+        else if (from_in)
+            mp->moved[mp->moved_n++] = info.id;
+        else if (!to_in)
+            mp->other[mp->other_n++] = info.id;
+    }
+    return DE_OK;
+}
+
+static void write_ids(de_backend_jw *w, const char *const *ids, u32 n) {
+    de_backend_jw_array_begin(w);
+    for (u32 i = 0; i < n; ++i)
+        de_backend_jw_cstr(w, ids[i]);
+    de_backend_jw_array_end(w);
+}
+
+/* 409 credential_in_use with {"merge_possible":true,"conflicts":[...]}. Tenant ids are plain
+ * [a-z0-9_-] (server.c), so they go into the JSON as they are. */
+static void fail_in_use(de_backend_request *req, de_backend_response *resp, const merge_plan *mp) {
+    size_t cap = 48;
+    for (u32 i = 0; i < mp->conflict_n; ++i)
+        cap += strlen(mp->conflicts[i]) + 3u;
+    char *buf = (char *)de_backend_request_alloc(req, cap);
+    de_str details = {NULL, 0};
+    if (buf) {
+        size_t len = (size_t)snprintf(buf, cap, "{\"merge_possible\":true,\"conflicts\":[");
+        for (u32 i = 0; i < mp->conflict_n && len < cap; ++i)
+            len +=
+                (size_t)snprintf(buf + len, cap - len, "%s\"%s\"", i ? "," : "", mp->conflicts[i]);
+        if (len < cap)
+            len += (size_t)snprintf(buf + len, cap - len, "]}");
+        if (len < cap)
+            details = (de_str){buf, len};
+    }
+    de_backend_respond_error(resp, 409, "credential_in_use",
+                             "the credential belongs to another account; send \"merge\": true to"
+                             " merge that account into this one",
+                             details);
+}
+
+/* Why `from` may not be merged: NULL when it may, else the error code (status in *status). */
+static const char *merge_refusal(de_backend_auth *a, i64 from, i64 to, u16 *status, de_result *r) {
+    *r = DE_OK;
+    if (a->operator_fn) {
+        bool op = false;
+        if ((*r = a->operator_fn(from, &op, a->operator_user)) != DE_OK)
+            return NULL;
+        if (op) {
+            *status = 409;
+            return "operator_account";
+        }
+    }
+    if (a->ban_fn && a->srv) {
+        const u32 n = de_backend_server_tenant_count(a->srv);
+        for (u32 i = 0; i < n; ++i) {
+            de_backend_tenant_info info;
+            if (de_backend_server_tenant_info(a->srv, i, &info) != DE_OK) {
+                de_error_clear();
+                continue;
+            }
+            bool banned = false;
+            if ((*r = a->ban_fn(from, de_str_from_cstr(info.id), &banned, a->ban_user)) != DE_OK)
+                return NULL;
+            if (banned) {
+                *status = 403;
+                return "account_banned";
+            }
+        }
+    }
+    u32 n_from = 0, n_to = 0;
+    i64 ids[DE__AUTH_MERGED_MAX];
+    if ((*r = de__auth_merged_accounts(a->db, from, ids, DE__AUTH_MERGED_MAX, &n_from)) != DE_OK ||
+        (*r = de__auth_merged_accounts(a->db, to, ids, DE__AUTH_MERGED_MAX, &n_to)) != DE_OK)
+        return NULL;
+    if (n_from + n_to + 1u > DE__AUTH_MERGED_MAX) {
+        *status = 409;
+        return "merge_limit";
+    }
+    return NULL;
+}
+
+/* Merges `from` into `to` inside the caller's transaction: tenant data and links where only
+ * `from` played, every credential, and the record of earlier merges. `from`'s sessions end. */
+static de_result do_merge(de_backend_auth *a, i64 from, i64 to, i64 now, const merge_plan *mp) {
+    for (u32 i = 0; i < mp->moved_n; ++i) {
+        if (a->merge_fn)
+            DE_TRY(a->merge_fn(a->db, mp->moved[i], from, to, a->merge_user));
+        const arg mv[] = {AI(to), AI(from), AC(mp->moved[i])};
+        DE_TRY(q(a->db,
+                 "UPDATE account_tenant SET account_id = ?1 WHERE account_id = ?2 AND tenant = ?3",
+                 mv, 3, NULL, 0, NULL));
+    }
+    for (u32 i = 0; a->merge_fn && i < mp->other_n; ++i)
+        DE_TRY(a->merge_fn(a->db, mp->other[i], from, to, a->merge_user));
+    const arg ft[] = {AI(to), AI(from)};
+    DE_TRY(q(a->db, "UPDATE account_credential SET account_id = ?1 WHERE account_id = ?2", ft, 2,
+             NULL, 0, NULL));
+    DE_TRY(q(a->db, "UPDATE account SET merged_into = ?1 WHERE id = ?2 OR merged_into = ?2", ft, 2,
+             NULL, 0, NULL));
+    const arg rv[] = {AI(now), AI(from)};
+    DE_TRY(q(a->db,
+             "UPDATE auth_family SET revoked_at = ?1 WHERE account_id = ?2 AND revoked_at IS NULL",
+             rv, 2, NULL, 0, NULL));
+    char detail[96];
+    (void)snprintf(detail, sizeof detail, "from=%lld to=%lld moved=%u conflicts=%u",
+                   (long long)from, (long long)to, mp->moved_n, mp->conflict_n);
+    DE_TRY(audit(a, to, "merge", NULL));
+    DE_TRY(audit(a, from, "merged_into", NULL));
+    DE_TRY(audit_log(a, to, "merge", detail));
+    return DE_OK;
+}
+
 static void h_cred_link(de_backend_request *req, de_backend_response *resp, void *user) {
     de_backend_auth *a = user;
     de_backend_principal p;
@@ -1158,11 +1321,36 @@ static void h_cred_link(de_backend_request *req, de_backend_response *resp, void
           " WHERE provider = ? AND subject = ?",
           cred, 2, cols, 3, &found) != DE_OK)
         goto db_error;
+    merge_plan mp;
+    i64 merged = 0;
     if (found && cols[0] != p.account_id) {
-        /* Merging two accounts needs proof of both and a confirmation (DBE-R42); not here. */
-        (void)de_backend_db_rollback(a->db);
-        fail(resp, 409, "credential_in_use", "the credential belongs to another account");
-        return;
+        /* The caller's token proves one account and the credential just verified proves the
+         * other; "merge": true is the confirmation (DBE-R42). Without it nothing changes. */
+        const i64 other = cols[0];
+        if (plan_merge(a, req, other, p.account_id, &mp) != DE_OK)
+            goto db_error;
+        if (!de_backend_json_bool(de_backend_json_get(body, "merge"))) {
+            (void)de_backend_db_rollback(a->db);
+            fail_in_use(req, resp, &mp);
+            return;
+        }
+        u16 status = 409;
+        de_result r = DE_OK;
+        const char *refused = merge_refusal(a, other, p.account_id, &status, &r);
+        if (r != DE_OK)
+            goto db_error;
+        if (refused) {
+            (void)de_backend_db_rollback(a->db);
+            fail(resp, status, refused,
+                 status == 403 ? "the other account is banned in a tenant"
+                 : strcmp(refused, "operator_account") == 0
+                     ? "the other account is a deployment operator"
+                     : "this account has merged too many accounts");
+            return;
+        }
+        if (do_merge(a, other, p.account_id, now, &mp) != DE_OK)
+            goto db_error;
+        merged = other;
     }
     i64 id = found ? cols[1] : 0, linked_at = found ? cols[2] : now;
     if (!found) {
@@ -1173,7 +1361,8 @@ static void h_cred_link(de_backend_request *req, de_backend_response *resp, void
               link, 4, NULL, 0, NULL) != DE_OK)
             goto db_error;
         id = de_backend_db_last_insert_id(a->db);
-        if (audit(a, p.account_id, "link", v.provider) != DE_OK)
+        if (audit(a, p.account_id, "link", v.provider) != DE_OK ||
+            audit_log(a, p.account_id, "link", v.provider) != DE_OK)
             goto db_error;
     }
     if (de_backend_db_commit(a->db) != DE_OK)
@@ -1186,6 +1375,17 @@ static void h_cred_link(de_backend_request *req, de_backend_response *resp, void
     de_backend_jw_cstr(w, v.provider);
     de_backend_jw_key(w, DE_STR("linked_at"));
     de_backend_jw_i64(w, linked_at);
+    if (merged) {
+        de_backend_jw_key(w, DE_STR("merged"));
+        de_backend_jw_object_begin(w);
+        de_backend_jw_key(w, DE_STR("account_id"));
+        de_backend_jw_i64(w, merged);
+        de_backend_jw_key(w, DE_STR("moved"));
+        write_ids(w, mp.moved, mp.moved_n);
+        de_backend_jw_key(w, DE_STR("conflicts"));
+        write_ids(w, mp.conflicts, mp.conflict_n);
+        de_backend_jw_object_end(w);
+    }
     de_backend_jw_object_end(w);
     return;
 db_error:
@@ -1245,7 +1445,9 @@ static void h_cred_unlink(de_backend_request *req, de_backend_response *resp, vo
         de_backend_stmt_finalize(st);
     }
     if (q(a->db, "DELETE FROM account_credential WHERE id = ?", one, 1, NULL, 0, NULL) != DE_OK ||
-        audit(a, p.account_id, "unlink", provider) != DE_OK || de_backend_db_commit(a->db) != DE_OK)
+        audit(a, p.account_id, "unlink", provider) != DE_OK ||
+        audit_log(a, p.account_id, "unlink", provider) != DE_OK ||
+        de_backend_db_commit(a->db) != DE_OK)
         goto db_error;
     de_backend_respond_empty(resp, 204);
     return;
@@ -1635,6 +1837,30 @@ void de__auth_set_join_hook(de_backend_auth *a, de__auth_join_fn fn, void *user)
         return;
     a->join_fn = fn;
     a->join_user = fn ? user : NULL;
+}
+
+void de__auth_set_merge_hook(de_backend_auth *a, de__auth_merge_fn fn, void *user) {
+    if (!a)
+        return;
+    a->merge_fn = fn;
+    a->merge_user = fn ? user : NULL;
+}
+
+de_result de__auth_merged_accounts(de_backend_db *db, i64 account, i64 *out, u32 cap, u32 *count) {
+    *count = 0;
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(db,
+                                 "SELECT id FROM account WHERE merged_into = ?1"
+                                 " AND deleted_at IS NULL ORDER BY id",
+                                 &st));
+    de_result r = de_backend_stmt_bind_i64(st, 1, account);
+    for (bool row = r == DE_OK; r == DE_OK && row;) {
+        r = de_backend_stmt_step(st, &row);
+        if (r == DE_OK && row && *count < cap)
+            out[(*count)++] = de_backend_stmt_column_i64(st, 0);
+    }
+    de_backend_stmt_finalize(st);
+    return r;
 }
 
 de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,

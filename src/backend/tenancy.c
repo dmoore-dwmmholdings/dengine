@@ -1320,6 +1320,60 @@ static de_result purge_own_tenant(de_backend_tenancy *tc, const char *tenant, i6
              NULL, NULL);
 }
 
+/* The merge hook (DENG-993, DBE-R42): gives `from`'s records in `tenant` to `to`. Sources
+ * without an account_merge_fn keep theirs on `from`. Roles move unless `to` holds them already;
+ * `from`'s cached Idempotency-Key replies are dropped. */
+static de_result merge_tenant(de_backend_db *db, const char *tenant, i64 from, i64 to, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    for (u32 i = 0; i < tc->data_count; ++i) {
+        if (tc->data[i].d.account_merge_fn)
+            DE_TRY(tc->data[i].d.account_merge_fn(db, tenant, from, to, tc->data[i].d.user));
+    }
+    const arg args[] = {AC(tenant), AI(from), AI(to)};
+    DE_TRY(q(db,
+             "INSERT OR IGNORE INTO tenant_role(tenant, account_id, role, granted_at, granted_by)"
+             " SELECT tenant, ?3, role, granted_at, granted_by FROM tenant_role"
+             " WHERE tenant = ?1 AND account_id = ?2",
+             args, 3, NULL, NULL));
+    DE_TRY(q(db, "DELETE FROM tenant_role WHERE tenant = ?1 AND account_id = ?2", args, 2, NULL,
+             NULL));
+    return q(db, "DELETE FROM de_idempotency WHERE tenant = ?1 AND account_id = ?2", args, 2, NULL,
+             NULL);
+}
+
+/* The accounts merged into `account` (DBE-R42): their records in tenants both accounts used are
+ * part of `account`'s export and deletion. */
+static de_result merged_of(de_backend_tenancy *tc, i64 account, i64 *ids, u32 *n) {
+    *n = 0;
+    return de__auth_merged_accounts(tc->db, account, ids, DE__AUTH_MERGED_MAX, n);
+}
+
+/* "merged_accounts": [{"account_id", "data": {...}}] of the accounts merged into `account` that
+ * have records in `tenant` (written only when there are any). */
+static de_result write_merged_tenant(de_backend_tenancy *tc, de_backend_jw *jw, const char *tenant,
+                                     const i64 *ids, u32 n) {
+    bool open = false;
+    for (u32 m = 0; m < n; ++m) {
+        bool linked = false;
+        DE_TRY(de__auth_account_in_tenant(tc->auth, ids[m], tenant, &linked));
+        if (!linked)
+            continue;
+        if (!open) {
+            de_backend_jw_key(jw, DE_STR("merged_accounts"));
+            de_backend_jw_array_begin(jw);
+            open = true;
+        }
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("account_id"));
+        de_backend_jw_i64(jw, ids[m]);
+        DE_TRY(write_own_tenant(tc, jw, tenant, ids[m]));
+        de_backend_jw_object_end(jw);
+    }
+    if (open)
+        de_backend_jw_array_end(jw);
+    return DE_OK;
+}
+
 static bool own_principal(de_backend_request *req, de_backend_response *resp,
                           de_backend_principal *p) {
     if (de_backend_auth_principal(req, p))
@@ -1348,7 +1402,11 @@ static void h_me_export(de_backend_request *req, de_backend_response *resp, void
     de_backend_jw_i64(jw, p.account_id);
     de_backend_jw_key(jw, DE_STR("exported_at"));
     de_backend_jw_i64(jw, now_s(tc));
-    if (write_own_tenant(tc, jw, id, p.account_id) != DE_OK) {
+    i64 merged[DE__AUTH_MERGED_MAX];
+    u32 merged_n = 0;
+    if (write_own_tenant(tc, jw, id, p.account_id) != DE_OK ||
+        merged_of(tc, p.account_id, merged, &merged_n) != DE_OK ||
+        write_merged_tenant(tc, jw, id, merged, merged_n) != DE_OK) {
         fail_db(tc, resp, false);
         return;
     }
@@ -1370,7 +1428,12 @@ static void h_me_delete(de_backend_request *req, de_backend_response *resp, void
         fail_db(tc, resp, false);
         return;
     }
-    if (purge_own_tenant(tc, id, p.account_id, false) != DE_OK ||
+    i64 merged[DE__AUTH_MERGED_MAX];
+    u32 merged_n = 0;
+    de_result r = merged_of(tc, p.account_id, merged, &merged_n);
+    for (u32 m = 0; r == DE_OK && m < merged_n; ++m)
+        r = purge_own_tenant(tc, id, merged[m], false);
+    if (r != DE_OK || purge_own_tenant(tc, id, p.account_id, false) != DE_OK ||
         audit(tc, p.account_id, id, "account_deleted", NULL) != DE_OK ||
         de_backend_db_commit(tc->db) != DE_OK) {
         fail_db(tc, resp, true);
@@ -1392,12 +1455,23 @@ static void h_account_export(de_backend_request *req, de_backend_response *resp,
     }
     bool op = false;
     de_result r = operator_check(p.account_id, &op, tc);
+    i64 merged[DE__AUTH_MERGED_MAX];
+    u32 merged_n = 0;
+    if (r == DE_OK)
+        r = merged_of(tc, p.account_id, merged, &merged_n);
     de_backend_jw *jw = de_backend_respond_writer(resp, 200);
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("exported_at"));
     de_backend_jw_i64(jw, now_s(tc));
     if (r == DE_OK)
         r = de__auth_account_export(tc->db, p.account_id, jw);
+    if (r == DE_OK && merged_n) {
+        de_backend_jw_key(jw, DE_STR("merged_accounts"));
+        de_backend_jw_array_begin(jw);
+        for (u32 m = 0; m < merged_n; ++m)
+            de_backend_jw_i64(jw, merged[m]);
+        de_backend_jw_array_end(jw);
+    }
     de_backend_jw_key(jw, DE_STR("operator"));
     de_backend_jw_bool(jw, op);
     de_backend_jw_key(jw, DE_STR("tenants"));
@@ -1420,6 +1494,8 @@ static void h_account_export(de_backend_request *req, de_backend_response *resp,
         de_backend_jw_key(jw, de_str_from_cstr(info.id));
         de_backend_jw_object_begin(jw);
         r = write_own_tenant(tc, jw, info.id, p.account_id);
+        if (r == DE_OK)
+            r = write_merged_tenant(tc, jw, info.id, merged, merged_n);
         de_backend_jw_object_end(jw);
     }
     de_backend_jw_object_end(jw);
@@ -1452,24 +1528,31 @@ static void h_account_delete(de_backend_request *req, de_backend_response *resp,
         fail_db(tc, resp, false);
         return;
     }
-    de_result r = DE_OK;
+    /* The accounts merged into this one go with it (DBE-R42, DBE-R44); the account itself is
+     * the last of the list. */
+    i64 accounts[DE__AUTH_MERGED_MAX + 1];
+    u32 count = 0;
+    de_result r = merged_of(tc, p.account_id, accounts, &count);
+    accounts[count++] = p.account_id;
     const u32 n = de_backend_server_tenant_count(tc->srv);
-    for (u32 i = 0; r == DE_OK && i < n; ++i) {
-        de_backend_tenant_info info;
-        if (de_backend_server_tenant_info(tc->srv, i, &info) != DE_OK) {
-            de_error_clear();
-            continue;
+    for (u32 k = 0; r == DE_OK && k < count; ++k) {
+        for (u32 i = 0; r == DE_OK && i < n; ++i) {
+            de_backend_tenant_info info;
+            if (de_backend_server_tenant_info(tc->srv, i, &info) != DE_OK) {
+                de_error_clear();
+                continue;
+            }
+            r = purge_own_tenant(tc, info.id, accounts[k], true);
         }
-        r = purge_own_tenant(tc, info.id, p.account_id, true);
+        const arg one[] = {AI(accounts[k])};
+        /* Rows of tenants no longer registered, and account-scope replies (tenant ""). */
+        if (r == DE_OK)
+            r = q(tc->db, "DELETE FROM tenant_role WHERE account_id = ?1", one, 1, NULL, NULL);
+        if (r == DE_OK)
+            r = q(tc->db, "DELETE FROM de_idempotency WHERE account_id = ?1", one, 1, NULL, NULL);
+        if (r == DE_OK)
+            r = de__auth_account_delete(tc->db, accounts[k], now_s(tc));
     }
-    const arg one[] = {AI(p.account_id)};
-    /* Rows of tenants no longer registered, and account-scope replies (tenant ""). */
-    if (r == DE_OK)
-        r = q(tc->db, "DELETE FROM tenant_role WHERE account_id = ?1", one, 1, NULL, NULL);
-    if (r == DE_OK)
-        r = q(tc->db, "DELETE FROM de_idempotency WHERE account_id = ?1", one, 1, NULL, NULL);
-    if (r == DE_OK)
-        r = de__auth_account_delete(tc->db, p.account_id, now_s(tc));
     if (r == DE_OK)
         r = audit(tc, p.account_id, NULL, "account_deleted", NULL);
     if (r == DE_OK)
@@ -1651,6 +1734,7 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
             .purge_fn = de__auth_tenant_purge,
             .account_export_fn = de__auth_account_tenant_export,
             .account_purge_fn = de__auth_account_tenant_purge,
+            /* account_tenant rows move in auth.c itself (DBE-R42) */
         };
         r = de_backend_tenancy_add_data(tc, &auth_data);
     }
@@ -1699,6 +1783,7 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         return r;
     }
     de__auth_set_operator_check(tc->auth, operator_check, tc);
+    de__auth_set_merge_hook(tc->auth, merge_tenant, tc);
     *out = tc;
     return DE_OK;
 }
@@ -1707,5 +1792,6 @@ void de_backend_tenancy_destroy(de_backend_tenancy *tc) {
     if (!tc)
         return;
     de__auth_set_operator_check(tc->auth, NULL, NULL);
+    de__auth_set_merge_hook(tc->auth, NULL, NULL);
     DE_FREE(tc->alloc, tc, sizeof *tc);
 }

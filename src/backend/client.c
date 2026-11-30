@@ -749,6 +749,26 @@ de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope 
                       (call_opts){account, true}, out);
 }
 
+de_result de_backend_auth_link(de_backend_client *c, de_str body, de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_link: NULL out");
+    *out = NULL;
+    if (!c || !body.ptr || body.len == 0)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_link: bad arguments");
+    return start_opts(c, "POST", "credentials", body, false, (call_opts){true, false}, out);
+}
+
+de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_unlink: NULL out");
+    *out = NULL;
+    if (!c || id <= 0)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_unlink: bad arguments");
+    char path[48];
+    (void)snprintf(path, sizeof path, "credentials/%lld", (long long)id);
+    return start_opts(c, "DELETE", path, (de_str){NULL, 0}, false, (call_opts){true, false}, out);
+}
+
 bool de_backend_call_done(const de_backend_call *call) {
     if (!call)
         return true;
