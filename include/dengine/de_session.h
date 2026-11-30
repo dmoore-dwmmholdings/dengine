@@ -41,8 +41,9 @@
  * replay (DBE-R20), per-seat turn timers with default_action, and bot hand-over after the grace
  * period (DBE-R21). The view-function guarantee (DBE-R18) holds because the only state-derived
  * bytes the host sends are view() output; the backend conformance suite checks a plug-in's view
- * function (de_backend_conformance_plugins). Crash isolation in a sandboxed worker process is the
- * process pool's job (DENG-1087); the network transport is DENG-1086.
+ * function (de_backend_conformance_plugins). Online, de_session_pool (de_session_pool.h,
+ * DENG-1087) runs hosts as a per-tenant pool behind de_backend; crash isolation in a sandboxed
+ * worker process is DENG-1093; the network transport is DENG-1086.
  *
  * This header is not part of dengine.h. */
 #ifndef DE_SESSION_H
@@ -470,6 +471,23 @@ DE_API de_result de_session_get_state_hash(const de_session_host *h, u32 session
 /** Sessions running now. */
 DE_API u32 de_session_host_count(const de_session_host *h);
 
+/* ---------- Endpoints (DENG-1087) ---------- */
+
+/**
+ * Where a transport delivers its connections: a host (de_session_host_endpoint) or a tenant's
+ * session pool (de_session_pool_endpoint in de_session_pool.h). The functions have the meaning of
+ * de_session_host_on_connect(), _on_message() and _on_disconnect().
+ */
+typedef struct de_session_endpoint {
+    de_result (*on_connect)(void *user, u64 conn);
+    void (*on_message)(void *user, u64 conn, const void *data, u32 size);
+    void (*on_disconnect)(void *user, u64 conn);
+    void *user;
+} de_session_endpoint;
+
+/** The endpoint that delivers to `h`. */
+DE_API de_session_endpoint de_session_host_endpoint(de_session_host *h);
+
 /* ---------- Loopback transport (tests, dev mode, LAN host's own player) ---------- */
 
 typedef struct de_session_loopback de_session_loopback;
@@ -482,6 +500,9 @@ DE_API de_result de_session_loopback_create(const struct de_allocator *alloc,
 DE_API void de_session_loopback_destroy(de_session_loopback *lb);
 /** Binds the host that receives client messages. */
 DE_API void de_session_loopback_bind(de_session_loopback *lb, de_session_host *h);
+/** Binds any endpoint (for example a tenant's session pool) instead of a host. */
+DE_API void de_session_loopback_bind_endpoint(de_session_loopback *lb,
+                                              const de_session_endpoint *ep);
 /** Opens a client connection (calls on_connect) and returns its id. */
 DE_API de_result de_session_loopback_connect(de_session_loopback *lb, u64 *out_conn);
 /** Sends one client message to the host (delivered at once). */

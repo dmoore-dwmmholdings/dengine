@@ -56,6 +56,11 @@
 # and in tests, session_log.c is the input log file sink and replay (DENG-953), and
 # session_loopback.c is its in-process transport. It reuses crypto.c's SHA-256
 # and CSPRNG, which is why it lives in this module.
+#
+# Online mode (DENG-1087, DBE-R16): session_pool.c runs the online hosts as a per-tenant pool
+# behind de_backend (include/dengine/de_session_pool.h): it is the lobbies' assign_host hook,
+# redeems de_backend join tickets at JOIN, and sends each report back as leaderboard scores, a
+# lobby close and an on_result callback.
 set(_de_backend_secret_defs "")
 if(WIN32)
     set(_de_backend_os win32)
@@ -115,6 +120,7 @@ de_add_module(
         session_host.c
         session_log.c
         session_loopback.c
+        session_pool.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND
