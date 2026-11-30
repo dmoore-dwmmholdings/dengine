@@ -1,0 +1,22 @@
+	POST /v1/cards/echo HTTP/1.1
+Host: x
+Authorization: Bearer ok
+Idempotency-Key: k-0001
+Content-Type: application/json
+Content-Length: 7
+
+{"a":1}POST /v1/cards/echo HTTP/1.1
+Host: x
+Authorization: Bearer ok
+Idempotency-Key: k-0001
+Content-Type: application/json
+Content-Length: 7
+
+{"a":1}POST /v1/cards/echo HTTP/1.1
+Host: x
+Authorization: Bearer ok
+Idempotency-Key: bad key
+Content-Type: application/json
+Content-Length: 7
+
+{"a":1}

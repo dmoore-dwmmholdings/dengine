@@ -150,3 +150,14 @@ add_test(NAME backend_sql_literal_check_fixture
         -P "${CMAKE_CURRENT_SOURCE_DIR}/check_backend_sql.cmake")
 set_tests_properties(backend_sql_literal_check_fixture PROPERTIES LABELS check TIMEOUT 30
     WILL_FAIL TRUE)
+add_test(NAME backend_error_codes_check
+    COMMAND "${CMAKE_COMMAND}" "-DDE_SCAN_DIR=${DE_ROOT_DIR}/src/backend"
+        "-DDE_HEADER=${DE_ROOT_DIR}/include/dengine/de_backend_client.h"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_backend_error_codes.cmake")
+set_tests_properties(backend_error_codes_check PROPERTIES LABELS check TIMEOUT 30)
+add_test(NAME backend_error_codes_check_fixture
+    COMMAND "${CMAKE_COMMAND}" "-DDE_SCAN_DIR=${CMAKE_CURRENT_SOURCE_DIR}/backend_error_codes"
+        "-DDE_HEADER=${DE_ROOT_DIR}/include/dengine/de_backend_client.h"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_backend_error_codes.cmake")
+set_tests_properties(backend_error_codes_check_fixture PROPERTIES LABELS check TIMEOUT 30
+    WILL_FAIL TRUE)

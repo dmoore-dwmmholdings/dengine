@@ -83,6 +83,7 @@ struct de_backend_auth {
     char *fetch_buf; /* DE_BACKEND_FETCH_MAX + 1 */
     de__auth_operator_fn operator_fn; /* admin scope: is this account an operator? (DENG-949) */
     void *operator_user;
+    bool allow_dev; /* the dev provider may be enabled (dev mode only, DBE-R26) */
     de__auth_ban_fn ban_fn; /* tenant bans (DENG-951) */
     void *ban_user;
 };
@@ -172,6 +173,7 @@ static const char *provider_name(u32 p) {
     case DE_BACKEND_AUTH_APPLE: return "apple";
     case DE_BACKEND_AUTH_STEAM: return "steam";
     case DE_BACKEND_AUTH_DEVICE: return "device";
+    case DE_BACKEND_AUTH_DEV: return "dev";
     default: return "";
     }
 }
@@ -183,6 +185,8 @@ static u32 provider_from(de_str s) {
         return DE_BACKEND_AUTH_STEAM;
     if (str_is(s, "device"))
         return DE_BACKEND_AUTH_DEVICE;
+    if (str_is(s, "dev"))
+        return DE_BACKEND_AUTH_DEV;
     return 0;
 }
 
@@ -777,6 +781,27 @@ static bool verify_device(de_backend_auth *a, de_backend_response *resp,
     return true;
 }
 
+/* Dev mode only (DBE-R26): the subject is the "user" name the developer types. There is no proof;
+ * the provider can only be enabled when the deployment allows it and the tenant is a dev tenant. */
+static bool verify_dev(de_backend_response *resp, const de_backend_json *body, verified *v) {
+    const de_str u = json_str(body, "user");
+    if (!u.ptr || u.len == 0 || u.len > 64) {
+        fail(resp, 400, "invalid_request", "user (1 to 64 characters) is required");
+        return false;
+    }
+    for (size_t i = 0; i < u.len; ++i) {
+        const unsigned char ch = (unsigned char)u.ptr[i];
+        if (ch < 0x21 || ch > 0x7e) {
+            fail(resp, 400, "invalid_request", "user must be printable ASCII without spaces");
+            return false;
+        }
+    }
+    v->provider = "dev";
+    memcpy(v->subject, u.ptr, u.len);
+    v->subject[u.len] = 0;
+    return true;
+}
+
 /* Verifies the credential in `body` for `provider` under tenant config `t`; writes the error. */
 static bool verify_credential(de_backend_auth *a, de_backend_request *req,
                               de_backend_response *resp, const auth_tenant *t, u32 provider,
@@ -793,6 +818,7 @@ static bool verify_credential(de_backend_auth *a, de_backend_request *req,
     switch (provider) {
     case DE_BACKEND_AUTH_APPLE: return verify_apple(a, req, resp, t, body, v);
     case DE_BACKEND_AUTH_STEAM: return verify_steam(a, req, resp, t, body, v);
+    case DE_BACKEND_AUTH_DEV: return verify_dev(resp, body, v);
     default: return verify_device(a, resp, body, v);
     }
 }
@@ -893,6 +919,9 @@ static void h_steam(de_backend_request *req, de_backend_response *resp, void *us
 }
 static void h_device(de_backend_request *req, de_backend_response *resp, void *user) {
     sign_in(user, req, resp, DE_BACKEND_AUTH_DEVICE);
+}
+static void h_dev(de_backend_request *req, de_backend_response *resp, void *user) {
+    sign_in(user, req, resp, DE_BACKEND_AUTH_DEV);
 }
 
 static void h_device_challenge(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -1418,6 +1447,7 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
     a->steam_base = dup_cstr(a, desc->steam_api_base ? desc->steam_api_base
                                                      : "https://partner.steam-api.com");
     a->steam_key = desc->steam_web_api_key ? dup_cstr(a, desc->steam_web_api_key) : NULL;
+    a->allow_dev = desc->allow_dev_provider;
     a->fetch_buf = (char *)DE_ALLOC(alloc, DE_BACKEND_FETCH_MAX + 1u, 1, tag);
     de_result r = DE_OK;
     if (!a->jwks_url || !a->steam_base || (desc->steam_web_api_key && !a->steam_key) ||
@@ -1449,6 +1479,8 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
          true, DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device", h_device, true,
          DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/dev", h_dev, true,
+         DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/refresh", h_refresh, true,
          DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/logout", h_logout, false,
@@ -1463,6 +1495,8 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
          DE_BACKEND_CLASS_AUTH},
     };
     for (u32 i = 0; r == DE_OK && i < sizeof routes / sizeof routes[0]; ++i) {
+        if (routes[i].fn == h_dev && !a->allow_dev)
+            continue; /* the dev provider route exists only in dev mode (DBE-R26) */
         de_backend_route_desc rd = {0};
         rd.method = routes[i].m;
         rd.scope = routes[i].s;
@@ -1486,7 +1520,8 @@ de_result de_backend_auth_set_tenant(de_backend_auth *a, const de_backend_auth_t
     if (!a || !d || !d->tenant || strlen(d->tenant) == 0 || strlen(d->tenant) > TENANT_ID_MAX ||
         (d->apple_audience_count && !d->apple_audiences) || d->apple_audience_count > 16 ||
         (d->providers & ~(u32)(DE_BACKEND_AUTH_APPLE | DE_BACKEND_AUTH_STEAM |
-                               DE_BACKEND_AUTH_DEVICE)) != 0)
+                               DE_BACKEND_AUTH_DEVICE | DE_BACKEND_AUTH_DEV)) != 0 ||
+        ((d->providers & DE_BACKEND_AUTH_DEV) && !a->allow_dev))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_set_tenant: bad config");
     auth_tenant t;
     memset(&t, 0, sizeof t);

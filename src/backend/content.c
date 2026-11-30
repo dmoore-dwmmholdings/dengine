@@ -10,10 +10,19 @@
  * pending_review, public or taken_down. Other players see the listed version only. Moderator
  * routes need the moderator role in the request's tenant (admin holds every role, DBE-R9.AC2) and
  * write a moderation_audit row with actor, target, reason and time (DBE-R9.AC3). Tenant bans go
- * through the auth module's ban check, so they close one tenant only (DBE-R9.AC4). */
+ * through the auth module's ban check, so they close one tenant only (DBE-R9.AC4).
+ *
+ * DENG-954 adds item metadata checked against a schema derived from a reflected struct
+ * (DBE-R24), browse filters from its searchable and filter fields, and per-tenant hook limits and
+ * the default publish policy (the "hooks" config section, DBE-R25). */
 #include "backend_internal.h"
 
+#include <dengine/de_platform.h>
+#include <dengine/de_reflect.h>
+
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -36,17 +45,52 @@
 #define SHARE_BYTES      16u
 #define DEFAULT_VERSION  1048576u
 #define SMALL_BODY       16384u
+#define META_FIELDS_MAX  DE_BACKEND_CONTENT_META_FIELDS_MAX
+#define META_NAME_MAX    47u
+#define META_TEXT_MAX    4096u
+#define META_SIG_MAX     (META_FIELDS_MAX * (META_NAME_MAX + 12u))
+#define FILTERS_MAX      4u
+#define FILTER_VALUE_MAX 256u
+#define HOOK_TIMEOUT_DEFAULT_MS 1000u
+#define HOOK_TIMEOUT_MAX_MS     60000u
+#define HOOK_MEMORY_DEFAULT     (64ull * 1024ull * 1024ull)
+#define HOOK_MEMORY_MIN         65536ull
+#define HOOK_MEMORY_MAX         (1024ull * 1024ull * 1024ull)
+#define HOOK_NAME_MAX           64u
 #define STATE_BITS                                                                                 \
     ((1u << DE_BACKEND_LISTING_PRIVATE) | (1u << DE_BACKEND_LISTING_LINK_SHARED) |                \
      (1u << DE_BACKEND_LISTING_PUBLIC))
 
 typedef enum rating_mode { RATE_ANY = 0, RATE_HOOK, RATE_OFF } rating_mode;
 
+/* Metadata field kinds (DBE-R24). */
+typedef enum mkind { MK_BOOL = 0, MK_INT, MK_NUMBER, MK_STRING } mkind;
+
+typedef struct mfield {
+    char name[META_NAME_MAX + 1];
+    mkind kind;
+    u32 flags;     /* de_field_flags */
+    bool ranged;   /* min/max apply */
+    f64 min, max;
+    u32 max_len;   /* MK_STRING */
+} mfield;
+
 typedef struct ctype {
     char id[TYPE_ID_MAX + 1];
     char tenant[TENANT_ID_MAX + 1]; /* "" = every tenant */
     de_backend_content_type_desc d;
+    bool has_schema;
+    u32 schema_version;
+    u32 meta_count;
+    mfield meta[META_FIELDS_MAX];
 } ctype;
+
+/* The tenant's "hooks" section (DBE-R25). */
+typedef struct hook_limits {
+    u32 timeout_ms;
+    u64 memory_bytes;
+    de_backend_hook_result publish_default;
+} hook_limits;
 
 typedef struct policy {
     u32 allowed;
@@ -64,6 +108,8 @@ struct de_backend_content {
     de_backend_tenancy *tc;
     de_backend_clock_fn clock;
     void *clock_user;
+    de_backend_mono_clock_fn hook_clock;
+    void *hook_clock_user;
     ctype types[TYPES_MAX];
     u32 type_count;
 };
@@ -111,6 +157,13 @@ static const de_backend_migration k_content_migrations[] = {
         "CREATE TABLE content_type_config(tenant TEXT NOT NULL, type TEXT NOT NULL,"
         " states INTEGER, review INTEGER, max_bytes INTEGER, rating INTEGER,"
         " PRIMARY KEY(tenant, type)) STRICT;"},
+    /* DENG-954: item metadata and its schema versions (DBE-R24), hook limits (DBE-R25). */
+    {2, "ALTER TABLE content_item ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';"
+        "CREATE TABLE content_schema(tenant TEXT NOT NULL, type TEXT NOT NULL,"
+        " version INTEGER NOT NULL, fields TEXT NOT NULL, PRIMARY KEY(tenant, type)) STRICT;"
+        "CREATE TABLE content_hook_config(tenant TEXT PRIMARY KEY, timeout_ms INTEGER,"
+        " memory_bytes INTEGER, publish_default INTEGER, module TEXT,"
+        " session_plugin TEXT) STRICT;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -534,6 +587,531 @@ static void section_remove(const char *tenant, void *user) {
         de_error_clear();
 }
 
+/* ---------- Tenant config section "hooks" (DBE-R25) ---------- */
+
+static bool publish_default_from(const de_backend_json *v, de_backend_hook_result *out) {
+    if (!v || de_backend_json_type_of(v) != DE_BACKEND_JSON_STRING)
+        return false;
+    const de_str s = de_backend_json_string(v);
+    if (de_str_eq(s, DE_STR("allow")))
+        *out = DE_BACKEND_HOOK_ALLOW;
+    else if (de_str_eq(s, DE_STR("review")))
+        *out = DE_BACKEND_HOOK_REVIEW;
+    else if (de_str_eq(s, DE_STR("deny")))
+        *out = DE_BACKEND_HOOK_DENY;
+    else
+        return false;
+    return true;
+}
+
+static bool hook_name_ok(const de_backend_json *v) {
+    const de_str s = de_backend_json_string(v);
+    return de_backend_json_type_of(v) == DE_BACKEND_JSON_STRING && s.len >= 1 &&
+           s.len <= HOOK_NAME_MAX && text_ok(s, HOOK_NAME_MAX, false);
+}
+
+static void hooks_validate(const char *tenant, const de_backend_json *value,
+                           de_backend_config_errors *errs, void *user) {
+    (void)tenant;
+    (void)user;
+    if (!value)
+        return;
+    if (!is_object(value)) {
+        de_backend_config_error(errs, "hooks", "must be an object");
+        return;
+    }
+    for (u32 i = 0; i < de_backend_json_count(value); ++i) {
+        const de_str key = de_backend_json_key_at(value, i);
+        const de_backend_json *v = de_backend_json_at(value, i);
+        i64 n = 0;
+        de_backend_hook_result pd;
+        if (de_str_eq(key, DE_STR("timeout_ms"))) {
+            if (!de_backend_json_i64(v, &n) || n < 1 || n > (i64)HOOK_TIMEOUT_MAX_MS)
+                de_backend_config_error(errs, "hooks.timeout_ms", "must be 1..60000");
+        } else if (de_str_eq(key, DE_STR("memory_bytes"))) {
+            if (!de_backend_json_i64(v, &n) || n < (i64)HOOK_MEMORY_MIN ||
+                n > (i64)HOOK_MEMORY_MAX)
+                de_backend_config_error(errs, "hooks.memory_bytes", "must be 65536..1073741824");
+        } else if (de_str_eq(key, DE_STR("publish_default"))) {
+            if (!publish_default_from(v, &pd))
+                de_backend_config_error(errs, "hooks.publish_default",
+                                        "must be \"allow\", \"review\" or \"deny\"");
+        } else if (de_str_eq(key, DE_STR("module"))) {
+            if (!hook_name_ok(v))
+                de_backend_config_error(errs, "hooks.module", "must be 1..64 bytes of text");
+        } else if (de_str_eq(key, DE_STR("session_plugin"))) {
+            if (!hook_name_ok(v))
+                de_backend_config_error(errs, "hooks.session_plugin",
+                                        "must be 1..64 bytes of text");
+        } else {
+            de_backend_config_error(errs, "hooks", "unknown key");
+        }
+    }
+}
+
+static de_result hooks_apply(const char *tenant, const de_backend_json *value, void *user) {
+    de_backend_content *c = user;
+    const de_str t = de_str_from_cstr(tenant);
+    DE_TRY(tq(c->db, "DELETE FROM content_hook_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    if (!value)
+        return DE_OK;
+    i64 timeout = 0, memory = 0;
+    de_backend_hook_result pd = DE_BACKEND_HOOK_ALLOW;
+    const bool has_t = de_backend_json_i64(de_backend_json_get(value, "timeout_ms"), &timeout);
+    const bool has_m = de_backend_json_i64(de_backend_json_get(value, "memory_bytes"), &memory);
+    const bool has_p = publish_default_from(de_backend_json_get(value, "publish_default"), &pd);
+    const de_backend_json *mod = de_backend_json_get(value, "module");
+    const de_backend_json *plug = de_backend_json_get(value, "session_plugin");
+    const arg args[] = {has_t ? AI(timeout) : ANULL, has_m ? AI(memory) : ANULL,
+                        has_p ? AI(pd) : ANULL, mod ? AS(de_backend_json_string(mod)) : ANULL,
+                        plug ? AS(de_backend_json_string(plug)) : ANULL};
+    return tq(c->db,
+              "INSERT INTO content_hook_config(tenant, timeout_ms, memory_bytes, publish_default,"
+              " module, session_plugin) VALUES(?1,?2,?3,?4,?5,?6)",
+              t, args, 5, NULL, NULL);
+}
+
+static void hooks_remove(const char *tenant, void *user) {
+    de_backend_content *c = user;
+    if (tq(c->db, "DELETE FROM content_hook_config WHERE tenant = ?1", de_str_from_cstr(tenant),
+           NULL, 0, NULL, NULL) != DE_OK)
+        de_error_clear();
+}
+
+static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limits *l) {
+    l->timeout_ms = HOOK_TIMEOUT_DEFAULT_MS;
+    l->memory_bytes = HOOK_MEMORY_DEFAULT;
+    l->publish_default = DE_BACKEND_HOOK_ALLOW;
+    de_backend_stmt *st = NULL;
+    DE_TRY(tstmt(c->db,
+                 "SELECT timeout_ms, memory_bytes, publish_default FROM content_hook_config"
+                 " WHERE tenant = ?1",
+                 tenant, NULL, 0, &st));
+    bool row = false;
+    const de_result r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row) {
+        if (!de_backend_stmt_column_is_null(st, 0))
+            l->timeout_ms = (u32)de_backend_stmt_column_i64(st, 0);
+        if (!de_backend_stmt_column_is_null(st, 1))
+            l->memory_bytes = (u64)de_backend_stmt_column_i64(st, 1);
+        if (!de_backend_stmt_column_is_null(st, 2))
+            l->publish_default = (de_backend_hook_result)de_backend_stmt_column_i64(st, 2);
+    }
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+/* ---------- Metadata schema (DBE-R24) ---------- */
+
+static const char *mkind_name(mkind k) {
+    switch (k) {
+    case MK_BOOL: return "boolean";
+    case MK_INT: return "integer";
+    case MK_NUMBER: return "number";
+    default: return "string";
+    }
+}
+
+static const mfield *meta_field(const ctype *t, de_str name) {
+    for (u32 i = 0; i < t->meta_count; ++i) {
+        if (de_str_eq(name, de_str_from_cstr(t->meta[i].name)))
+            return &t->meta[i];
+    }
+    return NULL;
+}
+
+/* Derives the metadata fields of `t` from its reflected struct. */
+static de_result derive_schema(ctype *t, const de_backend_content_type_desc *d) {
+    if (!d->registry && !d->schema_type)
+        return DE_OK;
+    if (!d->registry || !d->schema_type)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_content_register_type: registry and schema_type go together");
+    const de_type_id id = de_type_find(d->registry, d->schema_type);
+    const de_type_desc *td = de_type_get(d->registry, id);
+    if (!td)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_content_register_type: no reflected type '%s'",
+                       d->schema_type);
+    u32 n = 0;
+    const de_field_info *f = de_type_fields(d->registry, id, &n);
+    for (u32 i = 0; i < n; ++i) {
+        if (!(f[i].flags & DE_FIELD_SERIALIZE))
+            continue;
+        if (t->meta_count >= META_FIELDS_MAX || strlen(f[i].name) > META_NAME_MAX)
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_backend_content_register_type: '%s' has too many fields or a "
+                           "name over 47 bytes",
+                           d->schema_type);
+        mfield *m = &t->meta[t->meta_count];
+        memset(m, 0, sizeof *m);
+        snprintf(m->name, sizeof m->name, "%s", f[i].name);
+        m->flags = f[i].flags;
+        switch (f[i].kind) {
+        case DE_FK_BOOL: m->kind = MK_BOOL; break;
+        case DE_FK_I8: m->kind = MK_INT, m->ranged = true, m->min = -128.0, m->max = 127.0; break;
+        case DE_FK_I16:
+            m->kind = MK_INT, m->ranged = true, m->min = -32768.0, m->max = 32767.0;
+            break;
+        case DE_FK_I32:
+            m->kind = MK_INT, m->ranged = true, m->min = -2147483648.0, m->max = 2147483647.0;
+            break;
+        case DE_FK_U8: m->kind = MK_INT, m->ranged = true, m->min = 0.0, m->max = 255.0; break;
+        case DE_FK_U16: m->kind = MK_INT, m->ranged = true, m->min = 0.0, m->max = 65535.0; break;
+        case DE_FK_U32:
+            m->kind = MK_INT, m->ranged = true, m->min = 0.0, m->max = 4294967295.0;
+            break;
+        case DE_FK_U64: m->kind = MK_INT, m->ranged = true, m->min = 0.0, m->max = 9.2e18; break;
+        case DE_FK_I64:
+        case DE_FK_ENUM:
+        case DE_FK_FLAGS: m->kind = MK_INT; break;
+        case DE_FK_F32:
+        case DE_FK_F64: m->kind = MK_NUMBER; break;
+        case DE_FK_STRING:
+            m->kind = MK_STRING;
+            m->max_len = f[i].size ? f[i].size - 1u : 0u;
+            break;
+        default:
+            return DE_FAIL(DE_ERR_UNSUPPORTED,
+                           "de_backend_content_register_type: field '%s.%s' is not a bool, "
+                           "number or char[N]",
+                           d->schema_type, f[i].name);
+        }
+        if (f[i].attrs.min < f[i].attrs.max && (m->kind == MK_INT || m->kind == MK_NUMBER)) {
+            m->ranged = true;
+            m->min = f[i].attrs.min;
+            m->max = f[i].attrs.max;
+        }
+        t->meta_count++;
+    }
+    t->has_schema = true;
+    t->schema_version = td->version ? td->version : 1u;
+    return DE_OK;
+}
+
+/* "name:kind;" for every field: what a schema change is compared by. */
+static void schema_sig(const ctype *t, char *out, size_t cap) {
+    size_t n = 0;
+    out[0] = '\0';
+    for (u32 i = 0; i < t->meta_count && n < cap; ++i) {
+        const int w = snprintf(out + n, cap - n, "%s:%s;", t->meta[i].name,
+                               mkind_name(t->meta[i].kind));
+        if (w < 0)
+            break;
+        n += (size_t)w;
+    }
+}
+
+/* Every "name:kind;" entry of `old` is in `now`: only fields were added. */
+static bool sig_compatible(de_str old, const char *now) {
+    size_t at = 0;
+    while (at < old.len) {
+        size_t end = at;
+        while (end < old.len && old.ptr[end] != ';')
+            ++end;
+        if (end >= old.len)
+            return false;
+        char entry[META_NAME_MAX + 16];
+        const size_t len = end - at + 1;
+        if (len >= sizeof entry)
+            return false;
+        memcpy(entry, old.ptr + at, len);
+        entry[len] = '\0';
+        /* Match a whole entry: at the start or after a ';'. */
+        bool found = false;
+        for (const char *p = strstr(now, entry); p; p = strstr(p + 1, entry)) {
+            if (p == now || p[-1] == ';') {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+        at = end + 1;
+    }
+    return true;
+}
+
+/* Checks `m` against the schema. On failure names the field and the expected type. */
+static bool meta_valid(const ctype *t, const de_backend_json *m, de_str *field,
+                       const char **expected) {
+    *field = (de_str){NULL, 0};
+    if (!is_object(m)) {
+        *expected = "object";
+        return false;
+    }
+    for (u32 i = 0; i < de_backend_json_count(m); ++i) {
+        const de_str key = de_backend_json_key_at(m, i);
+        const de_backend_json *v = de_backend_json_at(m, i);
+        const mfield *f = meta_field(t, key);
+        *field = key;
+        if (!f) {
+            *expected = "no such field";
+            return false;
+        }
+        *expected = mkind_name(f->kind);
+        const de_backend_json_type ty = de_backend_json_type_of(v);
+        i64 n = 0;
+        switch (f->kind) {
+        case MK_BOOL:
+            if (ty != DE_BACKEND_JSON_TRUE && ty != DE_BACKEND_JSON_FALSE)
+                return false;
+            break;
+        case MK_INT:
+            if (!de_backend_json_i64(v, &n) ||
+                (f->ranged && ((f64)n < f->min || (f64)n > f->max)))
+                return false;
+            break;
+        case MK_NUMBER: {
+            if (ty != DE_BACKEND_JSON_NUMBER)
+                return false;
+            const f64 x = de_backend_json_number(v);
+            if (!isfinite(x) || (f->ranged && (x < f->min || x > f->max)))
+                return false;
+            break;
+        }
+        default: {
+            const de_str sv = de_backend_json_string(v);
+            if (ty != DE_BACKEND_JSON_STRING || sv.len > f->max_len ||
+                !text_ok(sv, f->max_len, true))
+                return false;
+            break;
+        }
+        }
+    }
+    *field = (de_str){NULL, 0};
+    return true;
+}
+
+/* 422 invalid_metadata {"field","expected"} (DBE-R24.AC1). */
+static void fail_metadata(de_backend_content *c, de_backend_response *resp, de_str field,
+                          const char *expected) {
+    de_backend_jw *jw = NULL;
+    de_str text = {NULL, 0};
+    if (de_backend_jw_create(c->alloc, &jw) == DE_OK) {
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("field"));
+        de_backend_jw_string(jw, field);
+        de_backend_jw_key(jw, DE_STR("expected"));
+        de_backend_jw_cstr(jw, expected);
+        de_backend_jw_object_end(jw);
+        if (de_backend_jw_text(jw, &text) != DE_OK)
+            text = (de_str){NULL, 0};
+    }
+    de_backend_respond_error(resp, 422, "invalid_metadata",
+                             "the metadata does not match the content type's schema", text);
+    de_backend_jw_destroy(jw);
+    de_error_clear();
+}
+
+/* Reads the body's optional "metadata": checks it and writes it as JSON text into `jw`.
+ * 0: absent; 1: present and valid (`*text` set, owned by `jw`); -1: answered. */
+static int read_metadata(de_backend_content *c, const ctype *t, const de_backend_json *body,
+                         de_backend_response *resp, de_backend_jw **jw, de_str *text) {
+    const de_backend_json *m = de_backend_json_get(body, "metadata");
+    *jw = NULL;
+    *text = (de_str){NULL, 0};
+    if (!m)
+        return 0;
+    if (!t || !t->has_schema) {
+        fail_metadata(c, resp, (de_str){NULL, 0}, "no metadata (the type has no schema)");
+        return -1;
+    }
+    de_str field;
+    const char *expected = NULL;
+    if (!meta_valid(t, m, &field, &expected)) {
+        fail_metadata(c, resp, field, expected);
+        return -1;
+    }
+    if (de_backend_jw_create(c->alloc, jw) != DE_OK) {
+        fail(resp, 503, "out_of_memory", "out of memory");
+        return -1;
+    }
+    de_backend_jw_value(*jw, m);
+    if (de_backend_jw_text(*jw, text) != DE_OK || text->len > META_TEXT_MAX) {
+        de_backend_jw_destroy(*jw);
+        *jw = NULL;
+        de_error_clear();
+        fail_metadata(c, resp, (de_str){NULL, 0}, "at most 4096 bytes of JSON");
+        return -1;
+    }
+    return 1;
+}
+
+static void write_schema(const ctype *t, const policy *pol, de_backend_jw *jw) {
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("type"));
+    de_backend_jw_cstr(jw, t->id);
+    de_backend_jw_key(jw, DE_STR("version"));
+    de_backend_jw_i64(jw, t->has_schema ? (i64)t->schema_version : 0);
+    de_backend_jw_key(jw, DE_STR("schema"));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("$schema"));
+    de_backend_jw_cstr(jw, "https://json-schema.org/draft/2020-12/schema");
+    de_backend_jw_key(jw, DE_STR("type"));
+    de_backend_jw_cstr(jw, "object");
+    de_backend_jw_key(jw, DE_STR("additionalProperties"));
+    de_backend_jw_bool(jw, false);
+    de_backend_jw_key(jw, DE_STR("properties"));
+    de_backend_jw_object_begin(jw);
+    for (u32 i = 0; i < t->meta_count; ++i) {
+        const mfield *f = &t->meta[i];
+        de_backend_jw_key(jw, de_str_from_cstr(f->name));
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("type"));
+        de_backend_jw_cstr(jw, mkind_name(f->kind));
+        if (f->ranged) {
+            de_backend_jw_key(jw, DE_STR("minimum"));
+            de_backend_jw_f64(jw, f->min);
+            de_backend_jw_key(jw, DE_STR("maximum"));
+            de_backend_jw_f64(jw, f->max);
+        }
+        if (f->kind == MK_STRING) {
+            de_backend_jw_key(jw, DE_STR("maxLength"));
+            de_backend_jw_i64(jw, f->max_len);
+        }
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_object_end(jw);
+    de_backend_jw_object_end(jw);
+    de_backend_jw_key(jw, DE_STR("filters"));
+    de_backend_jw_array_begin(jw);
+    for (u32 i = 0; i < t->meta_count; ++i) {
+        const mfield *f = &t->meta[i];
+        if (!(f->flags & (DE_FIELD_SEARCHABLE | DE_FIELD_FILTER)))
+            continue;
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("field"));
+        de_backend_jw_cstr(jw, f->name);
+        de_backend_jw_key(jw, DE_STR("param"));
+        char param[META_NAME_MAX + 8];
+        snprintf(param, sizeof param, "meta.%s", f->name);
+        de_backend_jw_cstr(jw, param);
+        de_backend_jw_key(jw, DE_STR("match"));
+        de_backend_jw_cstr(jw, (f->flags & DE_FIELD_SEARCHABLE) && f->kind == MK_STRING
+                                   ? "search"
+                                   : "exact");
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_array_end(jw);
+    if (pol) {
+        de_backend_jw_key(jw, DE_STR("limits"));
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("max_version_bytes"));
+        de_backend_jw_i64(jw, pol->max_bytes);
+        de_backend_jw_key(jw, DE_STR("states"));
+        de_backend_jw_array_begin(jw);
+        for (u32 st = 0; st < (u32)DE_BACKEND_LISTING_COUNT_; ++st) {
+            if (pol->allowed & (1u << st))
+                de_backend_jw_cstr(jw, de_backend_listing_name((de_backend_listing)st));
+        }
+        de_backend_jw_array_end(jw);
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_object_end(jw);
+}
+
+/* Rewrites every item's metadata of `t` with the type's migrate_metadata hook. */
+static de_result migrate_items(de_backend_content *c, const ctype *t, u32 from_version) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(c->db,
+                                 "SELECT id, metadata FROM content_item WHERE type = ?1"
+                                 " AND (?2 = '' OR tenant = ?2)",
+                                 &st));
+    const arg sel[] = {AC(t->id), AC(t->tenant)};
+    de_result r = bind_args(st, 1, sel, 2);
+    while (r == DE_OK) {
+        bool row = false;
+        r = de_backend_stmt_step(st, &row);
+        if (r != DE_OK || !row)
+            break;
+        const i64 id = de_backend_stmt_column_i64(st, 0);
+        de_backend_jw *jw = NULL;
+        r = de_backend_jw_create(c->alloc, &jw);
+        if (r != DE_OK)
+            break;
+        r = t->d.migrate_metadata(from_version, de_backend_stmt_column_text(st, 1), jw,
+                                  t->d.user);
+        de_str text = {NULL, 0};
+        if (r == DE_OK)
+            r = de_backend_jw_text(jw, &text);
+        de_backend_json_doc *doc = NULL;
+        if (r == DE_OK)
+            r = de_backend_json_parse(c->alloc, text, 4, &doc, NULL);
+        de_str field;
+        const char *expected = NULL;
+        if (r == DE_OK && (text.len > META_TEXT_MAX ||
+                           !meta_valid(t, de_backend_json_doc_root(doc), &field, &expected)))
+            r = DE_FAIL(DE_ERR_VERSION_MISMATCH,
+                        "de_backend_content_register_type: migrate_metadata wrote metadata that "
+                        "does not match '%s'",
+                        t->id);
+        if (r == DE_OK) {
+            const arg upd[] = {AS(text), AI(id)};
+            r = q(c->db, "UPDATE content_item SET metadata = ?1 WHERE id = ?2", upd, 2);
+        }
+        de_backend_json_doc_destroy(doc);
+        de_backend_jw_destroy(jw);
+    }
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+/* Compares the schema with the one stored for this type (DBE-R24): the first registration
+ * stores it; adding fields is compatible; any other change needs migrate_metadata and a
+ * higher reflected version, else DE_ERR_VERSION_MISMATCH. */
+static de_result schema_sync(de_backend_content *c, const ctype *t) {
+    char sig[META_SIG_MAX];
+    schema_sig(t, sig, sizeof sig);
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(c->db,
+                                 "SELECT version, fields FROM content_schema WHERE tenant = ?1"
+                                 " AND type = ?2",
+                                 &st));
+    const arg key[] = {AC(t->tenant), AC(t->id)};
+    de_result r = bind_args(st, 1, key, 2);
+    bool row = false;
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    u32 old_version = 0;
+    bool same = false, compatible = false;
+    if (r == DE_OK && row) {
+        old_version = (u32)de_backend_stmt_column_i64(st, 0);
+        const de_str old = de_backend_stmt_column_text(st, 1);
+        same = de_str_eq(old, de_str_from_cstr(sig));
+        compatible = sig_compatible(old, sig);
+    }
+    de_backend_stmt_finalize(st);
+    DE_TRY(r);
+    if (row && same)
+        return DE_OK;
+    if (row && !compatible) {
+        if (!t->d.migrate_metadata || t->schema_version <= old_version)
+            return DE_FAIL(DE_ERR_VERSION_MISMATCH,
+                           "de_backend_content_register_type: '%s' changed its metadata schema "
+                           "in a way that needs migrate_metadata and a higher version",
+                           t->id);
+        DE_TRY(de_backend_db_begin(c->db));
+        r = migrate_items(c, t, old_version);
+        if (r != DE_OK) {
+            de_backend_db_rollback(c->db);
+            return r;
+        }
+    } else {
+        DE_TRY(de_backend_db_begin(c->db));
+    }
+    const arg ins[] = {AC(t->tenant), AC(t->id), AI(t->schema_version), AC(sig)};
+    r = q(c->db,
+          "INSERT INTO content_schema(tenant, type, version, fields) VALUES(?1,?2,?3,?4)"
+          " ON CONFLICT(tenant, type) DO UPDATE SET version = excluded.version,"
+          " fields = excluded.fields",
+          ins, 4);
+    if (r != DE_OK) {
+        de_backend_db_rollback(c->db);
+        return r;
+    }
+    return de_backend_db_commit(c->db);
+}
+
 /* ---------- Tenant data: export and purge (DBE-R41) ---------- */
 
 typedef struct table_dump {
@@ -600,10 +1178,11 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
     static const table_dump tables[] = {
         {"items",
          "SELECT id, type, owner, title, description, tags, state, prev_state, latest,"
-         " listed_version, created_at, updated_at FROM content_item WHERE tenant = ?1 ORDER BY id",
+         " listed_version, created_at, updated_at, metadata FROM content_item WHERE tenant = ?1"
+         " ORDER BY id",
          "id,type,owner,title,description,tags,state,prev_state,latest,listed_version,created_at,"
-         "updated_at",
-         "ititttiiiiii"},
+         "updated_at,metadata",
+         "ititttiiiiiit"},
         {"versions",
          "SELECT item_id, version, hash, size, changelog, published, created_at, collected_at,"
          " data FROM content_version WHERE tenant = ?1 ORDER BY item_id, version",
@@ -656,6 +1235,7 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     DE_TRY(tq(db, "DELETE FROM content_notice WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_version WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM content_hook_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     return tq(db, "DELETE FROM content_type_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
 }
 
@@ -677,22 +1257,113 @@ de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant
 
 /* ---------- Hooks ---------- */
 
+typedef enum hook_fault { HOOK_FAULT_NONE = 0, HOOK_FAULT_TIMEOUT, HOOK_FAULT_MEMORY } hook_fault;
+
 typedef struct hook_run {
     de_backend_hook_result result;
+    hook_fault fault;
     de_backend_hook_reasons reasons;
 } hook_run;
 
-static void run_hook(de_backend_content_hook_fn fn, const de_backend_content_ctx *ctx, void *user,
-                     hook_run *out) {
+/* The allocator a hook gets in ctx->alloc: refuses past the tenant's memory_bytes. */
+typedef struct hook_mem {
+    de_allocator a;
+    const de_allocator *parent;
+    u64 used, cap;
+    bool refused;
+} hook_mem;
+
+static void *hook_mem_alloc(void *user, size_t size, size_t align, u32 tag) {
+    hook_mem *m = user;
+    if (size > m->cap - m->used) {
+        m->refused = true;
+        (void)DE_FAIL(DE_ERR_OUT_OF_MEMORY, "content hook: over its memory_bytes limit");
+        return NULL;
+    }
+    void *p = DE_ALLOC(m->parent, size, align, tag);
+    if (p)
+        m->used += size;
+    return p;
+}
+
+static void *hook_mem_realloc(void *user, void *ptr, size_t old_size, size_t new_size,
+                              size_t align, u32 tag) {
+    hook_mem *m = user;
+    if (new_size > old_size && new_size - old_size > m->cap - m->used) {
+        m->refused = true;
+        (void)DE_FAIL(DE_ERR_OUT_OF_MEMORY, "content hook: over its memory_bytes limit");
+        return NULL;
+    }
+    void *p = DE_REALLOC(m->parent, ptr, old_size, new_size, align, tag);
+    if (p) {
+        m->used -= ptr ? old_size : 0;
+        m->used += new_size;
+    }
+    return p;
+}
+
+static void hook_mem_free(void *user, void *ptr, size_t size) {
+    hook_mem *m = user;
+    if (!ptr)
+        return;
+    DE_FREE(m->parent, ptr, size);
+    m->used -= size <= m->used ? size : m->used;
+}
+
+static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limits *l);
+
+/* Runs one hook under the tenant's limits (DBE-R25). With no hook, the answer is ALLOW, or
+ * the tenant's publish_default when `publish` is set (DBE-R25.AC3). A run past timeout_ms is
+ * refused (hook_timeout); so is one that asked for more than memory_bytes. */
+static void run_hook(de_backend_content *c, de_backend_content_hook_fn fn,
+                     const de_backend_content_ctx *ctx, void *user, bool publish, hook_run *out) {
     out->reasons.count = 0;
-    out->result = fn ? fn(ctx, &out->reasons, user) : DE_BACKEND_HOOK_ALLOW;
+    out->fault = HOOK_FAULT_NONE;
+    out->result = DE_BACKEND_HOOK_ALLOW;
+    if (!fn && !publish)
+        return;
+    hook_limits lim;
+    if (hook_limits_of(c, de_str_from_cstr(ctx->tenant), &lim) != DE_OK) {
+        de_error_clear();
+        out->result = DE_BACKEND_HOOK_ERROR;
+        return;
+    }
+    if (!fn) {
+        out->result = lim.publish_default;
+        return;
+    }
+    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL}, c->alloc, 0,
+                    lim.memory_bytes, false};
+    mem.a.user = &mem;
+    de_backend_content_ctx x = *ctx;
+    x.alloc = &mem.a;
+    x.timeout_ms = lim.timeout_ms;
+    x.memory_bytes = lim.memory_bytes;
+    const u64 t0 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
+    out->result = fn(&x, &out->reasons, user);
+    const u64 t1 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
     if ((u32)out->result > (u32)DE_BACKEND_HOOK_ERROR)
         out->result = DE_BACKEND_HOOK_ERROR;
+    if (t1 - t0 > (u64)lim.timeout_ms * 1000000u) {
+        out->fault = HOOK_FAULT_TIMEOUT;
+        out->result = DE_BACKEND_HOOK_ERROR;
+    } else if (mem.refused) {
+        out->fault = HOOK_FAULT_MEMORY;
+        out->result = DE_BACKEND_HOOK_ERROR;
+    }
 }
 
 /* Answers a refused hook: 503 for an error, else `status` `code` with {"reasons":[...]}. */
 static void fail_hook(de_backend_content *c, de_backend_response *resp, const hook_run *h,
                       u16 status, const char *code, const char *msg) {
+    if (h->fault == HOOK_FAULT_TIMEOUT) {
+        fail(resp, 503, "hook_timeout", "the game's content hook ran past its time limit");
+        return;
+    }
+    if (h->fault == HOOK_FAULT_MEMORY) {
+        fail(resp, 503, "hook_memory_limit", "the game's content hook ran past its memory limit");
+        return;
+    }
     if (h->result == DE_BACKEND_HOOK_ERROR) {
         fail(resp, 503, "hook_failed", "the game's content hook failed");
         return;
@@ -729,6 +1400,7 @@ typedef struct item {
     de_backend_listing state, prev_state;
     char type[TYPE_ID_MAX + 1];
     char share[32];
+    char metadata[META_TEXT_MAX + 1];
 } item;
 
 static bool start(de_backend_content *c, de_backend_request *req, de_backend_response *resp,
@@ -748,8 +1420,8 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
     de_backend_stmt *st = NULL;
     const arg args[] = {AI(id)};
     if (tstmt(rc->c->db,
-              "SELECT id, owner, latest, listed_version, state, prev_state, type, share_code"
-              " FROM content_item WHERE tenant = ?1 AND id = ?2",
+              "SELECT id, owner, latest, listed_version, state, prev_state, type, share_code,"
+              " metadata FROM content_item WHERE tenant = ?1 AND id = ?2",
               rc->tenant, args, 1, &st) != DE_OK) {
         fail_db(rc->c, resp, false);
         return 1;
@@ -765,6 +1437,8 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
         it->prev_state = (de_backend_listing)de_backend_stmt_column_i64(st, 5);
         (void)to_cstr(de_backend_stmt_column_text(st, 6), it->type, sizeof it->type);
         (void)to_cstr(de_backend_stmt_column_text(st, 7), it->share, sizeof it->share);
+        if (!to_cstr(de_backend_stmt_column_text(st, 8), it->metadata, sizeof it->metadata))
+            snprintf(it->metadata, sizeof it->metadata, "{}");
     }
     de_backend_stmt_finalize(st);
     if (r != DE_OK) {
@@ -816,7 +1490,8 @@ static bool visible(reqctx *rc, de_backend_request *req, de_backend_response *re
     "SELECT i.id, i.type, i.owner, i.title, i.description, i.tags, i.state, i.latest,"           \
     " i.listed_version, i.share_code, i.created_at, i.updated_at,"                               \
     " coalesce((SELECT avg(r.stars) FROM content_rating r WHERE r.item_id = i.id), 0),"          \
-    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id) FROM content_item i"
+    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id), i.metadata"                \
+    " FROM content_item i"
 
 static void write_tags(de_backend_jw *jw, de_str tags) {
     de_backend_jw_array_begin(jw);
@@ -832,7 +1507,8 @@ static void write_tags(de_backend_jw *jw, de_str tags) {
 }
 
 /* Writes the ITEM_SELECT row as an item. The owner also sees share_code and latest. */
-static void write_item(de_backend_jw *jw, de_backend_stmt *st, i64 caller) {
+static void write_item(de_backend_jw *jw, de_backend_stmt *st, i64 caller,
+                       const de_allocator *alloc) {
     const bool owner = de_backend_stmt_column_i64(st, 2) == caller;
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("id"));
@@ -869,6 +1545,17 @@ static void write_item(de_backend_jw *jw, de_backend_stmt *st, i64 caller) {
     de_backend_jw_key(jw, DE_STR("count"));
     de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 13));
     de_backend_jw_object_end(jw);
+    /* The metadata was written canonical by read_metadata (DBE-R24). */
+    de_backend_json_doc *doc = NULL;
+    de_backend_jw_key(jw, DE_STR("metadata"));
+    if (de_backend_json_parse(alloc, de_backend_stmt_column_text(st, 14), 4, &doc, NULL) == DE_OK)
+        de_backend_jw_value(jw, de_backend_json_doc_root(doc));
+    else {
+        de_error_clear();
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_json_doc_destroy(doc);
     de_backend_jw_object_end(jw);
 }
 
@@ -887,7 +1574,7 @@ static void respond_item(reqctx *rc, de_backend_response *resp, u16 status, i64 
         fail_db(rc->c, resp, false);
         return;
     }
-    write_item(de_backend_respond_writer(resp, status), st, rc->caller);
+    write_item(de_backend_respond_writer(resp, status), st, rc->caller, rc->c->alloc);
     de_backend_stmt_finalize(st);
 }
 
@@ -906,7 +1593,7 @@ static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt
         }
         if (!row)
             break;
-        write_item(jw, st, rc->caller);
+        write_item(jw, st, rc->caller, rc->c->alloc);
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
@@ -974,31 +1661,127 @@ static void h_create(de_backend_request *req, de_backend_response *resp, void *u
         fail(resp, 400, "invalid_type", "type must name a content type");
         return;
     }
-    if (!find_type(rc.c, rc.tenant, type)) {
+    const ctype *t = find_type(rc.c, rc.tenant, type);
+    if (!t) {
         fail(resp, 422, "unknown_type", "this game has no such content type");
         return;
     }
     item_fields f;
     if (!read_fields(body, true, resp, &f))
         return;
+    de_backend_jw *mjw = NULL;
+    de_str meta = {NULL, 0};
+    if (read_metadata(rc.c, t, body, resp, &mjw, &meta) < 0)
+        return;
+    if (!meta.len)
+        meta = DE_STR("{}");
     u8 raw[SHARE_BYTES];
     char share[32];
     if (de__backend_random(raw, sizeof raw) != DE_OK) {
+        de_backend_jw_destroy(mjw);
         fail_db(rc.c, resp, false);
         return;
     }
     share[de__b64url_encode(raw, sizeof raw, share)] = '\0';
     const i64 now = now_s(rc.c);
     const arg args[] = {AS(type),          AI(rc.caller), AS(f.title), AS(f.description),
-                        AC(f.tags),        AI(DE_BACKEND_LISTING_DRAFT), AC(share), AI(now)};
-    if (tq(rc.c->db,
+                        AC(f.tags),        AI(DE_BACKEND_LISTING_DRAFT), AC(share), AI(now),
+                        AS(meta)};
+    const de_result ins =
+        tq(rc.c->db,
            "INSERT INTO content_item(tenant, type, owner, title, description, tags, state,"
-           " share_code, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
-           rc.tenant, args, 8, NULL, NULL) != DE_OK) {
+           " share_code, created_at, updated_at, metadata)"
+           " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10)",
+           rc.tenant, args, 9, NULL, NULL);
+    de_backend_jw_destroy(mjw);
+    if (ins != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
     respond_item(&rc, resp, 201, de_backend_db_last_insert_id(rc.c->db));
+}
+
+/* One meta.<field> filter of browse: mode 0 unused, 1 text equal, 2 text contains (case
+ * folded), 3 number equal. */
+typedef struct browse_filter {
+    char path[META_NAME_MAX + 3];
+    de_str value;
+    i64 mode;
+} browse_filter;
+
+#define BROWSE_FILTERS                                                                             \
+                " AND (?8 = 0 OR (?8 = 1 AND CAST(json_extract(i.metadata, ?6) AS TEXT) = ?7)"\
+                " OR (?8 = 2 AND instr(lower(CAST(json_extract(i.metadata, ?6) AS TEXT)),"\
+                " lower(?7)) > 0) OR (?8 = 3 AND json_extract(i.metadata, ?6) = CAST(?7 AS REAL)))"\
+                " AND (?11 = 0 OR (?11 = 1 AND CAST(json_extract(i.metadata, ?9) AS TEXT) = ?10)"\
+                " OR (?11 = 2 AND instr(lower(CAST(json_extract(i.metadata, ?9) AS TEXT)),"\
+                " lower(?10)) > 0) OR (?11 = 3 AND json_extract(i.metadata, ?9) = CAST(?10 AS REAL)))"\
+                " AND (?14 = 0 OR (?14 = 1 AND CAST(json_extract(i.metadata, ?12) AS TEXT) = ?13)"\
+                " OR (?14 = 2 AND instr(lower(CAST(json_extract(i.metadata, ?12) AS TEXT)),"\
+                " lower(?13)) > 0) OR (?14 = 3 AND json_extract(i.metadata, ?12) = CAST(?13 AS REAL)))"\
+                " AND (?17 = 0 OR (?17 = 1 AND CAST(json_extract(i.metadata, ?15) AS TEXT) = ?16)"\
+                " OR (?17 = 2 AND instr(lower(CAST(json_extract(i.metadata, ?15) AS TEXT)),"\
+                " lower(?16)) > 0) OR (?17 = 3 AND json_extract(i.metadata, ?15) = CAST(?16 AS REAL)))"
+
+static bool read_filters(reqctx *rc, de_backend_request *req, de_backend_response *resp,
+                         de_str type, browse_filter *flt) {
+    memset(flt, 0, sizeof *flt * FILTERS_MAX);
+    for (u32 k = 0; k < FILTERS_MAX; ++k) {
+        flt[k].value = DE_STR("");
+        snprintf(flt[k].path, sizeof flt[k].path, "$"); /* unused slots still parse */
+    }
+    const ctype *t = NULL;
+    u32 used = 0;
+    de_str name, value;
+    for (u32 i = 0; de_backend_request_query_at(req, i, &name, &value); ++i) {
+        if (name.len < 5 || memcmp(name.ptr, "meta.", 5) != 0)
+            continue;
+        if (!type.len) {
+            fail(resp, 400, "invalid_filter", "a meta. filter needs type");
+            return false;
+        }
+        if (!t)
+            t = find_type(rc->c, rc->tenant, type);
+        const mfield *f =
+            t ? meta_field(t, (de_str){name.ptr + 5, name.len - 5}) : NULL;
+        if (!f || !(f->flags & (DE_FIELD_SEARCHABLE | DE_FIELD_FILTER))) {
+            fail(resp, 400, "invalid_filter", "the type has no such searchable field");
+            return false;
+        }
+        if (used >= FILTERS_MAX || value.len > FILTER_VALUE_MAX) {
+            fail(resp, 400, "invalid_filter", "at most 4 filters of at most 256 bytes");
+            return false;
+        }
+        browse_filter *b = &flt[used++];
+        snprintf(b->path, sizeof b->path, "$.%s", f->name);
+        b->value = value;
+        if (f->kind == MK_STRING) {
+            b->mode = (f->flags & DE_FIELD_SEARCHABLE) ? 2 : 1;
+        } else if (f->kind == MK_BOOL) {
+            if (!de_str_eq(value, DE_STR("true")) && !de_str_eq(value, DE_STR("false"))) {
+                fail(resp, 400, "invalid_filter", "a boolean filter is true or false");
+                return false;
+            }
+            b->value = de_str_eq(value, DE_STR("true")) ? DE_STR("1") : DE_STR("0");
+            b->mode = 3;
+        } else {
+            char num[64];
+            char *end = NULL;
+            if (!value.len || value.len >= sizeof num) {
+                fail(resp, 400, "invalid_filter", "a number filter needs a number");
+                return false;
+            }
+            memcpy(num, value.ptr, value.len);
+            num[value.len] = '\0';
+            const f64 x = strtod(num, &end);
+            if (*end != '\0' || !isfinite(x)) {
+                fail(resp, 400, "invalid_filter", "a number filter needs a number");
+                return false;
+            }
+            b->mode = 3;
+        }
+    }
+    return true;
 }
 
 static void h_browse(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -1016,21 +1799,39 @@ static void h_browse(de_backend_request *req, de_backend_response *resp, void *u
         fail(resp, 400, "invalid_sort", "sort is new or top");
         return;
     }
+    /* meta.<field> filters, for the type's searchable and filter fields (DBE-R24.AC2). */
+    browse_filter flt[FILTERS_MAX];
+    if (!read_filters(&rc, req, resp, type, flt))
+        return;
     /* Public items only: a link-shared item never appears here (DBE-R6.AC1). */
-    const arg args[] = {AS(type), AI(DE_BACKEND_LISTING_PUBLIC), AI(list_before(req)),
-                        AI(list_limit(req))};
+    const arg args[] = {AS(type),
+                        AI(DE_BACKEND_LISTING_PUBLIC),
+                        AI(list_before(req)),
+                        AI(list_limit(req)),
+                        AC(flt[0].path),
+                        AS(flt[0].value),
+                        AI(flt[0].mode),
+                        AC(flt[1].path),
+                        AS(flt[1].value),
+                        AI(flt[1].mode),
+                        AC(flt[2].path),
+                        AS(flt[2].value),
+                        AI(flt[2].mode),
+                        AC(flt[3].path),
+                        AS(flt[3].value),
+                        AI(flt[3].mode)};
     de_backend_stmt *st = NULL;
     const de_result r =
         top ? tstmt(rc.c->db,
                     ITEM_SELECT " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2) AND i.state = ?3"
-                                " AND i.listed_version > 0 AND i.id < ?4"
+                                " AND i.listed_version > 0 AND i.id < ?4" BROWSE_FILTERS
                                 " ORDER BY 13 DESC, 14 DESC, i.id DESC LIMIT ?5",
-                    rc.tenant, args, 4, &st)
+                    rc.tenant, args, 16, &st)
             : tstmt(rc.c->db,
                     ITEM_SELECT " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2)"
                                 " AND i.state = ?3 AND i.listed_version > 0 AND i.id < ?4"
-                                " ORDER BY i.id DESC LIMIT ?5",
-                    rc.tenant, args, 4, &st);
+                                BROWSE_FILTERS " ORDER BY i.id DESC LIMIT ?5",
+                    rc.tenant, args, 16, &st);
     if (r != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
@@ -1086,6 +1887,13 @@ static void h_patch(de_backend_request *req, de_backend_response *resp, void *us
     }
     if (!read_fields(body, false, resp, &f))
         return;
+    de_backend_jw *mjw = NULL;
+    de_str meta = {NULL, 0};
+    const int has_meta =
+        read_metadata(rc.c, find_type(rc.c, rc.tenant, de_str_from_cstr(it.type)), body, resp,
+                      &mjw, &meta);
+    if (has_meta < 0)
+        return;
     const arg args[] = {AI(it.id),
                         AI(f.has_title),
                         AS(f.title),
@@ -1093,13 +1901,19 @@ static void h_patch(de_backend_request *req, de_backend_response *resp, void *us
                         AS(f.description),
                         AI(f.has_tags),
                         AC(f.tags),
-                        AI(now_s(rc.c))};
-    if (tq(rc.c->db,
+                        AI(now_s(rc.c)),
+                        AI(has_meta > 0),
+                        AS(meta)};
+    const de_result upd =
+        tq(rc.c->db,
            "UPDATE content_item SET title = CASE WHEN ?3 THEN ?4 ELSE title END,"
            " description = CASE WHEN ?5 THEN ?6 ELSE description END,"
-           " tags = CASE WHEN ?7 THEN ?8 ELSE tags END, updated_at = ?9"
+           " tags = CASE WHEN ?7 THEN ?8 ELSE tags END, updated_at = ?9,"
+           " metadata = CASE WHEN ?10 THEN ?11 ELSE metadata END"
            " WHERE tenant = ?1 AND id = ?2",
-           rc.tenant, args, 8, NULL, NULL) != DE_OK) {
+           rc.tenant, args, 10, NULL, NULL);
+    de_backend_jw_destroy(mjw);
+    if (upd != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
@@ -1114,6 +1928,7 @@ static void ctx_init(de_backend_content_ctx *x, const reqctx *rc, const item *it
     x->type = it->type;
     x->item_id = it->id;
     x->account_id = rc->caller;
+    x->metadata = de_str_from_cstr(it->metadata);
 }
 
 static void h_add_version(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -1158,6 +1973,15 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
         fail(resp, 413, "version_too_large", "the version is larger than this type allows");
         return;
     }
+    /* New metadata is checked before the validator sees it (DBE-R24.AC1). */
+    de_backend_jw *mjw = NULL;
+    de_str meta = {NULL, 0};
+    const int has_meta = read_metadata(rc.c, t, body, resp, &mjw, &meta);
+    if (has_meta < 0)
+        return;
+    if (has_meta > 0)
+        (void)to_cstr(meta, it.metadata, sizeof it.metadata);
+    de_backend_jw_destroy(mjw);
     const size_t cap = data64.len + 1;
     u8 *data = (u8 *)DE_ALLOC(rc.c->alloc, cap, 1, rc.c->tag);
     if (!data) {
@@ -1181,7 +2005,7 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
     x.data = (de_str){(const char *)data, size};
     x.changelog = changelog;
     hook_run h;
-    run_hook(t->d.validate, &x, t->d.user, &h);
+    run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
     if (h.result != DE_BACKEND_HOOK_ALLOW) {
         DE_FREE(rc.c->alloc, data, cap);
         fail_hook(rc.c, resp, &h, 422, "invalid_content",
@@ -1217,11 +2041,11 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
                   "INSERT INTO content_version(tenant, item_id, version, hash, size, changelog,"
                   " data, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                   rc.tenant, a_ins, 7, NULL, NULL) == DE_OK;
-    const arg a_upd[] = {AI(it.id), AI(next), AI(now)};
+    const arg a_upd[] = {AI(it.id), AI(next), AI(now), AC(it.metadata)};
     ok = ok && tq(rc.c->db,
-                  "UPDATE content_item SET latest = ?3, updated_at = ?4"
+                  "UPDATE content_item SET latest = ?3, updated_at = ?4, metadata = ?5"
                   " WHERE tenant = ?1 AND id = ?2",
-                  rc.tenant, a_upd, 3, NULL, NULL) == DE_OK;
+                  rc.tenant, a_upd, 4, NULL, NULL) == DE_OK;
     ok = ok && de_backend_db_commit(rc.c->db) == DE_OK;
     DE_FREE(rc.c->alloc, data, cap);
     if (!ok) {
@@ -1462,14 +2286,14 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
         x.changelog = de_backend_stmt_column_text(st, 1);
         x.target = target;
         hook_run h;
-        run_hook(t->d.validate, &x, t->d.user, &h);
+        run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
         if (h.result != DE_BACKEND_HOOK_ALLOW) {
             de_backend_stmt_finalize(st);
             fail_hook(rc.c, resp, &h, 422, "invalid_content",
                       "the content type's validator refused it");
             return;
         }
-        run_hook(t->d.publish, &x, t->d.user, &h);
+        run_hook(rc.c, t->d.publish, &x, t->d.user, true, &h);
         if (h.result == DE_BACKEND_HOOK_DENY || h.result == DE_BACKEND_HOOK_ERROR) {
             de_backend_stmt_finalize(st);
             /* The deny reasons go back in the error details (DBE-R6.AC3). */
@@ -1572,7 +2396,7 @@ static void h_rate_put(de_backend_request *req, de_backend_response *resp, void 
     x.version = it.listed;
     hook_run h;
     if (pol.rating == RATE_HOOK) {
-        run_hook(t->d.rate_eligible, &x, t->d.user, &h);
+        run_hook(rc.c, t->d.rate_eligible, &x, t->d.user, false, &h);
         if (h.result != DE_BACKEND_HOOK_ALLOW && h.result != DE_BACKEND_HOOK_REVIEW) {
             fail_hook(rc.c, resp, &h, 403, "not_eligible", "you cannot rate this item yet");
             return;
@@ -1580,7 +2404,7 @@ static void h_rate_put(de_backend_request *req, de_backend_response *resp, void 
     }
     if (review.len) {
         x.text = review;
-        run_hook(t->d.text_filter, &x, t->d.user, &h);
+        run_hook(rc.c, t->d.text_filter, &x, t->d.user, false, &h);
         if (h.result != DE_BACKEND_HOOK_ALLOW) {
             fail_hook(rc.c, resp, &h, 422, "review_rejected", "the review text was refused");
             return;
@@ -2182,6 +3006,25 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     de_backend_jw_object_end(jw);
 }
 
+/* GET content-types/{type}: the type's metadata schema, filters and limits (DBE-R24.AC2). */
+static void h_type_schema(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    if (!start(user, req, resp, &rc))
+        return;
+    const de_str type = de_backend_request_param(req, "type");
+    const ctype *t = valid_type_id(type) ? find_type(rc.c, rc.tenant, type) : NULL;
+    if (!t) {
+        fail(resp, 404, "unknown_type", "this game has no such content type");
+        return;
+    }
+    policy pol;
+    if (policy_of(rc.c, rc.tenant, t, &pol) != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    write_schema(t, &pol, de_backend_respond_writer(resp, 200));
+}
+
 /* ---------- Public API ---------- */
 
 de_result de_backend_content_register_type(de_backend_content *c,
@@ -2205,11 +3048,31 @@ de_result de_backend_content_register_type(de_backend_content *c,
     if (c->type_count >= TYPES_MAX)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_content_register_type: too many types");
     ctype *t = &c->types[c->type_count++];
+    memset(t, 0, sizeof *t);
     snprintf(t->id, sizeof t->id, "%s", d->id);
     snprintf(t->tenant, sizeof t->tenant, "%s", tenant);
     t->d = *d;
     t->d.id = t->id;
     t->d.tenant = d->tenant ? t->tenant : NULL;
+    /* The metadata schema comes from the reflected struct (DBE-R24). */
+    de_result r = derive_schema(t, d);
+    if (r == DE_OK && t->has_schema)
+        r = schema_sync(c, t);
+    if (r != DE_OK)
+        c->type_count--;
+    return r;
+}
+
+de_result de_backend_content_write_schema(const de_backend_content *c, const char *tenant,
+                                          const char *type, de_backend_jw *jw) {
+    if (!c || !tenant || !type || !jw)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_content_write_schema: NULL argument");
+    const ctype *t = find_type(c, de_str_from_cstr(tenant), de_str_from_cstr(type));
+    if (!t)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_content_write_schema: no type '%s'", type);
+    policy pol;
+    DE_TRY(policy_of((de_backend_content *)c, de_str_from_cstr(tenant), t, &pol));
+    write_schema(t, &pol, jw);
     return DE_OK;
 }
 
@@ -2290,6 +3153,8 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
     c->tc = desc->tenancy;
     c->clock = desc->clock;
     c->clock_user = desc->clock_user;
+    c->hook_clock = desc->hook_clock;
+    c->hook_clock_user = desc->hook_clock_user;
     de_result r = de_backend_db_migrate(
         c->db, "content", k_content_migrations,
         (u32)(sizeof k_content_migrations / sizeof k_content_migrations[0]));
@@ -2297,6 +3162,11 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         const de_backend_tenant_section_desc sec = {"content", section_validate, section_apply,
                                                     section_remove, c};
         r = de_backend_tenancy_add_section(c->tc, &sec);
+    }
+    if (r == DE_OK) {
+        const de_backend_tenant_section_desc hooks = {"hooks", hooks_validate, hooks_apply,
+                                                      hooks_remove, c};
+        r = de_backend_tenancy_add_section(c->tc, &hooks);
     }
     if (r == DE_OK) {
         const de_backend_tenant_data_desc data = {"content", data_export, data_purge, c};
@@ -2334,6 +3204,7 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         {DE_BACKEND_POST, "moderation/accounts/{account_id}/{action}", h_account_action, 0,
          DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "moderation/audit", h_audit, 0, DE_BACKEND_CLASS_API},
+        {DE_BACKEND_GET, "content-types/{type}", h_type_schema, 0, DE_BACKEND_CLASS_API},
     };
     for (u32 i = 0; r == DE_OK && i < sizeof routes / sizeof routes[0]; ++i) {
         de_backend_route_desc rd = {0};

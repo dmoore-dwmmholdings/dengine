@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -283,4 +284,77 @@ de_result de__bs_connect(const char *addr, u16 port, de__bsock *out) {
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof one);
     *out = (de__bsock)fd;
     return DE_OK;
+}
+
+/* ---------- The client's blocking exchange (DENG-954) ---------- */
+
+static bool bc_send_all(int fd, const char *p, size_t n) {
+    while (n) {
+#if defined(MSG_NOSIGNAL)
+        const ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+#else
+        const ssize_t w = send(fd, p, n, 0);
+#endif
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+int de__bc_exchange(const char *host, u16 port, const de_str *pieces, u32 piece_count,
+                    de_str body, u32 timeout_ms, char *out, size_t cap, size_t *out_len) {
+    bs_addr a;
+    *out_len = 0;
+    if (!parse_addr(host, port, &a, NULL))
+        return 1;
+    const int fd = socket(a.af, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    set_nosigpipe(fd);
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000u);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof tv);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof tv);
+    int r;
+    do {
+        r = connect(fd, (const struct sockaddr *)&a.ss, a.len);
+    } while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        close(fd);
+        return 1;
+    }
+    int st = 0;
+    for (u32 i = 0; i < piece_count && st == 0; ++i)
+        if (pieces[i].len && !bc_send_all(fd, pieces[i].ptr, pieces[i].len))
+            st = 2;
+    if (st == 0 && body.len && !bc_send_all(fd, body.ptr, body.len))
+        st = 2;
+    while (st == 0) {
+        if (*out_len == cap) {
+            char probe;
+            ssize_t g;
+            do {
+                g = recv(fd, &probe, 1, 0);
+            } while (g < 0 && errno == EINTR);
+            st = g == 0 ? 0 : (g > 0 ? 3 : 2);
+            break;
+        }
+        const ssize_t g = recv(fd, out + *out_len, cap - *out_len, 0);
+        if (g < 0 && errno == EINTR)
+            continue;
+        if (g < 0)
+            st = 2;
+        else if (g == 0)
+            break;
+        else
+            *out_len += (size_t)g;
+    }
+    close(fd);
+    return st;
 }
