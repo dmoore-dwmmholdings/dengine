@@ -70,23 +70,25 @@ static u64 mix(u64 h, const void *p, size_t n) {
     return h;
 }
 
-/* Field by field: the structs' padding bytes are not part of the model. DENG-823: the same bytes as before the paged store (cells in z, x order, then every instance in
- * cell order), so the golden did not change. */
+/* Field by field: the structs' padding bytes are not part of the model. DENG-823: the same bytes
+ * as before the paged store (cells in row, x order, then every instance in cell order), so the
+ * golden did not change. DENG-872 (Z-up): the cell row is now y and an instance's height z, its
+ * ground coordinate y; they are mixed in the old order (x, height, ground), so the golden stays. */
 static u64 hash_of(const de_foliage_store *fo) {
     u64 h = 0xcbf29ce484222325ull;
     h = mix(h, &fo->cell_count, sizeof fo->cell_count);
     h = mix(h, &fo->instance_count, sizeof fo->instance_count);
     for (u32 c = 0; c < fo->cell_count; ++c) {
         h = mix(h, &fo->cells[c].x, 4);
-        h = mix(h, &fo->cells[c].z, 4);
+        h = mix(h, &fo->cells[c].y, 4);
         h = mix(h, &fo->cells[c].count, 4);
     }
     for (u32 c = 0; c < fo->cell_count; ++c) {
         for (u32 i = 0; i < fo->cells[c].count; ++i) {
             const de_foliage_instance *in = &fo->cells[c].inst[i];
             h = mix(h, &in->x, 4);
-            h = mix(h, &in->y, 4);
-            h = mix(h, &in->z, 4);
+            h = mix(h, &in->z, 4); /* height */
+            h = mix(h, &in->y, 4); /* ground */
             h = mix(h, &in->yaw, 4);
             h = mix(h, &in->scale, 4);
             h = mix(h, &in->rule, 4);
@@ -106,8 +108,8 @@ static void init_terrain(void) {
         t->splat[i * DE_TERRAIN_LAYERS] = 255;
     for (u32 l = 0; l < DE_TERRAIN_LAYERS; ++l)
         t->order[l] = (u8)l;
-    /* A hill, so slopes and heights vary. */
-    const f32 points[4] = {16.0f, 0, 16.0f, 1.0f};
+    /* A hill, so slopes and heights vary. Z-up: a dab is [x, y, z, pressure]. */
+    const f32 points[4] = {16.0f, 16.0f, 0, 1.0f};
     de_terrain_stroke s;
     memset(&s, 0, sizeof s);
     s.tool = "raise";
@@ -132,14 +134,14 @@ static void run(u64 *out) {
     de_foliage_store st;
     de__foliage_store_init(&st, de_heap_allocator());
     const de_foliage_env env = {NULL, type_of, surface_of};
-    const de_foliage_surface surfaces[2] = {{&g_terrain, 0.0, 0.0, 0.0}, {NULL, 0.0, 1.5, 0.0}};
+    const de_foliage_surface surfaces[2] = {{&g_terrain, 0.0, 0.0, 0.0}, {NULL, 0.0, 0.0, 1.5}};
     static const f32 falloff[] = {1.0f, 0.7f, 0.2f, 0.0f};
     u32 step = 0;
 
     /* Paints over the hill and across a cell edge, one with each type. */
     for (u32 k = 0; k < 4; ++k) {
-        const f32 cx = 6.0f + 5.5f * (f32)k + 0.37f, cz = 9.0f + 3.0f * (f32)k + 0.61f;
-        const f32 points[8] = {cx, 0, cz, 1.0f, cx + 1.7f, 0, cz + 0.9f, 0.6f};
+        const f32 cx = 6.0f + 5.5f * (f32)k + 0.37f, cy = 9.0f + 3.0f * (f32)k + 0.61f;
+        const f32 points[8] = {cx, cy, 0, 1.0f, cx + 1.7f, cy + 0.9f, 0, 0.6f};
         const de_foliage_stroke s = {.has_type = true,
                                      .type = k == 3 ? 1u : 0u,
                                      .points = points,
@@ -156,7 +158,7 @@ static void run(u64 *out) {
     }
     /* Erases: partial with a type, then any type. */
     for (u32 k = 0; k < 2; ++k) {
-        const f32 points[4] = {12.0f + 5.5f * (f32)k, 0, 12.0f + 3.5f * (f32)k, 1.0f};
+        const f32 points[4] = {12.0f + 5.5f * (f32)k, 12.0f + 3.5f * (f32)k, 0, 1.0f};
         const de_foliage_stroke s = {.has_type = k == 0,
                                      .type = 0,
                                      .points = points,

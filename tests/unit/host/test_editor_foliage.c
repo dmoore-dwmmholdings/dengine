@@ -43,7 +43,7 @@ typedef struct foliage_fx {
     bool parsed;
     de_component comp, terrain_comp;
     de_entity layer;   /**< the DeFoliage layer; palette 0 grass, 1 pine */
-    de_entity ground;  /**< a plane surface at y = 2 */
+    de_entity ground;  /**< a plane surface at z = 2 (Z-up, DENG-872) */
     de_entity terrain; /**< the default (flat, 32 m) DeTerrain at the origin */
 } foliage_fx;
 
@@ -97,7 +97,7 @@ static void foliage_fx_setup(foliage_fx *f) {
     fo->types[0].id = de__ed_asset_handle(&f->ed, "foliage/grass", NULL);
     fo->types[1].id = de__ed_asset_handle(&f->ed, "foliage/pine", NULL);
     ASSERT_TRUE(fo->types[0].id != 0 && fo->types[1].id != 0);
-    f->ground = spawn_at(f, 0, 2, 0);
+    f->ground = spawn_at(f, 0, 0, 2);
     f->terrain = spawn_at(f, 0, 0, 0);
     ASSERT_TRUE(de_entity_add(f->engine.world, f->terrain, f->terrain_comp) != NULL);
 }
@@ -306,12 +306,12 @@ static f32 g_dab[4];
 static f32 g_falloff[2] = {1.0f, 1.0f};
 static u64 g_surface[1];
 
-/* The mock's stroke: one dab at (x, z), radius 4, flat falloff, density 2, seed 3, on the ground
+/* The mock's stroke: one dab at (x, y), radius 4, flat falloff, density 2, seed 3, on the ground
  * plane. `type` < 0 leaves the type out. */
-static de_ep_foliage_stroke stroke(foliage_fx *f, int type, f32 x, f32 z, f32 strength) {
+static de_ep_foliage_stroke stroke(foliage_fx *f, int type, f32 x, f32 y, f32 strength) {
     g_dab[0] = x;
-    g_dab[1] = 0.0f;
-    g_dab[2] = z;
+    g_dab[1] = y;
+    g_dab[2] = 0.0f;
     g_dab[3] = 1.0f;
     g_surface[0] = f->ground.bits;
     de_ep_foliage_stroke s;
@@ -441,11 +441,11 @@ TEST_F(editor_foliage, paint_places_on_the_surface_and_undo_redo_restore_it, fol
     instances_of(f, &after);
     EXPECT_TRUE(after.n > 20u);
     for (u32 k = 0; k < after.n; ++k) {
-        EXPECT_FLOAT_EQ(after.i[k].y, 2.0f, 1e-6f);
+        EXPECT_FLOAT_EQ(after.i[k].z, 2.0f, 1e-6f);
         EXPECT_EQ(after.i[k].type, 0u);
         EXPECT_EQ(after.i[k].rule, 0u);
-        const f32 dx = after.i[k].x - 4.0f, dz = after.i[k].z - 4.0f;
-        EXPECT_TRUE(dx * dx + dz * dz <= 16.0f + 1e-4f);
+        const f32 dx = after.i[k].x - 4.0f, dy = after.i[k].y - 4.0f;
+        EXPECT_TRUE(dx * dx + dy * dy <= 16.0f + 1e-4f);
         EXPECT_TRUE(after.i[k].scale >= 0.8f && after.i[k].scale <= 1.2f);
     }
     /* info: one cell, (0, 0), with every instance and the entity's revision. */
@@ -492,8 +492,8 @@ TEST_F(editor_foliage, painting_again_keeps_spacing_and_the_same_seed_is_determi
     EXPECT_TRUE(all.n > a.n && all.n < a.n * 2);
     for (u32 i = 0; i < all.n; ++i)
         for (u32 j = i + 1; j < all.n; ++j) {
-            const f32 dx = all.i[i].x - all.i[j].x, dz = all.i[i].z - all.i[j].z;
-            EXPECT_TRUE(sqrtf(dx * dx + dz * dz) >= 0.2f);
+            const f32 dx = all.i[i].x - all.i[j].x, dy = all.i[i].y - all.i[j].y;
+            EXPECT_TRUE(sqrtf(dx * dx + dy * dy) >= 0.2f);
         }
 }
 
@@ -544,8 +544,8 @@ TEST_F(editor_foliage, scatter_reruns_deterministically_keeps_painted_and_clears
     for (u32 k = 0; k < first.n; ++k)
         if (first.i[k].rule == 1) {
             EXPECT_TRUE(first.i[k].x >= 0.0f && first.i[k].x <= 12.0f);
-            EXPECT_TRUE(first.i[k].z >= 0.0f && first.i[k].z <= 12.0f);
-            EXPECT_FLOAT_EQ(first.i[k].y, 0.0f, 1e-6f); /* the flat default terrain */
+            EXPECT_TRUE(first.i[k].y >= 0.0f && first.i[k].y <= 12.0f);
+            EXPECT_FLOAT_EQ(first.i[k].z, 0.0f, 1e-6f); /* the flat default terrain */
         }
     /* A re-run of rule 1 gives the same placement, so its inverse restores no cell. */
     static const u32 one[] = {1};
@@ -634,7 +634,7 @@ TEST_F(editor_foliage, instances_report_ten_floats_each_and_filter_by_type, foli
     ASSERT_EQ(st.cell_count, 1u);
     EXPECT_EQ(mpack_node_u64(mpack_node_map_cstr(r, "revision")), st.cells[0].revision);
     de__foliage_store_free(&st);
-    /* Position, a unit quaternion about +y, uniform scale. */
+    /* Position, a unit quaternion about +z (Z-up), uniform scale. */
     f32 norm = 0;
     for (u32 k = 3; k < 7; ++k) {
         const f32 q = mpack_node_float(mpack_node_array_at(xf, k));
@@ -642,7 +642,7 @@ TEST_F(editor_foliage, instances_report_ten_floats_each_and_filter_by_type, foli
     }
     EXPECT_FLOAT_EQ(norm, 1.0f, 1e-4f);
     EXPECT_FLOAT_EQ(mpack_node_float(mpack_node_array_at(xf, 3)), 0.0f, 1e-7f);
-    EXPECT_FLOAT_EQ(mpack_node_float(mpack_node_array_at(xf, 1)), 2.0f, 1e-7f);
+    EXPECT_FLOAT_EQ(mpack_node_float(mpack_node_array_at(xf, 2)), 2.0f, 1e-7f);
     EXPECT_FLOAT_EQ(mpack_node_float(mpack_node_array_at(xf, 7)),
               mpack_node_float(mpack_node_array_at(xf, 9)), 0.0f);
     r = result(cell_instances(f, c00, 2, 1));
@@ -654,15 +654,15 @@ TEST_F(editor_foliage, instances_report_ten_floats_each_and_filter_by_type, foli
 }
 
 /* DENG-822: alignToNormal. On a ramp rising 0.25 m per metre along +x, grass (alignToNormal) takes
- * the terrain normal, pine stays upright, the reported quaternion turns +y onto the normal, and an
+ * the terrain normal, pine stays upright, the reported quaternion turns +z onto the normal, and an
  * undo/redo (restore data without normals) gives the normals back. */
 static void ramp(foliage_fx *f) {
     DeTerrain *t = (DeTerrain *)de_entity_get(f->engine.world, f->terrain, f->terrain_comp);
     ASSERT_TRUE(t != NULL);
     t->height = 8.0f;
-    for (u32 z = 0; z < DE_TERRAIN_RES; ++z)
+    for (u32 y = 0; y < DE_TERRAIN_RES; ++y)
         for (u32 x = 0; x < DE_TERRAIN_RES; ++x)
-            t->heights[z * DE_TERRAIN_RES + x] =
+            t->heights[y * DE_TERRAIN_RES + x] =
                 (u16)((f64)x / (f64)(DE_TERRAIN_RES - 1) * 65535.0 + 0.5);
 }
 
@@ -676,18 +676,18 @@ TEST_F(editor_foliage, align_to_normal_tilts_on_the_terrain_and_survives_undo, f
     static inst_list after, now;
     instances_of(f, &after);
     ASSERT_TRUE(after.n > 10u);
-    /* n = (-0.25, 1, 0) / |..|: nx = round(-0.2425 * 127) = -31. */
+    /* n = (-0.25, 0, 1) / |..|: nx = round(-0.2425 * 127) = -31. */
     for (u32 k = 0; k < after.n; ++k) {
         EXPECT_TRUE(after.i[k].nx >= -32 && after.i[k].nx <= -30);
-        EXPECT_EQ(after.i[k].nz, 0);
+        EXPECT_EQ(after.i[k].ny, 0);
     }
-    /* The reported quaternion turns +y onto the normal. */
+    /* The reported quaternion turns +z onto the normal. */
     f32 xf[10];
     de__foliage_transform(&after.i[0], xf);
-    const de_vec3 up = de_quat_rotate((de_quat){xf[3], xf[4], xf[5], xf[6]}, (de_vec3){0, 1, 0});
+    const de_vec3 up = de_quat_rotate((de_quat){xf[3], xf[4], xf[5], xf[6]}, (de_vec3){0, 0, 1});
     EXPECT_FLOAT_EQ(up.x, -0.2425f, 0.01f);
-    EXPECT_FLOAT_EQ(up.y, 0.9701f, 0.01f);
-    EXPECT_FLOAT_EQ(up.z, 0.0f, 0.01f);
+    EXPECT_FLOAT_EQ(up.y, 0.0f, 0.01f);
+    EXPECT_FLOAT_EQ(up.z, 0.9701f, 0.01f);
     /* Undo, then redo through the restore data (no normals): the normals come back. */
     ASSERT_EQ(tx_call(f, DE_EP_METHOD_EDIT_UNDO, tx), 0);
     EXPECT_EQ(count_of(f), 0u);
@@ -696,7 +696,7 @@ TEST_F(editor_foliage, align_to_normal_tilts_on_the_terrain_and_survives_undo, f
     ASSERT_TRUE(same(&now, &after));
     for (u32 k = 0; k < now.n; ++k) {
         EXPECT_EQ(now.i[k].nx, after.i[k].nx);
-        EXPECT_EQ(now.i[k].nz, after.i[k].nz);
+        EXPECT_EQ(now.i[k].ny, after.i[k].ny);
     }
     /* Pine does not align: upright on the same ramp. */
     s = stroke(f, 1, 20.0f, 4.0f, 1.0f);
@@ -708,7 +708,7 @@ TEST_F(editor_foliage, align_to_normal_tilts_on_the_terrain_and_survives_undo, f
         if (now.i[k].type == 1) {
             pines++;
             EXPECT_EQ(now.i[k].nx, 0);
-            EXPECT_EQ(now.i[k].nz, 0);
+            EXPECT_EQ(now.i[k].ny, 0);
         }
     EXPECT_TRUE(pines > 0u);
 }
@@ -755,7 +755,7 @@ TEST_F(editor_foliage, the_layer_round_trips_through_the_text_format, foliage_fx
         text_round_trip(f, "DeFoliagePage", pg, &copy);
         EXPECT_EQ(copy.layer.bits, pg->layer.bits);
         EXPECT_EQ(copy.x, pg->x);
-        EXPECT_EQ(copy.z, pg->z);
+        EXPECT_EQ(copy.y, pg->y);
         EXPECT_EQ(copy.page, pg->page);
         EXPECT_EQ(copy.count, pg->count);
         EXPECT_EQ(copy.revision, pg->revision);
@@ -781,9 +781,9 @@ TEST_F(editor_foliage, a_100m_brush_at_4_per_m2_is_stored_in_full, foliage_fx) {
     EXPECT_GT(after.n, 20000u);
     EXPECT_TRUE(after.n <= 31416u + 64u);
     for (u32 k = 0; k < after.n; ++k) {
-        const f32 x = after.i[k].x, z = after.i[k].z;
-        EXPECT_TRUE(x * x + z * z <= 50.0f * 50.0f + 1e-2f);
-        EXPECT_FLOAT_EQ(after.i[k].y, 2.0f, 1e-6f);
+        const f32 x = after.i[k].x, y = after.i[k].y;
+        EXPECT_TRUE(x * x + y * y <= 50.0f * 50.0f + 1e-2f);
+        EXPECT_FLOAT_EQ(after.i[k].z, 2.0f, 1e-6f);
     }
     const u32 cells = cells_of(f);
     EXPECT_GT(cells, 32u); /* the 100 m brush spans about 7 x 7 cells of 16 m */
@@ -998,7 +998,8 @@ static int reload_text(foliage_fx *f, const char *text) {
 }
 
 /* A version 1 scene kept the instances inline in DeFoliage (cells and instances, with
- * cell_count and instance_count); loading it puts them on pages. */
+ * cell_count and instance_count); loading it puts them on pages. Version 1 is Y-up: its y (height)
+ * and z (ground) swap on load, and its nz becomes ny (DENG-872). */
 TEST_F(editor_foliage, a_version_1_layer_loads_onto_pages, foliage_fx) {
     de__ed_scene_register(&f->ed);
     static const char k_v1[] =
@@ -1030,11 +1031,13 @@ TEST_F(editor_foliage, a_version_1_layer_loads_onto_pages, foliage_fx) {
     EXPECT_EQ(st.cells[1].revision, 6u);
     const de_foliage_instance *i0 = &st.cells[0].inst[0], *i1 = &st.cells[0].inst[1];
     EXPECT_FLOAT_EQ(i0->x, 1.5f, 1e-6f);
+    EXPECT_FLOAT_EQ(i0->y, 3.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(i0->z, 2.0f, 1e-6f);
     EXPECT_FLOAT_EQ(i0->scale, 1.25f, 1e-6f);
     EXPECT_EQ(i0->type, 1u);
     EXPECT_EQ(i1->rule, 7u);
     EXPECT_EQ(i1->nx, 12);
-    EXPECT_EQ(i1->nz, -3);
+    EXPECT_EQ(i1->ny, -3);
     EXPECT_FLOAT_EQ(st.cells[1].inst[0].x, 17.5f, 1e-6f);
     de__foliage_store_free(&st);
     /* The pages are in the scene: a save writes them, as version 2, and they load back. */

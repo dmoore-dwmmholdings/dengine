@@ -22,8 +22,8 @@ static void rwt_teardown(rwt *f) {
 #define BLOB_GRASS 77u
 #define BLOB_PINE  78u
 
-/* A page of layer `layer`: `n` instances of cell (x, z). */
-static de_entity spawn_page(rwt *f, de_entity layer, i32 x, i32 z, u32 page,
+/* A page of layer `layer`: `n` instances of cell (x, y) (Z-up, DENG-872). */
+static de_entity spawn_page(rwt *f, de_entity layer, i32 x, i32 y, u32 page,
                             const de_foliage_instance *in, u32 n, u64 revision) {
     de_entity e = {0};
     ASSERT_EQ(de_entity_spawn_with(f->w, &f->ids.foliage_page, 1, &e), DE_OK);
@@ -31,7 +31,7 @@ static de_entity spawn_page(rwt *f, de_entity layer, i32 x, i32 z, u32 page,
     memset(p, 0, sizeof *p);
     p->layer = layer;
     p->x = x;
-    p->z = z;
+    p->y = y;
     p->page = page;
     p->count = n;
     p->revision = revision;
@@ -54,11 +54,11 @@ static de_entity spawn_layer(rwt *f, u32 n, bool pines) {
     de_foliage_instance in[16];
     ASSERT_TRUE(n <= 16u);
     for (u32 i = 0; i < n; ++i)
-        in[i] = (de_foliage_instance){2.0f + (f32)i, 1.0f, 3.0f, 0.0f, 1.0f, 0u, 0u, 0, 0};
+        in[i] = (de_foliage_instance){2.0f + (f32)i, 3.0f, 1.0f, 0.0f, 1.0f, 0u, 0u, 0, 0};
     g_grass_page = spawn_page(f, e, 0, 0, 0, in, n, 1);
     if (pines) {
         for (u32 i = 0; i < 2; ++i)
-            in[i] = (de_foliage_instance){70.0f + (f32)i, 0.0f, 4.0f, 90.0f, 2.0f, 0u, 1u, 0, 0};
+            in[i] = (de_foliage_instance){70.0f + (f32)i, 4.0f, 0.0f, 90.0f, 2.0f, 0u, 1u, 0, 0};
         (void)spawn_page(f, e, 4, 0, 0, in, 2, 1);
     }
     return e;
@@ -89,7 +89,7 @@ TEST_F(foliage, instances_become_mesh_slots_and_follow_changes, rwt) {
     ASSERT_NE(at, DE__RW_NONE);
     EXPECT_TRUE(fr->instances.flags[at] & DE__RW_INST_CAST_SHADOWS);
     EXPECT_FALSE(fr->instances.flags[at] & DE__RW_INST_SPRITE);
-    EXPECT_FLOAT_EQ(fr->instances.transform[at].m[11], 4.0f, 1e-5f); /* column 3: z */
+    EXPECT_FLOAT_EQ(fr->instances.transform[at].m[10], 4.0f, 1e-5f); /* column 3: y */
     /* Unchanged frames keep the slots and dirty nothing. */
     ASSERT_EQ(rwt_frame(f), DE_OK);
     ASSERT_EQ(rwt_frame(f), DE_OK);
@@ -127,7 +127,7 @@ TEST_F(foliage, cells_beyond_the_cull_distance_are_not_drawn, rwt) {
     ASSERT_EQ(rwt_frame(f), DE_OK);
     EXPECT_EQ(slots_of(rwt_last(f), e, (de_mesh){5}), 0u);
     EXPECT_EQ(slots_of(rwt_last(f), e, (de_mesh){6}), 2u);
-    rwt_move(f, c, (de_dvec3){20.0, 0.0, 3.0}); /* 4 m past the cell's edge */
+    rwt_move(f, c, (de_dvec3){20.0, 3.0, 0.0}); /* 4 m past the cell's edge */
     ASSERT_EQ(rwt_frame(f), DE_OK);
     EXPECT_EQ(slots_of(rwt_last(f), e, (de_mesh){5}), 4u);
 }
@@ -151,20 +151,20 @@ TEST_F(foliage, a_100m_layer_at_4_per_m2_is_rendered_in_full, rwt) {
     u32 total = 0;
     for (u32 j = 0; j < 200; ++j)
         for (u32 i = 0; i < 200; ++i) {
-            const f32 x = 0.25f + 0.5f * (f32)i, z = 0.25f + 0.5f * (f32)j;
-            const u32 cx = (u32)(x / 16.0f), cz = (u32)(z / 16.0f);
-            ASSERT_TRUE(count[cz][cx] < 1024u);
-            cell[cz][cx][count[cz][cx]++] =
-                (de_foliage_instance){x, 0.0f, z, 0.0f, 1.0f, 0u, 0u, 0, 0};
+            const f32 x = 0.25f + 0.5f * (f32)i, y = 0.25f + 0.5f * (f32)j;
+            const u32 cx = (u32)(x / 16.0f), cy = (u32)(y / 16.0f);
+            ASSERT_TRUE(count[cy][cx] < 1024u);
+            cell[cy][cx][count[cy][cx]++] =
+                (de_foliage_instance){x, y, 0.0f, 0.0f, 1.0f, 0u, 0u, 0, 0};
             ++total;
         }
     u32 pages = 0;
-    for (u32 cz = 0; cz < 7; ++cz)
+    for (u32 cy = 0; cy < 7; ++cy)
         for (u32 cx = 0; cx < 7; ++cx)
-            for (u32 p = 0; p * DE_FOLIAGE_PAGE_INSTANCES < count[cz][cx]; ++p) {
-                const u32 left = count[cz][cx] - p * DE_FOLIAGE_PAGE_INSTANCES;
-                (void)spawn_page(f, e, (i32)cx, (i32)cz, p,
-                                 &cell[cz][cx][p * DE_FOLIAGE_PAGE_INSTANCES],
+            for (u32 p = 0; p * DE_FOLIAGE_PAGE_INSTANCES < count[cy][cx]; ++p) {
+                const u32 left = count[cy][cx] - p * DE_FOLIAGE_PAGE_INSTANCES;
+                (void)spawn_page(f, e, (i32)cx, (i32)cy, p,
+                                 &cell[cy][cx][p * DE_FOLIAGE_PAGE_INSTANCES],
                                  left < DE_FOLIAGE_PAGE_INSTANCES ? left : DE_FOLIAGE_PAGE_INSTANCES,
                                  1);
                 ++pages;
@@ -200,17 +200,18 @@ TEST(foliage, parse_reads_mesh_and_cull_distance) {
 }
 
 TEST(foliage, rotation_is_yaw_then_tilt_onto_the_normal) {
-    /* Upright: the yaw alone. */
+    /* Upright: the yaw alone, about +z (Z-up, DENG-872). */
     de_quat q = de__rw_foliage_rotation(90.0f, 0, 0);
     de_vec3 v = de_quat_rotate(q, (de_vec3){1, 0, 0});
     EXPECT_FLOAT_EQ(v.x, 0.0f, 1e-5f);
-    EXPECT_FLOAT_EQ(v.z, -1.0f, 1e-5f);
-    /* Tilted: +y goes to the normal (-0.6, 0.8, 0) whatever the yaw. */
+    EXPECT_FLOAT_EQ(v.y, 1.0f, 1e-5f);
+    EXPECT_FLOAT_EQ(v.z, 0.0f, 1e-5f);
+    /* Tilted: +z goes to the normal (-0.6, 0, 0.8) whatever the yaw. */
     for (u32 k = 0; k < 4; ++k) {
         q = de__rw_foliage_rotation(37.0f * (f32)k, (i8)-76, 0); /* -76/127 ~ -0.598 */
-        v = de_quat_rotate(q, (de_vec3){0, 1, 0});
+        v = de_quat_rotate(q, (de_vec3){0, 0, 1});
         EXPECT_FLOAT_EQ(v.x, -0.598f, 2e-3f);
-        EXPECT_FLOAT_EQ(v.y, 0.801f, 2e-3f);
-        EXPECT_FLOAT_EQ(v.z, 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(v.y, 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(v.z, 0.801f, 2e-3f);
     }
 }

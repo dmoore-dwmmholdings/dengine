@@ -24,6 +24,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h> /* snprintf (DENG-872 migrate) */
 #include <string.h>
 
 DE_STATIC_ASSERT(sizeof(de_projection) == 4 && sizeof(de_light_kind) == 4 &&
@@ -571,7 +572,7 @@ typedef struct foliage_v1 {
     u64 token;
     u32 cell_n, inst_n;
     struct {
-        i32 x, z;
+        i32 x, y; /**< the cell; version 1 data named y z (Y-up) */
         u32 count;
         u64 revision;
     } *cells;
@@ -653,11 +654,18 @@ static bool migrate_foliage(void *obj, u32 from_version, const void *old_data,
     const u8 *cb = (const u8 *)old_data + cells->offset;
     for (u32 i = 0; i < cell_n; ++i) {
         memcpy(&f.cells[i].x, cb + (size_t)i * FOLIAGE_V1_CELL_SIZE, 4);
-        memcpy(&f.cells[i].z, cb + (size_t)i * FOLIAGE_V1_CELL_SIZE + 4, 4);
+        memcpy(&f.cells[i].y, cb + (size_t)i * FOLIAGE_V1_CELL_SIZE + 4, 4);
         memcpy(&f.cells[i].count, cb + (size_t)i * FOLIAGE_V1_CELL_SIZE + 8, 4);
         memcpy(&f.cells[i].revision, cb + (size_t)i * FOLIAGE_V1_CELL_SIZE + 16, 8);
     }
     memcpy(f.inst, (const u8 *)old_data + insts->offset, sizeof f.inst[0] * inst_n);
+    /* DENG-872: Y-up to Z-up. The height moves from y to z and the old (nx, nz) normal byte pair
+     * is the new (nx, ny), at the same offsets. */
+    for (u32 i = 0; i < inst_n; ++i) {
+        const f32 h = f.inst[i].y;
+        f.inst[i].y = f.inst[i].z;
+        f.inst[i].z = h;
+    }
     f.token = FOLIAGE_V1_MARK | (u64)(++g_v1.seq);
     g_v1.v[g_v1.n++] = f;
     fo->source = f.token;
@@ -690,7 +698,7 @@ bool de__render_foliage_loaded(de_world *w, const de_entity *ents, u32 n) {
                 break; /* an unused slot: the table is over */
             if (count > f->inst_n - at)
                 count = f->inst_n - at;
-            if (c > 0 && f->cells[c].x == f->cells[c - 1].x && f->cells[c].z == f->cells[c - 1].z) {
+            if (c > 0 && f->cells[c].x == f->cells[c - 1].x && f->cells[c].y == f->cells[c - 1].y) {
                 at += count;
                 continue; /* a doubled cell: the first one stands */
             }
@@ -710,7 +718,7 @@ bool de__render_foliage_loaded(de_world *w, const de_entity *ents, u32 n) {
                 memset(pg, 0, sizeof *pg);
                 pg->layer = ents[i];
                 pg->x = f->cells[c].x;
-                pg->z = f->cells[c].z;
+                pg->y = f->cells[c].y;
                 pg->page = p;
                 pg->count = pc;
                 pg->revision = f->cells[c].revision;
@@ -727,6 +735,68 @@ bool de__render_foliage_loaded(de_world *w, const de_entity *ents, u32 n) {
         foliage_v1_free(&g_v1.v[k]);
     g_v1.n = 0;
     return ok;
+}
+
+/* DENG-872: a number field of migrate data, whatever its kind (binary data keeps the field's own
+ * kind; text data gives integers as i64 and reals as f64). False when there is none. */
+static bool old_number(const void *img, const de_field_info *f, u32 n, const char *name,
+                       f64 *out) {
+    for (u32 i = 0; i < n; ++i) {
+        if (strcmp(f[i].name, name) != 0)
+            continue;
+        const u8 *p = (const u8 *)img + f[i].offset;
+        switch (f[i].kind) {
+        case DE_FK_I8: {
+            i8 v;
+            memcpy(&v, p, sizeof v);
+            *out = (f64)v;
+            return true;
+        }
+        case DE_FK_I32: {
+            i32 v;
+            memcpy(&v, p, sizeof v);
+            *out = (f64)v;
+            return true;
+        }
+        case DE_FK_I64: {
+            i64 v;
+            memcpy(&v, p, sizeof v);
+            *out = (f64)v;
+            return true;
+        }
+        case DE_FK_F32: {
+            f32 v;
+            memcpy(&v, p, sizeof v);
+            *out = (f64)v;
+            return true;
+        }
+        case DE_FK_F64:
+            memcpy(out, p, sizeof *out);
+            return true;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+static i8 clamp_i8(f64 v) { return (i8)(v < -127.0 ? -127.0 : v > 127.0 ? 127.0 : v); }
+
+/* DENG-872, version 1 to 2: Y-up to Z-up. The fields came over by name, so the height (old y) is
+ * in y and the forward coordinate (old z) in z: swap them. The old normal's z (nz) is the new
+ * normal's y (ny); x stays. The yaw keeps its value, now about +z. Binary data runs this for each
+ * instance; text data has no nested versions, so migrate_foliage_page does it there. */
+static bool migrate_foliage_instance(void *obj, u32 from_version, const void *old_data,
+                                     const de_field_info *old_fields, u32 old_field_count) {
+    de_foliage_instance *in = (de_foliage_instance *)obj;
+    if (from_version >= 2)
+        return true;
+    const f32 h = in->y;
+    in->y = in->z;
+    in->z = h;
+    f64 nz = 0.0;
+    in->ny = old_number(old_data, old_fields, old_field_count, "nz", &nz) ? clamp_i8(nz) : 0;
+    return true;
 }
 
 static de_result reg_foliage(de_world *w, de_component *out) {
@@ -753,9 +823,9 @@ static de_result reg_foliage(de_world *w, de_component *out) {
                     {0, 100, "1/m2", "Candidates per square metre", 0, 0}),
         DE_FIELD_EX(de_foliage_rule, seed, DE_FK_U32, AUTHORED, {0, 0, 0, 0, 0, 0}),
         DE_FIELD_EX(de_foliage_rule, area_min, DE_FK_VEC2, AUTHORED,
-                    {0, 0, "m", "World x and z", 0, 0}),
+                    {0, 0, "m", "World x and y", 0, 0}),
         DE_FIELD_EX(de_foliage_rule, area_max, DE_FK_VEC2, AUTHORED,
-                    {0, 0, "m", "World x and z", 0, 0}),
+                    {0, 0, "m", "World x and y", 0, 0}),
     };
     static const de_field_info k_inst[] = {
         DE_FIELD(de_foliage_instance, x, DE_FK_F32, AUTHORED),
@@ -767,11 +837,13 @@ static de_result reg_foliage(de_world *w, de_component *out) {
         DE_FIELD(de_foliage_instance, type, DE_FK_U8, AUTHORED),
         /* DENG-822: alignToNormal's tilt. Missing in older data: 0, upright. */
         DE_FIELD(de_foliage_instance, nx, DE_FK_I8, AUTHORED),
-        DE_FIELD(de_foliage_instance, nz, DE_FK_I8, AUTHORED),
+        DE_FIELD(de_foliage_instance, ny, DE_FK_I8, AUTHORED),
     };
     de_type_id t;
     de_type_desc rule = DE_TYPE_DESC(de_foliage_rule, 1, k_rule);
-    de_type_desc inst = DE_TYPE_DESC(de_foliage_instance, 1, k_inst);
+    /* Version 2 (DENG-872): Z-up; see migrate_foliage_instance. */
+    de_type_desc inst = DE_TYPE_DESC(de_foliage_instance, 2, k_inst);
+    inst.hooks.migrate = migrate_foliage_instance;
     DE_TRY(ensure_type(de_world_types(w), &rule, &t));
     DE_TRY(ensure_type(de_world_types(w), &inst, &t));
     static const de_field_info k_fields[] = {
@@ -796,6 +868,31 @@ DE_STATIC_ASSERT(sizeof(DeFoliagePage) <= 15u * 1024u, "a DeFoliagePage fits a 1
 
 static void construct_foliage_page(void *obj) { memset(obj, 0, sizeof(DeFoliagePage)); }
 
+/* DENG-872, version 1 to 2: Y-up to Z-up. The cell's old z is its new y. Binary data migrates
+ * each instance with migrate_foliage_instance; text data keeps no nested versions and gives the
+ * instances as "instances[i].<field>", so they are migrated here. */
+static bool migrate_foliage_page(void *obj, u32 from_version, const void *old_data,
+                                 const de_field_info *old_fields, u32 old_field_count) {
+    DeFoliagePage *pg = (DeFoliagePage *)obj;
+    if (from_version >= 2)
+        return true;
+    f64 v = 0.0;
+    pg->y = old_number(old_data, old_fields, old_field_count, "z", &v) ? (i32)v : 0;
+    if (old_field(old_fields, old_field_count, "instances", DE_FK_FIXED_ARRAY) != NULL)
+        return true; /* binary data: migrate_foliage_instance did the instances */
+    const u32 n = pg->count < DE_FOLIAGE_PAGE_INSTANCES ? pg->count : DE_FOLIAGE_PAGE_INSTANCES;
+    for (u32 i = 0; i < n; ++i) {
+        char name[48];
+        de_foliage_instance *in = &pg->instances[i];
+        const f32 h = in->y;
+        in->y = in->z;
+        in->z = h;
+        (void)snprintf(name, sizeof name, "instances[%u].nz", (unsigned)i);
+        in->ny = old_number(old_data, old_fields, old_field_count, name, &v) ? clamp_i8(v) : 0;
+    }
+    return true;
+}
+
 static de_result reg_foliage_page(de_world *w, de_component *out) {
     /* reg_foliage registered de_foliage_instance; components register in table order. */
 #define HIDDEN (AUTHORED | DE_FIELD_EDITOR_HIDDEN)
@@ -803,7 +900,7 @@ static de_result reg_foliage_page(de_world *w, de_component *out) {
         DE_FIELD_EX(DeFoliagePage, layer, DE_FK_ENTITY, HIDDEN,
                     {0, 0, 0, "The DeFoliage layer that owns the page", 0, 0}),
         DE_FIELD(DeFoliagePage, x, DE_FK_I32, HIDDEN),
-        DE_FIELD(DeFoliagePage, z, DE_FK_I32, HIDDEN),
+        DE_FIELD(DeFoliagePage, y, DE_FK_I32, HIDDEN),
         DE_FIELD(DeFoliagePage, page, DE_FK_U32, HIDDEN),
         DE_FIELD(DeFoliagePage, count, DE_FK_U32, HIDDEN),
         DE_FIELD(DeFoliagePage, revision, DE_FK_U64, HIDDEN),
@@ -811,8 +908,10 @@ static de_result reg_foliage_page(de_world *w, de_component *out) {
                     {0, 0, 0, 0, "de_foliage_instance", DE_FOLIAGE_PAGE_INSTANCES}),
     };
 #undef HIDDEN
-    return register_component(w, DE_TYPE_DESC(DeFoliagePage, 1, k_fields), construct_foliage_page,
-                              out);
+    /* Version 2 (DENG-872): Z-up; the cell is (x, y), see migrate_foliage_page. */
+    de_type_desc d = DE_TYPE_DESC(DeFoliagePage, 2, k_fields);
+    d.hooks.migrate = migrate_foliage_page;
+    return register_component(w, d, construct_foliage_page, out);
 }
 
 /* ---- DeWater ----------------------------------------------------------------------------- */

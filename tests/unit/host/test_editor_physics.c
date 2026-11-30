@@ -200,7 +200,7 @@ TEST_F(editor_physics, advertises_the_capabilities, phys_fx) {
     }
     EXPECT_TRUE(authoring);
     EXPECT_TRUE(spring);
-    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.27"); /* pinned dide 4538ed96 (DENG-863) */
+    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.28"); /* dide 4538ed96 + patch 0002 (DENG-872) */
 }
 
 /* The DIDE conformance probes at 1.23. */

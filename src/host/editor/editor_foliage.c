@@ -11,7 +11,7 @@
  *
  *   - foliage.paint, foliage.erase: `value` a FoliageStroke;
  *   - foliage.scatter: `value` a FoliageScatter (optional: every enabled rule);
- *   - foliage.restore: `value` {cells: [{cell: [x, z], instances: [x, y, z, yaw, scale, type,
+ *   - foliage.restore: `value` {cells: [{cell: [x, y], instances: [x, y, z, yaw, scale, type,
  *     rule, ...]}]}, the cells another op changed, as they were.
  *
  * The inverse of each is a foliage.restore that holds only the cells the op changed. A changed cell
@@ -69,11 +69,11 @@ static const DeFoliage *foliage_get(de__editor *ed, u64 bits) {
 /* One DeFoliagePage of a layer. */
 typedef struct page_ref {
     u64 bits;
-    i32 x, z;
+    i32 x, y;
     u32 page;
 } page_ref;
 
-/* The pages of one layer, sorted by z, x, then page. */
+/* The pages of one layer, sorted by y, x, then page. */
 typedef struct page_list {
     page_ref *v;
     u32 n, cap;
@@ -104,19 +104,19 @@ static void page_chunk(const de_query_chunk *ch, void *user) {
             l->v = v;
             l->cap = cap;
         }
-        l->v[l->n++] = (page_ref){ch->entities[r].bits, p[r].x, p[r].z, p[r].page};
+        l->v[l->n++] = (page_ref){ch->entities[r].bits, p[r].x, p[r].y, p[r].page};
     }
 }
 
-static int cmp_xz(i32 ax, i32 az, i32 bx, i32 bz) {
-    if (az != bz)
-        return az < bz ? -1 : 1;
+static int cmp_xy(i32 ax, i32 ay, i32 bx, i32 by) {
+    if (ay != by)
+        return ay < by ? -1 : 1;
     return ax < bx ? -1 : ax > bx ? 1 : 0;
 }
 
 static int cmp_page(const void *pa, const void *pb) {
     const page_ref *a = (const page_ref *)pa, *b = (const page_ref *)pb;
-    const int c = cmp_xz(a->x, a->z, b->x, b->z);
+    const int c = cmp_xy(a->x, a->y, b->x, b->y);
     if (c != 0)
         return c;
     if (a->page != b->page)
@@ -124,12 +124,12 @@ static int cmp_page(const void *pa, const void *pb) {
     return a->bits < b->bits ? -1 : a->bits > b->bits ? 1 : 0;
 }
 
-/* The first page of cell (x, z) in `l`, or where it would go. */
-static u32 pages_find(const page_list *l, i32 x, i32 z) {
+/* The first page of cell (x, y) in `l`, or where it would go. */
+static u32 pages_find(const page_list *l, i32 x, i32 y) {
     u32 lo = 0, hi = l->n;
     while (lo < hi) {
         const u32 mid = lo + (hi - lo) / 2u;
-        if (cmp_xz(l->v[mid].x, l->v[mid].z, x, z) < 0)
+        if (cmp_xy(l->v[mid].x, l->v[mid].y, x, y) < 0)
             lo = mid + 1u;
         else
             hi = mid;
@@ -160,7 +160,7 @@ static load_rc layer_load(de__editor *ed, u64 layer, page_list *l, de_foliage_st
         qsort(l->v, l->n, sizeof l->v[0], cmp_page);
     for (u32 i = 0; i < l->n;) {
         u32 j = i;
-        while (j < l->n && l->v[j].x == l->v[i].x && l->v[j].z == l->v[i].z)
+        while (j < l->n && l->v[j].x == l->v[i].x && l->v[j].y == l->v[i].y)
             ++j;
         for (u32 k = i; k < j; ++k) {
             const DeFoliagePage *p =
@@ -169,7 +169,7 @@ static load_rc layer_load(de__editor *ed, u64 layer, page_list *l, de_foliage_st
                 p->count > DE_FOLIAGE_PAGE_INSTANCES ||
                 (k + 1 < j && p->count != DE_FOLIAGE_PAGE_INSTANCES))
                 return LOAD_BAD;
-            if (!de__foliage_store_append(st, p->x, p->z, p->revision, p->instances, p->count))
+            if (!de__foliage_store_append(st, p->x, p->y, p->revision, p->instances, p->count))
                 return LOAD_BAD;
         }
         i = j;
@@ -177,18 +177,18 @@ static load_rc layer_load(de__editor *ed, u64 layer, page_list *l, de_foliage_st
     return de__foliage_valid(st) ? LOAD_OK : LOAD_BAD;
 }
 
-/* The pages cell (x, z) has in `l` (from `*first` on) and the pages it needs in `st`. */
-static u32 cell_have(const page_list *l, i32 x, i32 z, u32 *first) {
-    *first = pages_find(l, x, z);
+/* The pages cell (x, y) has in `l` (from `*first` on) and the pages it needs in `st`. */
+static u32 cell_have(const page_list *l, i32 x, i32 y, u32 *first) {
+    *first = pages_find(l, x, y);
     u32 have = 0;
-    while (*first + have < l->n && l->v[*first + have].x == x && l->v[*first + have].z == z)
+    while (*first + have < l->n && l->v[*first + have].x == x && l->v[*first + have].y == y)
         ++have;
     return have;
 }
 
-static u32 cell_need(const de_foliage_store *st, i32 x, i32 z) {
+static u32 cell_need(const de_foliage_store *st, i32 x, i32 y) {
     u32 n = 0;
-    (void)de__foliage_cell(st, x, z, &n);
+    (void)de__foliage_cell(st, x, y, &n);
     return (n + DE_FOLIAGE_PAGE_INSTANCES - 1u) / DE_FOLIAGE_PAGE_INSTANCES;
 }
 
@@ -247,18 +247,18 @@ static bool spare_make(de__editor *ed, const page_list *l, const de_foliage_stor
     return true;
 }
 
-/* Writes cell (x, z) of `st` to the layer's pages: the cell's pages in `l` are reused in order,
+/* Writes cell (x, y) of `st` to the layer's pages: the cell's pages in `l` are reused in order,
  * missing ones taken from `spare` (spare_make made enough) and joined to the layer's scene,
  * surplus ones despawned. */
 static void cell_write(de__editor *ed, de_entity layer, const page_list *l,
-                       const de_foliage_store *st, i32 x, i32 z, u64 rev, spare_pages *spare) {
+                       const de_foliage_store *st, i32 x, i32 y, u64 rev, spare_pages *spare) {
     de_world *w = world_of(ed);
     const de_component pc = comp_id(w, DE_FOLIAGE_PAGE_COMPONENT);
     u32 n = 0;
-    const de_foliage_instance *in = de__foliage_cell(st, x, z, &n);
+    const de_foliage_instance *in = de__foliage_cell(st, x, y, &n);
     u32 first;
-    const u32 have = cell_have(l, x, z, &first);
-    const u32 need = cell_need(st, x, z);
+    const u32 have = cell_have(l, x, y, &first);
+    const u32 need = cell_need(st, x, y);
     for (u32 p = 0; p < need; ++p) {
         de_entity e;
         if (p < have) {
@@ -276,7 +276,7 @@ static void cell_write(de__editor *ed, de_entity layer, const page_list *l,
         memset(pg, 0, sizeof *pg);
         pg->layer = layer;
         pg->x = x;
-        pg->z = z;
+        pg->y = y;
         pg->page = p;
         pg->count = count;
         pg->revision = rev;
@@ -393,16 +393,16 @@ static void foliage_info(de__editor *ed, const de_ep_request *req, de_ep_arena *
     const u32 nc = st.cell_count;
     de_ep_foliage_cell *cells =
         nc ? (de_ep_foliage_cell *)de__ed_alloc(a, sizeof(de_ep_foliage_cell) * nc) : NULL;
-    i32 *xz = nc ? (i32 *)de__ed_alloc(a, sizeof(i32) * 2u * nc) : NULL;
-    if (nc > 0 && (cells == NULL || xz == NULL)) {
+    i32 *xy = nc ? (i32 *)de__ed_alloc(a, sizeof(i32) * 2u * nc) : NULL;
+    if (nc > 0 && (cells == NULL || xy == NULL)) {
         de__foliage_store_free(&st);
         de__ed_error(w, req->id, DE_EP_ERR_BUSY, "foliage.info: out of scratch memory");
         return;
     }
     for (u32 i = 0; i < nc; ++i) {
-        xz[2 * i] = st.cells[i].x;
-        xz[2 * i + 1] = st.cells[i].z;
-        cells[i].cell = (de_ep_list_i32){&xz[2 * i], 2};
+        xy[2 * i] = st.cells[i].x;
+        xy[2 * i + 1] = st.cells[i].y;
+        cells[i].cell = (de_ep_list_i32){&xy[2 * i], 2};
         cells[i].count = st.cells[i].count;
         cells[i].revision = st.cells[i].revision;
     }
@@ -426,16 +426,16 @@ static void foliage_instances(de__editor *ed, const de_ep_request *req, de_ep_ar
                               mpack_writer_t *w) {
     DE__ED_PARAMS(foliage_instances, de_ep_foliage_cell_params, q);
     if (q.cell.count != 2) {
-        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "foliage.instances: cell needs [x, z]");
+        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "foliage.instances: cell needs [x, y]");
         return;
     }
     de_foliage_store st;
     if (foliage_of(ed, w, req->id, q.entity, "foliage.instances", &st) == NULL)
         return;
-    static i32 xz[2];
-    xz[0] = q.cell.items[0];
-    xz[1] = q.cell.items[1];
-    const de_foliage_cell *cell = de__foliage_store_cell(&st, xz[0], xz[1]);
+    static i32 xy[2];
+    xy[0] = q.cell.items[0];
+    xy[1] = q.cell.items[1];
+    const de_foliage_cell *cell = de__foliage_store_cell(&st, xy[0], xy[1]);
     const u32 n = cell != NULL ? cell->count : 0;
     u32 *types = n ? (u32 *)de__ed_alloc(a, sizeof(u32) * n) : NULL;
     u32 *rules = n ? (u32 *)de__ed_alloc(a, sizeof(u32) * n) : NULL;
@@ -457,7 +457,7 @@ static void foliage_instances(de__editor *ed, const de_ep_request *req, de_ep_ar
     }
     de_ep_foliage_instances r;
     memset(&r, 0, sizeof r);
-    r.cell = (de_ep_list_i32){xz, 2};
+    r.cell = (de_ep_list_i32){xy, 2};
     r.revision = cell != NULL ? cell->revision : 0;
     r.types = (de_ep_list_u32){types, k};
     r.rules = (de_ep_list_u32){rules, k};
@@ -561,11 +561,11 @@ static int restore(de_foliage_store *st, de_ep_raw value) {
             rc = 1;
             break;
         }
-        const mpack_node_t xz = mpack_node_map_cstr_optional(c, "cell");
+        const mpack_node_t xy = mpack_node_map_cstr_optional(c, "cell");
         const mpack_node_t list = mpack_node_map_cstr_optional(c, "instances");
-        i32 x = 0, z = 0;
-        if (mpack_node_type(xz) != mpack_type_array || mpack_node_array_length(xz) < 2 ||
-            !int_at(xz, 0, &x) || !int_at(xz, 1, &z) ||
+        i32 x = 0, y = 0;
+        if (mpack_node_type(xy) != mpack_type_array || mpack_node_array_length(xy) < 2 ||
+            !int_at(xy, 0, &x) || !int_at(xy, 1, &y) ||
             mpack_node_type(list) != mpack_type_array ||
             mpack_node_array_length(list) % DE_FOLIAGE_STRIDE != 0) {
             rc = 1;
@@ -606,7 +606,7 @@ static int restore(de_foliage_store *st, de_ep_raw value) {
             inst[i].type = (u8)v[5];
             inst[i].rule = (u32)v[6];
         }
-        if (rc == 0 && !de__foliage_set_cell(st, x, z, inst, (u32)n))
+        if (rc == 0 && !de__foliage_set_cell(st, x, y, inst, (u32)n))
             rc = 2;
     }
     DE_FREE(de_heap_allocator(), inst, sizeof *inst * inst_cap);
@@ -615,14 +615,14 @@ static int restore(de_foliage_store *st, de_ep_raw value) {
     return rc;
 }
 
-static void write_cell(mpack_writer_t *mw, const de_foliage_store *st, i32 x, i32 z) {
+static void write_cell(mpack_writer_t *mw, const de_foliage_store *st, i32 x, i32 y) {
     u32 n = 0;
-    const de_foliage_instance *in = de__foliage_cell(st, x, z, &n);
+    const de_foliage_instance *in = de__foliage_cell(st, x, y, &n);
     mpack_start_map(mw, 2);
     mpack_write_cstr(mw, "cell");
     mpack_start_array(mw, 2);
     mpack_write_i32(mw, x);
-    mpack_write_i32(mw, z);
+    mpack_write_i32(mw, y);
     mpack_finish_array(mw);
     mpack_write_cstr(mw, "instances");
     mpack_start_array(mw, n * DE_FOLIAGE_STRIDE);
@@ -639,7 +639,7 @@ static void write_cell(mpack_writer_t *mw, const de_foliage_store *st, i32 x, i3
     mpack_finish_map(mw);
 }
 
-/* The cells of `a` and `b` that differ, sorted by z then x, in `out` (heap; `*n` of them). False
+/* The cells of `a` and `b` that differ, sorted by y then x, in `out` (heap; `*n` of them). False
  * when out of memory. */
 static bool changed_cells(const de_foliage_store *a, const de_foliage_store *b, i32 (**out)[2],
                           u32 *n) {
@@ -657,15 +657,15 @@ static bool changed_cells(const de_foliage_store *a, const de_foliage_store *b, 
         const de_foliage_cell *ca = i < a->cell_count ? &a->cells[i] : NULL;
         const de_foliage_cell *cb = j < b->cell_count ? &b->cells[j] : NULL;
         const de_foliage_cell *pick =
-            cb == NULL || (ca != NULL && cmp_xz(ca->x, ca->z, cb->x, cb->z) <= 0) ? ca : cb;
-        const i32 x = pick->x, z = pick->z;
-        if (ca != NULL && ca->x == x && ca->z == z)
+            cb == NULL || (ca != NULL && cmp_xy(ca->x, ca->y, cb->x, cb->y) <= 0) ? ca : cb;
+        const i32 x = pick->x, y = pick->y;
+        if (ca != NULL && ca->x == x && ca->y == y)
             ++i;
-        if (cb != NULL && cb->x == x && cb->z == z)
+        if (cb != NULL && cb->x == x && cb->y == y)
             ++j;
-        if (!de__foliage_cell_equal(a, b, x, z)) {
+        if (!de__foliage_cell_equal(a, b, x, y)) {
             keys[*n][0] = x;
-            keys[*n][1] = z;
+            keys[*n][1] = y;
             ++*n;
         }
     }
@@ -929,7 +929,7 @@ static i32 (*cells_of_store(const de_foliage_store *st))[2] {
                                         DE_ALIGNOF(i32), DE_MEM_GENERAL);
     for (u32 i = 0; keys != NULL && i < st->cell_count; ++i) {
         keys[i][0] = st->cells[i].x;
-        keys[i][1] = st->cells[i].z;
+        keys[i][1] = st->cells[i].y;
     }
     return keys;
 }
@@ -1178,7 +1178,9 @@ static const toml_datum_t *toml_arr(const toml_datum_t *t, const char *key) {
 }
 
 /* Version 1 kept cells (x, z, count, revision) and their instances, contiguous in cell order,
- * inline in DeFoliage; cell_count and instance_count said how many were used. */
+ * inline in DeFoliage; cell_count and instance_count said how many were used. It was Y-up: the
+ * cell's z, the instance's z and the normal's nz are the new y, y and ny, and the instance's y
+ * (its height) is the new z (DENG-872). */
 static bool hook_import_v1(de__editor *ed, de_entity layer, const void *toml) {
     const toml_datum_t *t = (const toml_datum_t *)toml;
     const toml_datum_t *cells = toml_arr(t, "cells");
@@ -1212,14 +1214,14 @@ static bool hook_import_v1(de__editor *ed, de_entity layer, const void *toml) {
             de_foliage_instance in;
             memset(&in, 0, sizeof in);
             in.x = (f32)f[0];
-            in.y = (f32)f[1];
-            in.z = (f32)f[2];
+            in.y = (f32)f[2];
+            in.z = (f32)f[1];
             in.yaw = (f32)f[3];
             in.scale = (f32)f[4];
             in.rule = f[5] >= 0.0 && f[5] <= 4294967295.0 ? (u32)f[5] : 0u;
             in.type = f[6] >= 0.0 && f[6] < (f64)DE_FOLIAGE_TYPES ? (u8)f[6] : 0u;
             in.nx = (i8)(f[7] < -127.0 ? -127.0 : f[7] > 127.0 ? 127.0 : f[7]);
-            in.nz = (i8)(f[8] < -127.0 ? -127.0 : f[8] > 127.0 ? 127.0 : f[8]);
+            in.ny = (i8)(f[8] < -127.0 ? -127.0 : f[8] > 127.0 ? 127.0 : f[8]);
             ok = de__foliage_store_append(&st, (i32)x, (i32)z, (u64)rev, &in, 1);
         }
     }

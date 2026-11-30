@@ -33,7 +33,7 @@
 #define STORAGE  (2u << 20)
 #define RESPONSE (512u << 10)
 #define OX       10.0
-#define OZ       20.0
+#define OY       20.0
 
 void de__ed_session_shutdown(void);
 
@@ -48,7 +48,7 @@ typedef struct terrain_fx {
     mpack_tree_t tree;
     bool parsed;
     de_component comp;
-    de_entity t; /**< the terrain, at (OX, 0, OZ) */
+    de_entity t; /**< the terrain, at (OX, OY, 0), Z-up (DENG-872) */
 } terrain_fx;
 
 static void terrain_fx_setup(terrain_fx *f) {
@@ -80,7 +80,7 @@ static void terrain_fx_setup(terrain_fx *f) {
         f->engine.world, f->t, de_builtin_components(f->engine.world).transform);
     ASSERT_TRUE(x != NULL);
     *x = de_transform_identity();
-    x->position = (de_dvec3){OX, 0, OZ};
+    x->position = (de_dvec3){OX, OY, 0};
 }
 static void terrain_fx_teardown(terrain_fx *f) {
     if (f->parsed)
@@ -161,11 +161,11 @@ static mpack_node_t info(terrain_fx *f, u64 e) {
     CALL(f, DE_EP_METHOD_TERRAIN_INFO, de_ep_write_terrain_params, &(de_ep_terrain_params){e});
     return root;
 }
-/* terrain.sample at sample (x, y) of the terrain (world (OX + x, OZ + y)). */
-static mpack_node_t sample_xy(terrain_fx *f, u64 e, f64 x, f64 z) {
+/* terrain.sample at sample (x, y) of the terrain (world (OX + x, OY + y)). */
+static mpack_node_t sample_xy(terrain_fx *f, u64 e, f64 x, f64 y) {
     mpack_node_t root;
     CALL(f, DE_EP_METHOD_TERRAIN_SAMPLE, de_ep_write_terrain_sample_params,
-         (&(de_ep_terrain_sample_params){e, OX + x, OZ + z}));
+         (&(de_ep_terrain_sample_params){e, OX + x, OY + y}));
     return root;
 }
 static mpack_node_t export_hm(terrain_fx *f, u64 e, const char *path, const char *format,
@@ -232,7 +232,7 @@ static int stroke(terrain_fx *f, const char *tool, f32 x, f32 y, f32 radius, f32
     s.tool = de_ep_cstr(tool);
     s.radius = radius;
     s.strength = strength;
-    const f32 dab[4] = {(f32)OX + x, 0, (f32)OZ + y, 1};
+    const f32 dab[4] = {(f32)OX + x, (f32)OY + y, 0, 1};
     const de_ep_edit_op op = stroke_op(f, &s, dab);
     return edit(f, &op, NULL);
 }
@@ -255,7 +255,7 @@ TEST_F(editor_terrain, capability_and_info_shape, terrain_fx) {
     EXPECT_FLOAT_EQ(mpack_node_float(mpack_node_map_cstr(r, "height")), 32.0f, 1e-6f);
     const mpack_node_t org = mpack_node_map_cstr(r, "origin");
     EXPECT_FLOAT_EQ((f32)mpack_node_double(mpack_node_array_at(org, 0)), (f32)OX, 1e-6f);
-    EXPECT_FLOAT_EQ((f32)mpack_node_double(mpack_node_array_at(org, 2)), (f32)OZ, 1e-6f);
+    EXPECT_FLOAT_EQ((f32)mpack_node_double(mpack_node_array_at(org, 1)), (f32)OY, 1e-6f);
     EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(r, "tileSize")), 16u);
     const mpack_node_t tiles = mpack_node_map_cstr(r, "tiles");
     EXPECT_EQ(mpack_node_u32(mpack_node_array_at(tiles, 0)), 3u);
@@ -329,7 +329,7 @@ TEST_F(editor_terrain, raise_changes_the_footprint_and_undo_restores_bytes, terr
     before = *terrain(f);
     u32 tx = 0;
     de_ep_terrain_stroke s = {.tool = de_ep_cstr("raise"), .radius = 2, .strength = 1};
-    const f32 dab[4] = {(f32)OX + 4, 0, (f32)OZ + 4, 1};
+    const f32 dab[4] = {(f32)OX + 4, (f32)OY + 4, 0, 1};
     const de_ep_edit_op op = stroke_op(f, &s, dab);
     ASSERT_EQ(edit(f, &op, &tx), 0);
     const DeTerrain *t = terrain(f);
@@ -347,7 +347,7 @@ TEST_F(editor_terrain, raise_changes_the_footprint_and_undo_restores_bytes, terr
 
 TEST_F(editor_terrain, inverse_holds_only_the_changed_tiles, terrain_fx) {
     de_ep_terrain_stroke s = {.tool = de_ep_cstr("raise"), .radius = 2, .strength = 1};
-    const f32 dab[4] = {(f32)OX + 4, 0, (f32)OZ + 4, 1}; /* inside tile (0, 0) */
+    const f32 dab[4] = {(f32)OX + 4, (f32)OY + 4, 0, 1}; /* inside tile (0, 0) */
     const de_ep_edit_op op = stroke_op(f, &s, dab);
     ASSERT_TRUE(f->ed.terrain_op != NULL);
     de_ep_arena a = {f->storage, STORAGE, 0};
