@@ -372,6 +372,8 @@ typedef struct de_backend_tenant_info {
     de_backend_tenant_state state;
     u32 max_body_bytes;
     void *user;
+    /** 1-based, grows with each tenant added and is never reused: a stable paging key. */
+    u32 order;
 } de_backend_tenant_info;
 
 /** The number of tenants (removed ones are not counted). */
