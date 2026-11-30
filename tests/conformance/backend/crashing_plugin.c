@@ -3,7 +3,8 @@
  *
  * It is count21 (tests/unit/session/count21_plugin.c) except that apply() crashes the process when
  * the action is the single byte CRASHING_PLUGIN_TRIGGER. Every other action behaves as in count21.
- * The conformance suite runs it only in child processes (src/backend/conformance_crash.c).
+ * It runs only in session pool worker processes: the conformance crash_isolation check
+ * (src/backend/conformance_crash.c) and the pool's unit tests (DENG-1099).
  */
 #include <dengine/de_session.h>
 

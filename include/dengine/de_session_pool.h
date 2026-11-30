@@ -27,10 +27,20 @@
  *   timeout a session that nobody joined within `join_timeout_ms` is closed as aborted and
  *           reported like any other.
  *
- * Workers run in this process today. The worker boundary is drawn so that a worker can move into
- * a sandboxed child process without changing this API (crash isolation, DENG-1093): a worker only
- * receives connections, messages, host-issued tickets, session creation and update steps, and
- * only sends transport messages, disconnects, log records and reports.
+ *   crash   each worker runs in its own sandboxed child process (DENG-1099, DBE-R17.AC3) where
+ *           the platform has them (POSIX; see de_session_pool_isolation). A worker only receives
+ *           connections, messages, host-issued tickets, session creation and update steps, and
+ *           only sends transport messages, disconnects and reports; it writes its own input logs.
+ *           When a worker dies (a plug-in crash) or does not answer within `worker_timeout_ms`
+ *           (it is killed), only its sessions end: each is reported as ABORTED with
+ *           de_session_pool_result.worker_crashed set, its lobby is closed, its clients are
+ *           disconnected, its input log is kept (no END record), and the worker is restarted.
+ *           Sessions on other workers and the pool's process go on.
+ *
+ * The child process gets the plug-in, the tenant config and the pool settings as they are when it
+ * is started (fork); it closes every inherited file descriptor but its socket and stdio, makes no
+ * core files and caps its open files. Start the pool's tenants before the process starts other
+ * threads where possible.
  *
  * Threading: a pool, its workers and de_backend (lobbies, leaderboards) belong to one thread.
  *
@@ -60,6 +70,10 @@ typedef struct de_session_pool_result {
     const de_session_report *report;  /**< the host's report (scores, seed, hashes) */
     /** Scores submitted to the tenant's leaderboard (0 when not FINISHED or no board). */
     u32 scores_submitted;
+    /** The worker process died or hung: report->reason is DE_SESSION_END_ABORTED, report->actions
+     * is 0, and scores, seed, commitment and final_state_hash are NULL (the input log has the
+     * actions). */
+    bool worker_crashed;
 } de_session_pool_result;
 
 typedef void (*de_session_pool_result_fn)(void *user, const de_session_pool_result *result);
@@ -67,6 +81,17 @@ typedef void (*de_session_pool_result_fn)(void *user, const de_session_pool_resu
 /** Same signature as de_backend_assign_host_fn (de_backend.h). */
 typedef i64 (*de_session_pool_assign_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
                                          u32 count, void *user);
+
+/** Where workers run. */
+typedef enum de_session_pool_isolation {
+    /** PROCESS where the platform has worker processes (POSIX), IN_PROCESS elsewhere (Windows). */
+    DE_SESSION_POOL_ISOLATION_DEFAULT = 0,
+    /** Each worker in a sandboxed child process: a crash ends only its worker's sessions.
+     * de_session_pool_create() returns DE_ERR_UNSUPPORTED where the platform has none. */
+    DE_SESSION_POOL_ISOLATION_PROCESS = 1,
+    /** Workers in the pool's process: a crash takes the pool down (tools, debugging). */
+    DE_SESSION_POOL_ISOLATION_IN_PROCESS = 2
+} de_session_pool_isolation;
 
 /** de_session_pool_create() settings. */
 typedef struct de_session_pool_desc {
@@ -77,8 +102,10 @@ typedef struct de_session_pool_desc {
     struct de_backend_lobbies *lobbies;
     struct de_backend_leaderboards *leaderboards;/**< NULL = scores are not submitted */
     de_session_transport transport;              /**< required: shared by every worker */
-    /** Input logs (DBE-R20): each worker writes `<log_dir>/<log_prefix>-<tenant>-w<k>-<id>.delog`.
-     * NULL = no logs (tests and dev mode only). The directory must exist. */
+    /** Input logs (DBE-R20): each worker writes `<log_dir>/<log_prefix>-<tenant>-w<k>-<id>.delog`;
+     * a worker restarted for the n-th time writes `...-w<k>r<n>-<id>.delog`, so a crashed
+     * worker's logs are never overwritten. NULL = no logs (tests and dev mode only). The
+     * directory must exist. */
     const char *log_dir;
     /** Unique per pool run (for example the start time). NULL = "pool". */
     const char *log_prefix;
@@ -89,9 +116,14 @@ typedef struct de_session_pool_desc {
     void *assign_host_user;
     /** A session nobody joined is closed as aborted after this. 0 = 120000 ms. */
     u32 join_timeout_ms;
-    /** Log timestamps for every worker. NULL = the system clock. */
+    /** Log timestamps for every worker. NULL = the system clock. Worker processes read it in the
+     * pool's process at each call. */
     de_session_clock_fn clock;
     void *clock_user;
+    de_session_pool_isolation isolation;
+    /** A worker process that does not answer a call within this is killed and handled as
+     * crashed (a hung plug-in). 0 = 10000 ms. */
+    u32 worker_timeout_ms;
 } de_session_pool_desc;
 
 /** A tenant's pool settings (tenant config). */
@@ -123,11 +155,14 @@ typedef struct de_session_pool_stats {
     u32 idlest;       /**< sessions on the idlest worker */
     u32 connections;  /**< open connections, joined or not */
     u32 results;      /**< sessions reported since the tenant was added */
+    u32 crashes;      /**< workers that died or hung since the tenant was added */
+    u32 restarts;     /**< workers restarted after a crash */
 } de_session_pool_stats;
 
 /**
  * Creates an empty pool.
- * @return DE_OK, DE_ERR_INVALID_ARGUMENT (no transport) or DE_ERR_OUT_OF_MEMORY.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (no transport), DE_ERR_UNSUPPORTED (PROCESS isolation
+ *         on a platform without worker processes) or DE_ERR_OUT_OF_MEMORY.
  */
 DE_API de_result de_session_pool_create(const de_session_pool_desc *desc, de_session_pool **out);
 
@@ -166,8 +201,9 @@ DE_API i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i
 DE_API de_result de_session_pool_endpoint(de_session_pool *p, const char *tenant,
                                           de_session_endpoint *out);
 
-/** Advances every worker by `dt_ms` (de_session_host_update) and closes sessions past the join
- * timeout. A headless pool calls it once per loop iteration. */
+/** Advances every worker by `dt_ms` (de_session_host_update), closes sessions past the join
+ * timeout and restarts workers that could not be restarted at once after a crash. A headless
+ * pool calls it once per loop iteration. */
 DE_API void de_session_pool_update(de_session_pool *p, u32 dt_ms);
 
 /** DE_ERR_NOT_FOUND when the tenant has no pool. */

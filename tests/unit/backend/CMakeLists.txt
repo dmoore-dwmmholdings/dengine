@@ -12,7 +12,8 @@
 # files (Windows), and the OS secret store (DENG-1074, DENG-1054, DBE-R31). Its Keychain round
 # trip uses a temporary keychain and runs only with DE_TEST_KEYCHAIN=1.
 # test_session_pool.c covers online mode (DENG-1087, DBE-R16): the session pool behind lobbies,
-# join tickets and leaderboards, playing tests/unit/session/count21_plugin.c linked in.
+# join tickets and leaderboards, playing tests/unit/session/count21_plugin.c linked in, and the
+# worker processes with tests/conformance/backend/crashing_plugin.c (DENG-1099, DBE-R17.AC3).
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
@@ -21,6 +22,7 @@ if(TARGET de_backend)
                 test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c
                 test_secrets.c test_session_pool.c
                 "${DE_ROOT_DIR}/tests/unit/session/count21_plugin.c"
+                "${DE_ROOT_DIR}/tests/conformance/backend/crashing_plugin.c"
                 backend_test_client.c backend_test_client.h
                 auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
