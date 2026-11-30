@@ -64,6 +64,10 @@ static void reflect(de_ui *ui) {
         F(DeUiDataGrid, select, DE_FK_U32),
         F(DeUiDataGrid, read_only, DE_FK_BOOL),
         F(DeUiDataGrid, touch_toggle, DE_FK_BOOL)};
+    static const de_field_info graph[] = {
+        F(DeUiNodeGraph, pan, DE_FK_VEC2),          F(DeUiNodeGraph, zoom, DE_FK_F32),
+        F(DeUiNodeGraph, min_zoom, DE_FK_F32),      F(DeUiNodeGraph, max_zoom, DE_FK_F32),
+        F(DeUiNodeGraph, grid_spacing, DE_FK_F32),  F(DeUiNodeGraph, flags, DE_FK_U32)};
     static const de_field_info focus[] = {
         F(DeUiFocusable, tab_index, DE_FK_I32), F(DeUiFocusable, up, DE_FK_ENTITY),
         F(DeUiFocusable, down, DE_FK_ENTITY), F(DeUiFocusable, left, DE_FK_ENTITY),
@@ -81,6 +85,9 @@ static void reflect(de_ui *ui) {
     RUN(grid_state, de_ui_grid_state);
     RUN(grid_part, de_ui_grid_part);
     RUN(grid_row, de_ui_grid_row);
+    REG(node_graph, DeUiNodeGraph, graph, true);
+    RUN(graph_state, de_ui_graph_state);
+    RUN(graph_label, de_ui_graph_label);
     RUN(color_state, de_ui_color_state);
     RUN(color_part, de_ui_color_part);
     RUN(editor, de_ui_editor);
@@ -147,7 +154,7 @@ static void collect(const de_query_chunk *c, void *user) {
      * reconciliation; retain runtime owners for refresh and detach cleanup. */
     const de_component relevant[] = {a->input,   a->dropdown, a->scroll, a->list,         a->tabs,
                                      a->tooltip, a->editor,   a->popup,  a->tooltip_state,
-                                     a->color_picker, a->data_grid};
+                                     a->color_picker, a->data_grid, a->node_graph};
     bool found = false;
     for (u32 i = 0; i < sizeof relevant / sizeof relevant[0]; ++i)
         if (relevant[i].id && de_entity_has(a->ui->world, c->entities[0], relevant[i])) {
@@ -185,6 +192,8 @@ static void prepare(de_system_ctx *ctx) {
             de_ui__color_prepare(ui, e);
         if (de_entity_has(ui->world, e, a->data_grid))
             de_ui__grid_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->node_graph))
+            de_ui__graph_prepare(ui, e);
     }
     const de_ui_event *event;
     while ((event = de_event_next(ui->world, &a->events))) {
@@ -215,6 +224,8 @@ static void input_frame(de_system_ctx *ctx) {
             de_ui__scroll_frame(ui, e, ctx->dt);
         if (de_entity_has(ui->world, e, a->data_grid))
             de_ui__grid_frame(ui, e);
+        if (de_entity_has(ui->world, e, a->node_graph))
+            de_ui__graph_frame(ui, e);
     }
     de_ui__grid_release_map(ui);
     if (ui->desc.input && !a->ui->widgets->table.request_focus &&
@@ -225,7 +236,8 @@ static void input_frame(de_system_ctx *ctx) {
 }
 /* One drag hook serves every draggable advanced widget: each returns false for a foreign entity. */
 static bool pointer_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase) {
-    return de_ui__color_drag(ui, e, position, phase) || de_ui__grid_drag(ui, e, position, phase);
+    return de_ui__color_drag(ui, e, position, phase) || de_ui__grid_drag(ui, e, position, phase) ||
+           de_ui__graph_drag(ui, e, position, phase);
 }
 static void draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em, void *user) {
     de_ui_advanced *a = user;
@@ -240,6 +252,8 @@ static void draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em, void
         de_ui__scroll_draw(ui, e, r, em);
     if (a->color_part.id && de_entity_has(ui->world, e, a->color_part))
         de_ui__color_draw(ui, e, r, em);
+    if (a->node_graph.id && de_entity_has(ui->world, e, a->node_graph))
+        de_ui__graph_draw(ui, e, r, em);
 }
 de_result de_ui__advanced_init(de_ui *ui) {
     de_ui_advanced *a = DE_NEW(ui->alloc, de_ui_advanced, DE_MEM_UI);
@@ -303,6 +317,8 @@ void de_ui__advanced_shutdown(de_ui *ui) {
     if (!a)
         return;
     de_ui__advanced_detach(ui);
+    if (a->graph_scratch)
+        DE_FREE(ui->alloc, a->graph_scratch, (u64)a->graph_scratch_capacity * sizeof(u32));
     if (a->entities)
         DE_FREE(ui->alloc, a->entities, (u64)ui->capacity * sizeof(de_entity));
     DE_FREE(ui->alloc, a, sizeof *a);

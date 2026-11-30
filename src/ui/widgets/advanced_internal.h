@@ -81,12 +81,35 @@ typedef struct de_ui_grid_row {
     u32 row, generation;
     bool bound;
 } de_ui_grid_row;
+/* DeUiNodeGraph (DENG-932). The source holds borrowed callbacks and a borrowed user pointer. */
+typedef struct de_ui_graph_state {
+    de_ui_node_graph_source source;
+    u32 mode;         /* node_graph.c graph_mode */
+    u32 press_button; /* 0 left, touch or pen; 1 middle; 2 right */
+    u32 select_op;    /* the SELECT op the press chose (marquee and release) */
+    u32 generation;   /* bumped by invalidate: labels read their titles again */
+    de_ui_graph_hit press_hit, wire_from, wire_target, last_tap;
+    de_vec2 press_at, last_at, move_total, wire_end, pinch_graph; /* physical / graph */
+    f32 press_time, last_tap_time, pinch_dist, pinch_zoom;
+    u64 finger[2];
+    u32 finger_device[2];
+    bool press_touch, dragged, wire_valid, press_kept, press_double, lock, last_tap_valid;
+    bool held_context, pinching;
+    de_ui_node_graph_stats stats;
+} de_ui_graph_state;
+typedef struct de_ui_graph_label {
+    de_entity owner;
+    u32 node, generation;
+} de_ui_graph_label;
 typedef struct de_ui_advanced {
     de_ui *ui;
     de_component input, editor, dropdown, popup, scroll, scroll_state, list, list_state;
     de_component tabs, tab_state, tooltip, tooltip_state, item, header;
     de_component color_picker, color_state, color_part;
     de_component data_grid, grid_state, grid_part, grid_row;
+    de_component node_graph, graph_state, graph_label;
+    u32 *graph_scratch; /* Edit index arrays for every canvas; grown with ui->alloc. */
+    u32 graph_scratch_capacity;
     de_action_map grid_map;
     de_entity grid_map_owner; /* The focused grid whose "ui.grid" map is pushed. */
     de_entity active_input;
@@ -161,6 +184,10 @@ void de_ui__grid_submit(de_ui *ui, de_entity e);
 bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
 void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__grid_release_map(de_ui *ui);
+void de_ui__graph_prepare(de_ui *ui, de_entity e);
+void de_ui__graph_frame(de_ui *ui, de_entity e);
+bool de_ui__graph_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {

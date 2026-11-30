@@ -143,3 +143,17 @@ if(TARGET de_ui)
   target_include_directories(test_ui_data_grid_bench PRIVATE "${DE_ROOT_DIR}/src")
  endif()
 endif()
+
+# DENG-932 node-graph canvas (PFL-R86, PFL-R85.AC1) under synthetic mouse, touch, pen and keyboard
+# input. Headless. The draw and hit-test bench is opt-in: label bench, Release/Shipping only.
+if(TARGET de_ui)
+ de_add_test(NAME ui_node_graph SOURCES test_node_graph.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_node_graph)
+  target_include_directories(test_ui_node_graph PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+ de_add_test(NAME ui_node_graph_bench SOURCES test_node_graph_bench.c LIBS de_ui de_platform de_ecs de_reflect
+  LABELS bench ui CONFIGURATIONS Release Shipping)
+ if(TARGET test_ui_node_graph_bench)
+  target_include_directories(test_ui_node_graph_bench PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()
