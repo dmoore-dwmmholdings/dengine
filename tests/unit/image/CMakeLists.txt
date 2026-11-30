@@ -11,6 +11,14 @@ if(TARGET test_image)
     endif()
 endif()
 
+# DENG-989: PNG encode (headless; the file test writes under the build tree).
+de_add_test(NAME image_encode SOURCES test_image_encode.c LIBS de_image de_platform)
+if(TARGET test_image_encode)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_image_encode_tmp")
+    target_compile_definitions(test_image_encode PRIVATE
+        "DE_IMAGE_ENCODE_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/test_image_encode_tmp\"")
+endif()
+
 if(DE_HAS_GPU)
     de_add_test(NAME image_gpu SOURCES test_image_gpu.c LIBS de_image de_gpu de_platform)
     if(TARGET test_image_gpu)
