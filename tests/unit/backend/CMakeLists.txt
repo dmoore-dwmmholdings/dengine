@@ -8,18 +8,28 @@
 # test_api.c covers the API conventions (DENG-955, DBE-R27, DBE-R28); its route-table and spec
 # test also runs as backend_api_spec_check (label `check`). test_service.c covers service hosting
 # (DENG-995, DBE-R46): health, the service loop, and a forked crash-and-restart run (POSIX).
+# test_secrets.c covers the Windows secret-file ACL rules on synthetic ACLs (every host) and real
+# files (Windows), and the OS secret store (DENG-1074, DENG-1054, DBE-R31). Its Keychain round
+# trip uses a temporary keychain and runs only with DE_TEST_KEYCHAIN=1.
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
                 test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c
+                test_secrets.c
                 backend_test_client.c backend_test_client.h
                 auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
     if(TARGET test_backend)
         target_include_directories(test_backend PRIVATE "${DE_ROOT_DIR}/src")
         target_link_libraries(test_backend PRIVATE de_tp_sqlite de_tp_monocypher)
+        if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+            target_link_libraries(test_backend PRIVATE "-framework Security"
+                "-framework CoreFoundation")
+        elseif(WIN32)
+            target_link_libraries(test_backend PRIVATE advapi32)
+        endif()
         if(NOT CMAKE_CROSSCOMPILING)
             # DBE-R27.AC2: the published API spec and the route table cannot differ.
             add_test(NAME backend_api_spec_check

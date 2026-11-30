@@ -44,12 +44,33 @@
 # Service hosting (DENG-995, DBE-R46): service.c runs a process as a Windows service with
 # restart-on-failure recovery (or under systemd on Linux), and server.c's /v1/_health reports
 # whether the database can be read. tools/backend_service is the reference host and runbook.
+#
+# Secrets (DENG-1074, DENG-1054, DBE-R31): secrets.c reads secret files (POSIX mode bits, Windows
+# owner and DACL) and the OS secret store: Keychain (Security framework) on macOS, Credential
+# Manager (advapi32) on Windows, and libsecret-1 on Linux when pkg-config finds it at configure
+# time. Without libsecret, de_backend_secret_store_read returns DE_ERR_UNSUPPORTED.
+set(_de_backend_secret_defs "")
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32 advapi32)
 else()
     set(_de_backend_os posix)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17)
+    if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        list(APPEND _de_backend_libs "-framework Security" "-framework CoreFoundation")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(DE_LIBSECRET QUIET IMPORTED_TARGET GLOBAL libsecret-1)
+        endif()
+        if(DE_LIBSECRET_FOUND)
+            list(APPEND _de_backend_libs PkgConfig::DE_LIBSECRET)
+            set(_de_backend_secret_defs DE_BACKEND_HAVE_LIBSECRET=1)
+            message(STATUS "de_backend: OS secret store uses libsecret-1 ${DE_LIBSECRET_VERSION}")
+        else()
+            message(STATUS "de_backend: libsecret-1 not found; the OS secret store is unsupported")
+        endif()
+    endif()
 endif()
 
 de_add_module(
@@ -89,3 +110,6 @@ de_add_module(
     LIBS ${_de_backend_libs}
 )
 
+if(TARGET de_backend AND _de_backend_secret_defs)
+    target_compile_definitions(de_backend PRIVATE ${_de_backend_secret_defs})
+endif()

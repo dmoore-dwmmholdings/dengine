@@ -728,11 +728,13 @@ TEST(backend_privacy, logs_hold_no_secrets) {
 
 #if defined(_WIN32)
 
-TEST(backend_privacy, secret_file_is_refused_without_acl_check) {
+/* The Windows ACL check (DENG-1074) is tested in test_secrets.c. */
+TEST(backend_privacy, secret_file_missing_is_not_found) {
     u8 buf[64];
     u32 len = 7;
-    EXPECT_EQ(de_backend_secret_file_read("C:\\nope.key", buf, sizeof buf, &len),
-              DE_ERR_UNSUPPORTED);
+    EXPECT_EQ(de_backend_secret_file_read("C:\\de_backend_no_such_dir\\nope.key", buf, sizeof buf,
+                                          &len),
+              DE_ERR_NOT_FOUND);
     EXPECT_EQ(len, 0u);
     de_error_clear();
 }

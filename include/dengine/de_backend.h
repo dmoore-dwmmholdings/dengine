@@ -820,7 +820,7 @@ typedef struct de_backend_ratelimit_stats {
 DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
                                            de_backend_ratelimit_stats *out);
 
-/* ---------- Secret files (DENG-956, Disegno DBE-R31) ---------- */
+/* ---------- Secret files and the OS secret store (DENG-956, DBE-R31) ---------- */
 
 /**
  * Reads a secret (a signing key, an admin token) from a file that only the service account can
@@ -828,10 +828,26 @@ DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
  * not owned by the effective user, or one with any group or other permission bits (use mode
  * 600), so the service will not start on a leaky deployment. Writes at most `cap` bytes to `out`
  * and the length to `*len`, without trailing newlines. Errors name the path, never the content.
- * On Windows there is no ACL check yet, so this fails with DE_ERR_UNSUPPORTED: use the OS
- * secret store there.
+ * On Windows (DENG-1074) the file must not be a reparse point (link or junction), its owner must
+ * be the process token user (the service account), and its DACL must be present and grant access
+ * only to that account, SYSTEM and Administrators (deny entries are allowed); anything else is
+ * refused with DE_ERR_INVALID_ARGUMENT. DE_ERR_NOT_FOUND when the file does not exist.
  */
 DE_API de_result de_backend_secret_file_read(const char *path, u8 *out, u32 cap, u32 *len);
+
+/**
+ * Reads a secret from the OS secret store (DENG-1054, Disegno DBE-R31), the alternative to a
+ * secret file. `name` is the item: on macOS the Keychain generic password whose service is
+ * `name`; on Windows the Credential Manager generic credential whose target is `name` (UTF-16LE
+ * ASCII text, as cmdkey stores it, is narrowed to its ASCII bytes); on Linux the libsecret item
+ * with the attribute `service` = `name`. The store is the service account's own. It never shows
+ * a prompt: a locked store or an item that needs approval fails with DE_ERR_IO. Returns
+ * DE_ERR_NOT_FOUND when there is no such item, DE_ERR_INVALID_ARGUMENT when it is empty or larger
+ * than `cap`, and DE_ERR_UNSUPPORTED on a platform without a store (Linux built without
+ * libsecret-1). Writes the length to `*len`, without trailing newlines. Errors name the item,
+ * never the content.
+ */
+DE_API de_result de_backend_secret_store_read(const char *name, u8 *out, u32 cap, u32 *len);
 
 /* ---------- Service hosting (DENG-995, Disegno DBE-R46) ---------- */
 
