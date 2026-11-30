@@ -5,7 +5,8 @@
  * DBE-R24.AC1 wrong_type_names_field         DBE-R24.AC2 searchable_field_is_a_filter
  * DBE-R24     schema_changes (optional field compatible; other changes need a migration)
  * DBE-R25.AC1 hook_timeout                   DBE-R25.AC3 publish_default_applies
- * DBE-R22.AC3 idempotent_post_creates_one    also: the "hooks" config section, memory limit. */
+ * DBE-R22.AC3 idempotent_post_creates_one    also: the "hooks" config section, memory limit.
+ * DBE-R4.AC3  upload_hook_timeout_rejects (DENG-991). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -444,6 +445,47 @@ TEST(backend_content_meta, hook_timeout) {
     g_publish_calls = 0;
     EXPECT_EQ(req(&s, "POST", path, "{\"state\":\"public\"}"), 200);
     EXPECT_EQ(g_publish_calls, 1u);
+    g_in_hook = false;
+    stack_close(&s);
+    de_error_clear();
+}
+
+/* DBE-R4.AC3: a validator that runs past timeout_ms rejects an upload at complete; nothing is
+ * stored and the upload stays, so complete can be sent again. */
+TEST(backend_content_meta, upload_hook_timeout_rejects) {
+    stack s;
+    ASSERT_EQ(stack_open(&s, NULL, 0, false), DE_OK);
+    ASSERT_EQ(apply(&s, "{\"timeout_ms\":50,\"memory_bytes\":65536}"), DE_OK);
+    sign_in(&s, "alice");
+    EXPECT_EQ(req(&s, "POST", "items", "{\"type\":\"cards.level\",\"title\":\"L\"}"), 201);
+    const i64 id = at_int(s.r.body, "id");
+    char path[128], body[160], code[64], hex[65];
+    u8 d[32];
+    de__sha256("abc", 3, d);
+    for (u32 i = 0; i < 32; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", d[i]);
+    snprintf(body, sizeof body, "{\"size\":3,\"sha256\":\"%s\"}", hex);
+    snprintf(path, sizeof path, "items/%lld/uploads", (long long)id);
+    ASSERT_EQ(req(&s, "POST", path, body), 201);
+    const i64 up = at_int(s.r.body, "upload");
+    snprintf(path, sizeof path, "/v1/cards/items/%lld/uploads/%lld/chunks/0", (long long)id,
+             (long long)up);
+    ASSERT_TRUE(at_request_raw(s.srv, "PUT", path, s.token, "application/octet-stream", "abc", 3,
+                               &s.r));
+    EXPECT_EQ(s.r.status, 200);
+    snprintf(path, sizeof path, "items/%lld/uploads/%lld/complete", (long long)id, (long long)up);
+    g_hook_alloc = 0;
+    g_hook_takes_ns = 60ull * 1000000ull;
+    g_in_hook = false;
+    EXPECT_EQ(req(&s, "POST", path, "{}"), 503);
+    EXPECT_STREQ(code_of(&s, code), "hook_timeout");
+    snprintf(path, sizeof path, "items/%lld/versions", (long long)id);
+    EXPECT_EQ(req(&s, "GET", path, NULL), 200);
+    EXPECT_TRUE(strstr(s.r.body, "\"version\":") == NULL);
+    g_in_hook = false;
+    g_hook_takes_ns = 0;
+    snprintf(path, sizeof path, "items/%lld/uploads/%lld/complete", (long long)id, (long long)up);
+    EXPECT_EQ(req(&s, "POST", path, "{}"), 201);
     g_in_hook = false;
     stack_close(&s);
     de_error_clear();

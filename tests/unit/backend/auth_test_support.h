@@ -24,6 +24,10 @@ void at_jwks(const char *kid, char *out, size_t cap);
 /* Sends `method path` with an optional Bearer token and JSON body. */
 bool at_request(de_backend_server *srv, const char *method, const char *path, const char *bearer,
                 const char *json, bt_resp *r);
+/* Like at_request with a raw body of `len` bytes and `content_type` (may hold NUL bytes). */
+bool at_request_raw(de_backend_server *srv, const char *method, const char *path,
+                    const char *bearer, const char *content_type, const void *data, size_t len,
+                    bt_resp *r);
 /* The first string value of `"key":` in `body` (no escapes), or "" when absent. */
 const char *at_str(const char *body, const char *key, char *out, size_t cap);
 /* The first integer value of `"key":` in `body`, or -1. */

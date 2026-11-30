@@ -45,6 +45,12 @@
 #define SHARE_BYTES      16u
 #define DEFAULT_VERSION  1048576u
 #define SMALL_BODY       16384u
+#define DEFAULT_ITEM     (64ull * 1024ull * 1024ull)
+#define DEFAULT_ACCOUNT  (256ull * 1024ull * 1024ull)
+#define CHUNK_MAX        1048576u /* the largest chunk of an upload (DBE-R4) */
+#define CHUNK_DEFAULT    262144u
+#define UPLOAD_TTL_S     86400    /* an upload expires a day after it starts */
+#define UPLOADS_OPEN_MAX 8        /* open uploads per account and tenant */
 #define META_FIELDS_MAX  DE_BACKEND_CONTENT_META_FIELDS_MAX
 #define META_NAME_MAX    DE__META_NAME_MAX
 #define META_TEXT_MAX    4096u
@@ -92,7 +98,9 @@ typedef struct hook_limits {
 typedef struct policy {
     u32 allowed;
     u32 review;
-    u32 max_bytes;
+    u32 max_bytes;     /* one blob (one version) */
+    i64 max_item;      /* kept versions and open uploads of one item (DBE-R4) */
+    i64 max_account;   /* ...of one account's items of the type */
     rating_mode rating;
 } policy;
 
@@ -159,6 +167,25 @@ static const de_backend_migration k_content_migrations[] = {
     /* DENG-956: what a player's deletion does to their published items (DBE-R43). */
     {3, "CREATE TABLE content_privacy_config(tenant TEXT PRIMARY KEY,"
         " keep_published INTEGER NOT NULL) STRICT;"},
+    /* DENG-991: content-addressed blobs, resumable uploads and per-item/account limits (DBE-R4).
+     * A version with blob = 1 keeps its bytes in content_blob under its hash; older rows keep
+     * them in content_version.data. */
+    {4, "ALTER TABLE content_version ADD COLUMN blob INTEGER NOT NULL DEFAULT 0;"
+        "CREATE TABLE content_blob(tenant TEXT NOT NULL, hash TEXT NOT NULL, key TEXT NOT NULL,"
+        " size INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL,"
+        " PRIMARY KEY(tenant, hash), UNIQUE(key)) STRICT;"
+        "ALTER TABLE content_type_config ADD COLUMN max_item_bytes INTEGER;"
+        "ALTER TABLE content_type_config ADD COLUMN max_account_bytes INTEGER;"
+        "CREATE TABLE content_upload(id INTEGER PRIMARY KEY, tenant TEXT NOT NULL,"
+        " item_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL,"
+        " size INTEGER NOT NULL, hash TEXT NOT NULL, chunk_size INTEGER NOT NULL,"
+        " chunks INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0,"
+        " changelog TEXT NOT NULL, metadata TEXT, created_at INTEGER NOT NULL,"
+        " expires_at INTEGER NOT NULL) STRICT;"
+        "CREATE INDEX content_upload_account ON content_upload(tenant, account_id, type);"
+        "CREATE INDEX content_upload_item ON content_upload(tenant, item_id);"
+        "CREATE TABLE content_upload_chunk(tenant TEXT NOT NULL, upload_id INTEGER NOT NULL,"
+        " n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(upload_id, n)) STRICT;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -442,12 +469,14 @@ static de_result policy_of(de_backend_content *c, de_str tenant, const ctype *t,
     p->allowed = t->d.allowed_states ? t->d.allowed_states : STATE_BITS;
     p->review = t->d.review_states;
     p->max_bytes = t->d.max_version_bytes ? t->d.max_version_bytes : DEFAULT_VERSION;
+    p->max_item = (i64)(t->d.max_item_bytes ? t->d.max_item_bytes : DEFAULT_ITEM);
+    p->max_account = (i64)(t->d.max_account_bytes ? t->d.max_account_bytes : DEFAULT_ACCOUNT);
     p->rating = t->d.rating_hook ? RATE_HOOK : RATE_ANY;
     de_backend_stmt *st = NULL;
     const arg args[] = {AC(t->id)};
     DE_TRY(tstmt(c->db,
-                 "SELECT states, review, max_bytes, rating FROM content_type_config"
-                 " WHERE tenant = ?1 AND type = ?2",
+                 "SELECT states, review, max_bytes, rating, max_item_bytes, max_account_bytes"
+                 " FROM content_type_config WHERE tenant = ?1 AND type = ?2",
                  tenant, args, 1, &st));
     bool row = false;
     const de_result r = de_backend_stmt_step(st, &row);
@@ -460,6 +489,10 @@ static de_result policy_of(de_backend_content *c, de_str tenant, const ctype *t,
             p->max_bytes = (u32)de_backend_stmt_column_i64(st, 2);
         if (!de_backend_stmt_column_is_null(st, 3))
             p->rating = (rating_mode)de_backend_stmt_column_i64(st, 3);
+        if (!de_backend_stmt_column_is_null(st, 4))
+            p->max_item = de_backend_stmt_column_i64(st, 4);
+        if (!de_backend_stmt_column_is_null(st, 5))
+            p->max_account = de_backend_stmt_column_i64(st, 5);
     }
     de_backend_stmt_finalize(st);
     return r;
@@ -577,6 +610,13 @@ static void section_validate(const char *tenant, const de_backend_json *value,
             } else if (de_str_eq(key, DE_STR("max_version_bytes"))) {
                 if (!de_backend_json_i64(v, &n) || n < 1 || n > DE_BACKEND_CONTENT_VERSION_MAX)
                     cfg_error(errs, id, "max_version_bytes", "must be 1..4194304");
+            } else if (de_str_eq(key, DE_STR("max_item_bytes"))) {
+                if (!de_backend_json_i64(v, &n) || n < 1 || n > (i64)DE_BACKEND_CONTENT_ITEM_MAX)
+                    cfg_error(errs, id, "max_item_bytes", "must be 1..1073741824");
+            } else if (de_str_eq(key, DE_STR("max_account_bytes"))) {
+                if (!de_backend_json_i64(v, &n) || n < 1 ||
+                    n > (i64)DE_BACKEND_CONTENT_ACCOUNT_MAX)
+                    cfg_error(errs, id, "max_account_bytes", "must be 1..17179869184");
             } else if (de_str_eq(key, DE_STR("rating"))) {
                 if (!rating_from(v, &rm))
                     cfg_error(errs, id, "rating", "must be \"any\", \"hook\" or \"off\"");
@@ -613,13 +653,22 @@ static de_result section_apply(const char *tenant, const de_backend_json *value,
         const de_backend_json *mv = de_backend_json_get(tv, "max_version_bytes");
         const bool has_max = de_backend_json_i64(mv, &max);
         const bool has_rating = rating_from(de_backend_json_get(tv, "rating"), &rm);
+        i64 max_item = 0, max_account = 0;
+        const bool has_item = de_backend_json_i64(de_backend_json_get(tv, "max_item_bytes"),
+                                                  &max_item);
+        const bool has_account =
+            de_backend_json_i64(de_backend_json_get(tv, "max_account_bytes"), &max_account);
         const arg args[] = {AS(de_backend_json_key_at(types, i)),
-                            has_states ? AI(states) : ANULL, has_review ? AI(review) : ANULL,
-                            has_max ? AI(max) : ANULL, has_rating ? AI(rm) : ANULL};
+                            has_states ? AI(states) : ANULL,
+                            has_review ? AI(review) : ANULL,
+                            has_max ? AI(max) : ANULL,
+                            has_rating ? AI(rm) : ANULL,
+                            has_item ? AI(max_item) : ANULL,
+                            has_account ? AI(max_account) : ANULL};
         DE_TRY(tq(c->db,
-                  "INSERT INTO content_type_config(tenant, type, states, review, max_bytes, rating)"
-                  " VALUES(?1,?2,?3,?4,?5,?6)",
-                  t, args, 5, NULL, NULL));
+                  "INSERT INTO content_type_config(tenant, type, states, review, max_bytes, rating,"
+                  " max_item_bytes, max_account_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                  t, args, 7, NULL, NULL));
     }
     return DE_OK;
 }
@@ -1062,6 +1111,12 @@ static void write_schema(const ctype *t, const policy *pol, de_backend_jw *jw) {
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("max_version_bytes"));
         de_backend_jw_i64(jw, pol->max_bytes);
+        de_backend_jw_key(jw, DE_STR("max_item_bytes"));
+        de_backend_jw_i64(jw, pol->max_item);
+        de_backend_jw_key(jw, DE_STR("max_account_bytes"));
+        de_backend_jw_i64(jw, pol->max_account);
+        de_backend_jw_key(jw, DE_STR("chunk_bytes_max"));
+        de_backend_jw_i64(jw, CHUNK_MAX);
         de_backend_jw_key(jw, DE_STR("states"));
         de_backend_jw_array_begin(jw);
         for (u32 st = 0; st < (u32)DE_BACKEND_LISTING_COUNT_; ++st) {
@@ -1250,7 +1305,9 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
          "ititttiiiiiit"},
         {"versions",
          "SELECT item_id, version, hash, size, changelog, published, created_at, collected_at,"
-         " data FROM content_version WHERE tenant = ?1 ORDER BY item_id, version",
+         " CASE WHEN blob = 1 THEN (SELECT b.data FROM content_blob b WHERE b.tenant ="
+         " content_version.tenant AND b.hash = content_version.hash) ELSE data END"
+         " FROM content_version WHERE tenant = ?1 ORDER BY item_id, version",
          "item_id,version,hash,size,changelog,published,created_at,collected_at,data",
          "iititiiib"},
         {"ratings",
@@ -1299,6 +1356,9 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     DE_TRY(tq(db, "DELETE FROM moderation_audit WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_notice WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_version WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM content_blob WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM content_upload_chunk WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM content_upload WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_hook_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(
@@ -1320,7 +1380,9 @@ static de_result account_export(de_backend_db *db, const char *tenant, i64 accou
          "ittttiiiiit"},
         {"versions",
          "SELECT v.item_id, v.version, v.hash, v.size, v.changelog, v.published, v.created_at,"
-         " v.data FROM content_version v JOIN content_item i ON i.id = v.item_id"
+         " CASE WHEN v.blob = 1 THEN (SELECT b.data FROM content_blob b WHERE b.tenant = v.tenant"
+         " AND b.hash = v.hash) ELSE v.data END"
+         " FROM content_version v JOIN content_item i ON i.id = v.item_id"
          " WHERE v.tenant = ?1 AND i.tenant = ?1 AND i.owner = ?2 ORDER BY v.item_id, v.version",
          "item_id,version,hash,size,changelog,published,created_at,data", "iititiib"},
         {"ratings",
@@ -1394,9 +1456,24 @@ static de_result account_purge(de_backend_db *db, const char *tenant, i64 accoun
               " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2))",
               t, a, 1, NULL, NULL));
     DE_TRY(tq(db,
+              "DELETE FROM content_upload_chunk WHERE tenant = ?1 AND upload_id IN"
+              " (SELECT id FROM content_upload WHERE tenant = ?1 AND (account_id = ?2 OR item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2)))",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM content_upload WHERE tenant = ?1 AND (account_id = ?2 OR item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2))",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
               "DELETE FROM content_version WHERE tenant = ?1 AND item_id IN"
               " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2)",
               t, a, 1, NULL, NULL));
+    /* A blob goes with the last version that names it. */
+    DE_TRY(tq(db,
+              "DELETE FROM content_blob WHERE tenant = ?1 AND NOT EXISTS (SELECT 1 FROM"
+              " content_version v WHERE v.tenant = ?1 AND v.hash = content_blob.hash"
+              " AND v.blob = 1)",
+              t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1 AND owner = ?2", t, a, 1, NULL,
               NULL));
     if (whole)
@@ -2175,29 +2252,179 @@ static void ctx_init(de_backend_content_ctx *x, const reqctx *rc, const item *it
     x->metadata = de_str_from_cstr(it->metadata);
 }
 
+static void sha256_hex(const void *data, size_t size, char hex[65]) {
+    static const char k_hex[] = "0123456789abcdef";
+    u8 digest[32];
+    de__sha256(data, size, digest);
+    for (u32 i = 0; i < 32; ++i) {
+        hex[2 * i] = k_hex[digest[i] >> 4];
+        hex[2 * i + 1] = k_hex[digest[i] & 15];
+    }
+    hex[64] = '\0';
+}
+
+static void fail_limit(de_backend_content *c, de_backend_response *resp, const char *code,
+                       const char *msg, i64 limit, i64 used, i64 size) {
+    char details[160];
+    const int n = snprintf(details, sizeof details, "{\"limit\":%lld,\"used\":%lld,\"size\":%lld}",
+                           (long long)limit, (long long)used, (long long)size);
+    (void)c;
+    de_backend_respond_error(resp, 413, code, msg,
+                             (de_str){details, n > 0 ? (size_t)n : 0});
+}
+
+/* Checks the limits of `pol` for `size` more bytes on item `it` (DBE-R4): the blob, the item's
+ * kept versions and open uploads, and the owner's kept versions and open uploads of the type.
+ * Upload `except` (0: none) is the one being completed and is not counted. False: answered 413
+ * (or 500). Nothing is stored before this passes (DBE-R4.AC2). */
+static bool check_limits(reqctx *rc, de_backend_response *resp, const item *it,
+                         const policy *pol, i64 size, i64 except) {
+    if (size > (i64)pol->max_bytes) {
+        fail_limit(rc->c, resp, "version_too_large", "the version is larger than this type allows",
+                   pol->max_bytes, 0, size);
+        return false;
+    }
+    const i64 now = now_s(rc->c);
+    i64 kept = 0, open = 0;
+    const arg a_item[] = {AI(it->id)};
+    const arg a_open[] = {AI(it->id), AI(now), AI(except)};
+    if (tq(rc->c->db,
+           "SELECT coalesce(sum(size), 0) FROM content_version WHERE tenant = ?1 AND item_id = ?2"
+           " AND (data IS NOT NULL OR blob = 1)",
+           rc->tenant, a_item, 1, &kept, NULL) != DE_OK ||
+        tq(rc->c->db,
+           "SELECT coalesce(sum(size), 0) FROM content_upload WHERE tenant = ?1 AND item_id = ?2"
+           " AND expires_at > ?3 AND id <> ?4",
+           rc->tenant, a_open, 3, &open, NULL) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    if (kept + open + size > pol->max_item) {
+        fail_limit(rc->c, resp, "item_limit_exceeded",
+                   "the item would hold more bytes than this type allows", pol->max_item,
+                   kept + open, size);
+        return false;
+    }
+    const arg a_acct[] = {AI(it->owner), AC(it->type)};
+    const arg a_aopen[] = {AI(it->owner), AC(it->type), AI(now), AI(except)};
+    if (tq(rc->c->db,
+           "SELECT coalesce(sum(v.size), 0) FROM content_version v JOIN content_item i"
+           " ON i.id = v.item_id WHERE v.tenant = ?1 AND i.tenant = ?1 AND i.owner = ?2"
+           " AND i.type = ?3 AND (v.data IS NOT NULL OR v.blob = 1)",
+           rc->tenant, a_acct, 2, &kept, NULL) != DE_OK ||
+        tq(rc->c->db,
+           "SELECT coalesce(sum(size), 0) FROM content_upload WHERE tenant = ?1"
+           " AND account_id = ?2 AND type = ?3 AND expires_at > ?4 AND id <> ?5",
+           rc->tenant, a_aopen, 4, &open, NULL) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    if (kept + open + size > pol->max_account) {
+        fail_limit(rc->c, resp, "account_limit_exceeded",
+                   "the account would hold more bytes of this type than allowed",
+                   pol->max_account, kept + open, size);
+        return false;
+    }
+    return true;
+}
+
+/* Stores an accepted version: its bytes once per tenant under their SHA-256, the version row,
+ * the item's latest version and metadata, and deletes upload `upload` (0: none), all in one
+ * transaction. False: answered 500. */
+static bool store_version(reqctx *rc, de_backend_response *resp, const item *it, de_str data,
+                          de_str changelog, const char *hex, i64 upload, i64 *version) {
+    char key[160], rel[96];
+    snprintf(rel, sizeof rel, "content/sha256/%s", hex);
+    if (de_backend_tenant_blob_path(rc->tenant, de_str_from_cstr(rel), key, sizeof key) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    const i64 now = now_s(rc->c);
+    if (de_backend_db_begin(rc->c->db) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    /* The next number comes from the stored rows inside the transaction, so it never repeats. */
+    i64 next = 0;
+    const arg a_next[] = {AI(it->id)};
+    bool ok = tq(rc->c->db,
+                 "SELECT coalesce(max(version), 0) + 1 FROM content_version"
+                 " WHERE tenant = ?1 AND item_id = ?2",
+                 rc->tenant, a_next, 1, &next, NULL) == DE_OK;
+    const arg a_blob[] = {AC(hex), AC(key), AI((i64)data.len), AB(data.ptr, data.len), AI(now)};
+    ok = ok && tq(rc->c->db,
+                  "INSERT OR IGNORE INTO content_blob(tenant, hash, key, size, data, created_at)"
+                  " VALUES(?1,?2,?3,?4,?5,?6)",
+                  rc->tenant, a_blob, 5, NULL, NULL) == DE_OK;
+    const arg a_ins[] = {AI(it->id), AI(next), AC(hex), AI((i64)data.len), AS(changelog),
+                         AI(now)};
+    ok = ok && tq(rc->c->db,
+                  "INSERT INTO content_version(tenant, item_id, version, hash, size, changelog,"
+                  " data, blob, created_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,1,?7)",
+                  rc->tenant, a_ins, 6, NULL, NULL) == DE_OK;
+    const arg a_upd[] = {AI(it->id), AI(next), AI(now), AC(it->metadata)};
+    ok = ok && tq(rc->c->db,
+                  "UPDATE content_item SET latest = ?3, updated_at = ?4, metadata = ?5"
+                  " WHERE tenant = ?1 AND id = ?2",
+                  rc->tenant, a_upd, 4, NULL, NULL) == DE_OK;
+    const arg a_up[] = {AI(upload)};
+    ok = ok && tq(rc->c->db, "DELETE FROM content_upload_chunk WHERE tenant = ?1 AND upload_id = ?2",
+                  rc->tenant, a_up, 1, NULL, NULL) == DE_OK;
+    ok = ok && tq(rc->c->db, "DELETE FROM content_upload WHERE tenant = ?1 AND id = ?2", rc->tenant,
+                  a_up, 1, NULL, NULL) == DE_OK;
+    ok = ok && de_backend_db_commit(rc->c->db) == DE_OK;
+    if (!ok) {
+        fail_db(rc->c, resp, true);
+        return false;
+    }
+    *version = next;
+    return true;
+}
+
+static void respond_version(de_backend_response *resp, i64 version, const char *hex, size_t size) {
+    de_backend_jw *jw = de_backend_respond_writer(resp, 201);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("version"));
+    de_backend_jw_i64(jw, version);
+    de_backend_jw_key(jw, DE_STR("hash"));
+    de_backend_jw_cstr(jw, hex);
+    de_backend_jw_key(jw, DE_STR("size"));
+    de_backend_jw_i64(jw, (i64)size);
+    de_backend_jw_object_end(jw);
+}
+
+/* The owner's item, not taken down, with its registered type and the tenant's policy. */
+static bool version_target(de_backend_request *req, de_backend_response *resp, void *user,
+                           reqctx *rc, item *it, const ctype **t, policy *pol) {
+    if (!start(user, req, resp, rc) || !load_item(rc, req, resp, it))
+        return false;
+    if (!is_owner(rc, it)) {
+        fail(resp, 403, "not_owner", "only the item's owner can add versions");
+        return false;
+    }
+    if (it->state == DE_BACKEND_LISTING_TAKEN_DOWN) {
+        fail(resp, 409, "taken_down", "the item was taken down by a moderator");
+        return false;
+    }
+    *t = find_type(rc->c, rc->tenant, de_str_from_cstr(it->type));
+    if (!*t) {
+        fail(resp, 409, "unknown_type", "the item's content type is no longer registered");
+        return false;
+    }
+    if (policy_of(rc->c, rc->tenant, *t, pol) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    return true;
+}
+
 static void h_add_version(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     item it;
-    if (!start(user, req, resp, &rc) || !load_item(&rc, req, resp, &it))
-        return;
-    if (!is_owner(&rc, &it)) {
-        fail(resp, 403, "not_owner", "only the item's owner can add versions");
-        return;
-    }
-    if (it.state == DE_BACKEND_LISTING_TAKEN_DOWN) {
-        fail(resp, 409, "taken_down", "the item was taken down by a moderator");
-        return;
-    }
-    const ctype *t = find_type(rc.c, rc.tenant, de_str_from_cstr(it.type));
+    const ctype *t = NULL;
     policy pol;
-    if (!t) {
-        fail(resp, 409, "unknown_type", "the item's content type is no longer registered");
+    if (!version_target(req, resp, user, &rc, &it, &t, &pol))
         return;
-    }
-    if (policy_of(rc.c, rc.tenant, t, &pol) != DE_OK) {
-        fail_db(rc.c, resp, false);
-        return;
-    }
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
@@ -2238,9 +2465,9 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
         fail(resp, 400, "invalid_data", "data must be base64url");
         return;
     }
-    if (size > pol.max_bytes) {
+    /* The blob, item and account limits, before anything is stored (DBE-R4.AC2). */
+    if (!check_limits(&rc, resp, &it, &pol, (i64)size, 0)) {
         DE_FREE(rc.c->alloc, data, cap);
-        fail(resp, 413, "version_too_large", "the version is larger than this type allows");
         return;
     }
     de_backend_content_ctx x;
@@ -2256,55 +2483,408 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
                   "the content type's validator refused it");
         return;
     }
-    u8 digest[32];
     char hex[65];
-    de__sha256(data, size, digest);
-    for (u32 i = 0; i < 32; ++i) {
-        static const char k_hex[] = "0123456789abcdef";
-        hex[2 * i] = k_hex[digest[i] >> 4];
-        hex[2 * i + 1] = k_hex[digest[i] & 15];
+    sha256_hex(data, size, hex);
+    i64 next = 0;
+    const bool ok = store_version(&rc, resp, &it, (de_str){(const char *)data, size}, changelog,
+                                  hex, 0, &next);
+    DE_FREE(rc.c->alloc, data, cap);
+    if (ok)
+        respond_version(resp, next, hex, size);
+}
+
+/* ---------- Resumable uploads (DBE-R4) ---------- */
+
+typedef struct upload {
+    i64 id, size, chunk_size, chunks, received, expires_at;
+    char hash[65];
+    char changelog[CHANGELOG_MAX + 1];
+    bool has_meta;
+    char metadata[META_TEXT_MAX + 1];
+} upload;
+
+static void write_upload(de_backend_jw *jw, const upload *up) {
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("upload"));
+    de_backend_jw_i64(jw, up->id);
+    de_backend_jw_key(jw, DE_STR("size"));
+    de_backend_jw_i64(jw, up->size);
+    de_backend_jw_key(jw, DE_STR("sha256"));
+    de_backend_jw_cstr(jw, up->hash);
+    de_backend_jw_key(jw, DE_STR("chunk_size"));
+    de_backend_jw_i64(jw, up->chunk_size);
+    de_backend_jw_key(jw, DE_STR("chunks"));
+    de_backend_jw_i64(jw, up->chunks);
+    de_backend_jw_key(jw, DE_STR("received"));
+    de_backend_jw_i64(jw, up->received);
+    de_backend_jw_key(jw, DE_STR("expires_at"));
+    de_backend_jw_i64(jw, up->expires_at);
+    de_backend_jw_object_end(jw);
+}
+
+static bool drop_upload(reqctx *rc, i64 id) {
+    const arg a[] = {AI(id)};
+    return tq(rc->c->db, "DELETE FROM content_upload_chunk WHERE tenant = ?1 AND upload_id = ?2",
+              rc->tenant, a, 1, NULL, NULL) == DE_OK &&
+           tq(rc->c->db, "DELETE FROM content_upload WHERE tenant = ?1 AND id = ?2", rc->tenant, a,
+              1, NULL, NULL) == DE_OK;
+}
+
+/* The caller's upload named by {upload} on the item named by {id}. A past-expiry upload is
+ * deleted and answers 410. False: answered. */
+static bool load_upload(de_backend_request *req, de_backend_response *resp, void *user,
+                        reqctx *rc, item *it, upload *up) {
+    if (!start(user, req, resp, rc) || !load_item(rc, req, resp, it))
+        return false;
+    if (!is_owner(rc, it)) {
+        fail(resp, 403, "not_owner", "only the item's owner can add versions");
+        return false;
     }
-    hex[64] = '\0';
+    i64 id = 0;
+    if (!parse_id(de_backend_request_param(req, "upload"), &id)) {
+        fail(resp, 404, "upload_not_found", "no such upload");
+        return false;
+    }
+    de_backend_stmt *st = NULL;
+    const arg args[] = {AI(id), AI(it->id), AI(rc->caller)};
+    if (tstmt(rc->c->db,
+              "SELECT id, size, chunk_size, chunks, received, expires_at, hash, changelog, metadata"
+              " FROM content_upload WHERE tenant = ?1 AND id = ?2 AND item_id = ?3"
+              " AND account_id = ?4",
+              rc->tenant, args, 3, &st) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    bool row = false;
+    const de_result r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row) {
+        up->id = de_backend_stmt_column_i64(st, 0);
+        up->size = de_backend_stmt_column_i64(st, 1);
+        up->chunk_size = de_backend_stmt_column_i64(st, 2);
+        up->chunks = de_backend_stmt_column_i64(st, 3);
+        up->received = de_backend_stmt_column_i64(st, 4);
+        up->expires_at = de_backend_stmt_column_i64(st, 5);
+        (void)to_cstr(de_backend_stmt_column_text(st, 6), up->hash, sizeof up->hash);
+        (void)to_cstr(de_backend_stmt_column_text(st, 7), up->changelog, sizeof up->changelog);
+        up->has_meta = !de_backend_stmt_column_is_null(st, 8) &&
+                       to_cstr(de_backend_stmt_column_text(st, 8), up->metadata,
+                               sizeof up->metadata);
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    if (!row) {
+        fail(resp, 404, "upload_not_found", "no such upload");
+        return false;
+    }
+    if (up->expires_at <= now_s(rc->c)) {
+        if (!drop_upload(rc, up->id))
+            de_error_clear();
+        fail(resp, 410, "upload_expired", "the upload expired; start a new one");
+        return false;
+    }
+    return true;
+}
+
+static bool is_hex64(de_str s) {
+    if (s.len != 64)
+        return false;
+    for (size_t i = 0; i < 64; ++i) {
+        const char ch = s.ptr[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+static void h_upload_start(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    const ctype *t = NULL;
+    policy pol;
+    if (!version_target(req, resp, user, &rc, &it, &t, &pol))
+        return;
+    const de_backend_json *body = NULL;
+    if (de_backend_request_json(req, resp, &body) != DE_OK)
+        return;
+    de_str changelog = {NULL, 0}, hash = {NULL, 0};
+    bool has_cl = false, has_hash = false;
+    if (!is_object(body) || !get_str(body, "changelog", &changelog, &has_cl) ||
+        !text_ok(changelog, CHANGELOG_MAX, true)) {
+        fail(resp, 400, "invalid_changelog", "changelog must be at most 2000 bytes of text");
+        return;
+    }
+    i64 size = 0, chunk = CHUNK_DEFAULT;
+    if (!de_backend_json_i64(de_backend_json_get(body, "size"), &size) || size < 1) {
+        fail(resp, 400, "invalid_upload", "size must be a positive integer");
+        return;
+    }
+    if (!get_str(body, "sha256", &hash, &has_hash) || !has_hash || !is_hex64(hash)) {
+        fail(resp, 400, "invalid_upload", "sha256 must be 64 lowercase hex digits");
+        return;
+    }
+    const de_backend_json *cs = de_backend_json_get(body, "chunk_size");
+    if (cs && (!de_backend_json_i64(cs, &chunk) || chunk < 1 || chunk > CHUNK_MAX)) {
+        fail(resp, 400, "invalid_upload", "chunk_size must be 1..1048576");
+        return;
+    }
+    de_backend_jw *mjw = NULL;
+    de_str meta = {NULL, 0};
+    const int has_meta = read_metadata(rc.c, t, body, resp, &mjw, &meta);
+    if (has_meta < 0)
+        return;
+    /* Every limit is checked here, before any chunk is stored (DBE-R4.AC2). */
+    if (!check_limits(&rc, resp, &it, &pol, size, 0)) {
+        de_backend_jw_destroy(mjw);
+        return;
+    }
     const i64 now = now_s(rc.c);
-    bool ok = de_backend_db_begin(rc.c->db) == DE_OK;
-    if (!ok) {
-        DE_FREE(rc.c->alloc, data, cap);
+    i64 open = 0;
+    const arg a_open[] = {AI(rc.caller), AI(now)};
+    if (tq(rc.c->db,
+           "SELECT count(*) FROM content_upload WHERE tenant = ?1 AND account_id = ?2"
+           " AND expires_at > ?3",
+           rc.tenant, a_open, 2, &open, NULL) != DE_OK) {
+        de_backend_jw_destroy(mjw);
         fail_db(rc.c, resp, false);
         return;
     }
-    /* The next number comes from the stored rows inside the transaction, so it never repeats. */
-    i64 next = 0;
-    const arg a_next[] = {AI(it.id)};
-    ok = tq(rc.c->db,
-            "SELECT coalesce(max(version), 0) + 1 FROM content_version"
-            " WHERE tenant = ?1 AND item_id = ?2",
-            rc.tenant, a_next, 1, &next, NULL) == DE_OK;
-    const arg a_ins[] = {AI(it.id), AI(next), AC(hex), AI((i64)size), AS(changelog),
-                         AB(data, size), AI(now)};
-    ok = ok && tq(rc.c->db,
-                  "INSERT INTO content_version(tenant, item_id, version, hash, size, changelog,"
-                  " data, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                  rc.tenant, a_ins, 7, NULL, NULL) == DE_OK;
-    const arg a_upd[] = {AI(it.id), AI(next), AI(now), AC(it.metadata)};
-    ok = ok && tq(rc.c->db,
-                  "UPDATE content_item SET latest = ?3, updated_at = ?4, metadata = ?5"
-                  " WHERE tenant = ?1 AND id = ?2",
-                  rc.tenant, a_upd, 4, NULL, NULL) == DE_OK;
+    if (open >= UPLOADS_OPEN_MAX) {
+        de_backend_jw_destroy(mjw);
+        fail(resp, 409, "too_many_uploads", "finish or cancel an open upload first");
+        return;
+    }
+    upload up;
+    memset(&up, 0, sizeof up);
+    up.size = size;
+    up.chunk_size = chunk;
+    up.chunks = (size + chunk - 1) / chunk;
+    up.expires_at = now + UPLOAD_TTL_S;
+    (void)to_cstr(hash, up.hash, sizeof up.hash);
+    const arg args[] = {AI(it.id),
+                        AI(rc.caller),
+                        AC(it.type),
+                        AI(size),
+                        AS(hash),
+                        AI(chunk),
+                        AI(up.chunks),
+                        AS(changelog),
+                        has_meta > 0 ? AS(meta) : ANULL,
+                        AI(now),
+                        AI(up.expires_at)};
+    const de_result r =
+        tq(rc.c->db,
+           "INSERT INTO content_upload(tenant, item_id, account_id, type, size, hash, chunk_size,"
+           " chunks, changelog, metadata, created_at, expires_at)"
+           " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+           rc.tenant, args, 11, NULL, NULL);
+    de_backend_jw_destroy(mjw);
+    if (r != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    up.id = de_backend_db_last_insert_id(rc.c->db);
+    write_upload(de_backend_respond_writer(resp, 201), &up);
+}
+
+static void h_upload_get(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    upload up;
+    if (load_upload(req, resp, user, &rc, &it, &up))
+        write_upload(de_backend_respond_writer(resp, 200), &up);
+}
+
+static void h_upload_cancel(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    upload up;
+    if (!load_upload(req, resp, user, &rc, &it, &up))
+        return;
+    if (!drop_upload(&rc, up.id)) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    de_backend_respond_empty(resp, 204);
+}
+
+/* One chunk, raw. Chunks come in order: "received" is the next one the server wants, so an
+ * interrupted upload resumes there (DBE-R4.AC1). A chunk sent again is answered 200 and not
+ * stored twice. */
+static void h_upload_chunk(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    upload up;
+    if (!load_upload(req, resp, user, &rc, &it, &up))
+        return;
+    const de_str ct = de_backend_request_header(req, "Content-Type");
+    const de_str want = DE_STR("application/octet-stream");
+    if (ct.len < want.len || memcmp(ct.ptr, want.ptr, want.len) != 0) {
+        fail(resp, 415, "unsupported_media_type", "a chunk is application/octet-stream");
+        return;
+    }
+    const de_str ns = de_backend_request_param(req, "n");
+    i64 n = -1;
+    if (de_str_eq(ns, DE_STR("0")))
+        n = 0;
+    else if (!parse_id(ns, &n))
+        n = -1;
+    if (n < 0 || n >= up.chunks) {
+        fail(resp, 400, "invalid_chunk", "no such chunk number in this upload");
+        return;
+    }
+    if (n < up.received) {
+        write_upload(de_backend_respond_writer(resp, 200), &up);
+        return;
+    }
+    if (n > up.received) {
+        char details[64];
+        const int len = snprintf(details, sizeof details, "{\"received\":%lld}",
+                                 (long long)up.received);
+        de_backend_respond_error(resp, 409, "chunk_out_of_order",
+                                 "send the chunk named by \"received\"",
+                                 (de_str){details, len > 0 ? (size_t)len : 0});
+        return;
+    }
+    const de_str body = de_backend_request_body(req);
+    const i64 want_len = n + 1 < up.chunks ? up.chunk_size : up.size - n * up.chunk_size;
+    if ((i64)body.len != want_len) {
+        fail(resp, 400, "invalid_chunk", "the chunk is not the size this upload expects");
+        return;
+    }
+    if (de_backend_db_begin(rc.c->db) != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    const arg a_chunk[] = {AI(up.id), AI(n), AB(body.ptr, body.len)};
+    const arg a_recv[] = {AI(up.id), AI(n + 1)};
+    bool ok = tq(rc.c->db,
+                 "INSERT INTO content_upload_chunk(tenant, upload_id, n, data) VALUES(?1,?2,?3,?4)",
+                 rc.tenant, a_chunk, 3, NULL, NULL) == DE_OK;
+    ok = ok && tq(rc.c->db, "UPDATE content_upload SET received = ?3 WHERE tenant = ?1 AND id = ?2",
+                  rc.tenant, a_recv, 2, NULL, NULL) == DE_OK;
     ok = ok && de_backend_db_commit(rc.c->db) == DE_OK;
-    DE_FREE(rc.c->alloc, data, cap);
     if (!ok) {
         fail_db(rc.c, resp, true);
         return;
     }
-    de_backend_jw *jw = de_backend_respond_writer(resp, 201);
-    de_backend_jw_object_begin(jw);
-    de_backend_jw_key(jw, DE_STR("version"));
-    de_backend_jw_i64(jw, next);
-    de_backend_jw_key(jw, DE_STR("hash"));
-    de_backend_jw_cstr(jw, hex);
-    de_backend_jw_key(jw, DE_STR("size"));
-    de_backend_jw_i64(jw, (i64)size);
-    de_backend_jw_object_end(jw);
+    up.received = n + 1;
+    write_upload(de_backend_respond_writer(resp, 200), &up);
+}
+
+/* Reads the chunks of `up` in order into `out` (`up->size` bytes). */
+static bool assemble(reqctx *rc, const upload *up, u8 *out) {
+    de_backend_stmt *st = NULL;
+    const arg a[] = {AI(up->id)};
+    if (tstmt(rc->c->db,
+              "SELECT n, data FROM content_upload_chunk WHERE tenant = ?1 AND upload_id = ?2"
+              " ORDER BY n",
+              rc->tenant, a, 1, &st) != DE_OK)
+        return false;
+    i64 at = 0, expect = 0;
+    bool ok = true;
+    for (;;) {
+        bool row = false;
+        if (de_backend_stmt_step(st, &row) != DE_OK) {
+            ok = false;
+            break;
+        }
+        if (!row)
+            break;
+        const de_str b = de_backend_stmt_column_blob(st, 1);
+        if (de_backend_stmt_column_i64(st, 0) != expect++ || at + (i64)b.len > up->size) {
+            ok = false;
+            break;
+        }
+        if (b.len)
+            memcpy(out + at, b.ptr, b.len);
+        at += (i64)b.len;
+    }
+    de_backend_stmt_finalize(st);
+    return ok && at == up->size;
+}
+
+/* Completes an upload: checks size and hash, the limits again, then the validator hook. Only an
+ * allow stores the version (DBE-R4.AC3); a deny deletes the upload, a hook error or timeout
+ * keeps it unaccepted so complete can be sent again. */
+static void h_upload_complete(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    upload up;
+    if (!load_upload(req, resp, user, &rc, &it, &up))
+        return;
+    if (it.state == DE_BACKEND_LISTING_TAKEN_DOWN) {
+        fail(resp, 409, "taken_down", "the item was taken down by a moderator");
+        return;
+    }
+    const ctype *t = find_type(rc.c, rc.tenant, de_str_from_cstr(it.type));
+    policy pol;
+    if (!t) {
+        fail(resp, 409, "unknown_type", "the item's content type is no longer registered");
+        return;
+    }
+    if (policy_of(rc.c, rc.tenant, t, &pol) != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    if (up.received < up.chunks) {
+        char details[64];
+        const int len = snprintf(details, sizeof details, "{\"received\":%lld}",
+                                 (long long)up.received);
+        de_backend_respond_error(resp, 409, "upload_incomplete", "chunks are missing",
+                                 (de_str){details, len > 0 ? (size_t)len : 0});
+        return;
+    }
+    /* The tenant config may have changed since the upload started. */
+    if (!check_limits(&rc, resp, &it, &pol, up.size, up.id))
+        return;
+    const size_t cap = (size_t)up.size;
+    u8 *data = (u8 *)DE_ALLOC(rc.c->alloc, cap, 1, rc.c->tag);
+    if (!data) {
+        fail(resp, 503, "out_of_memory", "out of memory");
+        return;
+    }
+    if (!assemble(&rc, &up, data)) {
+        DE_FREE(rc.c->alloc, data, cap);
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    char hex[65];
+    sha256_hex(data, cap, hex);
+    if (strcmp(hex, up.hash) != 0) {
+        DE_FREE(rc.c->alloc, data, cap);
+        if (!drop_upload(&rc, up.id))
+            de_error_clear();
+        fail(resp, 422, "hash_mismatch", "the chunks do not match the upload's sha256");
+        return;
+    }
+    if (up.has_meta)
+        snprintf(it.metadata, sizeof it.metadata, "%s", up.metadata);
+    const de_str changelog = de_str_from_cstr(up.changelog);
+    de_backend_content_ctx x;
+    ctx_init(&x, &rc, &it);
+    x.version = it.latest + 1;
+    x.data = (de_str){(const char *)data, cap};
+    x.changelog = changelog;
+    hook_run h;
+    run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
+    if (h.result != DE_BACKEND_HOOK_ALLOW) {
+        DE_FREE(rc.c->alloc, data, cap);
+        if (h.result == DE_BACKEND_HOOK_DENY && h.fault == HOOK_FAULT_NONE &&
+            !drop_upload(&rc, up.id))
+            de_error_clear();
+        fail_hook(rc.c, resp, &h, 422, "invalid_content",
+                  "the content type's validator refused it");
+        return;
+    }
+    i64 next = 0;
+    const bool ok = store_version(&rc, resp, &it, (de_str){(const char *)data, cap}, changelog,
+                                  hex, up.id, &next);
+    DE_FREE(rc.c->alloc, data, cap);
+    if (ok)
+        respond_version(resp, next, hex, cap);
 }
 
 static void h_versions(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -2317,7 +2897,8 @@ static void h_versions(de_backend_request *req, de_backend_response *resp, void 
     const arg args[] = {AI(it.id), AI(is_owner(&rc, &it) ? 0 : 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
-              "SELECT version, hash, size, changelog, created_at, data IS NULL FROM content_version"
+              "SELECT version, hash, size, changelog, created_at, data IS NULL AND blob = 0"
+              " FROM content_version"
               " WHERE tenant = ?1 AND item_id = ?2 AND published >= ?3 ORDER BY version DESC",
               rc.tenant, args, 2, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
@@ -2378,7 +2959,9 @@ static void h_version(de_backend_request *req, de_backend_response *resp, void *
     de_backend_stmt *st = NULL;
     const arg args[] = {AI(it.id), AI(v), AI(owner ? 0 : 1)};
     if (tstmt(rc.c->db,
-              "SELECT version, hash, size, changelog, created_at, data FROM content_version"
+              "SELECT version, hash, size, changelog, created_at, CASE WHEN blob = 1 THEN"
+              " (SELECT b.data FROM content_blob b WHERE b.tenant = content_version.tenant"
+              " AND b.hash = content_version.hash) ELSE data END FROM content_version"
               " WHERE tenant = ?1 AND item_id = ?2 AND version = ?3 AND published >= ?4",
               rc.tenant, args, 3, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
@@ -2502,7 +3085,9 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
     de_backend_stmt *st = NULL;
     const arg a_v[] = {AI(it.id), AI(v)};
     if (tstmt(rc.c->db,
-              "SELECT data, changelog FROM content_version"
+              "SELECT CASE WHEN blob = 1 THEN (SELECT b.data FROM content_blob b"
+              " WHERE b.tenant = content_version.tenant AND b.hash = content_version.hash)"
+              " ELSE data END, changelog FROM content_version"
               " WHERE tenant = ?1 AND item_id = ?2 AND version = ?3",
               rc.tenant, a_v, 2, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
@@ -3334,6 +3919,8 @@ de_result de_backend_content_register_type(de_backend_content *c,
     if (d->tenant && (!d->tenant[0] || strlen(d->tenant) > TENANT_ID_MAX))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_content_register_type: bad tenant");
     if (d->max_version_bytes > DE_BACKEND_CONTENT_VERSION_MAX ||
+        d->max_item_bytes > DE_BACKEND_CONTENT_ITEM_MAX ||
+        d->max_account_bytes > DE_BACKEND_CONTENT_ACCOUNT_MAX ||
         (d->allowed_states & ~STATE_BITS) || (d->review_states & ~STATE_BITS))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_content_register_type: bad limits");
     if (d->rating_hook && !d->rate_eligible)
@@ -3390,7 +3977,7 @@ de_result de_backend_content_pin(de_backend_content *c, const char *tenant, i64 
     const arg a_v[] = {AI(item_id), AI(version)};
     DE_TRY(tq(c->db,
               "SELECT 1 FROM content_version WHERE tenant = ?1 AND item_id = ?2 AND version = ?3"
-              " AND data IS NOT NULL",
+              " AND (data IS NOT NULL OR blob = 1)",
               t, a_v, 2, NULL, &found));
     if (!found)
         return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_content_pin: no such kept version");
@@ -3419,7 +4006,8 @@ de_result de_backend_content_collect(de_backend_content *c, u32 *removed) {
      * names, and every version of a taken-down item (DBE-R5.AC2, DBE-R9). */
     const arg args[] = {AI(now_s(c)), AI(DE_BACKEND_LISTING_TAKEN_DOWN)};
     DE_TRY(q(c->db,
-             "UPDATE content_version SET data = NULL, collected_at = ?1 WHERE data IS NOT NULL"
+             "UPDATE content_version SET data = NULL, blob = 0, collected_at = ?1"
+             " WHERE (data IS NOT NULL OR blob = 1)"
              " AND EXISTS (SELECT 1 FROM content_item i WHERE i.id = content_version.item_id"
              " AND i.latest <> content_version.version"
              " AND i.listed_version <> content_version.version AND i.state <> ?2)"
@@ -3431,6 +4019,17 @@ de_result de_backend_content_collect(de_backend_content *c, u32 *removed) {
              args, 2));
     if (removed)
         *removed = (u32)de_backend_db_changes(c->db);
+    /* Blobs no kept version names, and uploads past their expiry (DBE-R4). */
+    DE_TRY(q(c->db,
+             "DELETE FROM content_blob WHERE NOT EXISTS (SELECT 1 FROM content_version v"
+             " WHERE v.tenant = content_blob.tenant AND v.hash = content_blob.hash AND v.blob = 1)",
+             NULL, 0));
+    const arg a_now[] = {AI(now_s(c))};
+    DE_TRY(q(c->db,
+             "DELETE FROM content_upload_chunk WHERE upload_id IN (SELECT id FROM content_upload"
+             " WHERE expires_at <= ?1)",
+             a_now, 1));
+    DE_TRY(q(c->db, "DELETE FROM content_upload WHERE expires_at <= ?1", a_now, 1));
     return DE_OK;
 }
 
@@ -3495,6 +4094,15 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         {DE_BACKEND_PATCH, "items/{id}", h_patch, SMALL_BODY, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "items/{id}/versions", h_add_version, version_body,
          DE_BACKEND_CLASS_UPLOAD},
+        {DE_BACKEND_POST, "items/{id}/uploads", h_upload_start, SMALL_BODY,
+         DE_BACKEND_CLASS_UPLOAD},
+        {DE_BACKEND_GET, "items/{id}/uploads/{upload}", h_upload_get, 0, DE_BACKEND_CLASS_API},
+        {DE_BACKEND_DELETE, "items/{id}/uploads/{upload}", h_upload_cancel, 0,
+         DE_BACKEND_CLASS_API},
+        {DE_BACKEND_PUT, "items/{id}/uploads/{upload}/chunks/{n}", h_upload_chunk, CHUNK_MAX,
+         DE_BACKEND_CLASS_API},
+        {DE_BACKEND_POST, "items/{id}/uploads/{upload}/complete", h_upload_complete, 0,
+         DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "items/{id}/versions", h_versions, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "items/{id}/versions/{v}", h_version, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "items/{id}/publish", h_publish, 0, DE_BACKEND_CLASS_API},

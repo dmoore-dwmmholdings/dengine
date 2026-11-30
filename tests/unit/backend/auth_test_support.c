@@ -88,6 +88,31 @@ bool at_request(de_backend_server *srv, const char *method, const char *path, co
     return ok;
 }
 
+bool at_request_raw(de_backend_server *srv, const char *method, const char *path,
+                    const char *bearer, const char *content_type, const void *data, size_t len,
+                    bt_resp *r) {
+    const size_t cap = 4096 + len;
+    char *req = malloc(cap);
+    if (!req)
+        return false;
+    int n = snprintf(req, cap, "%s %s HTTP/1.1\r\nHost: x\r\n", method, path);
+    if (bearer)
+        n += snprintf(req + n, cap - (size_t)n, "Authorization: Bearer %s\r\n", bearer);
+    n += snprintf(req + n, cap - (size_t)n, "Content-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+                  content_type, len);
+    bool ok = n > 0 && (size_t)n + len <= cap;
+    if (ok && len)
+        memcpy(req + n, data, len);
+    bt_conn conn;
+    ok = ok && bt_open(srv, &conn);
+    if (ok) {
+        ok = bt_send(srv, &conn, req, (size_t)n + len) && bt_read(srv, &conn, r, 5000);
+        bt_close(&conn);
+    }
+    free(req);
+    return ok;
+}
+
 static const char *find_key(const char *body, const char *key) {
     char pat[96];
     snprintf(pat, sizeof pat, "\"%s\":", key);
