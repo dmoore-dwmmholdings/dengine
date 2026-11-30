@@ -299,6 +299,7 @@ struct de_session_service {
     de_backend_tenancy *tc;
     de_backend_lobbies *lobbies;
     de_backend_leaderboards *boards;
+    de_backend_matches *matches; /* match history from the pool's on_result (DENG-1094) */
     de_session_udp *udp;
     de_session_pool *pool;
     de_session_plugin *plugins[DE_SESSION_SERVICE_TENANTS_MAX];
@@ -306,6 +307,34 @@ struct de_session_service {
     u64 carry_ns; /* elapsed time not yet given to the pool (under 1 ms) */
     char log_prefix[32];
 };
+
+/* The pool's on_result: stores the finished match in the match history (DENG-1094, DBE-R48). */
+static void record_match(void *user, const de_session_pool_result *res) {
+    de_session_service *s = (de_session_service *)user;
+    if (!s->matches || !res || !res->report)
+        return;
+    const de_session_report *rep = res->report;
+    const de_backend_match_record rec = {.lobby_id = res->lobby_id,
+                                         .reason = (u32)rep->reason,
+                                         .seats = rep->seats < DE_SESSION_SEATS_MAX
+                                                      ? rep->seats
+                                                      : DE_SESSION_SEATS_MAX,
+                                         .accounts = res->accounts,
+                                         .scores = rep->scores,
+                                         .actions = rep->actions,
+                                         .seed = rep->seed,
+                                         .commitment = rep->commitment,
+                                         .final_state_hash = rep->final_state_hash,
+                                         .content_item = res->content_item,
+                                         .content_version = res->content_version,
+                                         .worker_crashed = res->worker_crashed};
+    if (de_backend_matches_record(s->matches, res->tenant, &rec, NULL) != DE_OK) {
+        const de_error *e = de_error_last();
+        DE_WARN(de_log_register_category("session_pool", DE_LOG_INFO), "lobby %lld (tenant %s): match history not stored: %s",
+                (long long)res->lobby_id, res->tenant, e ? e->message : "error");
+        de_error_clear();
+    }
+}
 
 /* GET /v1/_session_health: each tenant's pool counters; 503 when a tenant has no worker. */
 static void session_health_handler(de_backend_request *req, de_backend_response *resp,
@@ -360,6 +389,7 @@ void de_session_service_destroy(de_session_service *s) {
     de_session_pool_destroy(s->pool);
     de_session_udp_destroy(s->udp);
     de_backend_leaderboards_destroy(s->boards);
+    de_backend_matches_destroy(s->matches);
     de_backend_lobbies_destroy(s->lobbies);
     de_backend_tenancy_destroy(s->tc);
     de_backend_auth_destroy(s->auth);
@@ -453,6 +483,8 @@ static de_result build(de_session_service *s) {
         pd.join_timeout_ms = c->join_timeout_ms;
         pd.worker_timeout_ms = c->worker_timeout_ms;
         pd.isolation = c->isolation;
+        pd.on_result = record_match; /* the match store is made after the server */
+        pd.on_result_user = s;
         r = de_session_pool_create(&pd, &s->pool);
     }
     if (r == DE_OK) {
@@ -486,8 +518,9 @@ static de_result build(de_session_service *s) {
         de_backend_lobbies_desc ld = {0};
         ld.auth = s->auth;
         ld.tenancy = s->tc;
-        ld.assign_host = de_session_pool_assign_host;
-        ld.assign_host_user = s->pool;
+        /* The _ex hook gives the pool the lobby's content item and version (DENG-1094). */
+        ld.assign_host_ex = de_session_pool_assign_host_ex;
+        ld.assign_host_ex_user = s->pool;
         ld.connect_key = connect;
         ld.session_address = c->public_address;
         r = de_backend_lobbies_create(s->srv, &ld, &s->lobbies);
@@ -497,6 +530,11 @@ static de_result build(de_session_service *s) {
         de_backend_leaderboards_desc bd = {0};
         bd.tenancy = s->tc;
         r = de_backend_leaderboards_create(s->srv, &bd, &s->boards);
+    }
+    if (r == DE_OK) {
+        de_backend_matches_desc md = {0};
+        md.tenancy = s->tc;
+        r = de_backend_matches_create(s->srv, &md, &s->matches);
     }
     if (r == DE_OK) {
         const de_backend_route_desc h = {.method = DE_BACKEND_GET,

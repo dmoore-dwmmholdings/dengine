@@ -77,6 +77,10 @@ typedef struct de_session_pool_result {
      * is 0, and scores, seed, commitment and final_state_hash are NULL (the input log has the
      * actions). */
     bool worker_crashed;
+    /** The lobby's content item and version (de_session_pool_assign_host_ex); both 0 when the
+     * lobby had no content (DENG-1094). */
+    i64 content_item;
+    i64 content_version;
 } de_session_pool_result;
 
 typedef void (*de_session_pool_result_fn)(void *user, const de_session_pool_result *result);

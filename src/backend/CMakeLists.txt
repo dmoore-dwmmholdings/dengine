@@ -19,6 +19,7 @@
 # Play services (DENG-952, DBE-R13, R14, R15): lobby.c keeps lobbies, invites, join codes,
 # matchmaking and join tickets; leaderboard.c keeps periodic boards; saves.c keeps cloud save slots
 # with compare-and-set versions. play_common.h holds their shared query helpers.
+# matches.c (DENG-1094, DBE-R48) keeps match history from the session pool results.
 #
 # Profiles (DENG-950, DBE-R3): profile.c keeps one profile per account and tenant (display name,
 # avatar item, reflected extra fields), created at the first sign-in to the tenant.
@@ -126,6 +127,7 @@ de_add_module(
         lobby.c
         leaderboard.c
         saves.c
+        matches.c
         profile.c
         admin_cli.c
         game_config.c
