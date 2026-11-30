@@ -12,6 +12,7 @@
 #include "render/formats/de_cooked_material.h"
 #include "render/loaders/render_assets.h"
 #include "render/loaders/upload_ring.h"
+#include "render/materials/layered_material.h"
 #include "render/materials/material_models.h"
 #include "render/passes/forward/forward.h"
 #include "render/renderer_internal.h"
@@ -47,6 +48,7 @@ static const de__material_layout_const k_consts[] = {
     {"DE_GPU_MATERIAL_DOUBLE_SIDED", DE__MATERIAL_FLAG_DOUBLE_SIDED},
     {"DE_GPU_MATERIAL_UNLIT", DE__MATERIAL_FLAG_UNLIT},
     {"DE_GPU_MATERIAL_SPRITE", DE__MATERIAL_FLAG_SPRITE},
+    {"DE_GPU_MATERIAL_LAYERED", DE__MATERIAL_FLAG_LAYERED},
     {"DE_GPU_MATERIAL_ALPHA_OPAQUE", DE_COOKED_ALPHA_OPAQUE},
     {"DE_GPU_MATERIAL_ALPHA_MASK", DE_COOKED_ALPHA_MASK},
     {"DE_GPU_MATERIAL_ALPHA_BLEND", DE_COOKED_ALPHA_BLEND},
@@ -242,6 +244,11 @@ void de__material_pack(const de_render_material *m, const de__material_models *m
     o->textures[DE__MATERIAL_DT_COLOR_WORD / 4u].v[DE__MATERIAL_DT_COLOR_WORD % 4u] =
         de__material_dt_color_pack(s->diffuse_transmission_color.x, s->diffuse_transmission_color.y,
                                    s->diffuse_transmission_color.z);
+    /* DENG-935: a layered record whose model is the registered "layered" one (else, the model not
+     * registered yet, it draws as its Standard base). */
+    if (m->layered && models != NULL &&
+        o->model == de__material_models_find(models, DE__LAYERED_MODEL_NAME))
+        de__layered_pack(&m->layers, o);
 }
 
 /* =================================================================================================
@@ -496,7 +503,103 @@ de_result de_material_set_params(de_renderer *r, de_material m,
     rec->textures[DE_COOKED_TEX_NORMAL] = params->normal_tex;
     rec->textures[DE_COOKED_TEX_OCCLUSION] = params->occlusion_tex;
     rec->textures[DE_COOKED_TEX_EMISSIVE] = params->emissive_tex;
-    rec->textures[DE_COOKED_TEX_CLEARCOAT_NORMAL] = params->clearcoat_normal_tex;
+    if (!rec->layered) /* DENG-935: slot 7 is layer 1's colour texture on a layered material */
+        rec->textures[DE_COOKED_TEX_CLEARCOAT_NORMAL] = params->clearcoat_normal_tex;
+    de__gpu_scene_material_changed(r->gpu_scene, m);
+    return DE_OK;
+}
+
+/* ---- DENG-935: layered materials (render/materials/layered_material.h) ---- */
+
+static void layered_textures_put(de_render_material *rec, const de_layered_material *l) {
+    for (u32 t = DE_COOKED_TEX_LAYER_MASK; t < DE_COOKED_TEX_LAYER_PATTERN0 + DE_LAYERED_MAX_LAYERS;
+         ++t) {
+        de_texture h = {0};
+        if (l != NULL) {
+            if (t == DE_COOKED_TEX_LAYER_MASK)
+                h = l->mask_tex;
+            else if (t < DE_COOKED_TEX_LAYER_PATTERN0)
+                h = l->color_tex[t - DE_COOKED_TEX_LAYER_COLOR0];
+            else
+                h = l->pattern_tex[t - DE_COOKED_TEX_LAYER_PATTERN0];
+        }
+        rec->textures[t] = h;
+        rec->texture_ids[t] = (de_asset_id){0};
+        rec->texcoord[t] = 0;
+    }
+}
+
+de_result de_material_set_layered(de_renderer *r, de_material m,
+                                  const de_layered_material *layers) {
+    char why[160];
+    if (layers != NULL && !de_layered_material_validate(layers, why, sizeof why))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_material_set_layered: %s", why);
+    de_render_material *rec = api_record(r, m, "de_material_set_layered");
+    if (rec == NULL) {
+        const de_error *e = de_error_last();
+        return e != NULL && e->result != DE_OK ? e->result : DE_ERR_INVALID_ARGUMENT;
+    }
+    for (u32 t = DE_COOKED_TEX_LAYER_MASK; t < DE_COOKED_TEX_LAYER_PATTERN0 + DE_LAYERED_MAX_LAYERS;
+         ++t)
+        if (rec->gpu_textures[t].id != 0u)
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_material_set_layered: slot %u holds a GPU texture override", t);
+    if (layers == NULL) {
+        if (rec->layered) {
+            rec->layered = false;
+            rec->model = 0u;
+            rec->model_hash = 0u;
+            layered_textures_put(rec, NULL);
+            de__gpu_scene_material_changed(r->gpu_scene, m);
+        }
+        return DE_OK;
+    }
+    const de_material_model model = de_material_model_layered(r);
+    if (!DE_HANDLE_VALID(model)) {
+        const de_error *e = de_error_last();
+        return e != NULL && e->result != DE_OK ? e->result : DE_ERR_UNSUPPORTED;
+    }
+    rec->layered = true;
+    rec->layers = *layers;
+    rec->model = de_material_model_id(model);
+    rec->model_hash = de_cooked_material_model_hash(DE__LAYERED_MODEL_NAME);
+    layered_textures_put(rec, layers);
+    de__gpu_scene_material_changed(r->gpu_scene, m);
+    return DE_OK;
+}
+
+bool de_material_get_layered(de_renderer *r, de_material m, de_layered_material *out) {
+    if (out == NULL)
+        return false;
+    *out = de_layered_material_default();
+    const de_render_material *rec = api_record(r, m, "de_material_get_layered");
+    if (rec == NULL || !rec->layered)
+        return false;
+    *out = rec->layers;
+    out->mask_tex = rec->textures[DE_COOKED_TEX_LAYER_MASK];
+    for (u32 i = 0; i < DE_LAYERED_MAX_LAYERS; ++i) {
+        out->color_tex[i] = rec->textures[DE_COOKED_TEX_LAYER_COLOR0 + i];
+        out->pattern_tex[i] = rec->textures[DE_COOKED_TEX_LAYER_PATTERN0 + i];
+    }
+    return true;
+}
+
+de_result de_material_set_tilt(de_renderer *r, de_material m, f32 x, f32 y) {
+    de_render_material *rec = api_record(r, m, "de_material_set_tilt");
+    if (rec == NULL) {
+        const de_error *e = de_error_last();
+        return e != NULL && e->result != DE_OK ? e->result : DE_ERR_INVALID_ARGUMENT;
+    }
+    if (!rec->layered)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_material_set_tilt: 0x%08x is not layered",
+                       m.id);
+    /* NaN to 0, then clamp. */
+    x = x == x ? (x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x) : 0.0f;
+    y = y == y ? (y < -1.0f ? -1.0f : y > 1.0f ? 1.0f : y) : 0.0f;
+    if (rec->layers.tilt.x == x && rec->layers.tilt.y == y)
+        return DE_OK;
+    rec->layers.tilt.x = x;
+    rec->layers.tilt.y = y;
     de__gpu_scene_material_changed(r->gpu_scene, m);
     return DE_OK;
 }

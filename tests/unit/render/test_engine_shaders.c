@@ -10,6 +10,9 @@
  *   dev_cache          (Debug/Dev with the cooker) a cold cache cooks, the next load is a hit
  *   embedded_pipelines the embedded blobs make working pipelines (in-process cook off), on the
  *                      first GPU backend of this build that has a Base-tier device
+ *   material_layered   (DENG-935) the "layered" model's resolve kernel is in the table, keeps the
+ *                      game-model contract (compute, 64x1x1, push <= 112), and its embedded code
+ *                      makes a compute pipeline on the first GPU backend of this build
  *   renderer_second_create  two renderers: the second one's composite is a cache hit in Dev
  *                      builds with the cooker, embedded elsewhere, and never missing
  */
@@ -19,7 +22,9 @@
 #include <dengine/de_gpu.h>
 #include <dengine/de_platform.h>
 #include <dengine/de_render.h>
+#include <dengine/de_shader.h>
 
+#include "render/materials/material_models.h"
 #include "render/renderer_internal.h"
 #include "render/shaders/engine_shaders.h"
 #include "render/views_internal.h"
@@ -229,6 +234,62 @@ TEST(engine_shaders, embedded_pipelines) {
         de_gpu_pipeline_destroy(g, gp);
     de__engine_shader_code_free(&c);
     de__engine_shader_code_free(&s);
+    de_gpu_device_destroy(g);
+#endif
+}
+
+TEST(engine_shaders, material_layered) {
+    static const char *const k_entry[1] = {DE__MATERIAL_MODEL_RESOLVE_ENTRY};
+    const de__engine_shader_info *e = de__engine_shader_find("material_layered");
+    ASSERT_TRUE(e != NULL);
+    EXPECT_STREQ(e->source, "materials/layered/layered_resolve.slang");
+    EXPECT_STREQ(e->permutations, "DE_VIS_RESOLVE_INLINE=1");
+    de_gpu_device *d = NULL;
+    ASSERT_EQ(de_gpu_device_create(
+                  &(de_gpu_device_desc){.backend = DE_GPU_NULL, .pipeline_cache_dir = ""}, &d),
+              DE_OK);
+    de__engine_shader_code c;
+    char why[600];
+    ASSERT_EQ(de__engine_shader_load(d, NULL, "material_layered", 0, k_entry, 1, &c, why,
+                                     sizeof why),
+              DE_OK);
+    EXPECT_EQ(c.count, 1u);
+#if DE_ESH_TEST_EMBEDDED
+    EXPECT_EQ(c.entries[0].stage, (u32)DE_SHADER_STAGE_COMPUTE);
+    EXPECT_EQ(c.entries[0].threadgroup[0], DE__MATERIAL_MODEL_RESOLVE_GROUP);
+    EXPECT_EQ(c.entries[0].threadgroup[1], 1u);
+    EXPECT_EQ(c.entries[0].threadgroup[2], 1u);
+    EXPECT_LE(c.entries[0].push_constant_bytes, DE__MATERIAL_MODEL_RESOLVE_PUSH);
+#endif
+    de__engine_shader_code_free(&c);
+    de_gpu_device_destroy(d);
+#if !DE_ESH_TEST_EMBEDDED
+    SKIP("this build embeds no engine shaders (no build-time cook)");
+#else
+    de_gpu_device *g = gpu_device(why, sizeof why);
+    if (g == NULL)
+        SKIP(why);
+    de__engine_shaders_set_source_cook(false);
+    const de_result r =
+        de__engine_shader_load(g, NULL, "material_layered", 0, k_entry, 1, &c, why, sizeof why);
+    de__engine_shaders_set_source_cook(true);
+    if (r != DE_OK) {
+        de_gpu_device_destroy(g);
+        printf("%s\n", why);
+        SKIP("the build-time cook has no code for this backend's target (DXIL without DXC)");
+    }
+    const de_gpu_pipeline p = de_gpu_pipeline_create(
+        g, &(de_gpu_pipeline_desc){.kind = DE_PIPE_COMPUTE,
+                                   .cs = c.entries[0].blob,
+                                   .push_constant_bytes = c.entries[0].push_constant_bytes,
+                                   .threadgroup_size = {c.entries[0].threadgroup[0],
+                                                        c.entries[0].threadgroup[1],
+                                                        c.entries[0].threadgroup[2]},
+                                   .name = "material_layered"});
+    EXPECT_TRUE(DE_HANDLE_VALID(p));
+    if (DE_HANDLE_VALID(p))
+        de_gpu_pipeline_destroy(g, p);
+    de__engine_shader_code_free(&c);
     de_gpu_device_destroy(g);
 #endif
 }

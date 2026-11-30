@@ -7,6 +7,10 @@
  *                            the dependencies, the model hash of a game model; Unlit
  *   mat_toml_unknown_keys    unknown keys fail the import and the message names each with its
  *                            line; wrong value types and conflicting model keys fail too
+ *   mat_toml_layered         (DENG-935) `[[layers]]`, `tilt`, `view_weight` and the layer
+ *                            textures cook to a DMAT v3 with the "layered" model and the layer
+ *                            section; bad layers, layer textures without layers, Standard slots
+ *                            5 to 13 on a layered material and a non-layered model fail
  *   mat_toml_deterministic   the same material with its keys reordered and reformatted cooks to
  *                            the same bytes (the cooker also runs every import twice)
  *
@@ -209,6 +213,83 @@ TEST_F(import, mat_toml_unknown_keys, mt_fx) {
     EXPECT_EQ(cook_text(f, "conflict.mat.toml", "model = \"toon\"\nunlit = true\n", &r),
               DE_ERR_PARSE);
     EXPECT_EQ(cook_text(f, "syntax.mat.toml", "roughness = = 1\n", &r), DE_ERR_PARSE);
+}
+
+/* ---- mat_toml_layered (DENG-935) ------------------------------------------------------------ */
+
+static const char k_foil[] =
+    "base_color = [0.2, 0.2, 0.2]\n"
+    "tilt = [0.25, -0.5]\n"
+    "view_weight = 0.5\n"
+    "mask_tex = \"cards/foil_mask\"\n"
+    "layer1_tex = \"cards/foil_art\"\n"
+    "layer1_texcoord = 1\n"
+    "pattern1_tex = \"cards/foil_noise\"\n"
+    "[[layers]]\n"
+    "color = [0.9, 0.9, 0.95]\n"
+    "metallic = 1\n"
+    "roughness = 0.15\n"
+    "[[layers]]\n"
+    "color = [1, 0.5, 0.2, 0.8]\n"
+    "blend = \"screen\"\n"
+    "iridescence = 0.9\n"
+    "iridescence_ior = 1.6\n"
+    "thickness_min = 200\n"
+    "thickness_max = 700\n"
+    "pattern_scale = 3\n"
+    "coat = 0.5\n";
+
+TEST_F(import, mat_toml_layered, mt_fx) {
+    de_cook_result r;
+    ASSERT_EQ(cook_text(f, "foil.mat.toml", k_foil, &r), DE_OK);
+    de_cooked_material_view v;
+    const char *why = NULL;
+    ASSERT_TRUE(de_cooked_material_parse(r.data, r.size, &v, &why));
+    EXPECT_EQ(v.version, DE_COOKED_MATERIAL_VERSION_LAYERED);
+    EXPECT_TRUE((v.flags & DE_COOKED_MAT_LAYERED) != 0u);
+    EXPECT_EQ(v.model_hash, de_cooked_material_model_hash("layered"));
+    EXPECT_EQ(v.layered.layer_count, 2u);
+    EXPECT_FLOAT_EQ(v.layered.tilt[0], 0.25f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.tilt[1], -0.5f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.view_weight, 0.5f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.layers[0].metallic, 1.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.layers[0].color[3], 1.0f, 1e-6f); /* 3 numbers: alpha 1 */
+    EXPECT_FLOAT_EQ(v.layered.layers[0].pattern_scale, 1.0f, 1e-6f); /* default */
+    EXPECT_EQ(v.layered.layers[1].blend, (u32)DE_COOKED_LAYER_BLEND_SCREEN);
+    EXPECT_FLOAT_EQ(v.layered.layers[1].color[3], 0.8f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.layers[1].thickness_max, 700.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(v.layered.layers[1].coat, 0.5f, 1e-6f);
+    ASSERT_EQ(v.texture_count, 3u);
+    EXPECT_EQ(v.textures[0].slot, (u32)DE_COOKED_TEX_LAYER_MASK);
+    EXPECT_EQ(v.textures[1].slot, DE_COOKED_TEX_LAYER_COLOR0 + 1u);
+    EXPECT_EQ(v.textures[1].texcoord, 1u);
+    EXPECT_EQ(v.textures[2].slot, DE_COOKED_TEX_LAYER_PATTERN0 + 1u);
+    EXPECT_TRUE(has_dep(&r, "cards/foil_noise"));
+    de_cook_result_free(&r);
+    /* `model = "layered"` is allowed. */
+    ASSERT_EQ(cook_text(f, "l2.mat.toml", "model = \"layered\"\n[[layers]]\nopacity = 0.5\n", &r),
+              DE_OK);
+    de_cook_result_free(&r);
+
+    /* Errors. */
+    EXPECT_EQ(cook_text(f, "e1.mat.toml", "[[layers]]\nroughness = 2\n", &r), DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("layer 0: roughness"));
+    EXPECT_EQ(cook_text(f, "e2.mat.toml", "[[layers]]\nshine = 1\n", &r), DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("unknown key `shine` in layer 0"));
+    EXPECT_EQ(cook_text(f, "e3.mat.toml", "[[layers]]\nblend = \"overlay\"\n", &r), DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("\"screen\""));
+    EXPECT_EQ(cook_text(f, "e4.mat.toml", "mask_tex = \"a/b\"\n", &r), DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("`mask_tex` needs `[[layers]]`"));
+    EXPECT_EQ(cook_text(f, "e5.mat.toml", "clearcoat_tex = \"a/b\"\n[[layers]]\n", &r),
+              DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("on a layered material"));
+    EXPECT_EQ(cook_text(f, "e6.mat.toml", "model = \"toon\"\n[[layers]]\n", &r), DE_ERR_PARSE);
+    EXPECT_EQ(cook_text(f, "e7.mat.toml",
+                        "[[layers]]\n[[layers]]\n[[layers]]\n[[layers]]\n[[layers]]\n", &r),
+              DE_ERR_PARSE);
+    EXPECT_EQ(cook_text(f, "e8.mat.toml", "tilt = [2, 0]\n[[layers]]\n", &r), DE_ERR_PARSE);
+    EXPECT_EQ(cook_text(f, "e9.mat.toml", "tilt = [0]\n[[layers]]\n", &r), DE_ERR_PARSE);
+    EXPECT_EQ(cook_text(f, "e10.mat.toml", "unlit = true\n[[layers]]\n", &r), DE_ERR_PARSE);
 }
 
 /* ---- mat_toml_deterministic ------------------------------------------------------------------ */

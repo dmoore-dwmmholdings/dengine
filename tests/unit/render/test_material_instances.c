@@ -24,6 +24,10 @@
  *                                            changes stay its own; destroy; errors
  *   material_mesh_default_slot               an empty DeMeshRenderer slot takes the mesh's
  *                                            submesh material (DENG-231 note)
+ *   material_layered_runtime                 (DENG-935) de_material_set_layered registers the
+ *                                            "layered" model on the null device, the block gets
+ *                                            the flag, the count and the tilt; set_params keeps
+ *                                            the layer textures; set_tilt; get; clear; errors
  *
  * Null backend, the real asset system (DMSH, DMAT, DTEX blobs from loader_test_util.h), the real
  * ECS loop with r.pipelined = 0: a frame is the asset update, PostUpdate, Extract and the kick,
@@ -54,6 +58,7 @@
 #include "render/components_internal.h"
 #include "render/loaders/render_assets.h"
 #include "render/loaders/upload_ring.h"
+#include "render/materials/layered_material.h"
 #include "render/materials/material_instances.h"
 #include "render/materials/material_models.h"
 #include "render/materials/material_params.h"
@@ -943,4 +948,76 @@ TEST_F(materials, gpu_texture_override_rejects_invalid_input_without_replacing_b
     de_renderer_destroy(f->r);
     f->r = NULL;
     EXPECT_TRUE(de__gpu_get_texture(f->d, valid) == NULL);
+}
+
+/* ================================================================================================
+ * material_layered_runtime (DENG-935)
+ * ============================================================================================== */
+
+TEST_F(materials, material_layered_runtime, mfx) {
+    start(f, "layered", (start_opts){.materials = 2});
+    const de_material m = f->mats[0];
+    de__material_params b;
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_EQ(b.flags & DE__MATERIAL_FLAG_LAYERED, 0u);
+    /* Not layered yet. */
+    EXPECT_NE(de_material_set_tilt(f->r, m, 0.5f, 0.5f), DE_OK);
+    de_layered_material got;
+    EXPECT_FALSE(de_material_get_layered(f->r, m, &got));
+    EXPECT_EQ(got.layer_count, 0u);
+    /* A bad stack is refused and changes nothing. */
+    de_layered_material l = de_layered_material_default();
+    l.layer_count = 2;
+    l.layers[1].roughness = 2.0f;
+    EXPECT_EQ(de_material_set_layered(f->r, m, &l), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_FALSE(de_material_get_layered(f->r, m, &got));
+
+    l.layers[1].roughness = 0.2f;
+    l.layers[1].iridescence = 1.0f;
+    l.view_weight = 0.0f;
+    ASSERT_EQ(de_material_set_layered(f->r, m, &l), DE_OK);
+    const de_material_model model = de_material_model_find(f->r, "layered");
+    ASSERT_TRUE(DE_HANDLE_VALID(model));
+    EXPECT_EQ(de_material_model_layered(f->r).id, model.id); /* registered once */
+    frame(f);
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_TRUE((b.flags & DE__MATERIAL_FLAG_LAYERED) != 0u);
+    EXPECT_EQ(b.model, de_material_model_id(model));
+    EXPECT_FLOAT_EQ(b.subsurface.v[3], 2.0f, 0.0);
+    EXPECT_FLOAT_EQ(b.subsurface.v[2], 0.0f, 0.0);
+    de_material_layer u;
+    de__layered_unpack_layer(&b, 1, &u);
+    EXPECT_FLOAT_EQ(u.roughness, 0.2f, 0.5 / 255.0 + 1e-6);
+    EXPECT_FLOAT_EQ(u.iridescence, 1.0f, 0.0);
+
+    /* The tilt: clamped, NaN to 0. */
+    EXPECT_EQ(de_material_set_tilt(f->r, m, 2.0f, -0.25f), DE_OK);
+    frame(f);
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_FLOAT_EQ(b.subsurface.v[0], 1.0f, 0.0);
+    EXPECT_FLOAT_EQ(b.subsurface.v[1], -0.25f, 0.0);
+    EXPECT_EQ(de_material_set_tilt(f->r, m, NAN, 0.0f), DE_OK);
+    ASSERT_TRUE(de_material_get_layered(f->r, m, &got));
+    EXPECT_FLOAT_EQ(got.tilt.x, 0.0f, 0.0);
+    EXPECT_EQ(got.layer_count, 2u);
+
+    /* set_params leaves slot 7 (layer 1's colour) alone on a layered material. */
+    de_render_material *rec = de__material_instances_get(f->r->material_instances, m);
+    ASSERT_TRUE(rec != NULL);
+    rec->textures[DE_COOKED_TEX_LAYER_COLOR0 + 1u] = (de_texture){0x1234u};
+    de_standard_material sp;
+    ASSERT_EQ(de_material_get_params(f->r, m, &sp), DE_OK);
+    sp.roughness = 0.7f;
+    ASSERT_EQ(de_material_set_params(f->r, m, &sp), DE_OK);
+    EXPECT_EQ(rec->textures[DE_COOKED_TEX_LAYER_COLOR0 + 1u].id, 0x1234u);
+    rec->textures[DE_COOKED_TEX_LAYER_COLOR0 + 1u] = (de_texture){0};
+
+    /* Clear: back to Standard. */
+    ASSERT_EQ(de_material_set_layered(f->r, m, NULL), DE_OK);
+    frame(f);
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_EQ(b.flags & DE__MATERIAL_FLAG_LAYERED, 0u);
+    EXPECT_EQ(b.model, (u32)DE__GS_MATERIAL_MODEL_STANDARD);
+    EXPECT_FALSE(de_material_get_layered(f->r, m, &got));
+    EXPECT_NE(de_material_set_layered(NULL, m, &l), DE_OK);
 }

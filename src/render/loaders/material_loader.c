@@ -12,6 +12,7 @@
 #include "render/loaders/loaders_internal.h"
 
 #include "render/formats/de_cooked_material.h"
+#include "render/materials/layered_material.h"
 
 #include <dengine/de_asset.h>
 #include <dengine/de_base.h>
@@ -96,6 +97,10 @@ de_result de__material_load(de_asset_load_ctx *ctx) {
     m->alpha_mode = v.alpha_mode;
     m->params = v.params;
     m->model_hash = v.model_hash;
+    if ((v.flags & DE_COOKED_MAT_LAYERED) != 0u) { /* DENG-935: the layer section */
+        m->layered = true;
+        de__layered_from_cooked(&v.layered, &m->layers);
+    }
     for (u32 i = 0; i < v.texture_count; ++i) {
         const de_cooked_material_tex *t = &v.textures[i];
         m->texture_ids[t->slot].hash = t->asset_id;

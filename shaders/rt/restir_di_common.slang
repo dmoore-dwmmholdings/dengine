@@ -69,7 +69,7 @@ public DiSurface di_surface(DiParams p,uint2 pixel) {
     if(point.valid) {
         uint material=de_resolve_material(point);
         if(material<sc.material_count) {
-            DeGpuMaterial m=de_robuffer<DeGpuMaterial>(sc.materials)[material];
+            DeGpuMaterial m=de_material_standard_view(de_robuffer<DeGpuMaterial>(sc.materials)[material]);
             StandardModel.layers_from_material(s.material,m);
             if((s.material.features&DE_MATERIAL_FEATURE_ANISOTROPY)!=0 && de_vis_mesh_has_stream(point.mesh,DE_VIS_STREAM_TANGENT)) {
                 float3 geometric;float4 tangent;de_resolve_normal(point,tangent,geometric);

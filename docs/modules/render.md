@@ -269,3 +269,10 @@ mismatched packet rather than combine next-frame layout with an older camera.
 current renderer frame arena. Zero bytes, non-power-of-two alignment, alignment
 above 4096, overflow and exhaustion return NULL. The context and allocations
 last through that submission's fence; callbacks must not retain them beyond it.
+
+## Layered material (DENG-935)
+
+The engine model `layered` puts up to 4 masked layers, each with its own blend, colour, specular
+and cheap thin-film iridescence, over a Standard base. The view direction and an app tilt vector
+drive the film. The model, the `.mat.toml` keys, the API, the packing, the shader cost and the
+limitations are in `docs/render/layered-material.md`.
