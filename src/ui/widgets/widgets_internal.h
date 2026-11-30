@@ -2,7 +2,7 @@
 #define DE_UI_WIDGETS_INTERNAL_H
 #include "ui/ui_internal.h"
 #include <dengine/de_input.h>
-#define DE_UI_WIDGET_TYPE_COUNT 17u
+#define DE_UI_WIDGET_TYPE_COUNT 18u
 typedef void (*de_ui_widget_action)(de_ui *ui, de_entity entity);
 typedef struct de_ui_widget_entry {
     de_ui_widget_action submit, increment, decrement, cancel;
@@ -36,6 +36,8 @@ typedef struct de_ui_pointer_state {
 typedef struct de_ui_widgets {
     de_ui *ui;
     de_component button, toggle, slider, progress, focusable, auto_widget;
+    /** Private marker: the hit test skips the entity, so a press reaches the node below. */
+    de_component pointer_ignore;
     de_ui_widget_table table;
     de_ui_pointer_state pointer;
     de_entity *entities;

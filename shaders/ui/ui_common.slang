@@ -7,6 +7,7 @@ public float4 de_ui_sample(UiQuad q,float2 uv,float2 local){
  if(q.kind!=0 && q.texture==0xffffffffu) return float4(0);
  float4 color;
  if(q.kind==0){
+  if((q.flags&2u)!=0){float2 pa=local-q.outline.xy,ba=q.outline.zw-q.outline.xy;float h=saturate(dot(pa,ba)/max(dot(ba,ba),1e-6));float d=length(pa-ba*h)-q.params.y;float aa=max(fwidth(d),1e-5);return float4(q.color.rgb*q.color.a,q.color.a)*saturate(.5-d/aa);}
   float2 half_size=q.rect.zw*.5;float radius=clamp(q.params.x,0,min(half_size.x,half_size.y));float border=clamp(q.params.y,0,min(half_size.x,half_size.y));
   float outer=de_ui_distance_rect(local-half_size,half_size,radius);float aa=max(fwidth(outer),1e-5);float coverage=saturate(.5-outer/aa);
   float inside=de_ui_distance_rect(local-half_size,max(half_size-border,0),max(radius-border,0));float fill=border>0?saturate(.5-inside/aa):coverage;

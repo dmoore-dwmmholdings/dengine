@@ -40,7 +40,8 @@ de_entity de_ui__hit_test(de_ui *ui, de_entity root, de_vec2 position) {
             point.y += root_rect.y;
         }
         de_entity entity = ui->records[draw->index].entity;
-        if (!de_ui__widget_enabled(ui, entity))
+        if (!de_ui__widget_enabled(ui, entity) ||
+            de_entity_has(ui->world, entity, ui->widgets->pointer_ignore))
             continue;
         const DeUiWidgetType *tag = de_entity_get_const(ui->world, entity, ui->style->widget);
         const DeUiNode *node = de_entity_get_const(ui->world, entity, ui->ids.node);

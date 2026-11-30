@@ -75,7 +75,8 @@ typedef enum de_ui_widget_type {
     DE_UI_WIDGET_TREE,
     DE_UI_WIDGET_CANVAS,
     DE_UI_WIDGET_COLOR_PICKER, /**< DeUiColorPicker root and its area/hue parts (DENG-931). */
-    DE_UI_WIDGET_DATA_GRID     /**< DeUiDataGrid root (DENG-933). */
+    DE_UI_WIDGET_DATA_GRID,    /**< DeUiDataGrid root (DENG-933). */
+    DE_UI_WIDGET_NODE_GRAPH    /**< DeUiNodeGraph canvas (DENG-932). */
 } de_ui_widget_type;
 typedef struct DeUiWidgetType {
     de_ui_widget_type type;
@@ -714,6 +715,191 @@ DE_API void de_ui_data_grid_cancel_edit(de_ui *ui, de_entity grid);
 /** The sort a click on `column` asks for: ascending, or descending when `column` is already
  * sorted ascending. A helper for a DE_UI_EV_SORT handler. */
 DE_API de_ui_grid_sort de_ui_data_grid_next_sort(const DeUiDataGrid *grid, u32 column);
+
+/* ---------- Node graph (DENG-932) ----------
+ * A canvas for node-graph editors (PFL-R86): it pans, zooms, draws nodes, ports and bezier edges,
+ * hit-tests them, and turns mouse, touch and pen input into edits (PFL-R85.AC1). The app owns
+ * the graph. It gives the canvas a de_ui_node_graph_source that reports nodes and edges by index,
+ * and it applies each de_ui_graph_edit the canvas sends (it moves, connects, disconnects,
+ * selects or deletes). The canvas holds no copy of the graph. It reads the source every frame,
+ * draws only what is inside its rect, and stores only the view (pan and zoom) in DeUiNodeGraph.
+ *
+ * Coordinates. Graph units are reference pixels at zoom 1. A graph point g is drawn at
+ *   physical = rect.xy + (g - pan) * zoom * ui scale,
+ * where rect is the canvas DeUiNode computed_rect. de_ui_node_graph_to_screen() and
+ * de_ui_node_graph_from_screen() do this mapping. A node is a rect at `position` (its top-left)
+ * with `width` (0 means 160) and a height of a 24-unit header, 20 units for each port row and an
+ * 8-unit footer. Inputs are on the left edge and outputs on the right edge, one per row.
+ *
+ * Input (mouse and pen through the shared pointer route; touch through de_input touch pointer
+ * emulation or de_ui_pointer_inject()):
+ * - Press on a node: select it (Shift adds, Ctrl or Cmd toggles; a press on a selected node keeps
+ *   the selection so a drag moves all of it). Drag: MOVE edits for the selected nodes.
+ * - Drag from an output port, or from an input port with no edge: a wire follows the pointer and
+ *   shows if the port under it can connect (green) or not (red). Release on a valid port: CONNECT.
+ *   Release elsewhere: DROP_WIRE (an app can open a node menu there). Drag from a connected input
+ *   port: DISCONNECT that edge and carry its wire from the output end.
+ * - Press on an edge: select it. Press on empty space: mouse and pen draw a marquee that selects
+ *   the nodes it touches (Shift adds, Ctrl or Cmd toggles); a click without a drag clears the
+ *   selection. A one-finger touch drag on empty space pans instead (or draws the marquee with
+ *   DE_UI_GRAPH_TOUCH_MARQUEE). Space+drag, middle-button drag and right-button drag also pan.
+ * - Two fingers: pinch zooms about their midpoint and the midpoint pans (the graph point under
+ *   the fingers stays under them). It cancels a node move or a wire in progress.
+ * - Wheel zooms about the pointer (DE_UI_GRAPH_WHEEL_PANS: the wheel pans and Ctrl or Cmd+wheel
+ *   zooms, for trackpads).
+ * - Double click or double tap: ACTIVATE. Right click, or a 0.5 s touch hold that does not move:
+ *   CONTEXT. With DE_UI_GRAPH_TOUCH_TOGGLE a tap toggles a node instead of selecting only it.
+ * - Keys while the canvas has focus: Delete or Backspace sends DELETE for the selection, Ctrl+A
+ *   (Cmd+A) selects every node, Escape cancels a drag.
+ * Touch uses larger hit radii for ports and edges than mouse and pen. A touch on a port, node or
+ * edge does the same edit as the mouse, so every edit is reachable by touch and by mouse.
+ *
+ * Drawing is solid quads and anti-aliased line segments, culled to the canvas rect. The canvas
+ * shows less detail when zoomed out (no ports or titles under zoom 0.4, plain node rects under
+ * 0.2) and it keeps under DE_UI_GRAPH_QUAD_BUDGET quads per frame. Edges get two thirds of the
+ * budget, so a very dense graph drops edges before nodes (stats.truncated is then set). Titles are DeUiText children
+ * (at most DE_UI_GRAPH_LABEL_MAX, for the visible nodes) that use the canvas DeUiText style.
+ * Call the functions below on the main thread, outside a running schedule. No call allocates,
+ * except that edits for large selections grow one scratch array. */
+#define DE_UI_GRAPH_NONE 0xFFFFFFFFu
+#define DE_UI_GRAPH_LABEL_MAX 128u
+#define DE_UI_GRAPH_QUAD_BUDGET 24000u
+typedef enum de_ui_graph_flags {
+    DE_UI_GRAPH_READ_ONLY = 1u << 0,     /**< Pan, zoom and select only: no move or wiring. */
+    DE_UI_GRAPH_WHEEL_PANS = 1u << 1,    /**< The wheel pans; Ctrl or Cmd+wheel zooms. */
+    DE_UI_GRAPH_TOUCH_MARQUEE = 1u << 2, /**< A one-finger drag on empty space draws a marquee. */
+    DE_UI_GRAPH_TOUCH_TOGGLE = 1u << 3,  /**< A touch tap toggles a node (a tablet select mode). */
+    DE_UI_GRAPH_NO_GRID = 1u << 4        /**< No background grid. */
+} de_ui_graph_flags;
+/** Node graph canvas. Give it a DeUiNode with a size, and a DeUiText for the title font. The
+ * canvas writes pan and zoom when the user pans or zooms; the app may write them too. */
+typedef struct DeUiNodeGraph {
+    de_vec2 pan;        /**< The graph point at the top-left of the canvas. */
+    f32 zoom;           /**< 0 means 1. Kept in [min_zoom, max_zoom]. */
+    f32 min_zoom;       /**< 0 means 0.1. */
+    f32 max_zoom;       /**< 0 means 4. */
+    f32 grid_spacing;   /**< Graph units between grid lines; 0 means 32. */
+    u32 flags;          /**< de_ui_graph_flags */
+} DeUiNodeGraph;
+typedef enum de_ui_graph_node_flags {
+    DE_UI_GRAPH_NODE_SELECTED = 1u << 0, /**< Drawn selected; drags move it. */
+    DE_UI_GRAPH_NODE_ERROR = 1u << 1     /**< Drawn with an error border. */
+} de_ui_graph_node_flags;
+typedef enum de_ui_graph_edge_flags {
+    DE_UI_GRAPH_EDGE_SELECTED = 1u << 0
+} de_ui_graph_edge_flags;
+typedef struct de_ui_graph_node {
+    de_vec2 position; /**< Top-left, graph units. */
+    f32 width;        /**< Graph units; 0 means 160. */
+    u32 inputs, outputs;
+    de_vec4 color;    /**< Header colour; zero alpha uses the default. */
+    u32 flags;        /**< de_ui_graph_node_flags */
+} de_ui_graph_node;
+/** An edge from output port `from_port` of `from_node` to input port `to_port` of `to_node`. */
+typedef struct de_ui_graph_edge {
+    u32 from_node, from_port, to_node, to_port;
+    de_vec4 color; /**< Zero alpha uses the default. */
+    u32 flags;     /**< de_ui_graph_edge_flags */
+} de_ui_graph_edge;
+typedef enum de_ui_graph_hit_kind {
+    DE_UI_GRAPH_HIT_NONE,
+    DE_UI_GRAPH_HIT_NODE,
+    DE_UI_GRAPH_HIT_INPUT,  /**< Input port `port` of `node`. */
+    DE_UI_GRAPH_HIT_OUTPUT, /**< Output port `port` of `node`. */
+    DE_UI_GRAPH_HIT_EDGE
+} de_ui_graph_hit_kind;
+typedef struct de_ui_graph_hit {
+    u32 kind; /**< de_ui_graph_hit_kind */
+    u32 node, port, edge; /**< DE_UI_GRAPH_NONE when they do not apply. */
+} de_ui_graph_hit;
+typedef enum de_ui_graph_edit_kind {
+    DE_UI_GRAPH_EDIT_SELECT,     /**< Change the selection by `op` with nodes and edges. */
+    DE_UI_GRAPH_EDIT_MOVE,       /**< Move `nodes` by `delta` (`phase` tells the drag stage). */
+    DE_UI_GRAPH_EDIT_CONNECT,    /**< Add `edge` (can_connect accepted it). */
+    DE_UI_GRAPH_EDIT_DISCONNECT, /**< Remove edge `edges[0]` (also in `edge`). */
+    DE_UI_GRAPH_EDIT_DELETE,     /**< Delete `nodes` and `edges` (the selection). */
+    DE_UI_GRAPH_EDIT_DROP_WIRE,  /**< A wire from `edge`'s output (or input) side was released
+                                      on no valid port at `position`. */
+    DE_UI_GRAPH_EDIT_CONTEXT,    /**< Right click or touch hold on `hit` at `position`. */
+    DE_UI_GRAPH_EDIT_ACTIVATE    /**< Double click or double tap on `hit` at `position`. */
+} de_ui_graph_edit_kind;
+typedef enum de_ui_graph_select_op {
+    DE_UI_GRAPH_SELECT_SET,    /**< Select exactly these (none: clear the selection). */
+    DE_UI_GRAPH_SELECT_ADD,
+    DE_UI_GRAPH_SELECT_TOGGLE
+} de_ui_graph_select_op;
+typedef enum de_ui_graph_move_phase {
+    DE_UI_GRAPH_MOVE_BEGIN,  /**< The drag passed the slop; delta is the first step. */
+    DE_UI_GRAPH_MOVE_UPDATE,
+    DE_UI_GRAPH_MOVE_END,    /**< Release; delta is zero. Commit the move (one undo step). */
+    DE_UI_GRAPH_MOVE_CANCEL  /**< Escape, pinch or a lost pointer: move the nodes back by -total. */
+} de_ui_graph_move_phase;
+/** One edit. Arrays are borrowed for the length of the callback. */
+typedef struct de_ui_graph_edit {
+    u32 kind;  /**< de_ui_graph_edit_kind */
+    u32 op;    /**< SELECT: de_ui_graph_select_op */
+    u32 phase; /**< MOVE: de_ui_graph_move_phase */
+    const u32 *nodes;
+    u32 node_count;
+    const u32 *edges;
+    u32 edge_count;
+    de_ui_graph_edge edge; /**< CONNECT, DISCONNECT, DROP_WIRE (the free end is DE_UI_GRAPH_NONE) */
+    de_vec2 delta;         /**< MOVE: graph units since the previous MOVE edit. */
+    de_vec2 total;         /**< MOVE: graph units since BEGIN. */
+    de_vec2 position;      /**< Graph point of the pointer (DROP_WIRE, CONTEXT, ACTIVATE). */
+    de_ui_graph_hit hit;   /**< What was under the pointer (CONTEXT, ACTIVATE). */
+    bool touch;            /**< The edit came from a touch. */
+} de_ui_graph_edit;
+typedef struct de_ui_node_graph_source {
+    u32 (*node_count)(void *user);
+    /** Describe node `index` (0 .. node_count - 1). Later nodes draw on top of earlier ones. */
+    void (*node)(void *user, u32 index, de_ui_graph_node *out);
+    u32 (*edge_count)(void *user); /**< Optional: NULL means no edges. */
+    void (*edge)(void *user, u32 index, de_ui_graph_edge *out);
+    /** Optional: write the title of node `index` (NUL-terminated, at most `capacity` bytes). It is
+     * read when a title label is bound to the node and after de_ui_node_graph_invalidate(). */
+    void (*title)(void *user, u32 index, char *text, u32 capacity);
+    /** Optional: can the proposed edge be added? NULL accepts any output to input of another
+     * node. Called while a wire is over a port, so keep it cheap. */
+    bool (*can_connect)(void *user, const de_ui_graph_edge *edge);
+    /** Optional: apply an edit. Called inside the UI frame; do not destroy the canvas here. */
+    void (*edit)(void *user, const de_ui_graph_edit *edit);
+    void *user;
+} de_ui_node_graph_source;
+/** Counts from the last drawn frame (for tests and tools). */
+typedef struct de_ui_node_graph_stats {
+    u32 visible_nodes, visible_edges, quads, labels;
+    bool truncated; /**< The quad budget cut the frame short. */
+} de_ui_node_graph_stats;
+/** Set the source (copied; `user` is borrowed). NULL clears it. @return DE_OK or
+ * DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `graph` is not a live DeUiNodeGraph). */
+DE_API de_result de_ui_node_graph_set_source(de_ui *ui, de_entity graph,
+                                             const de_ui_node_graph_source *source);
+/** Read the titles again in the next frame. */
+DE_API void de_ui_node_graph_invalidate(de_ui *ui, de_entity graph);
+/** Map a graph point to physical pixels, and back (see the mapping above). */
+DE_API de_vec2 de_ui_node_graph_to_screen(const de_ui *ui, de_entity graph, de_vec2 point);
+DE_API de_vec2 de_ui_node_graph_from_screen(const de_ui *ui, de_entity graph, de_vec2 physical);
+/** Set the zoom (clamped) and keep the graph point under `physical` where it is. */
+DE_API void de_ui_node_graph_zoom_at(de_ui *ui, de_entity graph, de_vec2 physical, f32 zoom);
+/** Pan and zoom so that every node fits in the canvas with `margin` reference pixels around it.
+ * The zoom is not raised above 1. Does nothing without nodes. */
+DE_API void de_ui_node_graph_fit(de_ui *ui, de_entity graph, f32 margin);
+/** Graph-unit rect (x, y, w, h) of `node`, and the graph point of one of its ports. */
+DE_API de_vec4 de_ui_node_graph_node_rect(const de_ui_graph_node *node);
+DE_API de_vec2 de_ui_node_graph_port_position(const de_ui_graph_node *node, bool output, u32 port);
+/** What is under `physical`. Ports win over nodes, nodes over edges; later nodes over earlier.
+ * `touch` uses the larger touch hit radii. */
+DE_API de_ui_graph_hit de_ui_node_graph_hit_test(de_ui *ui, de_entity graph, de_vec2 physical,
+                                                 bool touch);
+/** Send DELETE for the selected nodes and edges (for a touch toolbar). @return the number of
+ * selected items (0: nothing was sent). */
+DE_API u32 de_ui_node_graph_delete_selection(de_ui *ui, de_entity graph);
+/** True while a wire is dragged; `from` (optional) gets its fixed end and `valid` (optional) is
+ * true when it is over a port it can connect to. */
+DE_API bool de_ui_node_graph_wiring(const de_ui *ui, de_entity graph, de_ui_graph_hit *from,
+                                    bool *valid);
+DE_API de_ui_node_graph_stats de_ui_node_graph_last_stats(const de_ui *ui, de_entity graph);
 
 /* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
  * The UI routes the mouse (and touch through de_input pointer emulation) by itself each

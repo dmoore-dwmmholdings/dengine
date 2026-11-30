@@ -108,6 +108,25 @@ void de_ui__emit_rect(de_ui_draw_emitter *emitter, de_vec4 rect, de_vec4 fill, d
                                 .params = {radius, border_width, 0, 0},
                                 .kind = DE_UI_QUAD_RECT};
 }
+bool de_ui__emit_line(de_ui_draw_emitter *emitter, de_vec2 a, de_vec2 b, f32 width, de_vec4 color) {
+    if (!emitter || !(width > 0) || !isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) ||
+        !isfinite(b.y))
+        return true;
+    de_ui_draw_cmd *cmd = push(emitter->owner, emitter->node);
+    if (!cmd)
+        return false;
+    /* The quad covers the segment plus half the width and one pixel for the anti-aliased edge. */
+    f32 pad = width * .5f + 1;
+    de_vec4 rect = {fminf(a.x, b.x) - pad, fminf(a.y, b.y) - pad, fabsf(b.x - a.x) + 2 * pad,
+                    fabsf(b.y - a.y) + 2 * pad};
+    cmd->gpu = (de_ui_gpu_quad){.rect = rect,
+                                .color = tint_alpha(color, emitter->opacity),
+                                .params = {0, width * .5f, 0, 0},
+                                .outline = {a.x - rect.x, a.y - rect.y, b.x - rect.x, b.y - rect.y},
+                                .kind = DE_UI_QUAD_RECT,
+                                .flags = DE_UI_QUAD_FLAG_SEGMENT};
+    return true;
+}
 static void image(struct de_ui_render *r, const de_ui_draw_node *node, const DeUiImage *image,
                   de_vec4 rect, f32 opacity) {
     de_ui_gpu_quad quads[9];
