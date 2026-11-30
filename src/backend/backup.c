@@ -27,7 +27,13 @@
  * only the accounts the tenant's rows name; deployment-only tables (operators, refresh tokens,
  * challenges, the sign-in audit, audit anchors) stay empty. A table that has no `tenant` column
  * and no rule here fails the restore, so a new module cannot leak another tenant's data into
- * staging by default. */
+ * staging by default.
+ *
+ * Restore objectives (DENG-996, DBE-R47): the RPO is 1 h, so interval_minutes is at most 60
+ * (default 55 with a `tick` every 5 minutes) and status reports whether every destination holds a
+ * backup inside it. Every restore, full or single-tenant, ends with a consistency check: each
+ * account reference in the restored database names an account in the restored account store.
+ * The RTO (4 h to a new server) is met by the runbook in tools/backend_service/README.md. */
 #define _CRT_SECURE_NO_WARNINGS /* fopen, getenv */
 #include "backend_internal.h"
 
@@ -288,7 +294,7 @@ static de_result cfg_table(const char *src, const toml_datum_t *b, de_backend_ba
             memcpy(c->prefix, v->u.str.ptr, (size_t)v->u.str.len);
             c->prefix[v->u.str.len] = '\0';
         } else if (key_is(b, i, "interval_minutes")) {
-            DE_TRY(cfg_int(src, "interval_minutes", v, 5, 1440, &c->interval_minutes));
+            DE_TRY(cfg_int(src, "interval_minutes", v, 5, 60, &c->interval_minutes));
         } else if (key_is(b, i, "keep_all_hours")) {
             DE_TRY(cfg_int(src, "keep_all_hours", v, 1, 24 * 30, &c->keep_all_hours));
         } else if (key_is(b, i, "retention_days")) {
@@ -327,7 +333,7 @@ de_result de_backend_backup_config_parse(const char *text, size_t len, const cha
             b = &top->u.tab.value[i];
     }
     memcpy(out->prefix, "de_backend", sizeof "de_backend");
-    out->interval_minutes = 60;
+    out->interval_minutes = 55;
     out->keep_all_hours = 48;
     out->retention_days = 30;
     de_result r = DE_OK;
@@ -740,6 +746,8 @@ de_result de_backend_backup_status_get(const de_backend_backup_config *cfg, i64 
     DE_TRY(check_config(cfg));
     out->destination_count = cfg->destination_count;
     out->due = false;
+    out->rpo_met = true;
+    out->rpo_age = 0;
     for (u32 i = 0; i < cfg->destination_count; ++i) {
         scan_ctx s = {cfg->prefix, 0, 0};
         de_backend_backup_destination_status *d = &out->destinations[i];
@@ -747,6 +755,8 @@ de_result de_backend_backup_status_get(const de_backend_backup_config *cfg, i64 
             de_error_clear();
             d->reachable = false;
             out->due = true;
+            out->rpo_met = false;
+            out->rpo_age = -1;
             continue;
         }
         d->reachable = true;
@@ -754,6 +764,16 @@ de_result de_backend_backup_status_get(const de_backend_backup_config *cfg, i64 
         d->newest_at = s.newest;
         if (s.count == 0 || now - s.newest >= (i64)cfg->interval_minutes * 60)
             out->due = true;
+        if (s.count == 0) {
+            out->rpo_met = false;
+            out->rpo_age = -1;
+        } else if (out->rpo_age >= 0) {
+            const i64 age = now > s.newest ? now - s.newest : 0;
+            if (age > out->rpo_age)
+                out->rpo_age = age;
+            if (age > DE_BACKEND_BACKUP_RPO_SECONDS)
+                out->rpo_met = false;
+        }
     }
     return DE_OK;
 }
@@ -839,12 +859,17 @@ de_result de_backend_backup_prune(const de_backend_backup_config *cfg, i64 now, 
 
 /* ---------- restore ---------- */
 
+static de_result consistency_check(sqlite3 *h, const char *what,
+                                   de_backend_backup_consistency *out);
+
 de_result de_backend_backup_restore(const u8 key[DE_BACKEND_BACKUP_KEY_BYTES], const char *backup,
                                     const char *out_db) {
     if (!key || !backup || !out_db)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_backup_restore: NULL argument");
     DE_TRY(decrypt_file(key, backup, out_db));
-    const de_result r = de_backend_backup_integrity_check(out_db);
+    de_result r = de_backend_backup_integrity_check(out_db);
+    if (r == DE_OK)
+        r = de_backend_backup_consistency_check(out_db, NULL);
     if (r != DE_OK)
         remove_db_files(out_db);
     return r;
@@ -945,16 +970,22 @@ static bool ident_sql(char *out, size_t cap, const char *tmpl, const char *name)
     return true;
 }
 
-static bool has_column(sqlite3 *h, const char *table, const char *column) {
+/* `schema` is "src" (the attached backup) or "main". */
+static bool has_column_in(sqlite3 *h, const char *schema, const char *table, const char *column) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h, "SELECT 1 FROM pragma_table_info(?1, 'src') WHERE name = ?2", -1,
+    if (sqlite3_prepare_v2(h, "SELECT 1 FROM pragma_table_info(?1, ?3) WHERE name = ?2", -1,
                            &st, NULL) != SQLITE_OK)
         return false;
     sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 2, column, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, schema, -1, SQLITE_STATIC);
     const bool yes = sqlite3_step(st) == SQLITE_ROW;
     sqlite3_finalize(st);
     return yes;
+}
+
+static bool has_column(sqlite3 *h, const char *table, const char *column) {
+    return has_column_in(h, "src", table, column);
 }
 
 #define RESTORE_TABLES_MAX 256u
@@ -964,13 +995,20 @@ typedef struct table_list {
     u32 count;
 } table_list;
 
-static de_result list_tables(sqlite3 *h, table_list *t) {
+/* Tables of the attached backup (`in_main` false) or of the main database. */
+static de_result list_tables_in(sqlite3 *h, bool in_main, table_list *t) {
     t->count = 0;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h,
-                           "SELECT name FROM src.sqlite_master WHERE type = 'table' AND name NOT "
-                           "LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
-                           -1, &st, NULL) != SQLITE_OK)
+    const int rc =
+        in_main ? sqlite3_prepare_v2(h,
+                                     "SELECT name FROM main.sqlite_master WHERE type = 'table' AND "
+                                     "name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+                                     -1, &st, NULL)
+                : sqlite3_prepare_v2(h,
+                                     "SELECT name FROM src.sqlite_master WHERE type = 'table' AND "
+                                     "name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+                                     -1, &st, NULL);
+    if (rc != SQLITE_OK)
         return sql_fail(h, "list tables");
     de_result r = DE_OK;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -988,6 +1026,10 @@ static de_result list_tables(sqlite3 *h, table_list *t) {
     }
     sqlite3_finalize(st);
     return r;
+}
+
+static de_result list_tables(sqlite3 *h, table_list *t) {
+    return list_tables_in(h, false, t);
 }
 
 /* Replays the CREATE statements of `type` from src into main. */
@@ -1036,6 +1078,13 @@ static de_result restore_tenant_rows(sqlite3 *h, const char *tenant) {
         else
             r = exec_tenant(h, sql, tenant, "collect accounts");
     }
+    /* Item owners are account references too (DBE-R47.AC2). */
+    if (r == DE_OK && has_column(h, "content_item", "tenant") &&
+        has_column(h, "content_item", "owner"))
+        r = exec_tenant(h,
+                        "INSERT OR IGNORE INTO temp.restore_account(id) SELECT owner FROM "
+                        "src.content_item WHERE tenant = ?1 AND owner IS NOT NULL",
+                        tenant, "collect owners");
     for (u32 i = 0; r == DE_OK && i < t->count; ++i) {
         const char *n = t->name[i];
         restore_rule rule = RULE_NONE;
@@ -1144,11 +1193,99 @@ de_result de_backend_backup_restore_tenant(const u8 key[DE_BACKEND_BACKUP_KEY_BY
         (void)sqlite3_exec(h, "DETACH DATABASE src", NULL, NULL, NULL);
         if (r == DE_OK)
             r = integrity_check(h, out_db);
+        if (r == DE_OK)
+            r = consistency_check(h, out_db, NULL);
     }
     sqlite3_close(h);
     remove_db_files(full);
     if (r != DE_OK)
         remove_db_files(out_db);
+    return r;
+}
+
+/* ---------- consistency (DBE-R47.AC2) ---------- */
+
+/* Adds one table's reference count and orphan count. `sql` returns (references, orphans). */
+static de_result count_refs(sqlite3 *h, const char *sql, const char *table,
+                            de_backend_backup_consistency *c) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) != SQLITE_OK)
+        return sql_fail(h, "consistency check");
+    de_result r = DE_OK;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const i64 refs = sqlite3_column_int64(st, 0), orphans = sqlite3_column_int64(st, 1);
+        c->tables++;
+        c->references += refs > 0 ? (u64)refs : 0u;
+        if (orphans > 0) {
+            if (c->orphans == 0)
+                snprintf(c->first_orphan_table, sizeof c->first_orphan_table, "%s", table);
+            c->orphans += (u64)orphans;
+        }
+    } else {
+        r = sql_fail(h, "consistency check");
+    }
+    sqlite3_finalize(st);
+    return r;
+}
+
+/* Checks the main database of `h`. Every `account_id` column and content_item.owner must name a
+ * row of `account`. Without an account table, every reference is an orphan. */
+static de_result consistency_check(sqlite3 *h, const char *what,
+                                   de_backend_backup_consistency *out) {
+    de_backend_backup_consistency c;
+    memset(&c, 0, sizeof c);
+    table_list *t = (table_list *)malloc(sizeof *t);
+    if (!t)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "backup: no memory");
+    de_result r = list_tables_in(h, true, t);
+    bool have_account = false;
+    for (u32 i = 0; r == DE_OK && i < t->count; ++i)
+        have_account = have_account || strcmp(t->name[i], "account") == 0;
+    char sql[512];
+    for (u32 i = 0; r == DE_OK && i < t->count; ++i) {
+        const char *n = t->name[i];
+        if (!has_column_in(h, "main", n, "account_id"))
+            continue;
+        const char *tmpl =
+            have_account
+                ? "SELECT count(*), coalesce(sum(NOT EXISTS (SELECT 1 FROM main.account a WHERE "
+                  "a.id = t.account_id)), 0) FROM main.\"@\" t WHERE t.account_id IS NOT NULL"
+                : "SELECT count(*), count(*) FROM main.\"@\" WHERE account_id IS NOT NULL";
+        if (!ident_sql(sql, sizeof sql, tmpl, n))
+            r = DE_FAIL(DE_ERR_UNSUPPORTED, "backup: table name %s", n);
+        else
+            r = count_refs(h, sql, n, &c);
+    }
+    if (r == DE_OK && has_column_in(h, "main", "content_item", "owner"))
+        r = count_refs(h,
+                       have_account
+                           ? "SELECT count(*), coalesce(sum(NOT EXISTS (SELECT 1 FROM main.account"
+                             " a WHERE a.id = t.owner)), 0) FROM main.content_item t WHERE "
+                             "t.owner IS NOT NULL"
+                           : "SELECT count(*), count(*) FROM main.content_item WHERE owner IS "
+                             "NOT NULL",
+                       "content_item", &c);
+    free(t);
+    if (r == DE_OK && c.orphans > 0)
+        r = DE_FAIL(DE_ERR_PARSE,
+                    "backup: %s is not consistent: %llu account references have no account "
+                    "(first in table %s)",
+                    what, (unsigned long long)c.orphans, c.first_orphan_table);
+    if (out)
+        *out = c;
+    return r;
+}
+
+de_result de_backend_backup_consistency_check(const char *db_path,
+                                              de_backend_backup_consistency *out) {
+    if (out)
+        memset(out, 0, sizeof *out);
+    if (!db_path)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_backup_consistency_check: NULL path");
+    sqlite3 *h = NULL;
+    DE_TRY(open_db(db_path, SQLITE_OPEN_READONLY, &h));
+    const de_result r = consistency_check(h, db_path, out);
+    sqlite3_close(h);
     return r;
 }
 
@@ -1278,7 +1415,13 @@ int de_backend_backup_cli(int argc, const char *const *argv, const de_backend_ad
                     say(io, false, "%s: unreachable\n", cfg.destinations[i]);
             }
             say(io, false, "due: %s\n", st.due ? "yes" : "no");
-            return 0;
+            if (st.rpo_age < 0)
+                say(io, false, "rpo: missed (a destination has no backup)\n");
+            else
+                say(io, false, "rpo: %s (oldest newest copy %lld min, limit %d min)\n",
+                    st.rpo_met ? "met" : "missed", (long long)(st.rpo_age / 60),
+                    DE_BACKEND_BACKUP_RPO_SECONDS / 60);
+            return st.rpo_met ? 0 : 3;
         }
         if (!st.due) {
             say(io, false, "not due\n");
@@ -1333,7 +1476,9 @@ int de_backend_backup_cli(int argc, const char *const *argv, const de_backend_ad
             de_error_clear();
             rc = 1;
         } else if (verify) {
-            say(io, false, "%s: ok (decrypts, integrity_check passes)\n", from);
+            say(io, false,
+                "%s: ok (decrypts, integrity_check passes, every account reference resolves)\n",
+                from);
         } else {
             say(io, false, "restored %s%s into %s\n", one ? "tenant " : "backup ",
                 one ? tenant : from, to);

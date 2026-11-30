@@ -1,7 +1,10 @@
-/* de_backend backups and single-tenant restore (DENG-992, Disegno DBE-R38).
+/* de_backend backups and single-tenant restore (DENG-992, Disegno DBE-R38), restore objectives
+ * (DENG-996, Disegno DBE-R47).
  *
  * DBE-R38.AC2 backup_under_write_load_is_consistent
  * DBE-R38.AC3 tenant_restore_holds_only_that_tenant
+ * DBE-R47.AC2 restore_to_new_server_keeps_accounts_and_tenants_consistent
+ * DBE-R47     restore_refuses_orphan_account_references, prune_and_status (RPO), config (interval)
  * also: config parsing, the encrypted stream (round trip, wrong key, cut, changed, extra bytes),
  * the retention policy, the fail-closed rule for unclassified tables, and the CLI (the key is
  * never printed). The file-system tests are POSIX-only; Windows builds the pure ones. */
@@ -42,7 +45,7 @@ TEST(backend_backup, config_parses_defaults_and_values) {
     EXPECT_EQ(c.destination_count, 2u);
     EXPECT_STREQ(c.destinations[1], "/mnt/offsite/de");
     EXPECT_STREQ(c.prefix, "de_backend");
-    EXPECT_EQ(c.interval_minutes, 60u);
+    EXPECT_EQ(c.interval_minutes, 55u); /* a 5-minute tick keeps the 1 h RPO (DBE-R47) */
     EXPECT_EQ(c.keep_all_hours, 48u);
     EXPECT_EQ(c.retention_days, 30u);
     const char *b = "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\n"
@@ -66,6 +69,8 @@ TEST(backend_backup, config_refuses_bad_values) {
         "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\nprefix = \"A b\"\n",
         "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\n"
         "interval_minutes = 1\n",
+        "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\n"
+        "interval_minutes = 61\n", /* would miss the 1 h RPO (DBE-R47) */
         "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\n"
         "retention_days = 1\nkeep_all_hours = 48\n",
         "[backup]\ndatabase = \"d\"\nwork_dir = \"w\"\ndestinations = [\"x\"]\nkey = \"secret\"\n",
@@ -726,6 +731,145 @@ TEST(backend_backup, tenant_restore_refuses_unclassified_tables) {
     bk_close(&b);
 }
 
+/* ---------- DBE-R47.AC2: a restore keeps the account store and the tenants consistent ---------- */
+
+/* Account references in every table of `h` (account_id columns and content_item.owner) that name
+ * no account. Written apart from the library's check so the test does not trust it. */
+static i64 orphan_refs(sqlite3 *h, u32 *tables) {
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(h,
+                                 "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c "
+                                 "WHERE m.type = 'table' AND c.name = 'account_id'",
+                                 -1, &st, NULL),
+              SQLITE_OK);
+    i64 n = 0;
+    *tables = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        char sql[256];
+        snprintf(sql, sizeof sql,
+                 "SELECT count(*) FROM \"%s\" WHERE account_id IS NOT NULL AND account_id NOT IN "
+                 "(SELECT id FROM account)",
+                 (const char *)sqlite3_column_text(st, 0));
+        n += q_i64(h, sql);
+        (*tables)++;
+    }
+    sqlite3_finalize(st);
+    n += q_i64(h, "SELECT count(*) FROM content_item WHERE owner NOT IN (SELECT id FROM account)");
+    return n;
+}
+
+TEST(backend_backup, restore_to_new_server_keeps_accounts_and_tenants_consistent) {
+    bk_env b;
+    bk_open(&b, "newserver");
+    stack s;
+    stack_open(&s, b.db);
+    ASSERT_EQ(apply_config(&s, "alpha"), DE_OK);
+    ASSERT_EQ(apply_config(&s, "beta"), DE_OK);
+    char tok[3][512];
+    const i64 both = sign_in(&s, "alpha", 61, tok[0]);
+    const i64 alpha_only = sign_in(&s, "alpha", 62, tok[1]);
+    ASSERT_EQ(sign_in(&s, "beta", 61, tok[2]), both);
+    make_data(&s, "alpha", tok[0], "heron");
+    make_data(&s, "alpha", tok[1], "egret");
+    make_data(&s, "beta", tok[2], "crane");
+    de_backend_backup_result res;
+    ASSERT_EQ(de_backend_backup_run(&b.cfg, k_key, T0, &res), DE_OK);
+    stack_close(&s);
+
+    /* The new server has only the off-site copy: restore it into a fresh directory. */
+    char newsrv[700], from[1024], to[1024];
+    snprintf(newsrv, sizeof newsrv, "%s/newsrv", b.root);
+    (void)mkdir(newsrv, 0700);
+    snprintf(from, sizeof from, "%s/%s", b.d2, res.name);
+    snprintf(to, sizeof to, "%s/backend.db", newsrv);
+    ASSERT_EQ(de_backend_backup_restore(k_key, from, to), DE_OK);
+
+    de_backend_backup_consistency c;
+    ASSERT_EQ(de_backend_backup_consistency_check(to, &c), DE_OK);
+    EXPECT_EQ(c.orphans, 0u);
+    EXPECT_STREQ(c.first_orphan_table, "");
+    EXPECT_GE(c.tables, 8u);    /* credentials, tenant links, roles, saves, items, ... */
+    EXPECT_GE(c.references, 9u);
+    sqlite3 *h = db_open(to);
+    u32 tables = 0;
+    EXPECT_EQ(orphan_refs(h, &tables), 0);
+    EXPECT_EQ(tables + 1u, c.tables); /* + content_item.owner */
+    EXPECT_EQ(q_i64(h, "SELECT count(*) FROM de_tenant"), 2);
+    EXPECT_EQ(q_i64(h, "SELECT count(*) FROM account"), 2);
+    sqlite3_close(h);
+
+    /* The new server serves both tenants with the same accounts and data. */
+    stack s2;
+    stack_open(&s2, to);
+    char t2[512];
+    EXPECT_EQ(sign_in(&s2, "beta", 61, t2), both);
+    EXPECT_EQ(treq(&s2, "beta", t2, "GET", "saves/main", NULL), 200);
+    EXPECT_EQ(sign_in(&s2, "alpha", 62, t2), alpha_only);
+    EXPECT_EQ(treq(&s2, "alpha", t2, "GET", "saves/main", NULL), 200);
+    stack_close(&s2);
+
+    /* A single-tenant restore is consistent too. */
+    snprintf(to, sizeof to, "%s/staging-beta.db", newsrv);
+    ASSERT_EQ(de_backend_backup_restore_tenant(k_key, from, "beta", to), DE_OK);
+    ASSERT_EQ(de_backend_backup_consistency_check(to, &c), DE_OK);
+    EXPECT_EQ(c.orphans, 0u);
+    h = db_open(to);
+    EXPECT_EQ(orphan_refs(h, &tables), 0);
+    EXPECT_EQ(q_i64(h, "SELECT count(*) FROM account"), 1);
+    sqlite3_close(h);
+    rm_dir(newsrv);
+    bk_close(&b);
+}
+
+TEST(backend_backup, restore_refuses_orphan_account_references) {
+    bk_env b;
+    bk_open(&b, "orphan");
+    sqlite3 *h = db_open(b.db);
+    exec_ok(h, "CREATE TABLE account(id INTEGER PRIMARY KEY, created_at INTEGER);"
+               "INSERT INTO account VALUES(1, 1), (2, 1);"
+               "CREATE TABLE save_slot(tenant TEXT, account_id INTEGER, v INTEGER);"
+               "INSERT INTO save_slot VALUES('alpha', 1, 1), ('alpha', 2, 2), ('beta', 7, 3);"
+               "CREATE TABLE content_item(id INTEGER PRIMARY KEY, tenant TEXT, owner INTEGER);"
+               "INSERT INTO content_item VALUES(1, 'alpha', 2), (2, 'beta', 9)");
+    sqlite3_close(h);
+    de_backend_backup_consistency c;
+    EXPECT_EQ(de_backend_backup_consistency_check(b.db, &c), DE_ERR_PARSE);
+    EXPECT_EQ(c.orphans, 2u);
+    EXPECT_EQ(c.references, 5u);
+    EXPECT_STREQ(c.first_orphan_table, "save_slot");
+    EXPECT_TRUE(strstr(de_error_last()->message, "save_slot") != NULL);
+    de_error_clear();
+    de_backend_backup_result res;
+    ASSERT_EQ(de_backend_backup_run(&b.cfg, k_key, T0, &res), DE_OK);
+    char from[1024], to[1024];
+    snprintf(from, sizeof from, "%s/%s", b.d2, res.name);
+    snprintf(to, sizeof to, "%s/restored.db", b.root);
+    EXPECT_EQ(de_backend_backup_restore(k_key, from, to), DE_ERR_PARSE);
+    de_error_clear();
+    FILE *g = fopen(to, "rb");
+    EXPECT_TRUE(g == NULL); /* an inconsistent restore leaves nothing behind */
+    if (g)
+        fclose(g);
+    /* Account references without an account store are all orphans. */
+    h = db_open(b.db);
+    exec_ok(h, "DROP TABLE account; DROP TABLE content_item; DELETE FROM save_slot");
+    exec_ok(h, "INSERT INTO save_slot VALUES('alpha', 1, 1)");
+    sqlite3_close(h);
+    EXPECT_EQ(de_backend_backup_consistency_check(b.db, &c), DE_ERR_PARSE);
+    EXPECT_EQ(c.orphans, 1u);
+    de_error_clear();
+    /* No account references at all is consistent. */
+    h = db_open(b.db);
+    exec_ok(h, "DROP TABLE save_slot; CREATE TABLE score(tenant TEXT, v INTEGER)");
+    sqlite3_close(h);
+    EXPECT_EQ(de_backend_backup_consistency_check(b.db, &c), DE_OK);
+    EXPECT_EQ(c.tables, 0u);
+    EXPECT_EQ(de_backend_backup_consistency_check(NULL, &c), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    remove(b.db);
+    bk_close(&b);
+}
+
 /* ---------- retention on disk, status ---------- */
 
 static void touch(const char *dir, const char *name) {
@@ -777,8 +921,15 @@ TEST(backend_backup, prune_and_status) {
     EXPECT_TRUE(st.destinations[0].reachable);
     EXPECT_EQ(st.destinations[0].count, 961u);
     EXPECT_FALSE(st.due); /* newest is 13 minutes old in both */
+    EXPECT_TRUE(st.rpo_met);
+    EXPECT_EQ(st.rpo_age, 800);
     ASSERT_EQ(de_backend_backup_status_get(&b.cfg, now + 3600, &st), DE_OK);
     EXPECT_TRUE(st.due);
+    EXPECT_FALSE(st.rpo_met); /* 73 minutes: outside the 1 h RPO */
+    EXPECT_EQ(st.rpo_age, 4400);
+    ASSERT_EQ(de_backend_backup_status_get(&b.cfg, now + 2800, &st), DE_OK);
+    EXPECT_TRUE(st.due);      /* 60 min old: past the 55-minute interval */
+    EXPECT_TRUE(st.rpo_met);  /* but still inside the RPO */
     u32 removed = 0;
     ASSERT_EQ(de_backend_backup_prune(&b.cfg, now, &removed), DE_OK);
     ASSERT_EQ(de_backend_backup_status_get(&b.cfg, now, &st), DE_OK);
@@ -800,6 +951,8 @@ TEST(backend_backup, prune_and_status) {
     ASSERT_EQ(de_backend_backup_status_get(&b.cfg, now, &st), DE_OK);
     EXPECT_FALSE(st.destinations[1].reachable);
     EXPECT_TRUE(st.due);
+    EXPECT_FALSE(st.rpo_met);
+    EXPECT_EQ(st.rpo_age, -1);
     bk_close(&b);
 }
 
@@ -866,8 +1019,9 @@ TEST(backend_backup, cli_runs_status_verify_and_restore) {
     fclose(f);
     cli_out o;
     const char *status[] = {"backup", "status", "--config", cfg};
-    EXPECT_EQ(cli(&o, NULL, 4, status), 0); /* status needs no key */
+    EXPECT_EQ(cli(&o, NULL, 4, status), 3); /* status needs no key; no backup misses the RPO */
     EXPECT_TRUE(strstr(o.text, "due: yes") != NULL);
+    EXPECT_TRUE(strstr(o.text, "rpo: missed") != NULL);
     const char *run[] = {"backup", "tick", "--config", cfg};
     EXPECT_EQ(cli(&o, NULL, 4, run), 1); /* no key */
     EXPECT_EQ(cli(&o, k_key_hex, 4, run), 0);
@@ -877,12 +1031,14 @@ TEST(backend_backup, cli_runs_status_verify_and_restore) {
     EXPECT_TRUE(strstr(o.text, "not due") != NULL);
     EXPECT_EQ(cli(&o, NULL, 4, status), 0);
     EXPECT_TRUE(strstr(o.text, "due: no") != NULL);
+    EXPECT_TRUE(strstr(o.text, "rpo: met") != NULL);
     char from[1024], to[1024];
     snprintf(from, sizeof from, "%s/de_backend-20231114T221500Z.debk", b.d1);
     snprintf(to, sizeof to, "%s/beta.db", b.root);
     const char *verify[] = {"backup", "verify", "--from", from};
     EXPECT_EQ(cli(&o, k_key_hex, 4, verify), 0);
     EXPECT_TRUE(strstr(o.text, "ok") != NULL);
+    EXPECT_TRUE(strstr(o.text, "account reference") != NULL);
     const char *one[] = {"backup", "restore-tenant", "--from", from, "--tenant", "beta", "--to", to};
     EXPECT_EQ(cli(&o, k_key_hex, 8, one), 0);
     h = db_open(to);
