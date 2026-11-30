@@ -41,6 +41,7 @@ typedef struct route {
     u32 max_body_bytes;
     de_backend_handler_fn handler;
     void *user;
+    bool skip_auth;
     char *text; /* owned copy of pattern, name and tenant: "pattern\0name\0tenant\0" */
     size_t text_size;
     const char *name;
@@ -80,6 +81,7 @@ struct de_backend_request {
     de_str body;
     char id[ID_LEN];
     de__barena arena;
+    void *auth; /* the auth module's principal for this request (DENG-939) */
 };
 
 struct conn {
@@ -315,6 +317,8 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad method, scope, handler or pattern");
     if (d->tenant && d->scope != DE_BACKEND_SCOPE_TENANT)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: 'tenant' is for the tenant scope only");
+    if (d->skip_auth && d->scope == DE_BACKEND_SCOPE_ADMIN)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: admin routes always need auth");
     if (d->tenant && !valid_tenant_id(d->tenant))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad tenant id '%s'", d->tenant);
     const size_t plen = strlen(d->pattern);
@@ -331,6 +335,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     rt.max_body_bytes = d->max_body_bytes;
     rt.handler = d->handler;
     rt.user = d->user;
+    rt.skip_auth = d->skip_auth;
     rt.text_size = plen + 1 + nlen + 1 + tlen + 1;
     rt.text = (char *)DE_ALLOC(srv->alloc, rt.text_size, 1, srv->tag);
     if (!rt.text)
@@ -547,6 +552,7 @@ static void request_reset(conn *c) {
     c->resp.error_code[0] = 0;
     c->req.rt = NULL;
     c->req.tn = NULL;
+    c->req.auth = NULL;
     c->req.seg_count = 0;
     c->req.body = (de_str){NULL, 0};
     memset(&c->req.head, 0, sizeof c->req.head);
@@ -701,6 +707,33 @@ de_str de_backend_request_tenant(const de_backend_request *req) {
 
 void *de_backend_request_tenant_user(const de_backend_request *req) {
     return (req && req->tn) ? req->tn->user : NULL;
+}
+
+void de__backend_request_set_auth(de_backend_request *req, void *principal) {
+    if (req)
+        req->auth = principal;
+}
+
+void *de__backend_request_auth(const de_backend_request *req) {
+    return req ? req->auth : NULL;
+}
+
+const de_allocator *de__backend_server_alloc(const de_backend_server *srv) {
+    return srv->alloc;
+}
+
+de__barena *de__backend_request_arena(de_backend_request *req) {
+    return req ? &req->arena : NULL;
+}
+
+de_result de_backend_server_set_auth(de_backend_server *srv, de_backend_auth_fn fn, void *user) {
+    if (!srv)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_set_auth: NULL server");
+    if (fn && srv->auth)
+        return DE_FAIL(DE_ERR_ALREADY_EXISTS, "de_backend_server_set_auth: a hook is already set");
+    srv->auth = fn;
+    srv->auth_user = fn ? user : NULL;
+    return DE_OK;
 }
 
 void *de_backend_request_alloc(de_backend_request *req, size_t size) {
@@ -985,7 +1018,7 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     const size_t body_limit = c->body_len < 65536 ? 65536 : c->body_len;
     req->arena.cap = body_limit * 64 + (size_t)1024 * 1024;
     bool run = true;
-    if (req->rt->scope != DE_BACKEND_SCOPE_PUBLIC) {
+    if (req->rt->scope != DE_BACKEND_SCOPE_PUBLIC && !req->rt->skip_auth) {
         if (srv->auth) {
             run = srv->auth(req, resp, req->rt->scope, srv->auth_user);
             if (!run && !resp->written)
