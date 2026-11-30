@@ -4,11 +4,12 @@
 # src/backend/backend_internal.h; the server tests talk to a loopback socket from the same thread.
 # The auth tests sign Apple tokens with a test-only RSA key (auth_test_key.h) and device
 # challenges with Monocypher. The rate-limit tests (DENG-940, DBE-R35) use both setups.
+# test_play.c covers lobbies, matchmaking, leaderboards and saves (DENG-952, DBE-R13..R15).
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
-                test_ratelimit.c test_audit.c test_tenancy.c test_content.c
+                test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
                 backend_test_client.c backend_test_client.h
                 auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
