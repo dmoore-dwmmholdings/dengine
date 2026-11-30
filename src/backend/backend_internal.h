@@ -350,6 +350,11 @@ bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn f
 de_result de__content_item_brief(de_backend_content *c, de_str tenant, i64 id, bool *found,
                                  i64 *owner, char type[33], de_backend_listing *state);
 
+/* ---------- Pagination (api.c) ---------- */
+
+/* Parses "c1.<k>[.<k>...]" with exactly key_count keys. */
+bool de__cursor_parse(de_str s, u32 key_count, i64 *keys);
+
 /* ---------- Database ---------- */
 
 /* Core schema of the server (component "core"). */

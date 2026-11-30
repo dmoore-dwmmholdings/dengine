@@ -477,11 +477,18 @@ TEST(backend_play, weekly_reset_keeps_past_period) {
     EXPECT_EQ(at_int(e.r.body, "period_start"), WEEK_START);
     EXPECT_EQ(at_int(e.r.body, "account_id"), e.acc[3]);
     EXPECT_EQ(at_int(e.r.body, "score"), 400);
-    EXPECT_TRUE(strstr(e.r.body, "\"next_cursor\":\"2\"") != NULL);
+    char next[96];
+    ASSERT_TRUE(at_str(e.r.body, "next_cursor", next, sizeof next) != NULL);
+    EXPECT_EQ(strncmp(next, "c1.", 3), 0); /* a keyset cursor (DBE-R28.AC1) */
     EXPECT_TRUE(strstr(e.r.body, "\"me\":{\"rank\":4,\"score\":100}") != NULL);
-    EXPECT_EQ(req(&e, 0, "GET", "leaderboards/weekly?limit=2&cursor=2", NULL), 200);
+    char page2[160];
+    snprintf(page2, sizeof page2, "leaderboards/weekly?limit=2&cursor=%s", next);
+    EXPECT_EQ(req(&e, 0, "GET", page2, NULL), 200);
     EXPECT_TRUE(strstr(e.r.body, "\"rank\":3") != NULL);
     EXPECT_TRUE(strstr(e.r.body, "\"next_cursor\":null") != NULL);
+    /* A plain rank number still works as a cursor. */
+    EXPECT_EQ(req(&e, 0, "GET", "leaderboards/weekly?limit=2&cursor=2", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"rank\":3") != NULL);
     EXPECT_EQ(req(&e, 0, "GET", "leaderboards/weekly?range=around&limit=1", NULL), 200);
     EXPECT_EQ(at_int(e.r.body, "rank"), 4);
     char path[128];

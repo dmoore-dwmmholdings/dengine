@@ -280,16 +280,18 @@ static i64 actor_of(const de_backend_request *req) {
     return de_backend_auth_principal(req, &p) ? p.account_id : 0;
 }
 
-static i64 list_limit(de_backend_request *req) {
-    i64 n = 0;
-    if (!parse_id(de_backend_request_query(req, "limit"), &n))
-        return LIST_DEFAULT;
-    return n > LIST_MAX ? LIST_MAX : n;
-}
-
-static i64 list_before(de_backend_request *req) {
-    i64 n = 0;
-    return parse_id(de_backend_request_query(req, "before"), &n) ? n : INT64_MAX;
+/* `limit` and `cursor` (DBE-R28.AC1). A one-key list (newest id first) still takes the older
+ * `before=<id>`; with no cursor its key is INT64_MAX. Answers 400 on a bad limit or cursor. */
+static bool list_page(de_backend_request *req, de_backend_response *resp, u32 keys,
+                      de_backend_page *pg) {
+    if (de_backend_page_read(req, resp, LIST_DEFAULT, LIST_MAX, keys, pg) != DE_OK)
+        return false;
+    if (keys == 1 && !pg->has_cursor) {
+        i64 n = 0;
+        pg->keys[0] =
+            parse_id(de_backend_request_query(req, "before"), &n) ? n : INT64_MAX;
+    }
+    return true;
 }
 
 /* The string member `key`: false when present and not a string. */
@@ -1543,12 +1545,18 @@ static bool visible(reqctx *rc, de_backend_request *req, de_backend_response *re
     return false;
 }
 
-#define ITEM_SELECT                                                                                \
+#define ITEM_COLUMNS                                                                               \
     "SELECT i.id, i.type, i.owner, i.title, i.description, i.tags, i.state, i.latest,"           \
     " i.listed_version, i.share_code, i.created_at, i.updated_at,"                               \
     " coalesce((SELECT avg(r.stars) FROM content_rating r WHERE r.item_id = i.id), 0),"          \
-    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id), i.metadata"                \
-    " FROM content_item i"
+    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id), i.metadata"
+#define ITEM_SELECT ITEM_COLUMNS " FROM content_item i"
+/* sort=top orders by an integer score (the average in millionths), then the rating count, then
+ * the id, all descending; the cursor holds those three keys (DBE-R28.AC1). */
+#define RATING_SCORE                                                                               \
+    "(SELECT coalesce(sum(r.stars) * 1000000 / count(*), 0) FROM content_rating r"                \
+    " WHERE r.item_id = i.id)"
+#define RATING_COUNT "(SELECT count(*) FROM content_rating r WHERE r.item_id = i.id)"
 
 static void write_tags(de_backend_jw *jw, de_str tags) {
     de_backend_jw_array_begin(jw);
@@ -1635,12 +1643,17 @@ static void respond_item(reqctx *rc, de_backend_response *resp, u16 status, i64 
     de_backend_stmt_finalize(st);
 }
 
-/* Writes every row of `st` (ITEM_SELECT) as an array of items under {"items": [...]}. */
-static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt *st) {
+/* Writes up to `limit` rows of `st` (ITEM_SELECT, with LIMIT limit + 1) as {"items": [...],
+ * "next_cursor"}. `top`: column 15 is RATING_SCORE and the cursor has three keys. */
+static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt *st, u32 limit,
+                          bool top) {
     de_backend_jw *jw = de_backend_respond_writer(resp, 200);
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("items"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last[3] = {0, 0, 0};
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -1650,10 +1663,23 @@ static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt
         }
         if (!row)
             break;
+        if (n == limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        if (top) {
+            last[0] = de_backend_stmt_column_i64(st, 15);
+            last[1] = de_backend_stmt_column_i64(st, 13);
+            last[2] = de_backend_stmt_column_i64(st, 0);
+        } else {
+            last[0] = de_backend_stmt_column_i64(st, 0);
+        }
         write_item(jw, st, rc->caller, rc->c->alloc);
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, last, top ? 3 : 1);
     de_backend_jw_object_end(jw);
 }
 
@@ -1860,11 +1886,14 @@ static void h_browse(de_backend_request *req, de_backend_response *resp, void *u
     browse_filter flt[FILTERS_MAX];
     if (!read_filters(&rc, req, resp, type, flt))
         return;
+    de_backend_page pg;
+    if (!list_page(req, resp, top ? 3 : 1, &pg))
+        return;
     /* Public items only: a link-shared item never appears here (DBE-R6.AC1). */
     const arg args[] = {AS(type),
                         AI(DE_BACKEND_LISTING_PUBLIC),
-                        AI(list_before(req)),
-                        AI(list_limit(req)),
+                        AI(top ? pg.keys[2] : pg.keys[0]),
+                        AI((i64)pg.limit + 1),
                         AC(flt[0].path),
                         AS(flt[0].value),
                         AI(flt[0].mode),
@@ -1876,31 +1905,39 @@ static void h_browse(de_backend_request *req, de_backend_response *resp, void *u
                         AI(flt[2].mode),
                         AC(flt[3].path),
                         AS(flt[3].value),
-                        AI(flt[3].mode)};
+                        AI(flt[3].mode),
+                        AI(pg.has_cursor ? 1 : 0),
+                        AI(pg.keys[0]),
+                        AI(pg.keys[1])};
     de_backend_stmt *st = NULL;
     const de_result r =
         top ? tstmt(rc.c->db,
-                    ITEM_SELECT " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2) AND i.state = ?3"
-                                " AND i.listed_version > 0 AND i.id < ?4" BROWSE_FILTERS
-                                " ORDER BY 13 DESC, 14 DESC, i.id DESC LIMIT ?5",
-                    rc.tenant, args, 16, &st)
+                    ITEM_COLUMNS ", " RATING_SCORE " FROM content_item i"
+                    " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2) AND i.state = ?3"
+                    " AND i.listed_version > 0" BROWSE_FILTERS
+                    " AND (?18 = 0 OR (" RATING_SCORE ", " RATING_COUNT ", i.id) < (?19, ?20, ?4))"
+                    " ORDER BY 16 DESC, 14 DESC, i.id DESC LIMIT ?5",
+                    rc.tenant, args, 19, &st)
             : tstmt(rc.c->db,
                     ITEM_SELECT " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2)"
                                 " AND i.state = ?3 AND i.listed_version > 0 AND i.id < ?4"
                                 BROWSE_FILTERS " ORDER BY i.id DESC LIMIT ?5",
-                    rc.tenant, args, 16, &st);
+                    rc.tenant, args, 16, &st); /* ?18.. are for top only */
     if (r != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
-    respond_items(&rc, resp, st);
+    respond_items(&rc, resp, st, pg.limit, top);
 }
 
 static void h_mine(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     if (!start(user, req, resp, &rc))
         return;
-    const arg args[] = {AI(rc.caller), AI(list_before(req)), AI(list_limit(req))};
+    de_backend_page pg;
+    if (!list_page(req, resp, 1, &pg))
+        return;
+    const arg args[] = {AI(rc.caller), AI(pg.keys[0]), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               ITEM_SELECT " WHERE i.tenant = ?1 AND i.owner = ?2 AND i.id < ?3"
@@ -1909,7 +1946,7 @@ static void h_mine(de_backend_request *req, de_backend_response *resp, void *use
         fail_db(rc.c, resp, false);
         return;
     }
-    respond_items(&rc, resp, st);
+    respond_items(&rc, resp, st, pg.limit, false);
 }
 
 static void h_get(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -2511,14 +2548,20 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
     if (!start(user, req, resp, &rc) || !load_item(&rc, req, resp, &it) ||
         !visible(&rc, req, resp, &it))
         return;
-    const arg args[] = {AI(it.id), AI(list_limit(req))};
+    de_backend_page pg;
+    if (!list_page(req, resp, 2, &pg))
+        return;
+    const arg args[] = {AI(it.id), AI((i64)pg.limit + 1), AI(pg.has_cursor ? 1 : 0),
+                        AI(pg.keys[0]), AI(pg.keys[1])};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT account_id, stars, review, at,"
               " (SELECT avg(stars) FROM content_rating WHERE tenant = ?1 AND item_id = ?2),"
               " (SELECT count(*) FROM content_rating WHERE tenant = ?1 AND item_id = ?2)"
-              " FROM content_rating WHERE tenant = ?1 AND item_id = ?2 ORDER BY at DESC LIMIT ?3",
-              rc.tenant, args, 2, &st) != DE_OK) {
+              " FROM content_rating WHERE tenant = ?1 AND item_id = ?2"
+              " AND (?4 = 0 OR (at, account_id) < (?5, ?6))"
+              " ORDER BY at DESC, account_id DESC LIMIT ?3",
+              rc.tenant, args, 5, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
@@ -2528,6 +2571,9 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
     de_backend_jw_array_begin(jw);
     f64 avg = 0;
     i64 count = 0;
+    u32 n = 0;
+    bool more = false;
+    i64 last[2] = {0, 0};
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -2539,6 +2585,13 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
             break;
         avg = de_backend_stmt_column_f64(st, 4);
         count = de_backend_stmt_column_i64(st, 5);
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last[0] = de_backend_stmt_column_i64(st, 3);
+        last[1] = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("account_id"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
@@ -2556,6 +2609,7 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
     de_backend_jw_f64(jw, avg);
     de_backend_jw_key(jw, DE_STR("count"));
     de_backend_jw_i64(jw, count);
+    de_backend_page_write_next(jw, more, last, 2);
     de_backend_jw_object_end(jw);
 }
 
@@ -2602,7 +2656,10 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
     reqctx rc;
     if (!start(user, req, resp, &rc))
         return;
-    const arg args[] = {AI(rc.caller), AI(list_before(req)), AI(list_limit(req))};
+    de_backend_page pg;
+    if (!list_page(req, resp, 1, &pg))
+        return;
+    const arg args[] = {AI(rc.caller), AI(pg.keys[0]), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT id, item_id, kind, reason, at FROM content_notice"
@@ -2615,6 +2672,9 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("notices"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -2624,6 +2684,12 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
         }
         if (!row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("id"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
@@ -2639,6 +2705,7 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
 }
 
@@ -2717,8 +2784,11 @@ static void h_queue(de_backend_request *req, de_backend_response *resp, void *us
         fail(resp, 400, "invalid_status", "status is open or resolved");
         return;
     }
-    const arg args[] = {AS(status.len ? status : DE_STR("open")), AI(list_before(req)),
-                        AI(list_limit(req))};
+    de_backend_page pg;
+    if (!list_page(req, resp, 1, &pg))
+        return;
+    const arg args[] = {AS(status.len ? status : DE_STR("open")), AI(pg.keys[0]),
+                        AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT q.id, q.kind, q.item_id, q.version, q.target_state, q.reporter, q.reason,"
@@ -2733,6 +2803,9 @@ static void h_queue(de_backend_request *req, de_backend_response *resp, void *us
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("entries"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -2742,10 +2815,17 @@ static void h_queue(de_backend_request *req, de_backend_response *resp, void *us
         }
         if (!row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 0);
         write_queue_row(jw, st);
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
 }
 
@@ -3019,7 +3099,10 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     reqctx rc;
     if (!start(user, req, resp, &rc) || !moderator(&rc, req, resp, NULL))
         return;
-    const arg args[] = {AI(list_before(req)), AI(list_limit(req))};
+    de_backend_page pg;
+    if (!list_page(req, resp, 1, &pg))
+        return;
+    const arg args[] = {AI(pg.keys[0]), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT id, at, actor, action, target_kind, target, reason FROM moderation_audit"
@@ -3032,6 +3115,9 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("audit"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -3041,6 +3127,12 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
         }
         if (!row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("id"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
@@ -3060,6 +3152,7 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
 }
 

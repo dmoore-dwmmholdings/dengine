@@ -510,7 +510,7 @@ TEST(backend_content_meta, hooks_config_checked) {
 }
 
 /* DBE-R22.AC3 (server side): a retried POST with the same Idempotency-Key creates one item and
- * replays the first answer; the key on another route is refused. */
+ * replays the first answer; the key on another route or with another body is 409 (DBE-R28.AC2). */
 TEST(backend_content_meta, idempotent_post_creates_one) {
     stack s;
     ASSERT_EQ(stack_open(&s, NULL, 0, false), DE_OK);
@@ -540,9 +540,21 @@ TEST(backend_content_meta, idempotent_post_creates_one) {
              "Content-Length: 15\r\nConnection: close\r\n\r\n{\"data\":\"YWFh\"}",
              (long long)at_int(first.body, "id"), s.token);
     ASSERT_TRUE(bt_roundtrip(s.srv, raw, &again));
-    EXPECT_EQ(again.status, 422);
+    EXPECT_EQ(again.status, 409);
     char code[64];
     EXPECT_STREQ(at_str(again.body, "code", code, sizeof code), "idempotency_key_reused");
+    /* DBE-R28.AC2: the same key and route with another body is 409 and creates nothing. */
+    static const char other[] = "{\"type\":\"cards.deck\",\"title\":\"Twice\"}";
+    snprintf(raw, sizeof raw,
+             "POST /v1/cards/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+             "Content-Type: application/json\r\nIdempotency-Key: k-0001\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             s.token, sizeof other - 1, other);
+    ASSERT_TRUE(bt_roundtrip(s.srv, raw, &again));
+    EXPECT_EQ(again.status, 409);
+    EXPECT_STREQ(at_str(again.body, "code", code, sizeof code), "idempotency_key_mismatch");
+    EXPECT_EQ(req(&s, "GET", "items/mine", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"Twice\""), 0u);
     /* A bad key. */
     snprintf(raw, sizeof raw,
              "POST /v1/cards/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"

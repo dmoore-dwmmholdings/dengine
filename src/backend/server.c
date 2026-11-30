@@ -47,6 +47,7 @@ typedef struct route {
     size_t text_size;
     const char *name;
     const char *tenant; /* NULL = every tenant */
+    char sunset[32];    /* IMF-fixdate of a deprecated route; "" = current (DBE-R27) */
 } route;
 
 typedef struct tenant {
@@ -143,6 +144,28 @@ struct de_backend_server {
 static const char *const k_method_names[DE_BACKEND_METHOD_COUNT_] = {"GET", "POST", "PUT",
                                                                       "PATCH", "DELETE"};
 
+const char *de_backend_method_name(de_backend_method m) {
+    static const char *const lower[DE_BACKEND_METHOD_COUNT_] = {"get", "post", "put", "patch",
+                                                                "delete"};
+    return (unsigned)m < DE_BACKEND_METHOD_COUNT_ ? lower[m] : "";
+}
+
+/* An IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (RFC 9110 5.6.7), as the Sunset header needs. */
+static bool valid_http_date(const char *s) {
+    static const char shape[] = "Aaa, 00 Aaa 0000 00:00:00 GMT";
+    if (strlen(s) != sizeof shape - 1)
+        return false;
+    for (size_t i = 0; i < sizeof shape - 1; ++i) {
+        const char k = shape[i], c = s[i];
+        if (k == '0' ? !(c >= '0' && c <= '9')
+            : k == 'A' ? !(c >= 'A' && c <= 'Z')
+            : k == 'a' ? !(c >= 'a' && c <= 'z')
+                       : c != k)
+            return false;
+    }
+    return true;
+}
+
 static u64 mix64(u64 x) {
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -202,6 +225,16 @@ static void health_handler(de_backend_request *req, de_backend_response *resp, v
     (void)req;
     (void)user;
     de_backend_respond_json(resp, 200, DE_STR("{\"status\":\"ok\"}"));
+}
+
+static void api_spec_handler(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)user;
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    if (de_backend_server_api_spec(de_backend_request_server(req), w) != DE_OK) {
+        de_error_clear();
+        de_backend_respond_error(resp, 500, "internal_error", "the API spec could not be written",
+                                 (de_str){NULL, 0});
+    }
 }
 
 de_result de_backend_server_create(const de_backend_server_desc *desc, de_backend_server **out) {
@@ -275,6 +308,14 @@ de_result de_backend_server_create(const de_backend_server_desc *desc, de_backen
                                          .name = "health"};
         r = add_route_internal(srv, &h);
     }
+    if (r == DE_OK && d.enable_api_spec) {
+        const de_backend_route_desc h = {.method = DE_BACKEND_GET,
+                                         .scope = DE_BACKEND_SCOPE_PUBLIC,
+                                         .pattern = "_api",
+                                         .handler = api_spec_handler,
+                                         .name = "api_spec"};
+        r = add_route_internal(srv, &h);
+    }
     if (r != DE_OK) {
         de_backend_server_destroy(srv);
         return r;
@@ -335,6 +376,9 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad route_class");
     if (d->tenant && !valid_tenant_id(d->tenant))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad tenant id '%s'", d->tenant);
+    if (d->sunset && !valid_http_date(d->sunset))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "add_route: sunset must be an HTTP date like 'Sun, 06 Jun 2027 00:00:00 GMT'");
     const size_t plen = strlen(d->pattern);
     const char *name = d->name ? d->name : d->pattern;
     const size_t nlen = strlen(name);
@@ -351,6 +395,8 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     rt.user = d->user;
     rt.skip_auth = d->skip_auth;
     rt.route_class = d->route_class;
+    if (d->sunset)
+        memcpy(rt.sunset, d->sunset, strlen(d->sunset) + 1);
     rt.text_size = plen + 1 + nlen + 1 + tlen + 1;
     rt.text = (char *)DE_ALLOC(srv->alloc, rt.text_size, 1, srv->tag);
     if (!rt.text)
@@ -1147,6 +1193,9 @@ static void finish_response(de_backend_server *srv, conn *c, u64 now) {
                               "X-Request-Id: %s\r\nCache-Control: no-store\r\n"
                               "X-Content-Type-Options: nosniff\r\n",
                               c->req.id);
+    if (r == DE_OK && c->req.rt && c->req.rt->sunset[0]) /* deprecated route (DBE-R27.AC3) */
+        r = de_strbuf_appendf(&c->out, "Sunset: %s\r\n",
+                              c->req.rt->sunset);
     if (r == DE_OK && resp->headers.len)
         r = de_strbuf_append(&c->out, de_strbuf_view(&resp->headers));
     if (r == DE_OK && c->close_after)
@@ -1176,9 +1225,11 @@ static void early_error(de_backend_server *srv, conn *c, u64 now, u16 status, co
 }
 
 /* ---------- Idempotency-Key (DENG-954, DBE-R22.AC3) ----------
- * A tenant POST from a signed-in account with an Idempotency-Key header runs once: the answer
- * (any status below 500) is kept for 24 hours and a retry with the same key gets it again with
- * Idempotent-Replayed: true. The same key on another route is 422 idempotency_key_reused. */
+ * A tenant or account POST from a signed-in account with an Idempotency-Key header runs once:
+ * the answer (any status below 500) is kept for 24 hours and a retry with the same key and body
+ * gets it again with Idempotent-Replayed: true. The same key with another body is 409
+ * idempotency_key_mismatch, and on another route 409 idempotency_key_reused (DBE-R28.AC2).
+ * Account-scope keys are kept under the tenant "" (no tenant id is empty). */
 
 #define IDEMPOTENCY_KEY_MAX 64u
 #define IDEMPOTENCY_TTL_S   86400
@@ -1188,6 +1239,7 @@ typedef struct idem {
     i64 account_id;
     de_str tenant, key;
     char method_path[600];
+    char body_hash[65]; /* SHA-256 of the request body, hex */
 } idem;
 
 static bool idem_key_ok(de_str k) {
@@ -1204,8 +1256,8 @@ static bool idem_key_ok(de_str k) {
 static bool idem_begin(de_backend_server *srv, de_backend_request *req, de_backend_response *resp,
                        idem *im) {
     im->active = false;
-    if (!srv->db || req->rt->scope != DE_BACKEND_SCOPE_TENANT ||
-        req->rt->method != DE_BACKEND_POST)
+    if (!srv->db || req->rt->method != DE_BACKEND_POST ||
+        (req->rt->scope != DE_BACKEND_SCOPE_TENANT && req->rt->scope != DE_BACKEND_SCOPE_ACCOUNT))
         return true;
     const de_str key = de_backend_request_header(req, "Idempotency-Key");
     if (!key.ptr)
@@ -1224,11 +1276,22 @@ static bool idem_begin(de_backend_server *srv, de_backend_request *req, de_backe
         return true;
     snprintf(im->method_path, sizeof im->method_path, "POST %.*s", (int)path.len, path.ptr);
     im->account_id = p.account_id;
-    im->tenant = de_backend_request_tenant(req);
+    im->tenant = req->rt->scope == DE_BACKEND_SCOPE_TENANT ? de_backend_request_tenant(req)
+                                                            : (de_str){"", 0};
     im->key = key;
+    {
+        static const char hex[] = "0123456789abcdef";
+        u8 digest[32];
+        de__sha256(req->body.ptr ? req->body.ptr : "", req->body.len, digest);
+        for (u32 i = 0; i < 32; ++i) {
+            im->body_hash[i * 2] = hex[digest[i] >> 4];
+            im->body_hash[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        im->body_hash[64] = 0;
+    }
     de_backend_stmt *st = NULL;
     if (de_backend_db_prepare(srv->db,
-                              "SELECT method_path, status, body FROM de_idempotency"
+                              "SELECT method_path, status, body, body_hash FROM de_idempotency"
                               " WHERE tenant = ?1 AND account_id = ?2 AND key = ?3"
                               " AND created_at > ?4",
                               &st) != DE_OK) {
@@ -1249,8 +1312,13 @@ static bool idem_begin(de_backend_server *srv, de_backend_request *req, de_backe
     if (r == DE_OK && row) {
         answered = true;
         if (!de_str_eq(de_backend_stmt_column_text(st, 0), de_str_from_cstr(im->method_path))) {
-            de_backend_respond_error(resp, 422, "idempotency_key_reused",
-                                     "this Idempotency-Key was used for another request",
+            de_backend_respond_error(resp, 409, "idempotency_key_reused",
+                                     "this Idempotency-Key was used for another route",
+                                     (de_str){NULL, 0});
+        } else if (!de_str_eq(de_backend_stmt_column_text(st, 3),
+                              de_str_from_cstr(im->body_hash))) {
+            de_backend_respond_error(resp, 409, "idempotency_key_mismatch",
+                                     "this Idempotency-Key was used with another request body",
                                      (de_str){NULL, 0});
         } else {
             const u16 status = (u16)de_backend_stmt_column_i64(st, 1);
@@ -1280,7 +1348,8 @@ static void idem_end(de_backend_server *srv, de_backend_response *resp, const id
     de_backend_stmt *st = NULL;
     if (de_backend_db_prepare(srv->db,
                               "INSERT OR REPLACE INTO de_idempotency(tenant, account_id, key,"
-                              " method_path, status, body, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                              " method_path, status, body, created_at, body_hash)"
+                              " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                               &st) != DE_OK) {
         de_error_clear();
         return;
@@ -1299,6 +1368,8 @@ static void idem_end(de_backend_server *srv, de_backend_response *resp, const id
         r = de_backend_stmt_bind_text(st, 6, body);
     if (r == DE_OK)
         r = de_backend_stmt_bind_i64(st, 7, now);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 8, de_str_from_cstr(im->body_hash));
     if (r == DE_OK)
         r = de_backend_stmt_step(st, &row);
     de_backend_stmt_finalize(st);
@@ -1782,6 +1853,7 @@ de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
     out->max_body_bytes = rt->max_body_bytes;
     out->skip_auth = rt->skip_auth;
     out->route_class = rt->route_class;
+    out->sunset = rt->sunset[0] ? rt->sunset : NULL;
     /* As dispatch decides: public and skip_auth routes never call the hook. */
     out->authenticated =
         rt->scope != DE_BACKEND_SCOPE_PUBLIC && !rt->skip_auth && srv->auth != NULL;
