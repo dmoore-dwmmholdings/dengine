@@ -1035,6 +1035,112 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
                                             const char *token, de_str body, u16 *status,
                                             char *reply, size_t cap, size_t *reply_len);
 
+/* ---------- Backups (DENG-992, Disegno DBE-R38) ---------- */
+
+#define DE_BACKEND_BACKUP_PATH_MAX 512u        /**< bytes of a config path, with the NUL */
+#define DE_BACKEND_BACKUP_DESTINATIONS_MAX 4u  /**< second disk, off-site, and two more */
+#define DE_BACKEND_BACKUP_PREFIX_MAX 32u       /**< bytes of a backup name prefix */
+#define DE_BACKEND_BACKUP_NAME_MAX 64u         /**< bytes of a backup file name, with the NUL */
+#define DE_BACKEND_BACKUP_KEY_BYTES 32u        /**< backup encryption key (64 hex digits) */
+
+/** Operator backup config, the `[backup]` table of backup.toml. Holds no secrets: the key comes
+ * from an owner-only key file or the environment. `(desc){0}` is not a valid config; parse one. */
+typedef struct de_backend_backup_config {
+    char database[DE_BACKEND_BACKUP_PATH_MAX]; /**< the live SQLite file (server db_path) */
+    char work_dir[DE_BACKEND_BACKUP_PATH_MAX]; /**< private directory for the plain copy */
+    char destinations[DE_BACKEND_BACKUP_DESTINATIONS_MAX][DE_BACKEND_BACKUP_PATH_MAX];
+    u32 destination_count;                     /**< 1..4 (a second disk and an off-site copy) */
+    char prefix[DE_BACKEND_BACKUP_PREFIX_MAX + 1]; /**< file name prefix, default "de_backend" */
+    u32 interval_minutes; /**< schedule: a backup is due this long after the last (default 60) */
+    u32 keep_all_hours;   /**< keep every backup this long (default 48) */
+    u32 retention_days;   /**< then one per UTC day, up to this age (default 30) */
+} de_backend_backup_config;
+
+/** Parses the `[backup]` table of an operator TOML file. Unknown keys are errors.
+ * @return DE_OK; DE_ERR_PARSE (bad TOML, bad or missing value, with `source` in the message);
+ *         DE_ERR_NOT_FOUND (no [backup] table); DE_ERR_INVALID_ARGUMENT. `out` is zeroed on
+ *         failure. */
+DE_API de_result de_backend_backup_config_parse(const char *text, size_t len, const char *source,
+                                                de_backend_backup_config *out);
+
+/** Parses a 64-hex-digit key (trailing newline allowed). @return DE_OK or
+ * DE_ERR_INVALID_ARGUMENT (the message never holds key text). */
+DE_API de_result de_backend_backup_key_parse(de_str text, u8 key[DE_BACKEND_BACKUP_KEY_BYTES]);
+
+/** Result of one backup run. */
+typedef struct de_backend_backup_result {
+    char name[DE_BACKEND_BACKUP_NAME_MAX]; /**< `<prefix>-YYYYMMDDTHHMMSSZ.debk` */
+    u64 bytes;                             /**< plain database size */
+    u32 copies;                            /**< destinations written */
+    i64 at;                                /**< `now` of the run (Unix seconds, UTC) */
+} de_backend_backup_result;
+
+/** Takes one consistent backup of `cfg->database` with the SQLite online backup API while the
+ * server keeps writing (DBE-R38.AC2), checks it with PRAGMA integrity_check, and writes it
+ * encrypted (XChaCha20-Poly1305 stream) to every destination. The blob store and audit log live
+ * in the same database, so each backup holds them. Every destination is tried even when one
+ * fails. @return DE_OK; DE_ERR_NOT_FOUND (database or a directory missing); DE_ERR_IO;
+ * DE_ERR_ALREADY_EXISTS (a backup with this time stamp exists); DE_ERR_PARSE (the copy failed
+ * integrity_check); DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_backend_backup_run(const de_backend_backup_config *cfg,
+                                       const u8 key[DE_BACKEND_BACKUP_KEY_BYTES], i64 now,
+                                       de_backend_backup_result *out);
+
+/** Backups found in one destination. */
+typedef struct de_backend_backup_destination_status {
+    bool reachable; /**< the directory could be listed */
+    u32 count;      /**< backups with this config's prefix */
+    i64 newest_at;  /**< time of the newest backup, 0 for none */
+} de_backend_backup_destination_status;
+
+/** Backup status over all destinations (for monitoring and the admin view, DBE-R36). */
+typedef struct de_backend_backup_status {
+    de_backend_backup_destination_status destinations[DE_BACKEND_BACKUP_DESTINATIONS_MAX];
+    u32 destination_count;
+    bool due; /**< some destination is unreachable, empty, or older than interval_minutes */
+} de_backend_backup_status;
+
+/** Lists the destinations. @return DE_OK (an unreachable destination is reported, not failed)
+ * or DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_backend_backup_status_get(const de_backend_backup_config *cfg, i64 now,
+                                              de_backend_backup_status *out);
+
+/** Applies retention: keeps every backup younger than keep_all_hours, then the first backup of
+ * each UTC day younger than retention_days, and deletes the rest. Only files named
+ * `<prefix>-<stamp>.debk` are touched. @return DE_OK or the first listing error. */
+DE_API de_result de_backend_backup_prune(const de_backend_backup_config *cfg, i64 now,
+                                         u32 *removed);
+
+/** Decrypts `backup` into the new database file `out_db` (which must not exist) and checks it.
+ * @return DE_OK; DE_ERR_ALREADY_EXISTS; DE_ERR_NOT_FOUND; DE_ERR_PARSE (wrong key, damaged or
+ * cut file, integrity_check failed); DE_ERR_IO; DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_backend_backup_restore(const u8 key[DE_BACKEND_BACKUP_KEY_BYTES],
+                                           const char *backup, const char *out_db);
+
+/** Restores one tenant from a full backup into the new database `out_db`, for staging
+ * (DBE-R38.AC3). The result has the whole schema and only: rows whose `tenant` column is
+ * `tenant`, that tenant's de_tenant row, the accounts and credentials those rows name, and the
+ * deployment metadata (schema versions, auth_meta). Refresh tokens, challenges, the sign-in
+ * audit, operators and audit anchors stay empty. A table with no `tenant` column and no rule
+ * fails the restore (DE_ERR_UNSUPPORTED) so new tables cannot leak other tenants' data.
+ * @return DE_OK; DE_ERR_NOT_FOUND (no such tenant in the backup); DE_ERR_UNSUPPORTED; the errors
+ * of de_backend_backup_restore. */
+DE_API de_result de_backend_backup_restore_tenant(const u8 key[DE_BACKEND_BACKUP_KEY_BYTES],
+                                                  const char *backup, const char *tenant,
+                                                  const char *out_db);
+
+/** Runs PRAGMA integrity_check on a database file. @return DE_OK, DE_ERR_PARSE or DE_ERR_IO. */
+DE_API de_result de_backend_backup_integrity_check(const char *db_path);
+
+/** `de-backend-admin backup ...`: run | tick | status | prune --config <f>; restore --from <b>
+ * --to <db>; restore-tenant --from <b> --tenant <id> --to <db>; verify --from <b>. The key is
+ * read from `--key-file` (owner-only file, POSIX) or `key_hex` (the caller passes
+ * $DE_BACKEND_BACKUP_KEY); it is never printed. `argv[0]` is "backup". `now` is Unix seconds.
+ * `tick` runs a backup only when one is due, for a cron job every few minutes.
+ * @return 0, 1 (failed) or 2 (usage). */
+DE_API int de_backend_backup_cli(int argc, const char *const *argv, const de_backend_admin_io *io,
+                                 const char *key_hex, i64 now);
+
 /* ---------- Audit log (DENG-957, Disegno DBE-R37) ---------- */
 
 /*

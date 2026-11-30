@@ -36,6 +36,10 @@
 # Conformance (DENG-958, DBE-R39): conformance.c checks a deployment's API (auth, scope, errors,
 # limits, pagination, idempotency, cross-tenant isolation) and a content type's hooks; the plug-in
 # part waits for the plug-in ABI (DENG-953). tools/backend_conformance is its CLI.
+#
+# Backups (DENG-992, DBE-R38): backup.c takes encrypted online backups of the database (blobs and
+# audit log included), keeps them per the retention policy, and restores a whole backup or one
+# tenant for staging; `de-backend-admin backup` is its CLI.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32)
@@ -73,6 +77,7 @@ de_add_module(
         client.c
         secrets.c
         conformance.c
+        backup.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND
