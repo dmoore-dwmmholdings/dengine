@@ -516,7 +516,30 @@ static void child_main(const de__sw_desc *d, int fd) {
             }
             memcpy(&seats, buf, 4);
             de_session_desc sd = d->session;
+            char cv[256]; /* outlives the block below: sd points into it */
             sd.seats = seats;
+            /* Optional per-session overrides (DENG-1095): u32 content_version length (0 = none),
+             * u32 config length + 1 (0 = none), the version bytes, the config bytes. An old
+             * 4 byte payload keeps the template. */
+            if (h.size >= 12) {
+                u32 cv_len = 0, cfg_len1 = 0;
+                memcpy(&cv_len, buf + 4, 4);
+                memcpy(&cfg_len1, buf + 8, 4);
+                const u32 cfg_len = cfg_len1 ? cfg_len1 - 1u : 0u;
+                if (cv_len > 255u || (u64)12u + cv_len + cfg_len > h.size) {
+                    r = DE_FAIL(DE_ERR_PARSE, "bad create overrides");
+                    break;
+                }
+                if (cv_len) {
+                    memcpy(cv, buf + 12, cv_len);
+                    cv[cv_len] = '\0';
+                    sd.content_version = cv;
+                }
+                if (cfg_len1) {
+                    sd.config = buf + 12 + cv_len;
+                    sd.config_size = cfg_len;
+                }
+            }
             r = de_session_create(host, &sd, &value);
             break;
         }
@@ -834,9 +857,31 @@ de_result de__sw_start(const de__sw_desc *d, const de__sw_events *ev, de__sw **o
     return DE_OK;
 }
 
-de_result de__sw_create(de__sw *w, u32 seats, i64 now, u32 *out_id) {
+de_result de__sw_create(de__sw *w, u32 seats, const void *config, u32 config_size,
+                        const char *content_version, i64 now, u32 *out_id) {
     *out_id = 0;
-    return sw_call(w, SW_CREATE, now, &seats, 4, NULL, 0, out_id);
+    const u32 cv_len = content_version ? (u32)strlen(content_version) : 0u;
+    if (!config && !cv_len)
+        return sw_call(w, SW_CREATE, now, &seats, 4, NULL, 0, out_id);
+    if (cv_len > 255u || config_size > SW_PAYLOAD_MAX / 2u)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "session overrides too large");
+    const u32 cfg_len1 = config ? config_size + 1u : 0u;
+    const u32 body = cv_len + (config ? config_size : 0u);
+    u8 head[12];
+    memcpy(head, &seats, 4);
+    memcpy(head + 4, &cv_len, 4);
+    memcpy(head + 8, &cfg_len1, 4);
+    u8 *tail = body ? (u8 *)DE_ALLOC(w->alloc, body, 1, DE_MEM_NET) : NULL;
+    if (body && !tail)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "session overrides");
+    if (cv_len)
+        memcpy(tail, content_version, cv_len);
+    if (config_size && config)
+        memcpy(tail + cv_len, config, config_size);
+    const de_result r = sw_call(w, SW_CREATE, now, head, sizeof head, tail, body, out_id);
+    if (tail)
+        DE_FREE(w->alloc, tail, body);
+    return r;
 }
 
 de_result de__sw_admit(de__sw *w, u32 session_id, u32 seat, u64 conn, i64 now) {
@@ -927,8 +972,12 @@ de_result de__sw_start(const de__sw_desc *d, const de__sw_events *ev, de__sw **o
     *out = NULL;
     return DE_FAIL(DE_ERR_UNSUPPORTED, "worker processes are POSIX only");
 }
-de_result de__sw_create(de__sw *w, u32 seats, i64 now, u32 *out_id) {
+de_result de__sw_create(de__sw *w, u32 seats, const void *config, u32 config_size,
+                        const char *content_version, i64 now, u32 *out_id) {
     (void)w;
+    (void)config;
+    (void)config_size;
+    (void)content_version;
     (void)seats;
     (void)now;
     *out_id = 0;

@@ -16,6 +16,9 @@
  * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports,
  * in-process workers. */
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -52,6 +55,12 @@ static de_backend_session_address_fn g_test_addr_fn;
 static const u8 k_test_only_connect_key[32] = {
     0x54, 0x45, 0x53, 0x54, 0x2d, 0x4f, 0x4e, 0x4c, 0x59, 0x2d, 0x4b, 0x45, 0x59, 0x01, 0x02, 0x03,
     0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13};
+
+/* DENG-1095: the next env_open() hands lobby content to the pool (assign_host_ex) and maps it with
+ * a content callback; its tenant board is g_board and its logs go to g_log_dir (NULL = none). */
+static bool g_use_ex;
+static const char *g_board = "wins";
+static const char *g_log_dir;
 
 static i64 g_now;
 
@@ -174,7 +183,34 @@ static de_result apply_config(env *e, const char *cfg) {
 static const char k_alpha_cfg[] =
     "{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]}"
     ",\"lobbies\":{\"min_seats\":2,\"max_seats\":4}"
-    ",\"leaderboards\":{\"boards\":{\"wins\":{\"order\":\"desc\",\"reset\":\"none\"}}}}";
+    ",\"leaderboards\":{\"boards\":{\"wins\":{\"order\":\"desc\",\"reset\":\"none\"}"
+    ",\"levels\":{\"order\":\"desc\",\"reset\":\"none\",\"per_content\":true}}}}";
+
+#if !defined(_WIN32)
+/* The content callback: item 11 has a clock config and version "cv-11"; item 22 keeps the tenant's
+ * config with version "cv-22"; any other item has no settings. */
+static u32 g_content_calls;
+static bool test_content(const char *tenant, i64 item, i64 version, void *user,
+                         de_session_pool_content *out) {
+    static const u8 k_clock_cfg[1] = {1};
+    (void)user;
+    ++g_content_calls;
+    if (strcmp(tenant, "alpha") != 0 || version != item * 10)
+        return false;
+    if (item == 11) {
+        out->config = k_clock_cfg;
+        out->config_size = sizeof k_clock_cfg;
+        out->content_version = "cv-11";
+        return true;
+    }
+    if (item == 22) {
+        out->content_version = "cv-22";
+        return true;
+    }
+    return false;
+}
+
+#endif
 
 /* Opens the backend and a pool with tenant alpha (`pool_size` workers, `per_worker` sessions each,
  * `join_timeout_ms`). */
@@ -182,6 +218,9 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     memset(e, 0, sizeof *e);
     memset(&g_seen, 0, sizeof g_seen);
     g_fallback_calls = 0;
+#if !defined(_WIN32)
+    g_content_calls = 0;
+#endif
     g_now = g_udp ? (i64)time(NULL) : T0;
     de_session_transport tr = {0};
     if (g_udp) {
@@ -201,6 +240,8 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     pd.assign_host = fallback;
     pd.join_timeout_ms = join_timeout_ms;
     pd.isolation = g_isolation;
+    pd.log_dir = g_log_dir;
+    pd.log_prefix = "pool";
     ASSERT_EQ(de_session_pool_create(&pd, &e->pool), DE_OK);
 
     de_backend_server_desc d = {0};
@@ -233,6 +274,11 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
         ld.assign_host = g_test_assign;
         ld.assign_host_user = NULL;
     }
+    if (g_use_ex) {
+        ld.assign_host = NULL;
+        ld.assign_host_ex = de_session_pool_assign_host_ex;
+        ld.assign_host_ex_user = e->pool;
+    }
     ld.session_address_fn = g_test_addr_fn;
     ld.clock = fake_clock;
     if (g_udp) {
@@ -256,7 +302,11 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     tdsc.content_version = "v1";
     tdsc.pool_size = pool_size;
     tdsc.sessions_per_worker = per_worker;
-    tdsc.leaderboard = "wins";
+    tdsc.leaderboard = g_board;
+#if !defined(_WIN32)
+    if (g_use_ex)
+        tdsc.content = test_content;
+#endif
     ASSERT_EQ(de_session_pool_add_tenant(e->pool, &tdsc), DE_OK);
     de_session_endpoint ep;
     ASSERT_EQ(de_session_pool_endpoint(e->pool, "alpha", &ep), DE_OK);
@@ -1024,4 +1074,152 @@ TEST(session_pool, ticket_address_follows_the_lobbys_session_host) {
     g_udp = false;
 }
 
+#endif
+
+/* ---------- DENG-1095: the lobby's content reaches the session ---------- */
+
+#if !defined(_WIN32)
+
+/* Plays lobby `id` of players 0 and 1 to the end (7 actions of 3) and returns the worker and
+ * session id it ran as. */
+static void play_lobby(env *e, i64 id, u32 *worker, u32 *sid) {
+    ASSERT_EQ(de_session_pool_find(e->pool, "alpha", id, worker, sid), DE_OK);
+    char t0[64], t1[64];
+    ticket_of(e, 0, id, t0);
+    ticket_of(e, 1, id, t1);
+    const u64 c0 = join(e, t0);
+    const u64 c1 = join(e, t1);
+    EXPECT_EQ(drain(e, c0, NULL), 0x82);
+    EXPECT_EQ(drain(e, c1, NULL), 0x82);
+    for (u32 i = 0; i < 7; ++i)
+        act(e, i % 2 ? c1 : c0, i, 3);
+    (void)drain(e, c0, NULL);
+    (void)drain(e, c1, NULL);
+}
+
+/* A started lobby of players 0 and 1 with a content item and version (0 = none). */
+static i64 content_lobby(env *e, i64 item, i64 version) {
+    char body[96];
+    if (item)
+        snprintf(body, sizeof body, "{\"content\":{\"item\":%lld,\"version\":%lld}}",
+                 (long long)item, (long long)version);
+    else
+        snprintf(body, sizeof body, "{}");
+    ASSERT_EQ(req(e, 0, "POST", "lobbies", body), 201);
+    const i64 id = at_int(e->r.body, "id");
+    char code[16], jb[64];
+    at_str(e->r.body, "join_code", code, sizeof code);
+    snprintf(jb, sizeof jb, "{\"code\":\"%s\"}", code);
+    ASSERT_EQ(req(e, 1, "POST", "lobbies/join", jb), 200);
+    ASSERT_EQ(reqf(e, 0, "POST", "lobbies/%lld/start", id), 200);
+    return id;
+}
+
+/* Reads the HEADER record of a session log (DBE-R20): the content version and the config bytes. */
+static bool read_header(const char *dir, u32 worker, u32 sid, char cv[256], u8 cfg[16],
+                        u32 *cfg_size) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/pool-alpha-w%u-%u.delog", dir, (unsigned)worker,
+             (unsigned)sid);
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    u8 buf[512];
+    const size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    /* u32 size, kind, log_version, u32 session_id, u16 seats, commitment[32], i64 start_ms */
+    size_t at = 4u + 1u + 1u + 4u + 2u + 32u + 8u;
+    for (int k = 0; k < 2 && at < n; ++k) /* plug-in name and version */
+        at += 1u + buf[at];
+    if (at >= n)
+        return false;
+    const u32 cl = buf[at++];
+    if (at + cl + 4u > n)
+        return false;
+    memcpy(cv, buf + at, cl);
+    cv[cl] = '\0';
+    at += cl;
+    u32 cs = (u32)buf[at] | ((u32)buf[at + 1] << 8) | ((u32)buf[at + 2] << 16) |
+             ((u32)buf[at + 3] << 24);
+    at += 4u;
+    if (cs > 16u || at + cs > n)
+        return false;
+    memcpy(cfg, buf + at, cs);
+    *cfg_size = cs;
+    return true;
+}
+
+/* Two lobbies with different content items get their own session config and log header version,
+ * and their scores go to the per content board under their own item (DBE-R16, DBE-R14). */
+TEST(session_pool, lobby_content_picks_session_config_header_and_board_item) {
+    char dir[] = "de-sp-1095-logs"; /* in the test working directory */
+    (void)!system("rm -rf de-sp-1095-logs");
+    ASSERT_EQ(mkdir(dir, 0700), 0);
+    g_use_ex = true;
+    g_board = "levels";
+    g_log_dir = dir;
+    env e;
+    env_open(&e, 1, 0, 0);
+    g_use_ex = false;
+    g_board = "wins";
+    g_log_dir = NULL;
+    u32 w[3], sid[3];
+    const i64 a = content_lobby(&e, 11, 110);
+    play_lobby(&e, a, &w[0], &sid[0]);
+    EXPECT_EQ(g_seen.submitted, 2u);
+    const i64 b = content_lobby(&e, 22, 220);
+    play_lobby(&e, b, &w[1], &sid[1]);
+    EXPECT_EQ(g_seen.submitted, 2u);
+    /* A lobby without content falls back to the tenant's config and version; the per content
+     * board refuses a score without an item, as before. */
+    const i64 c = content_lobby(&e, 0, 0);
+    play_lobby(&e, c, &w[2], &sid[2]);
+    EXPECT_EQ(g_seen.submitted, 0u);
+    EXPECT_EQ(g_content_calls, 2u);
+    char cv[256];
+    u8 cfg[16];
+    u32 cs = 99;
+    ASSERT_TRUE(read_header(dir, w[0], sid[0], cv, cfg, &cs));
+    EXPECT_STREQ(cv, "cv-11");
+    ASSERT_EQ(cs, 1u);
+    EXPECT_EQ((int)cfg[0], 1);
+    ASSERT_TRUE(read_header(dir, w[1], sid[1], cv, cfg, &cs));
+    EXPECT_STREQ(cv, "cv-22");
+    EXPECT_EQ(cs, 0u);
+    ASSERT_TRUE(read_header(dir, w[2], sid[2], cv, cfg, &cs));
+    EXPECT_STREQ(cv, "v1");
+    EXPECT_EQ(cs, 0u);
+    /* Each item has its own board. */
+    EXPECT_EQ(req(&e, 2, "GET", "leaderboards/levels?content=11", NULL), 200);
+    char acc1[64];
+    snprintf(acc1, sizeof acc1, "\"account_id\":%lld,\"score\":1", (long long)e.acc[1]);
+    EXPECT_TRUE(strstr(e.r.body, acc1) != NULL);
+    EXPECT_EQ(req(&e, 2, "GET", "leaderboards/levels?content=22", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, acc1) != NULL);
+    EXPECT_EQ(req(&e, 2, "GET", "leaderboards/levels?content=33", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, acc1) == NULL);
+    env_close(&e);
+    (void)!system("rm -rf de-sp-1095-logs");
+}
+
+/* A board that is not per content item takes the score with item 0 even for a lobby with content,
+ * and a lobby without content keeps today's behaviour with the new hook (DENG-1095). */
+TEST(session_pool, lobby_content_with_a_plain_board_and_no_content_fall_back) {
+    g_use_ex = true;
+    g_isolation = DE_SESSION_POOL_ISOLATION_IN_PROCESS;
+    env e;
+    env_open(&e, 1, 0, 0);
+    g_use_ex = false;
+    g_isolation = DE_SESSION_POOL_ISOLATION_DEFAULT;
+    u32 w, sid;
+    const i64 a = content_lobby(&e, 22, 220);
+    play_lobby(&e, a, &w, &sid);
+    EXPECT_EQ(g_seen.submitted, 2u);
+    const i64 b = content_lobby(&e, 0, 0);
+    play_lobby(&e, b, &w, &sid);
+    EXPECT_EQ(g_seen.submitted, 2u);
+    EXPECT_EQ(g_content_calls, 1u);
+    EXPECT_EQ(req(&e, 2, "GET", "leaderboards/wins", NULL), 200);
+    env_close(&e);
+}
 #endif

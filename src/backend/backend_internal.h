@@ -571,7 +571,10 @@ typedef struct de__sw_desc {
 } de__sw_desc;
 
 de_result de__sw_start(const de__sw_desc *desc, const de__sw_events *ev, de__sw **out);
-de_result de__sw_create(de__sw *w, u32 seats, i64 now, u32 *out_id);
+/* `config` (NULL = the template's) and `content_version` (NULL = the template's) override the
+ * session template for this one session (DENG-1095). */
+de_result de__sw_create(de__sw *w, u32 seats, const void *config, u32 config_size,
+                        const char *content_version, i64 now, u32 *out_id);
 /* Issues a host ticket for `seat`, connects `conn` and joins it with that ticket. */
 de_result de__sw_admit(de__sw *w, u32 session_id, u32 seat, u64 conn, i64 now);
 de_result de__sw_message(de__sw *w, u64 conn, const void *data, u32 size, i64 now);

@@ -61,6 +61,7 @@ struct de_backend_leaderboards;  /* de_backend.h */
 #define DE_SESSION_POOL_WORKERS_MAX 64u
 
 typedef struct de_session_pool de_session_pool;
+struct de_backend_lobby_content;
 
 /** A finished pooled session, given to de_session_pool_desc.on_result. Pointers are valid during
  * the callback only. */
@@ -83,6 +84,21 @@ typedef void (*de_session_pool_result_fn)(void *user, const de_session_pool_resu
 /** Same signature as de_backend_assign_host_fn (de_backend.h). */
 typedef i64 (*de_session_pool_assign_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
                                          u32 count, void *user);
+
+/** A lobby content's session settings (DENG-1095), filled by de_session_pool_content_fn. All fields
+ * are optional: NULL config means the tenant's config, NULL content_version the tenant's. The
+ * pointers need to stay valid during the call only (the pool copies them). */
+typedef struct de_session_pool_content {
+    const void *config; /**< passed to the plug-in's create() for this lobby's session */
+    u32 config_size;
+    const char *content_version; /**< recorded in the session's log header (at most 255 bytes) */
+} de_session_pool_content;
+
+/** Maps a lobby's content (`item` > 0 and its `version`) to its session settings. Return false to
+ * use the tenant's config and content_version. Called while the lobby starts (inside the
+ * assign_host hook): it must be quick and must not call back into the backend. */
+typedef bool (*de_session_pool_content_fn)(const char *tenant, i64 item, i64 version, void *user,
+                                           de_session_pool_content *out);
 
 /** Where workers run. */
 typedef enum de_session_pool_isolation {
@@ -147,6 +163,10 @@ typedef struct de_session_pool_tenant_desc {
     u32 bot_level;
     /** Leaderboard that receives each seat's score of a finished session. NULL = none. */
     const char *leaderboard;
+    /** Optional (DENG-1095): the session settings of a lobby with a content item. NULL = every
+     * session uses `config` and `content_version`. A lobby without content always does. */
+    de_session_pool_content_fn content;
+    void *content_user;
 } de_session_pool_tenant_desc;
 
 /** Pool status for a tenant, for tools and tests. */
@@ -187,6 +207,17 @@ DE_API void de_session_pool_destroy(de_session_pool *p);
  */
 DE_API de_result de_session_pool_add_tenant(de_session_pool *p,
                                             const de_session_pool_tenant_desc *desc);
+
+/**
+ * The same with the lobby's content (de_backend_lobbies_desc.assign_host_ex, DENG-1095): pass it
+ * with the pool as assign_host_ex_user. A lobby with content item > 0 gets the session settings
+ * of the tenant's `content` callback (config and log header content_version), and its scores go
+ * to the leaderboard with that item when the board is per content item. A lobby without content
+ * behaves as with de_session_pool_assign_host(). `content` may be NULL (no content).
+ */
+DE_API i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *accounts,
+                                          u32 count, const struct de_backend_lobby_content *content,
+                                          void *user);
 
 /**
  * The lobbies' assign_host hook: pass it as de_backend_lobbies_desc.assign_host with the pool as
