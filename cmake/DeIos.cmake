@@ -67,6 +67,37 @@
 #
 # A no-op on every other platform, so a CMakeLists.txt can call it unconditionally.
 # de_add_game() calls it on iOS and passes de_add_game(IOS_BUNDLE <these arguments>) through.
+#
+# de_ios_native(<target>
+#               [SOURCES <file>...] [FRAMEWORKS <name>...] [WEAK_FRAMEWORKS <name>...]
+#               [LIBRARIES <lib>...] [INCLUDE_DIRS <dir>...] [DEFINITIONS <def>...]
+#               [INFO_PLIST_FRAGMENTS <file.plist>...] [URL_SCHEMES <scheme>...]
+#               [SWIFT_BRIDGING_HEADER <file.h>] [NO_ARC])
+#
+#   DENG-988: the game's own native code in its iOS app (docs/ios/native-modules.md). <target>
+#   is the game's executable (de_add_game NAME, or an add_executable given to de_ios_bundle).
+#   The code registers itself with de_native_register() (include/dengine/de_native.h) and game
+#   code finds it with de_native_api() or de_native_call(). Call it before or after
+#   de_add_game()/de_ios_bundle(), any number of times (the lists add up). A no-op on every other
+#   platform, so the game's CMakeLists.txt can call it unconditionally.
+#
+#   SOURCES           C, Objective-C (.m, .mm) and Swift (.swift) files, added to <target>
+#                     (relative to the calling CMakeLists.txt). .m and .mm are built with ARC
+#                     unless NO_ARC. Swift needs enable_language(Swift) in the game's project.
+#   FRAMEWORKS        System or vendored frameworks to link ("StoreKit", "GameKit").
+#   WEAK_FRAMEWORKS   Frameworks linked weakly (missing on older iOS versions: check at run time).
+#   LIBRARIES         Other link items (static libraries, CMake targets, "-lz").
+#   INCLUDE_DIRS      Include directories for the SOURCES (and the rest of <target>).
+#   DEFINITIONS       Compile definitions for <target>.
+#   INFO_PLIST_FRAGMENTS  Plist files merged into the app's Info.plist after the template: a new
+#                     key is added, an array is extended with the items it lacks, a dictionary is
+#                     merged key by key, any other value replaces the template's
+#                     (tools/ios/merge_plist.py). For usage descriptions (NSCameraUsageDescription),
+#                     LSApplicationQueriesSchemes, SKAdNetworkItems, an SDK's app id.
+#   URL_SCHEMES       Custom URL schemes ("myapp" opens the app for myapp://...), one
+#                     CFBundleURLTypes entry. The URLs reach the modules' on_open_url.
+#   SWIFT_BRIDGING_HEADER  An Objective-C header imported by the Swift SOURCES.
+#   NO_ARC            Build the Objective-C SOURCES without ARC (manual retain and release).
 include_guard(GLOBAL)
 
 set(DE_IOS_BUNDLE_ID_PREFIX "com.dengine" CACHE STRING
@@ -90,6 +121,9 @@ set(DE_IOS_DEVELOPMENT_TEAM "" CACHE STRING
 set(DE_IOS_CODESIGN_IDENTITY "" CACHE STRING
     "iOS device builds: the codesign identity (empty: the team profile's certificate; with no team, unsigned)")
 set(DE__IOS_DIR "${CMAKE_CURRENT_LIST_DIR}/ios" CACHE INTERNAL "")
+cmake_path(ABSOLUTE_PATH CMAKE_CURRENT_LIST_DIR NORMALIZE OUTPUT_VARIABLE _de_ios_root)
+cmake_path(GET _de_ios_root PARENT_PATH _de_ios_root)
+set(DE__IOS_MERGE_PLIST "${_de_ios_root}/tools/ios/merge_plist.py" CACHE INTERNAL "")
 set(DE__IOS_PLIST_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/ios/Info.plist.in" CACHE INTERNAL "")
 get_filename_component(_de_ios_tools "${CMAKE_CURRENT_LIST_DIR}/../tools/ios" ABSOLUTE)
 set(DE__IOS_TOOLS_DIR "${_de_ios_tools}" CACHE INTERNAL "tools/ios: sign_bundle.sh, provision.sh")
@@ -446,11 +480,25 @@ function(de_ios_bundle target)
     set(entitlements "${work}/${target}.entitlements")
     configure_file("${B_ENTITLEMENTS}" "${entitlements}" @ONLY)
 
-    # The final Info.plist: the configured template plus the catalog's keys, checked by plutil.
+    # The final Info.plist: the configured template, the game's de_ios_native() fragments and
+    # URL schemes (DENG-988; read from target properties through generator expressions, so
+    # de_ios_native() may come after this call), then the catalog's keys, checked by plutil.
     set(plist "${work}/Info.plist")
     set(_merge "")
+    set(_native_deps "")
+    if(NOT Python3_EXECUTABLE)
+        find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    endif()
+    if(Python3_EXECUTABLE)
+        set(_frag "$<TARGET_PROPERTY:${target},DE_IOS_PLIST_FRAGMENTS>")
+        set(_schemes "$<TARGET_PROPERTY:${target},DE_IOS_URL_SCHEMES>")
+        set(_merge COMMAND "${Python3_EXECUTABLE}" -B "${DE__IOS_MERGE_PLIST}" "${plist}"
+                           "$<LIST:TRANSFORM,${_frag},PREPEND,--fragment=>"
+                           "$<LIST:TRANSFORM,${_schemes},PREPEND,--url-scheme=>")
+        set(_native_deps "${_frag}" "${DE__IOS_MERGE_PLIST}")
+    endif()
     if(partial)
-        set(_merge COMMAND /usr/libexec/PlistBuddy -c "Merge ${partial}" "${plist}")
+        list(APPEND _merge COMMAND /usr/libexec/PlistBuddy -c "Merge ${partial}" "${plist}")
     endif()
     de__ios_dt_plist(_dt)
     if(_dt)
@@ -461,9 +509,9 @@ function(de_ios_bundle target)
         COMMAND "${CMAKE_COMMAND}" -E copy "${base_plist}" "${plist}"
         ${_merge}
         COMMAND plutil -lint -s "${plist}"
-        DEPENDS "${base_plist}" ${partial} ${_dt}
+        DEPENDS "${base_plist}" ${partial} ${_dt} ${_native_deps}
         COMMENT "Writing the Info.plist of ${target}.app"
-        VERBATIM)
+        VERBATIM COMMAND_EXPAND_LISTS)
     add_custom_target(${target}_ios_bundle DEPENDS "${plist}" ${outputs})
     set_target_properties(${target}_ios_bundle PROPERTIES FOLDER "dengine/games")
     add_dependencies(${target} ${target}_ios_bundle)
@@ -579,4 +627,88 @@ function(de__ios_bundle_sign target)
                 "$<TARGET_BUNDLE_DIR:${target}>"
         COMMENT "Signing ${target}.app (${identity})"
         VERBATIM)
+endfunction()
+
+function(de_ios_native target)
+    cmake_parse_arguments(PARSE_ARGV 1 N "NO_ARC" "SWIFT_BRIDGING_HEADER"
+        "SOURCES;FRAMEWORKS;WEAK_FRAMEWORKS;LIBRARIES;INCLUDE_DIRS;DEFINITIONS;INFO_PLIST_FRAGMENTS;URL_SCHEMES")
+    if(N_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "de_ios_native(${target}): unknown arguments: ${N_UNPARSED_ARGUMENTS}")
+    endif()
+    if(NOT IOS)
+        return()
+    endif()
+    if(NOT TARGET ${target})
+        message(FATAL_ERROR "de_ios_native(${target}): no such target (call it after de_add_game)")
+    endif()
+    get_target_property(_type ${target} TYPE)
+    if(NOT _type STREQUAL "EXECUTABLE")
+        message(FATAL_ERROR "de_ios_native(${target}): ${target} is a ${_type}, not the app's "
+                            "executable")
+    endif()
+
+    set(_srcs "")
+    set(_has_swift FALSE)
+    foreach(_s IN LISTS N_SOURCES)
+        cmake_path(ABSOLUTE_PATH _s BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        list(APPEND _srcs "${_s}")
+        if(_s MATCHES "\\.(m|mm)$" AND NOT N_NO_ARC)
+            set_property(SOURCE "${_s}" TARGET_DIRECTORY ${target} APPEND PROPERTY
+                         COMPILE_OPTIONS "-fobjc-arc")
+        elseif(_s MATCHES "\\.swift$")
+            set(_has_swift TRUE)
+        endif()
+    endforeach()
+    if(_has_swift AND NOT CMAKE_Swift_COMPILER_LOADED)
+        message(FATAL_ERROR "de_ios_native(${target}): Swift SOURCES need the Swift language: add "
+                            "enable_language(Swift) to the game's top-level CMakeLists.txt")
+    endif()
+    if(_srcs)
+        target_sources(${target} PRIVATE ${_srcs})
+    endif()
+    if(N_SWIFT_BRIDGING_HEADER)
+        cmake_path(ABSOLUTE_PATH N_SWIFT_BRIDGING_HEADER
+                   BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-import-objc-header ${N_SWIFT_BRIDGING_HEADER}>")
+    endif()
+    foreach(_f IN LISTS N_FRAMEWORKS)
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:FRAMEWORK,${_f}>")
+    endforeach()
+    foreach(_f IN LISTS N_WEAK_FRAMEWORKS)
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WEAK_FRAMEWORK,${_f}>")
+    endforeach()
+    if(N_LIBRARIES)
+        target_link_libraries(${target} PRIVATE ${N_LIBRARIES})
+    endif()
+    if(N_INCLUDE_DIRS)
+        target_include_directories(${target} PRIVATE ${N_INCLUDE_DIRS})
+    endif()
+    if(N_DEFINITIONS)
+        target_compile_definitions(${target} PRIVATE ${N_DEFINITIONS})
+    endif()
+
+    foreach(_p IN LISTS N_INFO_PLIST_FRAGMENTS)
+        cmake_path(ABSOLUTE_PATH _p BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        if(NOT EXISTS "${_p}")
+            message(FATAL_ERROR "de_ios_native(${target}): INFO_PLIST_FRAGMENTS: ${_p} not found")
+        endif()
+        set_property(TARGET ${target} APPEND PROPERTY DE_IOS_PLIST_FRAGMENTS "${_p}")
+    endforeach()
+    foreach(_u IN LISTS N_URL_SCHEMES)
+        if(NOT _u MATCHES "^[A-Za-z][A-Za-z0-9+.-]*$")
+            message(FATAL_ERROR "de_ios_native(${target}): URL scheme '${_u}': a letter, then "
+                                "letters, digits, '+', '.' or '-'")
+        endif()
+        set_property(TARGET ${target} APPEND PROPERTY DE_IOS_URL_SCHEMES "${_u}")
+    endforeach()
+    if(N_INFO_PLIST_FRAGMENTS OR N_URL_SCHEMES)
+        if(NOT Python3_EXECUTABLE)
+            find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+        endif()
+        if(NOT Python3_EXECUTABLE)
+            message(FATAL_ERROR "de_ios_native(${target}): INFO_PLIST_FRAGMENTS and URL_SCHEMES "
+                                "need Python 3.9 or later (tools/ios/merge_plist.py)")
+        endif()
+    endif()
 endfunction()

@@ -94,6 +94,14 @@ if(TARGET test_share)
     target_include_directories(test_share PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# Game native modules (DENG-988): the registry, lookup, the generic call, lifecycle and URL
+# dispatch, late-registration replay and DE_NATIVE_MODULE. Headless; the iOS observers need a
+# device check.
+de_add_test(NAME native_modules SOURCES test_native.c LIBS de_platform)
+if(TARGET test_native_modules)
+    target_include_directories(test_native_modules PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # Raw input devices (DENG-246): raw events, virtual gamepads, sensors, clipboard, cursor, text
 # input and file dialogs. Its own executable, labelled `window` too (needs video for most tests,
 # which skip without a driver). Uses the internal header to push SDL events and drive SDL virtual
