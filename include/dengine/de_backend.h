@@ -1710,6 +1710,19 @@ DE_API de_result de_backend_content_is_banned(de_backend_content *c, const char 
  * seated player then asks for a join ticket: 32 random bytes, valid for 60 seconds and once only
  * (DBE §8, DBE-R29.AC2). The session host checks it with de_backend_lobbies_redeem_ticket().
  *
+ * Connect tokens (DENG-1097): with a connect_key, the ticket response also carries a de_net connect
+ * token (de_net_connect_token_generate in de_net.h) and the session host's public address, so the
+ * client can join an online session over encrypted UDP (de_session_net.h, require_connect_token).
+ * The token is sealed with the connect key (XChaCha20-Poly1305: only a key holder can make or
+ * read one), names the caller's account as its client id and de_backend_tenant_token_user(tenant)
+ * as its user, and expires connect_token_ttl_s after it is issued. It also carries a new random
+ * connection key that only this client gets, so a captured token is useless. de_backend never
+ * stores or logs a token. A token admits one connection per account at a time; the join ticket
+ * sent over that connection still decides the lobby and the seat, and the session pool refuses a
+ * ticket of another account (de_session_pool_route in de_session_pool.h). The connect key is the
+ * server_key of every session host's de_session_udp_desc in the deployment; keep it with the
+ * deployment's other secrets.
+ *
  * Routes (tenant scope, class lobby, all need a token):
  *   POST   lobbies                {"min_seats"?,"max_seats"?,"content"?:{"item","version"},
  *                                 "settings"?:{...}}  201 lobby; 422 too_many_seats
@@ -1723,7 +1736,9 @@ DE_API de_result de_backend_content_is_banned(de_backend_content *c, const char 
  *   POST   lobbies/{id}/leave     204; the host passes to the next seat, an empty lobby closes
  *   POST   lobbies/{id}/start     host  200 lobby; 409 not_enough_players
  *   POST   lobbies/{id}/ticket    seated player, started lobby  201 {"ticket","expires_in",
- *                                 "session_host","seat"}
+ *                                 "lobby_id","session_host","seat"}; with a connect_key also
+ *                                 "connect_token" (128 bytes, base64url), "connect_expires_in"
+ *                                 and "session_address" (the host's public address)
  *   POST   matchmaking/queue      {"key":{...}}  202 {"status":"queued"} or
  *                                 200 {"status":"matched","lobby_id"}
  *   GET    matchmaking/queue      {"status":"queued"|"matched"|"none","lobby_id"?}
@@ -1739,6 +1754,14 @@ typedef struct de_backend_lobbies de_backend_lobbies;
 #define DE_BACKEND_LOBBY_SEATS_MAX  64u
 #define DE_BACKEND_JOIN_TICKET_TTL  60
 #define DE_BACKEND_JOIN_CODE_TTL    1800
+/** Size of the connect key (DE_NET_SERVER_KEY_BYTES). */
+#define DE_BACKEND_CONNECT_KEY_BYTES 32u
+/** Default lifetime of a connect token, in seconds. */
+#define DE_BACKEND_CONNECT_TOKEN_TTL 60
+/** Longest connect token lifetime, in seconds. */
+#define DE_BACKEND_CONNECT_TOKEN_TTL_MAX 3600u
+/** Longest session_address, in characters. */
+#define DE_BACKEND_SESSION_ADDRESS_MAX 71u
 
 /** Picks the session host from the seated `accounts` (seat order). A value that is not one of
  * them means the lobby host. */
@@ -1753,6 +1776,15 @@ typedef struct de_backend_lobbies_desc {
     void *assign_host_user;
     de_backend_clock_fn clock; /**< NULL = time() */
     void *clock_user;
+    /** DE_BACKEND_CONNECT_KEY_BYTES bytes, copied: the session hosts' server key. NULL = the
+     * ticket route issues no connect tokens. Needs the net module. */
+    const u8 *connect_key;
+    /** The session host's public address for clients (`203.0.113.7:7777`, `[2001:db8::7]:7777`
+     * or `play.example.com:7777`): letters, digits and `.:[]%-` only. Required with connect_key. */
+    const char *session_address;
+    /** Connect token lifetime in seconds. 0 = DE_BACKEND_CONNECT_TOKEN_TTL; at most
+     * DE_BACKEND_CONNECT_TOKEN_TTL_MAX. */
+    u32 connect_token_ttl_s;
 } de_backend_lobbies_desc;
 
 /** A redeemed join ticket. */
@@ -1762,7 +1794,10 @@ typedef struct de_backend_join_ticket {
     i64 seat;
 } de_backend_join_ticket;
 
-/** Adds lobbies and matchmaking to `srv`. Create it before de_backend_tenancy_load(). */
+/** Adds lobbies and matchmaking to `srv`. Create it before de_backend_tenancy_load().
+ * DE_ERR_INVALID_ARGUMENT for a missing auth or tenancy, an all-zero connect_key, a connect_key
+ * without a valid session_address or a connect_token_ttl_s over the maximum;
+ * DE_ERR_UNSUPPORTED for a connect_key without the net module. */
 DE_API de_result de_backend_lobbies_create(de_backend_server *srv,
                                            const de_backend_lobbies_desc *desc,
                                            de_backend_lobbies **out);
@@ -1778,6 +1813,10 @@ DE_API de_result de_backend_lobbies_redeem_ticket(de_backend_lobbies *l, const c
 /** Closes a lobby (the session ended) and unpins its content version. */
 DE_API de_result de_backend_lobbies_close(de_backend_lobbies *l, const char *tenant,
                                           i64 lobby_id);
+/** The connect token `user` value that names `tenant` (DENG-1097): the first 8 bytes of a
+ * domain-separated SHA-256 of the tenant id, never 0. Stable across processes and versions.
+ * 0 for NULL. */
+DE_API u64 de_backend_tenant_token_user(const char *tenant);
 
 /*
  * Leaderboards (DBE-R14). A tenant declares its boards: sort order, reset period (none, daily,

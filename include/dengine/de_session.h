@@ -226,6 +226,11 @@ typedef struct de_session_transport {
     /** Closes a connection. The transport must not call on_disconnect() for it afterwards. */
     void (*disconnect)(void *user, u64 conn);
     void *user;
+    /** The authenticated client id of an open connection: the client id of the connect token it
+     * connected with (the game backend's account id), or 0 when it has none (a direct connect, the
+     * loopback). NULL = the transport has none. The session pool refuses a JOIN whose backend
+     * ticket is for another account (DENG-1097). */
+    u64 (*peer_id)(void *user, u64 conn);
 } de_session_transport;
 
 /** A checked join ticket. */

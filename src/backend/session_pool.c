@@ -23,6 +23,7 @@
 #include "backend_internal.h"
 
 #include <dengine/de_session.h>
+#include <dengine/de_session_net.h>
 #include <dengine/de_session_pool.h>
 
 #include <stdio.h>
@@ -59,6 +60,7 @@ typedef struct sp_match {
 struct sp_tenant {
     de_session_pool *pool;
     char *name;
+    u64 token_user; /* de_backend_tenant_token_user(name): the connect token's user (DENG-1097) */
     const de_session_plugin *plugin;
     void *config;
     u32 config_size;
@@ -454,6 +456,17 @@ static void route_join(de_session_pool *p, sp_tenant *t, u64 conn, const u8 *m, 
         kick(p, conn);
         return;
     }
+    /* A connection that came with a connect token is that token's player: a ticket of another
+     * account is refused (DENG-1097). The ticket is used up either way. */
+    const u64 peer = p->desc.transport.peer_id
+                         ? p->desc.transport.peer_id(p->desc.transport.user, conn)
+                         : 0u;
+    if (peer != 0u && peer != (u64)account_id) {
+        DE_WARN(p->log_cat, "join to lobby %lld (tenant %s) with another player's ticket",
+                (long long)lobby_id, t->name);
+        kick(p, conn);
+        return;
+    }
     sp_match *mt = find_match_lobby(t, lobby_id);
     u32 seat = DE_SESSION_SEATS_MAX;
     if (mt) {
@@ -714,6 +727,11 @@ de_result de_session_pool_add_tenant(de_session_pool *p, const de_session_pool_t
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "config size without config");
     if (find_tenant(p, td->tenant))
         return DE_FAIL(DE_ERR_ALREADY_EXISTS, "tenant %s has a pool", td->tenant);
+    const u64 token_user = de_backend_tenant_token_user(td->tenant);
+    for (u32 i = 0; i < p->tenant_count; ++i)
+        if (p->tenants[i]->token_user == token_user) /* 64-bit hash collision: never in practice */
+            return DE_FAIL(DE_ERR_ALREADY_EXISTS, "tenants %s and %s have one token value",
+                           p->tenants[i]->name, td->tenant);
     const de_allocator *a = p->alloc;
     if (!grow(a, (void **)&p->tenants, &p->tenant_cap, p->tenant_count + 1, sizeof(sp_tenant *)))
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "tenant");
@@ -722,6 +740,7 @@ de_result de_session_pool_add_tenant(de_session_pool *p, const de_session_pool_t
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "tenant");
     memset(t, 0, sizeof *t);
     t->pool = p;
+    t->token_user = token_user;
     t->plugin = td->plugin;
     t->sessions_per_worker = td->sessions_per_worker ? td->sessions_per_worker
                                                      : SESSIONS_PER_WORKER_DEFAULT;
@@ -818,6 +837,23 @@ i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i64 *acc
             t->name, sid, best);
     reap(p);
     return 0;
+}
+
+bool de_session_pool_route(void *pool, const de_session_udp_peer *peer, de_session_endpoint *out) {
+    const de_session_pool *p = (const de_session_pool *)pool;
+    if (!p || !peer || !out || peer->client_id == 0u || peer->token_user == 0u)
+        return false; /* a direct connect names no tenant */
+    for (u32 i = 0; i < p->tenant_count; ++i) {
+        sp_tenant *t = p->tenants[i];
+        if (t->token_user == peer->token_user) {
+            *out = (de_session_endpoint){.on_connect = ep_connect,
+                                         .on_message = ep_message,
+                                         .on_disconnect = ep_disconnect,
+                                         .user = t};
+            return true;
+        }
+    }
+    return false;
 }
 
 de_result de_session_pool_endpoint(de_session_pool *p, const char *tenant,

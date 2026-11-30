@@ -46,6 +46,7 @@ typedef struct udp_slot {
     u8 state;
     bool kick;      /* kick at the end of this poll */
     bool violation; /* a message on the wrong channel: end the connection */
+    u64 client_id;  /* the connect token's client id; 0 for a direct connect (DENG-1097) */
     u64 linger_until_ns;
     de__conn *chan; /* kept for the slot's next connection (bind resets it) */
     de_session_endpoint ep;
@@ -92,7 +93,11 @@ static void on_net_connected(void *user, u32 index) {
         return;
     udp_slot *s = &t->slots[index];
     const de__net_slot_info info = de__net_server_slot(t->server, index);
-    *s = (udp_slot){.t = t, .index = index, .generation = info.generation, .chan = s->chan};
+    *s = (udp_slot){.t = t,
+                    .index = index,
+                    .generation = info.generation,
+                    .client_id = info.client_id,
+                    .chan = s->chan};
     if (!s->chan) {
         const de__chan_desc cd = {.allocator = t->alloc,
                                   .send_packet = slot_send_packet,
@@ -177,6 +182,11 @@ static void udp_disconnect(void *user, u64 conn) {
         return;
     s->state = SLOT_CLOSING;
     s->linger_until_ns = de_time_now_ns() + t->linger_ns;
+}
+
+static u64 udp_peer_id(void *user, u64 conn) {
+    const udp_slot *s = find_slot((de_session_udp *)user, conn);
+    return s && s->state == SLOT_OPEN ? s->client_id : 0;
 }
 
 /* ---------- server ---------- */
@@ -308,7 +318,8 @@ de_result de_session_udp_create(const de_session_udp_desc *desc, de_session_udp 
         t->slots[i].index = i;
     }
     *out = t;
-    *out_transport = (de_session_transport){.send = udp_send, .disconnect = udp_disconnect, .user = t};
+    *out_transport = (de_session_transport){
+        .send = udp_send, .disconnect = udp_disconnect, .user = t, .peer_id = udp_peer_id};
     return DE_OK;
 }
 

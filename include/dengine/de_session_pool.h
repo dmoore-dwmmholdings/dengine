@@ -18,7 +18,9 @@
  *           with de_backend_lobbies_redeem_ticket() (single use, 60 seconds), finds the session
  *           of the ticket's lobby and the seat of the ticket's account, and admits the connection
  *           to that worker with a host-issued ticket. Anything else disconnects it before any
- *           state is sent (DBE-R16.AC1).
+ *           state is sent (DBE-R16.AC1). Over UDP (de_session_net.h), one socket serves every
+ *           tenant: de_session_pool_route() picks the tenant from the connection's connect token,
+ *           which the lobbies issue with each join ticket (DENG-1097).
  *   results when a session ends, its de_session_report goes back to de_backend: on FINISHED each
  *           seat's score is submitted to the tenant's leaderboard (if one is configured), the
  *           lobby is closed (de_backend_lobbies_close, which unpins its content version), and
@@ -200,6 +202,20 @@ DE_API i64 de_session_pool_assign_host(const char *tenant, i64 lobby_id, const i
  */
 DE_API de_result de_session_pool_endpoint(de_session_pool *p, const char *tenant,
                                           de_session_endpoint *out);
+
+struct de_session_udp_peer; /* de_session_net.h */
+
+/**
+ * A de_session_udp_route_fn (de_session_udp_desc.route, with the pool as route_user) for one UDP
+ * socket in front of every tenant of the pool (DENG-1097). It delivers a connection to the
+ * tenant whose de_backend_tenant_token_user() value is the connect token's user, the value the
+ * lobbies put in the tokens they issue (de_backend_lobbies_desc.connect_key). A direct connect
+ * (no token) or a token for a tenant without a pool is refused. Set require_connect_token with the
+ * lobbies' connect_key as server_key. The pool then also refuses a JOIN whose backend ticket is
+ * for another account than the token's (de_session_transport.peer_id).
+ */
+DE_API bool de_session_pool_route(void *pool, const struct de_session_udp_peer *peer,
+                                  de_session_endpoint *out);
 
 /** Advances every worker by `dt_ms` (de_session_host_update), closes sessions past the join
  * timeout and restarts workers that could not be restarted at once after a crash. A headless
