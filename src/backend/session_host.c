@@ -79,6 +79,17 @@ typedef struct sh_ticket {
     u32 age_ms;
 } sh_ticket;
 
+/* Open-addressing id index (DENG-1108): key -> value, value 0 = empty slot, so callers store
+ * index + 1. Linear probing with backward-shift deletion (no tombstones). It only speeds up
+ * lookups: the `sessions` and `conns` arrays stay the source of truth and keep their order, so
+ * iteration, logging and replay are unchanged. */
+typedef struct sh_idmap {
+    u64 *keys;
+    u32 *vals;
+    u32 cap; /* power of two, or 0 before the first insert */
+    u32 count;
+} sh_idmap;
+
 struct de_session_host {
     const de_allocator *alloc;
     de_session_host_desc desc;
@@ -87,6 +98,8 @@ struct de_session_host {
     u32 next_id;
     sh_conn *conns;
     u32 conn_count, conn_cap;
+    sh_idmap session_map; /* session id -> slot in `sessions` (DENG-1108) */
+    sh_idmap conn_map;    /* connection id -> index in `conns` */
     sh_ticket *tickets;
     u32 ticket_count, ticket_cap;
     u8 *buf; /* outgoing message scratch */
@@ -130,28 +143,111 @@ static bool grow(const de_allocator *a, void **ptr, u32 *cap, u32 need, size_t e
     return true;
 }
 
+static u32 idmap_home(const sh_idmap *m, u64 key) {
+    return (u32)((key * 0x9e3779b97f4a7c15ull) >> 32) & (m->cap - 1u);
+}
+
+/* Returns the stored value for key, or 0. */
+static u32 idmap_get(const sh_idmap *m, u64 key) {
+    if (!m->cap)
+        return 0;
+    for (u32 i = idmap_home(m, key);; i = (i + 1u) & (m->cap - 1u)) {
+        if (!m->vals[i])
+            return 0;
+        if (m->keys[i] == key)
+            return m->vals[i];
+    }
+}
+
+static void idmap_free(const de_allocator *a, sh_idmap *m) {
+    if (m->keys)
+        DE_FREE(a, m->keys, sizeof(u64) * m->cap);
+    if (m->vals)
+        DE_FREE(a, m->vals, sizeof(u32) * m->cap);
+    *m = (sh_idmap){0};
+}
+
+static void idmap_insert(sh_idmap *m, u64 key, u32 val) {
+    u32 i = idmap_home(m, key);
+    while (m->vals[i] && m->keys[i] != key)
+        i = (i + 1u) & (m->cap - 1u);
+    if (!m->vals[i])
+        ++m->count;
+    m->keys[i] = key;
+    m->vals[i] = val;
+}
+
+/* Sets key to val (non-zero), growing the table to keep it at most half full. */
+static bool idmap_put(const de_allocator *a, sh_idmap *m, u64 key, u32 val) {
+    if ((m->count + 1u) * 2u > m->cap) {
+        u32 n = m->cap ? m->cap * 2u : 16u;
+        u64 *keys = (u64 *)DE_ALLOC(a, sizeof(u64) * n, DE_ALIGNOF(u64), DE_MEM_NET);
+        u32 *vals = (u32 *)DE_ALLOC(a, sizeof(u32) * n, DE_ALIGNOF(u32), DE_MEM_NET);
+        if (!keys || !vals) {
+            if (keys)
+                DE_FREE(a, keys, sizeof(u64) * n);
+            if (vals)
+                DE_FREE(a, vals, sizeof(u32) * n);
+            return false;
+        }
+        memset(vals, 0, sizeof(u32) * n);
+        sh_idmap old = *m;
+        *m = (sh_idmap){.keys = keys, .vals = vals, .cap = n};
+        for (u32 i = 0; i < old.cap; ++i)
+            if (old.vals[i])
+                idmap_insert(m, old.keys[i], old.vals[i]);
+        idmap_free(a, &old);
+    }
+    idmap_insert(m, key, val);
+    return true;
+}
+
+static void idmap_erase(sh_idmap *m, u64 key) {
+    if (!m->cap)
+        return;
+    u32 mask = m->cap - 1u, i = idmap_home(m, key);
+    while (m->vals[i] && m->keys[i] != key)
+        i = (i + 1u) & mask;
+    if (!m->vals[i])
+        return;
+    /* backward shift: pull later entries of the cluster into the hole */
+    for (u32 j = i;;) {
+        j = (j + 1u) & mask;
+        if (!m->vals[j])
+            break;
+        u32 home = idmap_home(m, m->keys[j]);
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            m->keys[i] = m->keys[j];
+            m->vals[i] = m->vals[j];
+            i = j;
+        }
+    }
+    m->vals[i] = 0;
+    --m->count;
+}
+
 static sh_session *find_session(const de_session_host *h, u32 id) {
     if (!id)
         return NULL;
-    for (u32 i = 0; i < h->desc.max_sessions; ++i)
-        if (h->sessions[i] && h->sessions[i]->id == id)
-            return h->sessions[i];
-    return NULL;
+    u32 slot = idmap_get(&h->session_map, id);
+    return slot ? h->sessions[slot - 1u] : NULL;
 }
 
 static sh_conn *find_conn(de_session_host *h, u64 conn) {
-    for (u32 i = 0; i < h->conn_count; ++i)
-        if (h->conns[i].conn == conn)
-            return &h->conns[i];
-    return NULL;
+    u32 idx = idmap_get(&h->conn_map, conn);
+    return idx ? &h->conns[idx - 1u] : NULL;
 }
 
 static void remove_conn(de_session_host *h, u64 conn) {
-    for (u32 i = 0; i < h->conn_count; ++i)
-        if (h->conns[i].conn == conn) {
-            h->conns[i] = h->conns[--h->conn_count];
-            return;
-        }
+    u32 idx = idmap_get(&h->conn_map, conn);
+    if (!idx)
+        return;
+    idmap_erase(&h->conn_map, conn);
+    u32 last = --h->conn_count;
+    if (idx - 1u != last) {
+        h->conns[idx - 1u] = h->conns[last]; /* the last entry moves into the hole */
+        idmap_insert(&h->conn_map, h->conns[idx - 1u].conn, idx);
+    }
 }
 
 /* Host-initiated close: tell the transport, forget the connection, keep the seat held. */
@@ -406,11 +502,11 @@ static void end_session(de_session_host *h, sh_session *s, de_session_end_reason
             h->tickets[i] = h->tickets[--h->ticket_count];
         else
             ++i;
-    for (u32 i = 0; i < h->desc.max_sessions; ++i)
-        if (h->sessions[i] == s) {
-            h->sessions[i] = NULL;
-            break;
-        }
+    u32 slot = idmap_get(&h->session_map, s->id);
+    if (slot && h->sessions[slot - 1u] == s) {
+        h->sessions[slot - 1u] = NULL;
+        idmap_erase(&h->session_map, s->id);
+    }
     --h->session_count;
     free_session(h, s);
 }
@@ -462,6 +558,8 @@ void de_session_host_destroy(de_session_host *h) {
     }
     if (h->conns)
         DE_FREE(a, h->conns, sizeof(sh_conn) * h->conn_cap);
+    idmap_free(a, &h->session_map);
+    idmap_free(a, &h->conn_map);
     if (h->tickets) {
         memset(h->tickets, 0, sizeof(sh_ticket) * h->ticket_cap);
         DE_FREE(a, h->tickets, sizeof(sh_ticket) * h->ticket_cap);
@@ -528,6 +626,10 @@ de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32
     }
     for (u32 i = 0; i < h->desc.max_sessions; ++i)
         if (!h->sessions[i]) {
+            if (!idmap_put(h->alloc, &h->session_map, s->id, i + 1u)) {
+                free_session(h, s);
+                return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "session index");
+            }
             h->sessions[i] = s;
             break;
         }
@@ -593,6 +695,8 @@ de_result de_session_host_on_connect(de_session_host *h, u64 conn) {
                        (unsigned long long)conn);
     if (!grow(h->alloc, (void **)&h->conns, &h->conn_cap, h->conn_count + 1, sizeof(sh_conn)))
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "connection");
+    if (!idmap_put(h->alloc, &h->conn_map, conn, h->conn_count + 1u))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "connection index");
     h->conns[h->conn_count++] = (sh_conn){.conn = conn};
     return DE_OK;
 }
