@@ -1482,6 +1482,27 @@ static de_result account_purge(de_backend_db *db, const char *tenant, i64 accoun
     return DE_OK;
 }
 
+/* A merge gives the account's records in the tenant to the surviving account (DBE-R42). */
+static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, i64 to,
+                               void *user) {
+    (void)user;
+    const de_str t = de_str_from_cstr(tenant);
+    const arg a[] = {AI(from), AI(to)};
+    DE_TRY(tq(db, "UPDATE content_item SET owner = ?3 WHERE tenant = ?1 AND owner = ?2", t, a, 2,
+              NULL, NULL));
+    DE_TRY(tq(
+        db,
+        "UPDATE OR IGNORE content_rating SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+        t, a, 2, NULL, NULL));
+    DE_TRY(tq(db, "UPDATE moderation_queue SET reporter = ?3 WHERE tenant = ?1 AND reporter = ?2",
+              t, a, 2, NULL, NULL));
+    DE_TRY(tq(db, "UPDATE content_notice SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+              t, a, 2, NULL, NULL));
+    DE_TRY(tq(db, "UPDATE content_upload SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+              t, a, 2, NULL, NULL));
+    return DE_OK;
+}
+
 /* ---------- Bans ---------- */
 
 static de_result ban_check(i64 account_id, de_str tenant, bool *banned, void *user) {
@@ -4075,6 +4096,7 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
             .user = c,
             .account_export_fn = account_export,
             .account_purge_fn = account_purge,
+            .account_merge_fn = account_merge,
         };
         r = de_backend_tenancy_add_data(c->tc, &data);
     }

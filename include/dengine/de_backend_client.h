@@ -111,6 +111,7 @@ struct de_task_system; /* de_task.h */
     X(LOBBY_NOT_OPEN, "lobby_not_open") \
     X(LOBBY_NOT_STARTED, "lobby_not_started") \
     X(MALFORMED_REQUEST, "malformed_request") \
+    X(MERGE_LIMIT, "merge_limit") \
     X(METHOD_NOT_ALLOWED, "method_not_allowed") \
     X(METHOD_NOT_IMPLEMENTED, "method_not_implemented") \
     X(NO_VERSION, "no_version") \
@@ -294,6 +295,17 @@ DE_API de_result de_backend_account_export(de_backend_client *c, de_backend_data
  */
 DE_API de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope scope,
                                            de_backend_call **out);
+/**
+ * Links another credential to the signed-in account: POST /v1/account/credentials with `body`,
+ * a JSON object {"provider", ...that provider's sign-in fields} (DBE-R42). A credential that
+ * another account owns fails with DE_BACKEND_E_CREDENTIAL_IN_USE and changes nothing; the same
+ * body with "merge": true merges that account into this one once the player has confirmed it.
+ * Never blocks.
+ */
+DE_API de_result de_backend_auth_link(de_backend_client *c, de_str body, de_backend_call **out);
+/** Unlinks credential `id`: DELETE /v1/account/credentials/{id}. The last one is refused
+ * (DE_BACKEND_E_LAST_CREDENTIAL). Never blocks. */
+DE_API de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call **out);
 
 typedef struct de_backend_call_result {
     de_backend_client_error error; /**< DE_BACKEND_CLIENT_OK for a 2xx reply */

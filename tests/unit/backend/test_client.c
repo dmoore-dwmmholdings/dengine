@@ -464,6 +464,41 @@ TEST(backend_client, retried_post_same_key) {
     cenv_close(&e);
 }
 
+/* DBE-R42 (client side): link and unlink are account-scoped; a refused merge maps its code. */
+TEST(backend_client, link_and_unlink_credentials) {
+    cenv e;
+    cenv_open(&e, false);
+    sign_in(&e);
+    const ft_reply r[] = {
+        {DE_BACKEND_TRANSPORT_OK, 409,
+         "{\"error\":{\"code\":\"credential_in_use\",\"details\":{\"merge_possible\":true}}}"},
+        {DE_BACKEND_TRANSPORT_OK, 409, "{\"error\":{\"code\":\"merge_limit\"}}"},
+        {DE_BACKEND_TRANSPORT_OK, 204, ""}};
+    script(&e, r, 1);
+    de_backend_call *call = NULL;
+    ASSERT_EQ(de_backend_auth_link(e.c, DE_STR("{\"provider\":\"steam\"}"), &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_E_CREDENTIAL_IN_USE);
+    de_backend_call_release(call);
+    EXPECT_STREQ(e.f.seen[0].method, "POST");
+    EXPECT_STREQ(e.f.seen[0].url, "https://api.example.test/v1/account/credentials");
+    EXPECT_STREQ(e.f.seen[0].auth, "Bearer A1");
+    script(&e, r + 1, 1);
+    ASSERT_EQ(de_backend_auth_link(e.c, DE_STR("{\"merge\":true}"), &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_E_MERGE_LIMIT);
+    de_backend_call_release(call);
+    script(&e, r + 2, 1);
+    ASSERT_EQ(de_backend_auth_unlink(e.c, 42, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_OK);
+    de_backend_call_release(call);
+    EXPECT_STREQ(e.f.seen[0].method, "DELETE");
+    EXPECT_STREQ(e.f.seen[0].url, "https://api.example.test/v1/account/credentials/42");
+    EXPECT_NE(de_backend_auth_unlink(e.c, 0, &call), DE_OK);
+    de_error_clear();
+    EXPECT_NE(de_backend_auth_link(e.c, DE_STR(""), &call), DE_OK);
+    de_error_clear();
+    cenv_close(&e);
+}
+
 /* Offline detection: connection failures are retried, then reported, and online() follows. */
 TEST(backend_client, offline_detected) {
     cenv e;

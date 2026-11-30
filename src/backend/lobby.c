@@ -354,6 +354,36 @@ static de_result account_purge(de_backend_db *db, const char *tenant, i64 accoun
               closed, 2, NULL, NULL);
 }
 
+/* A merge gives the account's records in the tenant to the surviving account (DBE-R42). */
+static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, i64 to,
+                               void *user) {
+    (void)user;
+    const de_str t = de_str_from_cstr(tenant);
+    const arg a[] = {AI(from), AI(to)};
+    DE_TRY(
+        tq(db, "UPDATE lobby SET host = ?3 WHERE tenant = ?1 AND host = ?2", t, a, 2, NULL, NULL));
+    DE_TRY(tq(db, "UPDATE lobby SET session_host = ?3 WHERE tenant = ?1 AND session_host = ?2", t,
+              a, 2, NULL, NULL));
+    DE_TRY(tq(
+        db, "UPDATE OR IGNORE lobby_seat SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+        t, a, 2, NULL, NULL));
+    DE_TRY(tq(
+        db,
+        "UPDATE OR IGNORE lobby_invite SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+        t, a, 2, NULL, NULL));
+    DE_TRY(tq(
+        db,
+        "UPDATE OR IGNORE lobby_invite SET invited_by = ?3 WHERE tenant = ?1 AND invited_by = ?2",
+        t, a, 2, NULL, NULL));
+    DE_TRY(
+        tq(db,
+           "UPDATE OR IGNORE lobby_queue SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+           t, a, 2, NULL, NULL));
+    DE_TRY(tq(db, "UPDATE join_ticket SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2", t,
+              a, 2, NULL, NULL));
+    return DE_OK;
+}
+
 /* ---------- Lobby rows ---------- */
 
 static de_result lobby_load(de_backend_db *db, de_str tenant, i64 id, lobby *lb, bool *found) {
@@ -1493,6 +1523,7 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
             .user = l,
             .account_export_fn = account_export,
             .account_purge_fn = account_purge,
+            .account_merge_fn = account_merge,
         };
         r = de_backend_tenancy_add_data(l->tc, &data);
     }

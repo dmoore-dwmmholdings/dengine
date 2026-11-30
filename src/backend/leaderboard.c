@@ -336,6 +336,18 @@ static de_result account_purge(de_backend_db *db, const char *tenant, i64 accoun
               de_str_from_cstr(tenant), args, 1, NULL, NULL);
 }
 
+/* A merge gives the account's records in the tenant to the surviving account (DBE-R42). */
+static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, i64 to,
+                               void *user) {
+    (void)user;
+    const de_str t = de_str_from_cstr(tenant);
+    const arg a[] = {AI(from), AI(to)};
+    DE_TRY(tq(db,
+              "UPDATE OR IGNORE lb_score SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+              t, a, 2, NULL, NULL));
+    return DE_OK;
+}
+
 /* ---------- Trusted API ---------- */
 
 de_result de_backend_leaderboards_submit(de_backend_leaderboards *lb, const char *tenant,
@@ -654,6 +666,7 @@ de_result de_backend_leaderboards_create(de_backend_server *srv,
             .user = lb,
             .account_export_fn = account_export,
             .account_purge_fn = account_purge,
+            .account_merge_fn = account_merge,
         };
         r = de_backend_tenancy_add_data(lb->tc, &data);
     }

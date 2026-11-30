@@ -2,9 +2,12 @@
  * DBE-R42). Apple tokens are signed at run time with a test RSA key (auth_test_key.h); the Apple
  * JWKS and the Steam Web API are a fake fetch function; the clock is fixed.
  *
- * DBE-R2.AC1 apple_rejects_*        DBE-R2.AC2 steam_*            DBE-R2.AC4 device_linked_to_apple_*
- * DBE-R2.AC5 provider_disabled_*    DBE-R2.AC6 same_credential_two_tenants_*
- * DBE-R29.AC1 refresh_*             DBE-R40.AC3 token_of_another_deployment_* */
+ * DBE-R2.AC1 apple_rejects_*        DBE-R2.AC2 steam_*            DBE-R2.AC4
+ * device_linked_to_apple_* DBE-R2.AC5 provider_disabled_*    DBE-R2.AC6
+ * same_credential_two_tenants_* DBE-R29.AC1 refresh_*             DBE-R40.AC3
+ * token_of_another_deployment_* DBE-R40.AC1, DBE-R42.AC1 steam_linked_to_apple_*   DBE-R40.AC4
+ * provider_not_accepted_* DBE-R42.AC2, AC4 refused_link_changes_nothing_*     DBE-R42.AC3
+ * unlink_keeps_the_last_* (merges with tenant data: test_privacy.c) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -565,7 +568,7 @@ TEST(backend_auth, device_linked_to_apple_keeps_account_everywhere) {
     EXPECT_TRUE(strstr(e.r.body, "\"provider\":\"apple\"") != NULL);
     EXPECT_TRUE(strstr(e.r.body, "apple.link") == NULL); /* subjects are not listed */
 
-    /* Another account cannot take the Apple credential (merge is DBE-R42 work). */
+    /* Another account cannot take the Apple credential without "merge" (DBE-R42.AC2). */
     device other;
     device_make(&other, 12);
     char access2[512];
@@ -605,6 +608,136 @@ TEST(backend_auth, unlink_keeps_the_last_credential) {
     /* The device key now makes a new account. */
     ASSERT_EQ(device_sign_in(&e, "cards", &d, NULL, NULL), 200);
     EXPECT_TRUE(strstr(e.r.body, "\"created\":true") != NULL);
+    env_close(&e);
+}
+
+static i64 db_count(env *e, const char *sql, i64 a) {
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e->srv), sql, &st), DE_OK);
+    if (a)
+        ASSERT_EQ(de_backend_stmt_bind_i64(st, 1, a), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    const i64 n = row ? de_backend_stmt_column_i64(st, 0) : -1;
+    de_backend_stmt_finalize(st);
+    return n;
+}
+
+static void steam_reply(const char *steamid) {
+    snprintf(g_net.body, sizeof g_net.body,
+             "{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":\"%s\","
+             "\"ownersteamid\":\"%s\",\"vacbanned\":false,\"publisherbanned\":false}}}",
+             steamid, steamid);
+}
+
+TEST(backend_auth, steam_linked_to_apple_is_one_account_in_every_tenant) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char access[512], racer[512], buf[64];
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.s", access, NULL), 200);
+    const i64 acc = at_int(e.r.body, "account_id");
+    /* DBE-R42.AC1: link Steam, then either credential signs in to the same account. */
+    steam_reply("76561197960287931");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access,
+                           "{\"provider\":\"steam\",\"ticket\":\"14000000ABCDEF\"}", &e.r));
+    ASSERT_EQ(e.r.status, 201);
+    EXPECT_STREQ(at_str(e.r.body, "provider", buf, sizeof buf), "steam");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL,
+                           "{\"ticket\":\"14000000ABCDEF\"}", &e.r));
+    ASSERT_EQ(e.r.status, 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.s", NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    /* DBE-R40.AC1: the same Apple ID in tenant B gives the same account in the token claims. */
+    ASSERT_EQ(apple_sign_in(&e, "racer", "apple.s", racer, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access, NULL, &e.r));
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/racer/auth/session", racer, NULL, &e.r));
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    EXPECT_STREQ(at_str(e.r.body, "tenant", buf, sizeof buf), "racer");
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account", 0), (i64)1);
+    env_close(&e);
+}
+
+TEST(backend_auth, provider_not_accepted_refuses_an_existing_account) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char buf[64];
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.q", NULL, NULL), 200);
+    const i64 acc = at_int(e.r.body, "account_id");
+    /* DBE-R40.AC4: "quiet" takes device credentials only. */
+    EXPECT_EQ(apple_sign_in(&e, "quiet", "apple.q", NULL, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_disabled");
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account", 0), (i64)1);
+    EXPECT_EQ(db_count(&e,
+                       "SELECT COUNT(*) FROM account_tenant WHERE account_id = ?1"
+                       " AND tenant = 'quiet'",
+                       acc),
+              (i64)0);
+    env_close(&e);
+}
+
+TEST(backend_auth, refused_link_changes_nothing_and_every_change_is_audited) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char a1[512], a2[512], buf[64], path[64];
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.owner", a1, NULL), 200);
+    const i64 acc1 = at_int(e.r.body, "account_id");
+    device d;
+    device_make(&d, 31);
+    ASSERT_EQ(device_sign_in(&e, "racer", &d, a2, NULL), 200);
+    const i64 acc2 = at_int(e.r.body, "account_id");
+    ASSERT_NE(acc1, acc2);
+    const i64 audits = db_count(&e, "SELECT COUNT(*) FROM auth_audit", 0);
+    const i64 logs = db_count(&e, "SELECT COUNT(*) FROM audit_log", 0);
+
+    /* DBE-R42.AC2: the Apple credential of account 1, linked from account 2 without "merge". */
+    char tok[2048], body[2400];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.owner", tok, sizeof tok);
+    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
+    EXPECT_EQ(e.r.status, 409);
+    EXPECT_STREQ(code_of(&e.r, buf), "credential_in_use");
+    EXPECT_TRUE(strstr(e.r.body, "\"merge_possible\":true") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"conflicts\":[]") != NULL); /* cards vs racer */
+    snprintf(body, sizeof body,
+             "{\"provider\":\"apple\",\"identity_token\":\"%s\",\"merge\":false}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
+    EXPECT_EQ(e.r.status, 409);
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account_credential WHERE account_id = ?1", acc1),
+              (i64)1);
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account_credential WHERE account_id = ?1", acc2),
+              (i64)1);
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account WHERE merged_into IS NOT NULL", 0),
+              (i64)0);
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM auth_audit", 0), audits);
+    EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM audit_log", 0), logs);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", a1, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.owner", NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc1);
+
+    /* DBE-R42.AC4: a link and an unlink each write an auth record and an audit-log record. */
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.two", tok, sizeof tok);
+    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
+    ASSERT_EQ(e.r.status, 201);
+    snprintf(path, sizeof path, "/v1/account/credentials/%lld", (long long)at_int(e.r.body, "id"));
+    ASSERT_TRUE(at_request(e.srv, "DELETE", path, a2, NULL, &e.r));
+    ASSERT_EQ(e.r.status, 204);
+    EXPECT_EQ(db_count(&e,
+                       "SELECT COUNT(*) FROM auth_audit WHERE account_id = ?1"
+                       " AND event IN ('link', 'unlink') AND provider = 'apple'",
+                       acc2),
+              (i64)2);
+    EXPECT_EQ(db_count(&e,
+                       "SELECT COUNT(*) FROM audit_log WHERE actor = ?1"
+                       " AND action IN ('auth:link', 'auth:unlink')",
+                       acc2),
+              (i64)2);
     env_close(&e);
 }
 
