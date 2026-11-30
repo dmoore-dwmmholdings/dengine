@@ -1427,3 +1427,15 @@ de_add_test(NAME material_2d
 if(TARGET test_material_2d)
     target_include_directories(test_material_2d PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-987: 2D particle emitters (src/render/sprite/particles_2d.c), executable test_particles_2d;
+# CTest names particles_2d.<test>. Headless: the simulation needs no renderer; the draw tests use
+# the null backend and read the 2D frame packet. Curves, validation, seeded determinism, pool
+# limits, emission, shapes, motion, atlas frames, no per-frame allocation, draw batches.
+de_add_test(NAME particles_2d
+    SOURCES test_particles_2d.c
+    LIBS de_render de_asset de_gpu de_ecs de_reflect de_task de_platform de_test_support
+    LABELS unit render)
+if(TARGET test_particles_2d)
+    target_include_directories(test_particles_2d PRIVATE "${DE_ROOT_DIR}/src")
+endif()
