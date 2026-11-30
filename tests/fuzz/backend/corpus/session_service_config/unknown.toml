@@ -1,0 +1,8 @@
+database = "d.db"
+colour = 1
+[[tenant]]
+id = "alpha"
+plugin = "p.so"
+[[tenant]]
+id = "alpha"
+plugin = "q.so"

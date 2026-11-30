@@ -29,4 +29,26 @@ if(TARGET de_backend)
         SOURCES test_session_udp.c count21_plugin.c
         LIBS de_backend
         TIMEOUT 120)
+    # DENG-1089: the session host service and `de-session-host` (config, health, clean stop). The
+    # executable is started as a child process on POSIX hosts (127.0.0.1, ephemeral ports).
+    de_add_test(NAME session_service
+        SOURCES test_session_service.c
+                "${DE_ROOT_DIR}/tests/unit/backend/backend_test_client.c"
+        LIBS de_backend
+        TIMEOUT 120)
+    if(TARGET test_session_service)
+        add_dependencies(test_session_service count21_plugin)
+        target_include_directories(test_session_service PRIVATE "${DE_ROOT_DIR}/src"
+            "${DE_ROOT_DIR}/tests/unit/backend")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/session_tmp")
+        target_compile_definitions(test_session_service PRIVATE
+            COUNT21_PLUGIN_PATH="$<TARGET_FILE:count21_plugin>"
+            "DE_SESSION_TEST_TMP=\"${CMAKE_CURRENT_BINARY_DIR}/session_tmp\"")
+        # tests/ is configured before tools/, so the target is named, not tested with if(TARGET).
+        if(DE_BUILD_TOOLS AND NOT CMAKE_CROSSCOMPILING)
+            add_dependencies(test_session_service de-session-host)
+            target_compile_definitions(test_session_service PRIVATE
+                DE_SESSION_HOST_EXE="$<TARGET_FILE:de-session-host>")
+        endif()
+    endif()
 endif()

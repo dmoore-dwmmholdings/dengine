@@ -1,0 +1,9 @@
+database = "d.db"
+signing_key_store = "x"
+connect_key_file = "c.key"
+public_address = "a:1"
+log_dir = "l"
+tick_ms = 500
+[[tenant]]
+id = "alpha"
+plugin = "p.so"
