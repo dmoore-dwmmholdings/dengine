@@ -257,7 +257,9 @@ typedef struct de_backend_server_desc {
     u16 port;                             /**< 0 = an ephemeral port (de_backend_server_port) */
     /** A non-loopback bind_address is refused unless this is set (the proxy is the front door). */
     bool allow_non_loopback;
-    bool enable_health;                   /**< adds GET /v1/_health -> {"status":"ok"} */
+    /** Adds GET /v1/_health for the reverse proxy and service checks (DBE-R46): 200
+     * {"status":"ok","uptime_s":N} when the database can be read, else 503 `unavailable`. */
+    bool enable_health;
     /** Adds GET /v1/_api: the API spec (OpenAPI 3.1 JSON) made from the route table at request
      * time, so the published spec and the routes cannot differ (DBE-R27.AC2). */
     bool enable_api_spec;
@@ -828,6 +830,96 @@ DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
  * secret store there.
  */
 DE_API de_result de_backend_secret_file_read(const char *path, u8 *out, u32 cap, u32 *len);
+
+/* ---------- Service hosting (DENG-995, Disegno DBE-R46) ---------- */
+
+/*
+ * de_backend, the hook workers and the session host pools run as OS services that restart on
+ * failure. de_backend_service_run() is the one process loop they share: it starts the process's
+ * work, calls `tick` until a stop is asked for (SIGTERM or SIGINT on POSIX; the service control
+ * manager's stop or shutdown, or Ctrl+C, on Windows), then stops it. On Windows it connects to
+ * the service control manager when the process was started as a service and runs as a console
+ * program otherwise. The stop flag is process-wide: run one service loop per process.
+ *
+ * A start or tick that fails ends the run with that error, and the process should exit with a
+ * non-zero code: the service manager then restarts it (see de_backend_service_recovery). Writes
+ * that were committed before a crash survive it: the database runs in WAL mode, which keeps every
+ * committed transaction when the process dies (DBE-R46.AC1).
+ */
+
+/** Delay before the service manager restarts a failed service. With the start time of the
+ * process it stays inside DE_BACKEND_SERVICE_RESTORE_BUDGET_MS (DBE-R46). */
+#define DE_BACKEND_SERVICE_RESTART_DELAY_MS 5000u
+/** A crashed service must serve again within this time (DBE-R46: under 30 seconds). */
+#define DE_BACKEND_SERVICE_RESTORE_BUDGET_MS 30000u
+
+/** What the service manager does when the service fails. */
+typedef struct de_backend_service_recovery {
+    /** Delay before the first, second and later restarts; 0 = no restart for that failure. */
+    u32 restart_delay_ms[3];
+    /** Seconds without a failure after which the failure count goes back to 0. */
+    u32 reset_period_s;
+} de_backend_service_recovery;
+
+/** The generic recovery policy: restart after DE_BACKEND_SERVICE_RESTART_DELAY_MS on every
+ * failure, failure count reset after one day. */
+DE_API void de_backend_service_default_recovery(de_backend_service_recovery *out);
+
+typedef struct de_backend_service_desc {
+    /** The service name, `^[A-Za-z0-9_.-]{1,64}$` (the name it was installed under on Windows). */
+    const char *name;
+    /** Starts the work (open the database, listen). Required. */
+    de_result (*start)(void *user);
+    /** Does one round of work, waiting up to `timeout_ms` (for example de_backend_server_poll).
+     * Required. */
+    de_result (*tick)(void *user, u32 timeout_ms);
+    /** Stops the work and frees it. Called once after a successful start, also when a tick
+     * failed. May be NULL. */
+    void (*stop)(void *user);
+    void *user;
+    /** Longest wait in one tick, so a stop is seen in time [250]; at most 1000. */
+    u32 tick_ms;
+} de_backend_service_desc;
+
+/**
+ * Runs the service until a stop is asked for. Returns DE_OK after a clean stop, the start or tick
+ * error otherwise, DE_ERR_INVALID_ARGUMENT for a bad desc and DE_ERR_BUSY when a run is already
+ * going on in this process. Installs the stop handlers for the run and restores the previous
+ * ones after it.
+ */
+DE_API de_result de_backend_service_run(const de_backend_service_desc *desc);
+/** Asks the running service loop to stop after its current tick. Async-signal-safe. */
+DE_API void de_backend_service_request_stop(void);
+/** True when a stop was asked for in the current run. */
+DE_API bool de_backend_service_stop_requested(void);
+
+typedef struct de_backend_service_install_desc {
+    const char *name;         /**< service name, as for de_backend_service_desc */
+    const char *display_name; /**< NULL = name */
+    const char *description;  /**< NULL = none */
+    /** Absolute path of the executable and its arguments (one string, quoted as needed). The
+     * service command line is `"<exe_path>" <arguments>`. */
+    const char *exe_path;
+    const char *arguments;
+    /** The account; NULL = the virtual account `NT SERVICE\<name>` (no password, its own ACLs). */
+    const char *account;
+    const de_backend_service_recovery *recovery; /**< NULL = de_backend_service_default_recovery */
+} de_backend_service_install_desc;
+
+/**
+ * Windows: installs the service with automatic (delayed) start and sets its recovery actions,
+ * which also apply when the process exits with an error without crashing. Needs an
+ * administrator. DE_ERR_ALREADY_EXISTS when the name is taken. Other platforms:
+ * DE_ERR_UNSUPPORTED (use a systemd unit with Restart=on-failure, see the runbook).
+ */
+DE_API de_result de_backend_service_install(const de_backend_service_install_desc *desc);
+/** Windows: changes an installed service's executable and arguments (upgrade and rollback switch
+ * between release folders this way) and re-applies the recovery actions. Other platforms:
+ * DE_ERR_UNSUPPORTED. */
+DE_API de_result de_backend_service_reconfigure(const de_backend_service_install_desc *desc);
+/** Windows: removes a stopped service. DE_ERR_NOT_FOUND when it does not exist. Other
+ * platforms: DE_ERR_UNSUPPORTED. */
+DE_API de_result de_backend_service_uninstall(const char *name);
 
 /* ---------- Multi-tenancy (DENG-949, Disegno DBE-R10, DBE-R11, DBE-R12, DBE-R41) ---------- */
 
