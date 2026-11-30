@@ -633,6 +633,20 @@ static de_backend_conformance_hidden_pair count21_pair(void) {
     return (de_backend_conformance_hidden_pair){g_pair_a, n, g_pair_b, n, 1};
 }
 
+const de_session_plugin_api *crashing_plugin_entry(void);
+
+/* count21: seat 0 then seat 1 add 1 each, then seat 0 plays the crash trigger (0xFF). */
+static const u8 k_one = 1, k_trigger = 0xFF, k_two = 2;
+static const de_backend_conformance_crash_step k_crash_script[] = {
+    {0, &k_one, 1}, {1, &k_one, 1}, {0, &k_trigger, 1}};
+/* The same, but the last action is legal: the plug-in does not crash. */
+static const de_backend_conformance_crash_step k_no_crash_script[] = {
+    {0, &k_one, 1}, {1, &k_one, 1}, {0, &k_two, 1}};
+
+static const de_backend_conformance_crash_step *g_script = k_crash_script;
+static u32 g_script_count = 3;
+static bool g_use_crasher = true;
+
 /* Runs the plug-in part on `api`; returns the totals and leaves the checks in `col`. */
 static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api *api,
                                                      collector *col) {
@@ -641,7 +655,12 @@ static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api
     de_session_plugin *p = NULL;
     ASSERT_EQ(de_session_plugin_from_entry(variant_entry, NULL, &p), DE_OK);
     de_backend_conformance_hidden_pair pair = count21_pair();
-    de_backend_conformance_plugins_desc d = {.plugin = p,
+    de_session_plugin *crasher = NULL;
+    if (g_use_crasher)
+        ASSERT_EQ(de_session_plugin_from_entry(crashing_plugin_entry, NULL, &crasher), DE_OK);
+    de_backend_conformance_plugins_desc d = {.crasher = crasher,
+                                             .crash_steps = g_script,
+                                             .crash_step_count = g_script_count,.plugin = p,
                                              .seats = 2,
                                              .hidden = &pair,
                                              .hidden_count = 1,
@@ -650,6 +669,7 @@ static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api
                                              .report_user = col};
     EXPECT_EQ(de_backend_conformance_plugins(&d, &t), DE_OK);
     de_session_plugin_unload(p);
+    de_session_plugin_unload(crasher);
     return t;
 }
 
@@ -658,10 +678,10 @@ TEST(backend_conformance, plugin_part_passes_count21) {
     de_backend_conformance_totals t = run_plugin_part(count21_plugin_entry(), col);
     EXPECT_EQ(t.failed, 0u);
     EXPECT_EQ(t.skipped, 0u);
-    EXPECT_EQ(t.passed, 7u);
+    EXPECT_EQ(t.passed, 8u);
     static const char *const names[] = {"determinism",      "snapshot_restore", "view_isolation",
                                         "hidden_data_leak", "timeouts",         "rejected_unchanged",
-                                        "seed_in_view"};
+                                        "seed_in_view",     "crash_isolation"};
     for (u32 i = 0; i < sizeof names / sizeof names[0]; ++i)
         EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, names[i], "count21"));
     /* bad arguments */
@@ -691,4 +711,23 @@ TEST(backend_conformance, leaking_plugin_fails) {
     api = *count21_plugin_entry();
     api.apply = sloppy_apply;
     EXPECT_TRUE(variant_fails(api, "rejected_unchanged"));
+}
+
+/* DBE-R17.AC3: the crashing plug-in ends only its own session (crash_isolation passes on the
+ * count21 run above); the check fails when the plug-in does not crash, and is skipped without a
+ * crasher. */
+TEST(backend_conformance, crash_isolation_detects_faults) {
+    g_script = k_no_crash_script;
+    collector *col = new_collector(false);
+    de_backend_conformance_totals t = run_plugin_part(count21_plugin_entry(), col);
+    EXPECT_EQ(t.failed, 1u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "crash_isolation", "count21"));
+    g_script = k_crash_script;
+    g_use_crasher = false;
+    col = new_collector(false);
+    t = run_plugin_part(count21_plugin_entry(), col);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_EQ(t.skipped, 1u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "crash_isolation", "count21"));
+    g_use_crasher = true;
 }

@@ -2169,6 +2169,13 @@ typedef struct de_backend_conformance_hidden_pair {
     u32 seat;
 } de_backend_conformance_hidden_pair;
 
+/** One action of a crash script: `seat` plays `action`. */
+typedef struct de_backend_conformance_crash_step {
+    u32 seat;
+    const void *action;
+    u32 size;
+} de_backend_conformance_crash_step;
+
 typedef struct de_backend_conformance_plugins_desc {
     const struct de_session_plugin *plugin; /**< required: loaded or linked (de_session.h) */
     u32 seats;                              /**< 0 = the plug-in's min_seats */
@@ -2183,6 +2190,13 @@ typedef struct de_backend_conformance_plugins_desc {
     u64 seed;      /**< the games' seeds come from this; the same seed gives the same games */
     de_backend_conformance_report_fn report;
     void *report_user;
+    /** crash_isolation (DENG-1093, DBE-R17.AC3): a test plug-in that crashes on purpose, and the
+     * script that makes it crash. Every step but the last must be accepted; the last must crash
+     * the plug-in. Without a crasher (or on a platform without worker processes) the check is
+     * reported as skipped. */
+    const struct de_session_plugin *crasher;
+    const de_backend_conformance_crash_step *crash_steps;
+    u32 crash_step_count; /**< at least 2 */
 } de_backend_conformance_plugins_desc;
 
 /**
@@ -2197,8 +2211,12 @@ typedef struct de_backend_conformance_plugins_desc {
  *   timeouts           the default action of a seat given a turn timer is accepted (DBE-R21)
  *   rejected_unchanged a rejected action (random bytes) leaves the snapshot unchanged
  *   seed_in_view       no view contains the session seed (DBE-R19)
- * The plug-in runs in this process: one that crashes stops the suite (crash isolation is the
- * process pool's, DENG-1087).
+ *   crash_isolation    a crash ends only its own session (DBE-R17.AC3): the crasher runs a
+ *                      session in a child process and crashes; another session in another process
+ *                      and this process are unaffected, and the crashed session's input log keeps
+ *                      every action accepted before the crash and replays (no END: aborted)
+ * The plug-in under test runs in this process: one that crashes stops the suite. Only the
+ * crasher runs in child processes.
  */
 DE_API de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_desc *desc,
                                                 de_backend_conformance_totals *totals);
