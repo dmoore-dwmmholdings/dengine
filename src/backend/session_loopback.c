@@ -31,11 +31,13 @@ struct de_session_loopback {
     u64 next_id;
 };
 
+/* Ids are issued in sequence from 1 and entries are never removed, so id N sits at index N - 1:
+ * a slot index, not a scan (DENG-1108). */
 static lb_conn *find(const de_session_loopback *lb, u64 id) {
-    for (u32 i = 0; i < lb->count; ++i)
-        if (lb->conns[i].id == id)
-            return &lb->conns[i];
-    return NULL;
+    if (id == 0 || id > lb->count)
+        return NULL;
+    lb_conn *c = &lb->conns[id - 1u];
+    return c->id == id ? c : NULL;
 }
 
 static void drain(de_session_loopback *lb, lb_conn *c) {

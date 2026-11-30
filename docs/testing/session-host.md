@@ -33,8 +33,24 @@ the full run is by hand only. Use a Release build for numbers and keep the machi
 
 The process starts at 8.5 MB RSS. 1,000 active sessions add about 4 MB. A quiet dev-preset run
 reached 24,000 actions per second at 100 to 200 sessions, so treat the rate as load-sensitive.
-A profile shows the time in the loopback transport and the host's linear `find_conn` and
+A profile showed the time in the loopback transport and the host's linear `find_conn` and
 `find_session` lookups, not in the game plug-in.
+
+## After the id index (DENG-1108, same machine, macos-release, `--ms 20000`, load 3 to 5)
+
+The host now finds a connection or a session through an id-indexed hash (`session_host.c`), and
+the loopback transport finds a connection by slot (id N is entry N - 1). Arrays keep their order,
+so tick order, logs and replay are unchanged.
+
+| Sessions (4 seats) | Before (actions/s) | After (actions/s) |
+| :- | -: | -: |
+| 200 | 7,385 | 1,305,429 |
+| 1,000 | 7,303 | 1,291,030 |
+| 5,000 | 6,915 | 1,202,636 |
+
+At this rate the loopback transport's table of connections grows (it never drops a closed
+connection, by design), so `peak_alloc_mb` in a long run is about 640 MB. Compare actions per
+second only; use `--ms 5000` or less when you read the peak allocation.
 
 ## Windows (x64, clang-cl or MSVC)
 
