@@ -52,6 +52,7 @@ struct de__forward {
     u32 push_bytes;
     de_gpu_sampler sampler; /**< the material sampler (as the resolve's) */
     u32 sampler_bindless;
+    f32 sampler_aniso; /**< the max_aniso `sampler` has (DENG-1114) */
     de_gpu_buffer indices;
     de_gpu_buffer indirect[DE__VIEW_MAX][DE__VIS_FRAME_RING];
     u32 indirect_capacity[DE__VIEW_MAX][DE__VIS_FRAME_RING];
@@ -103,15 +104,12 @@ de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de_
         *out = fw;
         return DE_OK;
     }
-    fw->sampler = de_gpu_sampler_create(fw->dev, &(de_gpu_sampler_desc){.min = DE_FILTER_LINEAR,
-                                                                        .mag = DE_FILTER_LINEAR,
-                                                                        .mip = DE_FILTER_LINEAR,
-                                                                        .max_aniso = 1.0f});
-    de_result r = DE_HANDLE_VALID(fw->sampler)
+    de_result r = de__material_sampler_sync(fw->dev, de__render_material_aniso(vis->renderer),
+                                            &fw->sampler, &fw->sampler_bindless,
+                                            &fw->sampler_aniso)
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "forward: the material sampler");
     if (r == DE_OK) {
-        fw->sampler_bindless = de_gpu_sampler_bindless(fw->dev, fw->sampler);
         static const char *const k_entries[4] = {"vs_forward", "ps_forward",
                                                  "ps_capture_refraction", "ps_forward_base"};
         de__engine_shader_code code;
@@ -397,6 +395,9 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
         transmissive |= (it->flags & DE__FWD_ITEM_TRANSMISSIVE) != 0u;
     }
 
+    /* DENG-1114: a changed max_anisotropy gets a new sampler (the old one is retired). */
+    (void)de__material_sampler_sync(fw->dev, de__render_material_aniso(fw->vis->renderer),
+                                    &fw->sampler, &fw->sampler_bindless, &fw->sampler_aniso);
     *pd = (fw_pass){.fw = fw,
                     .pc = {.view = lc->constants_bindless,
                            .entry = lc->constants_entry,

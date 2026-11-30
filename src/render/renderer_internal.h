@@ -95,6 +95,7 @@ typedef enum de__render_cvar_id {
     DE__RCV_PATH_BOUNCES,
     DE__RCV_GI_MODE,
     DE__RCV_AA, /**< r.aa (DENG-1113) */
+    DE__RCV_ANISOTROPY, /**< r.anisotropy (DENG-1114) */
     DE__RCV_COUNT
 } de__render_cvar_id;
 
@@ -212,6 +213,16 @@ struct de_renderer {
 
 /** RT tier allowed on this device: Base met, ray tracing (hardware or API only), ray queries. */
 bool de__render_rt_allowed(const de_gpu_caps *caps, const de_gpu_tier_report *report);
+/** The material samplers' max anisotropy (1..16) of the frame being rendered; 1 for NULL. */
+f32 de__render_material_aniso(const de_renderer *r);
+/**
+ * Keeps one material sampler at `aniso` (DENG-1114): when `*applied` differs, creates a linear,
+ * wrap sampler with that anisotropy, destroys the old one (the device defers it past the frames
+ * in flight) and sets `*sampler`, `*bindless` and `*applied`. On a failed create the old sampler
+ * stays. Returns false only when there is no valid sampler afterwards.
+ */
+bool de__material_sampler_sync(de_gpu_device *dev, f32 aniso, de_gpu_sampler *sampler,
+                               u32 *bindless, f32 *applied);
 /** Clamps `s` to the device (the rules of de_renderer_set_settings). Pure. */
 void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report *report,
                                de_render_settings *s);

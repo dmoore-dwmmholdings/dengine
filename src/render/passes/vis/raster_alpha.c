@@ -42,6 +42,7 @@
  * instances. One sample per pixel, so no alpha to coverage.
  */
 #include "render/passes/vis/vis_stages.h"
+#include "render/renderer_internal.h"
 
 #include "render/formats/de_cooked_mesh.h"
 #include "render/scene/gpu_scene.h"
@@ -83,6 +84,7 @@ typedef struct ra_state {
     de__vis_kernel clear, expand, args; /**< vis_raster_expand's kernels */
     de_gpu_sampler sampler;
     u32 sampler_bindless;
+    f32 sampler_aniso; /**< the max_aniso `sampler` has (DENG-1114) */
     de_cvar cv_tri_cull, cv_max_tris;
     ra_view views[DE__VIEW_MAX];
 } ra_state;
@@ -142,14 +144,11 @@ de_result de__vis_raster_alpha_init(de__vis_shared *s) {
     st->cv_tri_cull = de_cvar_find("r.raster_tri_cull");
     st->cv_max_tris = de_cvar_find("r.raster_compute_max_tris");
     de_error_clear(); /* r.raster_tri_cull is Dev only: absent in Shipping */
-    st->sampler = de_gpu_sampler_create(s->dev, &(de_gpu_sampler_desc){.min = DE_FILTER_LINEAR,
-                                                                       .mag = DE_FILTER_LINEAR,
-                                                                       .mip = DE_FILTER_LINEAR});
-    de_result r = DE_HANDLE_VALID(st->sampler)
+    de_result r = de__material_sampler_sync(s->dev, de__render_material_aniso(s->renderer),
+                                            &st->sampler, &st->sampler_bindless,
+                                            &st->sampler_aniso)
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "vis: the alpha-test sampler");
-    if (r == DE_OK)
-        st->sampler_bindless = de_gpu_sampler_bindless(s->dev, st->sampler);
 
     /* The compute path: vis_expand.slang's kernels, and the alpha draw. */
     de__engine_shader_code code;
@@ -494,6 +493,10 @@ void de__vis_raster_alpha(de_rg *g, de__vis_context *vc, de__vis_phase phase) {
         return;
     if (!DE_HANDLE_VALID(de__vis_raster_targets(g, vc)))
         return;
+    /* DENG-1114: a changed max_anisotropy gets a new sampler (the old one is retired). */
+    (void)de__material_sampler_sync(vc->shared->dev,
+                                    de__render_material_aniso(vc->shared->renderer), &st->sampler,
+                                    &st->sampler_bindless, &st->sampler_aniso);
     const bool materials = DE_HANDLE_VALID(vc->scene_materials) && vc->gpu_scene != NULL;
     const de_cvar tc = st->cv_tri_cull;
     const bool tri_cull = !DE_HANDLE_VALID(tc) || de_cvar_bool(tc);

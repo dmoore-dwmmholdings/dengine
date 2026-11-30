@@ -228,6 +228,30 @@ TEST(renderer, settings_render_scale_supersample) {
             EXPECT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).aa, DE_AA_NONE);
 }
 
+/* DENG-1114: max_anisotropy is 1 by default, clamped to 1..16 and part of equality. */
+TEST(renderer, settings_max_anisotropy_clamp) {
+    const de_gpu_caps caps = base_caps(0x10DEu, 0x1C03u, "NVIDIA GeForce GTX 1060");
+    for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
+        for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q)
+            EXPECT_FLOAT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).max_anisotropy,
+                            1.0f, 0.0);
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    de_render_settings a = s;
+    a.max_anisotropy = 8.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, a).max_anisotropy, 8.0f, 0.0);
+    EXPECT_FALSE(de__render_settings_equal(&s, &a));
+    EXPECT_FALSE(de_render_settings_is_preset(&a));
+    a.max_anisotropy = 64.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, a).max_anisotropy, 16.0f, 0.0);
+    a.max_anisotropy = 0.0f; /* a zeroed struct */
+    EXPECT_FLOAT_EQ(clamped(&caps, a).max_anisotropy, 1.0f, 0.0);
+    a.max_anisotropy = -3.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, a).max_anisotropy, 1.0f, 0.0);
+    a.max_anisotropy = NAN;
+    EXPECT_FLOAT_EQ(clamped(&caps, a).max_anisotropy, 1.0f, 0.0);
+    EXPECT_FLOAT_EQ(de__render_material_aniso(NULL), 1.0f, 0.0);
+}
+
 TEST(renderer, settings_render_scale_budget) {
     /* At or below 1: unchanged, bit for bit. */
     EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 0.67f), 0.67f, 0.0);
@@ -1252,6 +1276,41 @@ TEST_F(renderer, settings_aa_cvar, rfx) {
     ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
     EXPECT_FLOAT_EQ(de_renderer_get_settings(r).render_scale, 1.0f, 0.0);
     EXPECT_FLOAT_EQ(de_cvar_float(de_cvar_find("r.render_scale")), 1.0, 0.0);
+}
+
+/* DENG-1114: r.anisotropy by cvar and by the API, and the material sampler rebuild. */
+TEST_F(renderer, settings_anisotropy_cvar, rfx) {
+    start(f, DE_GPU_NULL, false);
+    de_renderer *r = f->r;
+    ASSERT_TRUE(r->cvars.owner);
+    EXPECT_FLOAT_EQ(de_cvar_float(de_cvar_find("r.anisotropy")), 1.0, 0.0);
+    EXPECT_FLOAT_EQ(de__render_material_aniso(r), 1.0f, 0.0);
+    set_cvar("r.anisotropy", "4");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(r).max_anisotropy, 4.0f, 0.0);
+    EXPECT_FLOAT_EQ(de__render_material_aniso(r), 4.0f, 0.0);
+    /* Through the API: clamped and written back to the cvar. */
+    de_render_settings g = de_renderer_get_settings(r);
+    g.max_anisotropy = 100.0f;
+    de_renderer_set_settings(r, &g);
+    EXPECT_FLOAT_EQ(de_cvar_float(de_cvar_find("r.anisotropy")), 16.0, 0.0);
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_FLOAT_EQ(de__render_material_aniso(r), 16.0f, 0.0);
+
+    /* The sampler follows the value: kept while equal, replaced when it changes. */
+    de_gpu_sampler smp = {0};
+    u32 bindless = 0;
+    f32 applied = 0.0f;
+    ASSERT_TRUE(de__material_sampler_sync(r->dev, 1.0f, &smp, &bindless, &applied));
+    ASSERT_TRUE(DE_HANDLE_VALID(smp));
+    const de_gpu_sampler first = smp;
+    ASSERT_TRUE(de__material_sampler_sync(r->dev, 1.0f, &smp, &bindless, &applied));
+    EXPECT_EQ(smp.id, first.id);
+    ASSERT_TRUE(de__material_sampler_sync(r->dev, 8.0f, &smp, &bindless, &applied));
+    EXPECT_TRUE(DE_HANDLE_VALID(smp));
+    EXPECT_NE(smp.id, first.id);
+    EXPECT_FLOAT_EQ(applied, 8.0f, 0.0);
+    de_gpu_sampler_destroy(r->dev, smp);
 }
 
 TEST_F(renderer, cvars_apply, rfx) {
