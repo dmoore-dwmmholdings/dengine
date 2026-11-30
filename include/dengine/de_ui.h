@@ -352,6 +352,11 @@ DE_API bool de_ui_pointer_consumed(const de_ui *ui);
 typedef struct DeUiToggle {
     bool on;
 } DeUiToggle;
+/** A text input. IME composition (DENG-934): marked text shows at the caret with a thin
+ * underline on every line it covers and a thick one under the IME's target clause. While the
+ * IME composes, and for one frame after it commits, the arrows, Home, End, Backspace, Delete,
+ * Return and shortcuts go to the IME, not the editor. Escape still ends editing and discards
+ * the marked text. */
 typedef struct DeUiTextInput {
     char buffer[256]; /**< Legacy inline input. After growth use text_input_get/set. */
     u32 length, caret;
@@ -386,6 +391,13 @@ DE_API de_str de_ui_text_input_get(const de_ui *ui, de_entity entity);
 /** Undo/redo a committed edit, restoring selection and emitting CHANGED. */
 DE_API bool de_ui_text_input_undo(de_ui *ui, de_entity entity);
 DE_API bool de_ui_text_input_redo(de_ui *ui, de_entity entity);
+/** On-screen keyboard hints for one text input (DENG-934). The UI passes them to
+ * de_text_input_start_ex() when the input gains focus. Without a call, the UI derives them:
+ * PASSWORD kind with autocorrect off when `password` is set, and `multiline` from the input.
+ * `multiline` in `opts` is ignored: the input's own flag is used. Desktop ignores the hints.
+ * Returns false when `entity` is not a text input. */
+DE_API bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity entity,
+                                          const de_platform_text_options *opts);
 typedef struct DeUiScroll {
     de_vec2 offset;
     bool horizontal, vertical;
@@ -505,7 +517,15 @@ typedef enum de_ui_event_kind {
      * value = the column index. The app sorts its rows, then writes sort_column and sort. */
     DE_UI_EV_SORT,
     /** target is a DeUiDataGrid whose selection or cursor changed: value = the cursor row. */
-    DE_UI_EV_SELECT
+    DE_UI_EV_SELECT,
+    /** target is a DeUiContextMenu owner whose item was chosen: action = the item's loc id,
+     * value = the item index (DENG-934). */
+    DE_UI_EV_MENU_SELECT,
+    /** target is a DeUiModalSheet that closed by Escape or a scrim tap (DENG-934). */
+    DE_UI_EV_DISMISS,
+    /** target is a text input whose DeUiAutocomplete suggestion was accepted: value = the
+     * suggestion index. A CHANGED event follows (DENG-934). */
+    DE_UI_EV_COMPLETE
 } de_ui_event_kind;
 typedef struct de_ui_event {
     de_ui_event_kind kind;
@@ -900,6 +920,94 @@ DE_API u32 de_ui_node_graph_delete_selection(de_ui *ui, de_entity graph);
 DE_API bool de_ui_node_graph_wiring(const de_ui *ui, de_entity graph, de_ui_graph_hit *from,
                                     bool *valid);
 DE_API de_ui_node_graph_stats de_ui_node_graph_last_stats(const de_ui *ui, de_entity graph);
+
+/* ---------- Forms: validation, context menu, sheet, autocomplete (DENG-934) ----------
+ * Four form pieces built on the popup and focus systems. All are headless-testable: they read
+ * the shared pointer route (mouse, touch and injected pointers) and the focus system.
+ */
+
+/** Validation state of a form field. */
+typedef enum de_ui_validation {
+    DE_UI_VALIDATION_NONE,    /**< no state: no border, no message */
+    DE_UI_VALIDATION_VALID,   /**< green border; the message, if any, is shown */
+    DE_UI_VALIDATION_WARNING, /**< amber border and message */
+    DE_UI_VALIDATION_ERROR    /**< red border and message */
+} de_ui_validation;
+
+/** A form field. Put it on the field's container (for example a column that holds a label and a
+ * text input). The UI adds one inline message text node as the container's last child. It shows
+ * `message` (a loc id) when the state is not NONE and the message is set, else it is hidden.
+ * The message node has the style class "ui_field_valid", "ui_field_warning" or
+ * "ui_field_error". The UI draws a state border around `control` (the container when `control`
+ * is null). The app runs the validation itself and writes the result here or with
+ * de_ui_form_field_set(). */
+typedef struct DeUiFormField {
+    u32 state;          /**< de_ui_validation */
+    de_name message;    /**< loc id of the inline message; empty for none */
+    de_entity control;  /**< the control that gets the border; null = the container */
+} DeUiFormField;
+/** Set the state and message of a field, adding DeUiFormField when missing. False when
+ * `entity` is not a UI node or `state` is out of range. */
+DE_API bool de_ui_form_field_set(de_ui *ui, de_entity entity, de_ui_validation state,
+                                 de_name message);
+/** The state of a field; NONE when `entity` has no DeUiFormField. */
+DE_API de_ui_validation de_ui_form_field_get(const de_ui *ui, de_entity entity);
+
+#define DE_UI_MENU_ITEM_MAX 16
+/** A context menu on any UI node. It opens on a right-click over the node, on a long press
+ * (the pointer held still for `hold` seconds), on Shift+F10 or the Menu key while the node has
+ * focus, or with de_ui_context_menu_open(). The menu is a modal popup: focus moves to the first
+ * enabled item and stays in the menu. Up and Down move between items (Home and End go to the
+ * first and last), Return selects, and Escape or a press outside closes it and restores focus.
+ * Choosing an item sends DE_UI_EV_MENU_SELECT and closes the menu. A node with no widget tag
+ * gets the "panel" tag so the pointer can hit it. */
+typedef struct DeUiContextMenu {
+    de_name items[DE_UI_MENU_ITEM_MAX]; /**< item labels (loc ids); also the event action */
+    u32 item_count;
+    u32 disabled; /**< bit i set: item i is shown but cannot be chosen */
+    f32 hold;     /**< long-press time in seconds: 0 = 0.5 s, negative = no long press */
+} DeUiContextMenu;
+/** Open the menu of `target`. `at` is a point in UI pixels (the pointer space); a negative x
+ * places the menu below the target. False when `target` has no items. */
+DE_API bool de_ui_context_menu_open(de_ui *ui, de_entity target, de_vec2 at);
+DE_API void de_ui_context_menu_close(de_ui *ui, de_entity target);
+DE_API bool de_ui_context_menu_is_open(const de_ui *ui, de_entity target);
+
+/** A modal sheet. The DeUiModalSheet node becomes a full-screen modal layer while `open` is true:
+ * it covers the safe area, draws `scrim` behind its children and traps focus in them. Lay out
+ * the sheet panel as a child (for example with justify END for a bottom sheet). Focus moves to
+ * the first focusable child and goes back to the previous focus when the sheet closes. When
+ * `dismissible` is true, Escape and a tap on the scrim (outside every child) set `open` to false
+ * and send DE_UI_EV_DISMISS; when false, only the app closes it. Put the sheet at the top
+ * level or under a parent that does not clip. */
+typedef struct DeUiModalSheet {
+    bool open;
+    bool dismissible;
+    de_vec4 scrim; /**< scrim colour; all zero = translucent black */
+} DeUiModalSheet;
+/** Open or close a sheet. Closing does not send DE_UI_EV_DISMISS. */
+DE_API bool de_ui_modal_sheet_set_open(de_ui *ui, de_entity sheet, bool open);
+
+#define DE_UI_COMPLETE_MAX 8
+#define DE_UI_COMPLETE_TEXT 64
+/** Autocomplete for a text input. Add DeUiAutocomplete to the text input. When the text changes
+ * (DE_UI_EV_CHANGED), give the suggestions with de_ui_autocomplete_set(). A popup below the
+ * input lists them. While it is open and the input has focus, Up and Down move the highlight,
+ * Return accepts the highlighted suggestion (with no highlight, Return submits as usual), and
+ * Escape closes the list. A click or tap on a suggestion accepts it. Accepting replaces the
+ * byte span [start, end) of the text with the suggestion, puts the caret after it, closes the
+ * list and sends DE_UI_EV_COMPLETE, then DE_UI_EV_CHANGED. The list also closes when the input
+ * loses focus. */
+typedef struct DeUiAutocomplete {
+    u32 max_visible; /**< rows shown; 0 = all (at most DE_UI_COMPLETE_MAX) */
+} DeUiAutocomplete;
+/** Replace the suggestions of `input` (UTF-8, each cut to DE_UI_COMPLETE_TEXT - 1 bytes on a
+ * code point boundary, at most DE_UI_COMPLETE_MAX). `start` and `end` are the byte span that
+ * an accepted suggestion replaces; they clamp to the text. A count of 0 closes the list. */
+DE_API bool de_ui_autocomplete_set(de_ui *ui, de_entity input, const de_str *items, u32 count,
+                                   u32 start, u32 end);
+/** The highlighted suggestion, or UINT32_MAX when there is none or the list is closed. */
+DE_API u32 de_ui_autocomplete_highlight(const de_ui *ui, de_entity input);
 
 /* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
  * The UI routes the mouse (and touch through de_input pointer emulation) by itself each
