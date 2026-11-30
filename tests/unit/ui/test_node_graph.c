@@ -2,11 +2,13 @@
  * PFL-R31 rule editor and the PFL-R32 flow editor). Headless: synthetic mouse, touch (pointer
  * emulation and raw two-finger gestures), injected touch and pen, and keyboard input. */
 #include "ui_test_util.h"
+#include "style_test_util.h"
 #include "ui/widgets/advanced_internal.h"
 #include "ui/widgets/widgets_internal.h"
 #include "../input/input_test_util.h"
 #include <stdio.h>
 #define NONE DE_UI_GRAPH_NONE
+#define EXPECT_F32_EQ(a, b) EXPECT_TRUE((a) == (b))
 #define MAX_NODES 16u
 #define MAX_EDGES 16u
 
@@ -234,6 +236,39 @@ static de_ui_node_graph_stats draw(graph_fx *f) {
 
 /* ---------- Pan and zoom maths ---------- */
 
+/* DENG-972: the canvas, node, port, edge and wire colours and the title colour come from the
+ * node_graph classes in default_style.toml, and a theme sheet overrides them. */
+TEST_F(ui_node_graph, default_style_sets_the_graph_classes_and_a_sheet_overrides_it, graph_fx) {
+    de_ui *ui = f->base.ui;
+    const char *fills[] = {"ui_graph_canvas", "ui_graph_node",      "ui_graph_header",
+                           "ui_graph_selected", "ui_graph_port_in", "ui_graph_port_out",
+                           "ui_graph_edge",   "ui_graph_wire",      "ui_graph_wire_valid",
+                           "ui_graph_wire_invalid", "ui_graph_marquee"};
+    for (u32 i = 0; i < 11; ++i) {
+        de_vec4 bg = {9, 9, 9, 9};
+        EXPECT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, fills[i], &bg, NULL,
+                                              NULL));
+        EXPECT_TRUE(bg.x != 9.f);
+    }
+    de_vec4 title = {0}, line = {0};
+    EXPECT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_title", NULL,
+                                          NULL, &title));
+    EXPECT_TRUE(title.w > .9f);
+    EXPECT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_hot", NULL,
+                                          &line, NULL));
+    EXPECT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_error", NULL,
+                                          &line, NULL));
+    ASSERT_EQ(style_install(ui, "[style.\"node_graph.ui_graph_canvas\"]\nbackground = \"#00ff00\"\n"),
+              DE_OK);
+    de_vec4 bg = {0}, grid = {7, 7, 7, 7};
+    ASSERT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_canvas", &bg,
+                                          &grid, NULL));
+    EXPECT_F32_EQ(bg.y, 1.f);
+    EXPECT_F32_EQ(grid.x, 7.f); /* not set by the sheet: the fallback stays */
+    EXPECT_FALSE(de_ui__style_class_colors(ui, DE_UI_WIDGET_NODE_GRAPH, "ui_graph_node", &bg,
+                                           NULL, NULL));
+    EXPECT_EQ(draw(f).quads > 0, true); /* draws with the sheet and the fallbacks */
+}
 TEST_F(ui_node_graph, pan_zoom_mapping_and_clamps, graph_fx) {
     de_ui *ui = f->base.ui;
     de_vec2 s = de_ui_node_graph_to_screen(ui, f->graph, (de_vec2){10, 20});

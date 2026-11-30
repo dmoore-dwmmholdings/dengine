@@ -1,6 +1,7 @@
 /* DENG-933: the virtualized data grid (PFL-R86.AC1; serves PFL-R19.AC3 bulk edit and PFL-R20.AC2
  * CSV errors by row and column). Headless: synthetic mouse, touch, keyboard and text input. */
 #include "ui_test_util.h"
+#include "style_test_util.h"
 #include "ui/widgets/advanced_internal.h"
 #include "ui/widgets/widgets_internal.h"
 #include "../input/input_test_util.h"
@@ -445,6 +446,87 @@ TEST_F(ui_data_grid, return_edits_and_commits, grid_fx) {
     key(f, DE_KEY_DOWN, 0);
     de_ui_data_grid_cursor(f->base.ui, f->grid, &c);
     EXPECT_EQ(c.row, 4u);
+}
+/* DENG-965: a typed printable character opens the editor on the cursor cell, replacing its text. */
+TEST_F(ui_data_grid, typing_opens_the_editor_with_the_typed_text, grid_fx) {
+    click(f, cell_at(f, 2, 1), 0);
+    frame(f);
+    input_test_text(f->input, "Q");
+    frame(f);
+    frame(f);
+    de_ui_data_grid_cell c;
+    ASSERT_TRUE(de_ui_data_grid_editing(f->base.ui, f->grid, &c));
+    EXPECT_EQ(c.row, 2u);
+    EXPECT_EQ(c.column, 1u);
+    de_entity ed = editor(f);
+    ASSERT_TRUE(ed.bits);
+    de_str now = de_ui_text_input_get(f->base.ui, ed);
+    EXPECT_TRUE(now.len == 1 && now.ptr[0] == 'Q');
+    EXPECT_EQ(de_ui_focused(f->base.ui).bits, ed.bits);
+    type_into(f, ed, "Qux");
+    frame(f);
+    key(f, DE_KEY_RETURN, 0);
+    EXPECT_EQ(f->data.commits, 1u);
+    EXPECT_STREQ(f->data.last_text, "Qux");
+    EXPECT_EQ(f->data.last_row, 2u);
+    EXPECT_EQ(f->data.last_column, 1u);
+}
+TEST_F(ui_data_grid, typing_does_not_edit_read_only_or_uneditable_or_shortcut_keys, grid_fx) {
+    /* Column 2 is not editable. */
+    click(f, cell_at(f, 1, 2), 0);
+    frame(f);
+    input_test_text(f->input, "x");
+    frame(f);
+    frame(f);
+    EXPECT_FALSE(de_ui_data_grid_editing(f->base.ui, f->grid, NULL));
+    /* A read-only grid ignores typing. */
+    click(f, cell_at(f, 1, 0), 0);
+    grid_edit(f)->read_only = true;
+    frame(f);
+    input_test_text(f->input, "x");
+    frame(f);
+    frame(f);
+    EXPECT_FALSE(de_ui_data_grid_editing(f->base.ui, f->grid, NULL));
+    grid_edit(f)->read_only = false;
+    /* Space is the selection key and a Ctrl chord is a shortcut: neither opens the editor. */
+    input_test_text(f->input, " ");
+    frame(f);
+    frame(f);
+    EXPECT_FALSE(de_ui_data_grid_editing(f->base.ui, f->grid, NULL));
+    input_test_key(f->input, DE_KEY_LCTRL, true);
+    input_test_text(f->input, "c");
+    frame(f);
+    input_test_key(f->input, DE_KEY_LCTRL, false);
+    frame(f);
+    EXPECT_FALSE(de_ui_data_grid_editing(f->base.ui, f->grid, NULL));
+}
+/* DENG-967: the grid colours come from the data_grid classes in default_style.toml. */
+TEST_F(ui_data_grid, default_style_sets_every_grid_class_and_a_sheet_overrides_it, grid_fx) {
+    de_ui *ui = f->base.ui;
+    const char *classes[] = {"ui_grid_header", "ui_grid_cell",  "ui_grid_selected",
+                             "ui_grid_cursor", "ui_grid_error", "ui_grid_editor"};
+    for (u32 i = 0; i < 6; ++i) {
+        de_vec4 bg = {9, 9, 9, 9}, line = {9, 9, 9, 9};
+        EXPECT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, classes[i], &bg, &line,
+                                              NULL));
+        EXPECT_TRUE(bg.x != 9.f || line.x != 9.f); /* the built-in sheet set one of them */
+    }
+    de_vec4 cursor = {0}, untouched = {5, 5, 5, 5};
+    ASSERT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_cursor", &untouched,
+                                          &cursor, NULL));
+    EXPECT_F32_EQ(untouched.x, 5.f); /* background not set by the cursor class */
+    EXPECT_TRUE(cursor.w > .9f);
+    ASSERT_EQ(style_install(ui, "[style.\"data_grid.ui_grid_cursor\"]\nborder_color = \"#ff0000\"\n"),
+              DE_OK);
+    ASSERT_TRUE(de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_cursor", NULL,
+                                          &cursor, NULL));
+    EXPECT_F32_EQ(cursor.x, 1.f);
+    EXPECT_F32_EQ(cursor.y, 0.f);
+    /* A class the sheet does not set leaves the caller's fallback. */
+    EXPECT_FALSE(de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_error", &untouched,
+                                           NULL, NULL));
+    EXPECT_F32_EQ(untouched.x, 5.f);
+    ui_frame(&f->base); /* the grid still draws from the sheet */
 }
 TEST_F(ui_data_grid, rejected_commit_keeps_editor_and_escape_cancels, grid_fx) {
     f->data.reject = true;

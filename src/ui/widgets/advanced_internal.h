@@ -67,6 +67,7 @@ typedef struct de_ui_grid_state {
     f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
     u32 edit_row, edit_column;
     bool edit_pending, edit_live, edit_error;
+    char edit_seed[32]; /* DENG-965: text typed to open the editor; replaces the cell text */
     /* Pointer press. zone: 0 none, 1 header, 2 body. */
     de_vec2 press_at;
     f32 press_offset;

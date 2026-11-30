@@ -4,6 +4,7 @@
  * column and reads its text from the app's source only when it is bound to a new row. The grid
  * holds no data and does no sorting. */
 #include "advanced_internal.h"
+#include "ui/style/stylesheet_internal.h"
 #include <math.h>
 #include <string.h>
 #define DEFAULT_ROW_HEIGHT 28.f
@@ -258,6 +259,7 @@ static void close_edit(de_ui *ui, de_entity e, bool refocus) {
     de_entity editor = s->editor;
     s->editor = (de_entity){0};
     s->edit_live = s->edit_pending = s->edit_error = false;
+    s->edit_seed[0] = '\0';
     if (editor.bits && de_entity_alive(ui->world, editor)) {
         de_ui__input_cancel(ui, editor);
         if (de_ui_focused(ui).bits == editor.bits)
@@ -359,6 +361,13 @@ static void open_editor(de_ui *ui, de_entity e) {
         *label = (DeUiText){.style = font};
     de_entity_add(ui->world, editor, a->input);
     de_entity_add(ui->world, editor, ui->widgets->focusable);
+    de_ui_grid_state *seeded = state_of(ui, e);
+    if (seeded->edit_seed[0]) {
+        len = strnlen(seeded->edit_seed, sizeof seeded->edit_seed - 1);
+        memcpy(text, seeded->edit_seed, len);
+        text[len] = '\0';
+        seeded->edit_seed[0] = '\0';
+    }
     if (de_ui_text_input_set(ui, editor, (de_str){text, len}) != DE_OK)
         de_error_clear();
     de_ui__input_submit(ui, editor);
@@ -1012,9 +1021,22 @@ void de_ui__grid_frame(de_ui *ui, de_entity e) {
         (void)rows_op(ui, e, 0, rows, DE_UI_GRID_SET, NULL, &changed);
     if (changed)
         notify_select(ui, e);
-    if (de_key_pressed(in, DE_KEY_RETURN) || de_key_pressed(in, DE_KEY_F2))
+    if (de_key_pressed(in, DE_KEY_RETURN) || de_key_pressed(in, DE_KEY_F2)) {
         if (de_ui_data_grid_begin_edit(ui, e, (de_ui_data_grid_cell){row, column}) != DE_OK)
             de_error_clear();
+        return;
+    }
+    /* DENG-965: typing a printable character opens the editor with that text (as in a
+     * spreadsheet). Space stays the selection key; Ctrl or Cmd chords are shortcuts. */
+    de_text_input_state typed;
+    de_text_input_get(in, &typed);
+    const unsigned char *t = (const unsigned char *)typed.text;
+    if (!ctrl && t && t[0] > ' ' && t[0] != 0x7f && typed.text_bytes < sizeof s->edit_seed) {
+        if (de_ui_data_grid_begin_edit(ui, e, (de_ui_data_grid_cell){row, column}) != DE_OK)
+            de_error_clear();
+        else
+            memcpy(state_of(ui, e)->edit_seed, typed.text, typed.text_bytes + 1u);
+    }
 }
 void de_ui__grid_release_map(de_ui *ui) {
     de_ui_advanced *a = ui->advanced;
@@ -1048,14 +1070,23 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
     f32 sc = ui->scale;
     de_entity focus = de_ui_focused(ui);
     bool focused = focus.bits == owner.bits || (s->editor.bits && focus.bits == s->editor.bits);
-    de_vec4 none = {0}, select_fill = {.20f, .35f, .60f, .55f}, cursor = {.45f, .65f, 1, 1},
+    de_vec4 none = {0};
+    /* Fallbacks match the pre-DENG-967 look; default_style.toml sets them (classes ui_grid_*). */
+    de_vec4 select_fill = {.20f, .35f, .60f, .55f}, cursor = {.45f, .65f, 1, 1},
             error = {.9f, .3f, .3f, 1};
+    de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_selected", &select_fill, NULL,
+                              NULL);
+    de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_cursor", NULL, &cursor, NULL);
+    de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_error", NULL, &error, NULL);
     bool column_selected =
         part->column < DE_UI_GRID_COLUMN_MAX && (s->columns_selected >> part->column & 1u);
     switch (part->kind) {
     case DE_UI__GRID_HEADER_CELL: {
-        de_ui__emit_rect(em, r, (de_vec4){.14f, .16f, .22f, 1}, (de_vec4){.25f, .28f, .35f, 1},
-                         sc, 0);
+        de_vec4 fill = {.14f, .16f, .22f, 1}, line = {.25f, .28f, .35f, 1},
+                arrow = {.8f, .85f, .95f, 1};
+        de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_header", &fill, &line,
+                                  &arrow);
+        de_ui__emit_rect(em, r, fill, line, sc, 0);
         if (column_selected)
             de_ui__emit_rect(em, r, select_fill, none, 0, 0);
         if (part->column == g->sort_column && g->sort != DE_UI_GRID_SORT_NONE) {
@@ -1067,7 +1098,7 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
                 de_ui__emit_rect(em,
                                  (de_vec4){cx - half, cy - 3 * step + (f32)i * step * 1.5f,
                                            2 * half, step * 1.5f},
-                                 (de_vec4){.8f, .85f, .95f, 1}, none, 0, 0);
+                                 arrow, none, 0, 0);
             }
         }
         break;
@@ -1078,6 +1109,11 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
             row_e.bits ? de_entity_get_const(ui->world, row_e, ui->advanced->grid_row) : NULL;
         if (!row || !row->bound)
             break;
+        de_vec4 fill = {0}, line = {0};
+        if (de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_cell", &fill, &line,
+                                      NULL) &&
+            (fill.w > 0 || line.w > 0))
+            de_ui__emit_rect(em, r, fill, line, line.w > 0 ? sc : 0, 0);
         if (column_selected || ranges_contain(s, row->row))
             de_ui__emit_rect(em, r, select_fill, none, 0, 0);
         if (part->flags & DE_UI_GRID_CELL_ERROR)
@@ -1086,10 +1122,12 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
             de_ui__emit_rect(em, r, none, cursor, 1.5f * sc, 0);
         break;
     }
-    case DE_UI__GRID_EDITOR:
-        de_ui__emit_rect(em, r, (de_vec4){.06f, .07f, .1f, 1}, s->edit_error ? error : cursor,
-                         1.5f * sc, 0);
+    case DE_UI__GRID_EDITOR: {
+        de_vec4 fill = {.06f, .07f, .1f, 1};
+        de_ui__style_class_colors(ui, DE_UI_WIDGET_DATA_GRID, "ui_grid_editor", &fill, NULL, NULL);
+        de_ui__emit_rect(em, r, fill, s->edit_error ? error : cursor, 1.5f * sc, 0);
         break;
+    }
     default:
         break;
     }
