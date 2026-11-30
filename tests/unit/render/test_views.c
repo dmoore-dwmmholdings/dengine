@@ -644,6 +644,67 @@ TEST_F(views, render_scale_independent, vfx) {
     stop(f);
 }
 
+/* DENG-1113: render_scale above 1 supersamples, only without a temporal upscaler. */
+TEST_F(views, render_scale_supersample, vfx) {
+    start(f, DE_GPU_NULL);
+    de_render_settings s = de_renderer_get_settings(f->r);
+    s.upscaler = DE_UPSCALE_NONE;
+    s.render_scale = 2.0f;
+    de_renderer_set_settings(f->r, &s);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(f->r).render_scale, 2.0f, 0.0);
+    const de_view l = view(f, "left", 0, 0, 0.5f, 1, 0, (de_gpu_texture){0});
+    const de_view r = view(f, "right", 0.5f, 0, 0.5f, 1, 1, (de_gpu_texture){0});
+    (void)camera(f, l, 0.0);
+    (void)camera(f, r, 1.0);
+    de_view_set_render_scale(f->r, r, 1.5f);
+    ASSERT_EQ(frame(f), DE_OK);
+    de__view_info il = info(f, l), ir = info(f, r);
+    EXPECT_EQ(il.width, 1280u);
+    EXPECT_EQ(il.height, 1440u);
+    EXPECT_EQ(il.viewport_px[2], 640u); /* box-filtered back to its viewport */
+    EXPECT_EQ(ir.width, 960u);
+    EXPECT_EQ(ir.height, 1080u);
+    /* A per-view scale above the maximum is clamped to it. */
+    de_view_set_render_scale(f->r, r, 8.0f);
+    ASSERT_EQ(frame(f), DE_OK);
+    ir = info(f, r);
+    EXPECT_EQ(ir.width, 1280u);
+    /* With a temporal upscaler the scale stops at 1. */
+    s.upscaler = DE_UPSCALE_TAA;
+    de_renderer_set_settings(f->r, &s);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(f->r).render_scale, 1.0f, 0.0);
+    ASSERT_EQ(frame(f), DE_OK);
+    il = info(f, l);
+    EXPECT_EQ(il.width, 640u);
+    EXPECT_EQ(il.height, 720u);
+    stop(f);
+}
+
+/* DENG-1113: FXAA is opt-in; frames render with it on, with and without supersampling. */
+TEST_F(views, fxaa_opt_in, vfx) {
+    start(f, DE_GPU_NULL);
+    de_render_settings s = de_renderer_get_settings(f->r);
+    EXPECT_EQ(s.aa, DE_AA_NONE);
+    const de_view l = view(f, "left", 0, 0, 1, 1, 0, (de_gpu_texture){0});
+    (void)camera(f, l, 0.0);
+    s.upscaler = DE_UPSCALE_NONE;
+    s.aa = DE_AA_FXAA;
+    de_renderer_set_settings(f->r, &s);
+    EXPECT_EQ(de_renderer_get_settings(f->r).aa, DE_AA_FXAA);
+    for (u32 k = 0; k < 3; ++k)
+        ASSERT_EQ(frame(f), DE_OK);
+    s.render_scale = 2.0f;
+    de_renderer_set_settings(f->r, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, l).width, 2560u);
+    /* An out-of-range value is off. */
+    s.aa = (de_antialias)7;
+    de_renderer_set_settings(f->r, &s);
+    EXPECT_EQ(de_renderer_get_settings(f->r).aa, DE_AA_NONE);
+    ASSERT_EQ(frame(f), DE_OK);
+    stop(f);
+}
+
 TEST_F(views, graph_cache_steady_state, vfx) {
     start(f, DE_GPU_NULL);
     de_gpu_texture t = de_gpu_texture_create(

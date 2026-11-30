@@ -110,6 +110,9 @@ typedef enum de__view_slot {
 
 /** Order of the tonemapper inside DE__VIEW_SLOT_POST (DE_HOOK_BEFORE/AFTER_TONEMAP sit there). */
 #define DE__VIEW_ORDER_TONEMAP 70
+/** Order of FXAA inside DE__VIEW_SLOT_POST: after the tonemapper (and DE_HOOK_AFTER_TONEMAP), on
+ * display-linear colour (DENG-1113). */
+#define DE__VIEW_ORDER_FXAA (DE__VIEW_ORDER_TONEMAP + 10)
 /** Order of the engine's UI composite inside DE__VIEW_SLOT_OUTPUT (DE_HOOK_UI runs after it). */
 #define DE__VIEW_ORDER_UI 0
 
@@ -314,6 +317,17 @@ bool de__view_valid(const de_renderer *r, de_view v);
 
 void de__views_prepare_pixels(de_renderer *r);
 void de__views_freeze(de_renderer *r, struct de__render_world_frame *world);
+
+/* ---------- FXAA (DENG-1113; src/render/post/fxaa.c) ---------- */
+
+typedef struct de__fxaa de__fxaa;
+/**
+ * Creates FXAA and registers its stage "post.fxaa" (DE__VIEW_ORDER_FXAA). The stage filters the
+ * tonemapped colour of a lit view whose effective settings have aa = DE_AA_FXAA and that runs no
+ * temporal upscaler. The shader and pipeline are made at first use.
+ */
+de_result de__fxaa_create(de_renderer *r, de__fxaa **out);
+void de__fxaa_destroy(de_renderer *r, de__fxaa *f);
 
 DE_EXTERN_C_END
 

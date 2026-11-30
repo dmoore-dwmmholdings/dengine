@@ -20,6 +20,7 @@ de_add_module(
         post/tonemap.c
         post/jitter.c
         post/taa.c
+        post/fxaa.c
         upscale/upscaler.c
     DEPS gpu asset ecs task
 )

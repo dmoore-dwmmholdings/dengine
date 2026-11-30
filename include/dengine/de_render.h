@@ -36,6 +36,17 @@ typedef enum de_upscaler {
     DE_UPSCALE_METALFX,
     DE_UPSCALE_AUTO
 } de_upscaler;
+/**
+ * Spatial anti-aliasing (DENG-1113). It runs on the tonemapped colour at the internal resolution,
+ * only when no temporal upscaler runs (`upscaler` None, or a view the upscaler skips); TAA and the
+ * vendor upscalers anti-alias already. DE_AA_NONE (zero) is the default in every preset.
+ */
+typedef enum de_antialias {
+    DE_AA_NONE, /**< no spatial pass */
+    DE_AA_FXAA  /**< FXAA (luma edge search, one pass) */
+} de_antialias;
+/** The largest `render_scale`: 2.0 (2 x 2 supersampling), with `upscaler` None only. */
+#define DE_RENDER_SCALE_MAX 2.0f
 typedef enum de_gi_mode { DE_GI_STATIC_PROBES, DE_GI_SCREEN_SPACE, DE_GI_RT } de_gi_mode;
 
 /** Linear-output UI calibration. Scene-linear1 denotes paper-white nits in HDR mode.
@@ -58,12 +69,17 @@ typedef struct de_render_settings {
     /** Ray-traced replacements of the Base effects (SPEC §12.8); all false at DE_TIER_BASE. */
     bool rt_shadows, rt_ao, rt_reflections, rt_gi, rt_refraction;
     de_upscaler upscaler;
-    f32 render_scale;          /**< 0.33..1.0 of the output resolution */
+    /** 0.33..1.0 of the output resolution; up to DE_RENDER_SCALE_MAX (supersampling) when
+     * `upscaler` is DE_UPSCALE_NONE. Above 1.0 the view's output is box-filtered down into its
+     * viewport, and the internal size is limited to a pixel budget (smaller on devices with
+     * less than 8 GiB of GPU memory) and to 16384 per side, keeping the aspect ratio. */
+    f32 render_scale;
     f32 dynamic_res_target_ms; /**< 0 = off */
     bool path_tracer;          /**< reference mode; requires the RT tier */
     u32 path_max_bounces;      /**< 1..64 */
     de_gi_mode gi_mode;        /**< Static volumes, screen-space plus volumes, or reserved RT. */
     de_ui_output_calibration ui_output; /**< Copied with the frame settings. */
+    de_antialias aa; /**< spatial AA (DENG-1113); DE_AA_NONE in every preset */
 } de_render_settings;
 
 /**
@@ -96,10 +112,11 @@ DE_API de_render_settings de_render_settings_auto(de_renderer *r);
  * `r.ao_quality`, `r.reflection_quality`, `r.gi_quality`, `r.volumetric_quality`,
  * `r.sss_quality` (off .. ultra), `r.rt_shadows`, `r.rt_ao`, `r.rt_reflections`, `r.rt_gi`,
  * `r.rt_refraction`, `r.upscaler`, `r.render_scale`, `r.dynamic_res_target_ms`, `r.path_tracer`,
- * `r.path_max_bounces`. Choosing a preset in `r.quality` sets every per-effect value; changing a
- * per-effect cvar makes `r.quality` name the preset the settings now equal, or "custom". The
- * renderer writes the settings it applies (clamped) back to the per-effect cvars. With several
- * renderers in one process, only the first one created reads and writes the cvars.
+ * `r.path_max_bounces`, `r.aa` (none, fxaa). Choosing a preset in `r.quality` sets every
+ * per-effect value; changing a per-effect cvar makes `r.quality` name the preset the settings now
+ * equal, or "custom". The renderer writes the settings it applies (clamped) back to the
+ * per-effect cvars. With several renderers in one process, only the first one created reads and
+ * writes the cvars.
  */
 typedef struct de_renderer_desc {
     de_gpu_device *device; /**< required; must meet the Base tier (de_gpu_evaluate_tier) */
@@ -224,7 +241,8 @@ DE_API void de_renderer_attach(de_renderer *r, de_world *w);
  * Requests new settings; they apply at the next de_renderer_render_frame. Clamped to the device:
  * RT tier only with ray tracing (hardware or API only) and inline ray queries; at the Base tier
  * every `rt_*` and `path_tracer` are false; qualities and the upscaler outside their enums
- * become Off and Auto; `render_scale` 0.33..1.0 (NaN: 1.0); `dynamic_res_target_ms` >= 0;
+ * become Off and Auto; `render_scale` 0.33..1.0, or 0.33..DE_RENDER_SCALE_MAX with `upscaler`
+ * None (NaN: 1.0); `aa` outside its enum becomes None; `dynamic_res_target_ms` >= 0;
  * `path_max_bounces` 1..64. Writes the cvars (`r.tier`, `r.quality` = the matching preset or
  * "custom", and the per-effect ones). Main thread.
  */
@@ -253,9 +271,10 @@ DE_API de_result de_renderer_render_frame(de_renderer *r);
  * with the aspect ratio of the view's viewport.
  *
  * Each frame the views render in `order` (lower first; equal orders in creation order), then their
- * outputs are scaled (bilinear) into their viewports on the swapchain (or the renderer's offscreen
- * target). A render-to-texture view writes its `target` and leaves it in DE_ACCESS_SHADER_READ, so
- * a view with a higher `order`, or a material, can sample it in the same frame.
+ * outputs are scaled into their viewports on the swapchain (or the renderer's offscreen target):
+ * bilinear when enlarged or the same size, a box filter when reduced (render_scale above 1). A
+ * render-to-texture view writes its `target` and leaves it in DE_ACCESS_SHADER_READ, so a view
+ * with a higher `order`, or a material, can sample it in the same frame.
  *
  * Until the visibility buffer (S13) a view only clears to a debug colour hashed from its name.
  * Changes made with these functions apply from the next de_renderer_render_frame. Main thread
@@ -387,7 +406,8 @@ DE_API de_view de_renderer_main_view(const de_renderer *r);
 DE_API void de_view_set_settings(de_renderer *r, de_view v, const de_render_settings *s);
 /**
  * Sets the view's internal resolution scale, which overrides `render_scale` of its settings
- * (clamped to 0.33..1.0 like the settings). 0, a negative value or NaN: the settings' value again.
+ * (clamped like the settings: up to DE_RENDER_SCALE_MAX with upscaler None, else 1.0). 0, a
+ * negative value or NaN: the settings' value again.
  */
 DE_API void de_view_set_render_scale(de_renderer *r, de_view v, f32 scale);
 /** The settings the view renders with: its own or the renderer's, its render_scale, the
