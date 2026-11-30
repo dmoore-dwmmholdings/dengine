@@ -11,6 +11,7 @@
 #include "host/engine_internal.h"
 #include "host/host_crash.h" /* DENG-96 */
 #include "host/host_packs.h" /* DENG-213 */
+#include "host/window_log.h" /* DENG-1000 */
 
 #include <dengine/de_debug.h>
 #include <dengine/de_anim.h>
@@ -388,6 +389,8 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
                    err ? err->message : "unknown error");
             de_error_clear();
         }
+        /* DENG-1000: once at startup; the loop logs each resize and safe-area change. */
+        de__window_log_metrics(e->log_host, e->pub.window, "startup");
     }
 
     DE_LOG(DE_LOG_DEBUG, e->log_host, "engine created: %u frame workers%s",

@@ -90,6 +90,9 @@ target_sources(de_host PRIVATE host_crash.h host_crash.c)
 # DENG-789: so does Release, which has no cooker.
 target_sources(de_host PRIVATE host_packs.h host_packs.c)
 
+# DENG-1000: the drawable, window and safe-area log line (startup, resize, safe-area change).
+target_sources(de_host PRIVATE window_log.h window_log.c)
+
 # DENG-285: the D3D12 Agility SDK runtime (D3D12Core.dll, d3d12SDKLayers.dll) goes into D3D12/
 # next to the host executable, which exports D3D12SDKVersion / D3D12SDKPath (exe/dengine_main.c).
 # A no-op without the D3D12 backend (third_party/d3d12_agility/CMakeLists.txt).
