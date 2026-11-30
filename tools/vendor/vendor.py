@@ -64,6 +64,7 @@ ALLOWED_LICENSES = {
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",  # Slang
     "Unicode-3.0",  # CLDR data (DENG-2 addendum)
+    "blessing",  # SQLite: public domain with the SQLite blessing (DENG-938, Disegno DBE-R1)
 }
 
 # Licences of binaries that the tests may download and run, but that may not be shared or
