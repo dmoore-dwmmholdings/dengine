@@ -29,6 +29,12 @@ if(TARGET de_backend)
         SOURCES test_session_udp.c count21_plugin.c
         LIBS de_backend
         TIMEOUT 120)
+    # DENG-1088: LAN discovery and join tickets. DNS-SD is the in-process fake (fake_mdns.c): no
+    # multicast, nothing on port 5353. Ticket and session traffic on 127.0.0.1, ephemeral ports.
+    de_add_test(NAME session_lan
+        SOURCES test_session_lan.c fake_mdns.c count21_plugin.c
+        LIBS de_backend
+        TIMEOUT 120)
     # DENG-1089: the session host service and `de-session-host` (config, health, clean stop). The
     # executable is started as a child process on POSIX hosts (127.0.0.1, ephemeral ports).
     de_add_test(NAME session_service

@@ -45,12 +45,21 @@
 #                     (default: game.toml orientations, else DE_IOS_ORIENTATIONS).
 #   IPAD_ORIENTATIONS UISupportedInterfaceOrientations~ipad, same names (default: game.toml
 #                     orientations, else DE_IOS_IPAD_ORIENTATIONS).
+#   LAN_DISCOVERY     (option) The app finds or hosts LAN sessions over Bonjour
+#                     (de_session_lan.h, DENG-1088): writes NSLocalNetworkUsageDescription and
+#                     NSBonjourServices. Without both keys iOS 14+ blocks the browse and the
+#                     advert. Implied by LOCAL_NETWORK_USAGE or BONJOUR_SERVICES.
+#   LOCAL_NETWORK_USAGE The text of the local network permission prompt (default: "<display
+#                     name> finds and hosts games on your local network.").
+#   BONJOUR_SERVICES  The service types in NSBonjourServices (default: _dengine-lan._udp, the
+#                     DE_SESSION_LAN_SERVICE_TYPE of de_session_lan.h).
 #   ASSET_CATALOG     An .xcassets directory (default: cmake/ios/Assets.xcassets, the engine's
 #                     placeholder icon and launch colour). NONE: no catalog and no icon.
 #   APP_ICON          The app icon set in the catalog (default: AppIcon).
 #   LAUNCH_STORYBOARD A launch .storyboard (cmake/ios/LaunchScreen.storyboard is a plain one).
 #   INFO_PLIST        An Info.plist template (configure_file @ONLY, with the DE_IOS_ variables
-#                     that the default template uses).
+#                     that the default template uses). Keep @DE_IOS_LOCAL_NETWORK_XML@ in it for
+#                     LAN_DISCOVERY.
 #   ENTITLEMENTS      An entitlements template (default: cmake/ios/Entitlements.plist.in).
 #   RESOURCES         Files copied to the bundle root after every link (absolute, or relative to
 #                     the calling CMakeLists.txt). Generated files are fine: name their target in
@@ -264,6 +273,37 @@ endfunction()
 # game.toml `orientations` applies to the iPhone and the iPad list alike (iOS never rotates an
 # iPhone to upside-down portrait, whatever the list says). Sets DE_IOS_REQUIRES_FULLSCREEN_XML,
 # DE_IOS_ORIENTATIONS_XML and DE_IOS_IPAD_ORIENTATIONS_XML in the caller's scope.
+# DENG-1088: the local network keys. Sets DE_IOS_LOCAL_NETWORK_XML in the caller's scope (empty
+# unless LAN_DISCOVERY, LOCAL_NETWORK_USAGE or BONJOUR_SERVICES is given).
+function(de__ios_local_network_plist target display_name)
+    cmake_parse_arguments(PARSE_ARGV 2 L "LAN_DISCOVERY" "LOCAL_NETWORK_USAGE" "BONJOUR_SERVICES")
+    set(xml "")
+    if(L_LAN_DISCOVERY OR L_LOCAL_NETWORK_USAGE OR L_BONJOUR_SERVICES)
+        set(usage "${L_LOCAL_NETWORK_USAGE}")
+        if(usage STREQUAL "")
+            set(usage "${display_name} finds and hosts games on your local network.")
+        endif()
+        string(REPLACE "&" "&amp;" usage "${usage}")
+        string(REPLACE "<" "&lt;" usage "${usage}")
+        string(REPLACE ">" "&gt;" usage "${usage}")
+        set(services "${L_BONJOUR_SERVICES}")
+        if(NOT services)
+            set(services "_dengine-lan._udp")
+        endif()
+        string(CONCAT xml "\t<key>NSLocalNetworkUsageDescription</key>\n\t<string>${usage}</string>\n"
+                "\t<key>NSBonjourServices</key>\n\t<array>")
+        foreach(_s IN LISTS services)
+            if(NOT _s MATCHES "^_[A-Za-z0-9-]+\\._(udp|tcp)$")
+                message(FATAL_ERROR "de_ios_bundle(${target}): BONJOUR_SERVICES '${_s}' is not "
+                                    "a service type such as _name._udp")
+            endif()
+            string(APPEND xml "\n\t\t<string>${_s}</string>")
+        endforeach()
+        string(APPEND xml "\n\t</array>")
+    endif()
+    set(DE_IOS_LOCAL_NETWORK_XML "${xml}" PARENT_SCOPE)
+endfunction()
+
 function(de__ios_window_plist target)
     cmake_parse_arguments(PARSE_ARGV 1 W "" "GAME_TOML;REQUIRES_FULLSCREEN"
                           "ORIENTATIONS;IPAD_ORIENTATIONS")
@@ -312,9 +352,9 @@ function(de_ios_bundle target)
     if(NOT IOS)
         return()
     endif()
-    cmake_parse_arguments(PARSE_ARGV 1 B ""
-        "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS;GAME_TOML;REQUIRES_FULLSCREEN"
-        "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES;RESOURCE_DIRS")
+    cmake_parse_arguments(PARSE_ARGV 1 B "LAN_DISCOVERY"
+        "DISPLAY_NAME;BUNDLE_ID;VERSION;BUILD_NUMBER;DEVICE_FAMILY;ASSET_CATALOG;APP_ICON;LAUNCH_STORYBOARD;INFO_PLIST;ENTITLEMENTS;GAME_TOML;REQUIRES_FULLSCREEN;LOCAL_NETWORK_USAGE"
+        "ORIENTATIONS;IPAD_ORIENTATIONS;RESOURCES;RESOURCE_DIRS;BONJOUR_SERVICES")
     if(B_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "de_ios_bundle(${target}): unknown arguments: ${B_UNPARSED_ARGUMENTS}")
     endif()
@@ -406,6 +446,15 @@ function(de_ios_bundle target)
     endif()
     de__ios_window_plist(${target} ${_win_args}
                          ORIENTATIONS ${B_ORIENTATIONS} IPAD_ORIENTATIONS ${B_IPAD_ORIENTATIONS})
+    set(_lan_args "")
+    if(B_LAN_DISCOVERY)
+        list(APPEND _lan_args LAN_DISCOVERY)
+    endif()
+    if(B_LOCAL_NETWORK_USAGE)
+        list(APPEND _lan_args LOCAL_NETWORK_USAGE "${B_LOCAL_NETWORK_USAGE}")
+    endif()
+    de__ios_local_network_plist(${target} "${B_DISPLAY_NAME}" ${_lan_args}
+                                BONJOUR_SERVICES ${B_BONJOUR_SERVICES})
 
     set(work "${CMAKE_CURRENT_BINARY_DIR}/${target}_ios")
     file(MAKE_DIRECTORY "${work}")

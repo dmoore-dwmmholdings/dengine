@@ -1,0 +1,117 @@
+# LAN discovery: the two-device check
+
+DENG-1088 (Disegno DBE-R16). LAN discovery is `include/dengine/de_session_lan.h`, built on the
+DNS-SD layer `include/dengine/de_mdns.h`. The unit tests (`ctest -R session_lan`) and the fuzz
+seeds (`ctest -R fuzz_session_lan_parse`) use an in-process fake and never send multicast. This
+page is the check on a real network, which only the owner runs.
+
+## What it proves
+
+1. The host advertises `_dengine-lan._udp` through the OS DNS-SD service (dns_sd on Apple,
+   `DnsServiceRegister` on Windows), and the other device sees it.
+2. The joining device gets a join ticket and a connect token over the encrypted ticket connection
+   (DENG-1097 token, DENG-1105 `de_session_udp_client_create_from_ticket`), joins and gets
+   WELCOME for seat 1.
+3. The advert holds only public keys: `v`, `g`, `gv`, `so`, `st`, `p`. It holds no ticket and no token.
+
+## The tool: `de-lan-probe`
+
+`tools/lan_probe`. It hosts a `count21` session (the sample game plug-in) or browses and joins one.
+
+```
+de-lan-probe host   [--name <instance name>] [--seats 2..8] [--seconds N]   (default 300 s)
+de-lan-probe browse [--seconds N]                                           (default 10 s)
+de-lan-probe join   [--address <ip:port>] [--player <name>] [--seconds N]   (default 20 s)
+```
+
+Exit codes: 0 pass, 1 fail (nothing found, refused, timed out), 2 usage error, 3 no DNS-SD on this
+platform (Linux has none yet).
+
+## Before you start
+
+- Two devices on the same Wi-Fi or Ethernet segment. One Mac and one Windows 10 1809 or later PC
+  is best (it tests both backends). Two Macs also work.
+- Guest Wi-Fi and "client isolation" block multicast. Use a home or office network.
+- Allow UDP in on the host: macOS asks the first time (choose Allow). On Windows, allow
+  `de-lan-probe.exe` for Private networks when the firewall asks, and make sure the network
+  profile is Private.
+- Build the tool on each device from the repo root:
+
+macOS:
+```sh
+cmake --preset dev
+cmake --build --preset dev --target de-lan-probe
+# binary: build/dev/tools/lan_probe/de-lan-probe
+```
+
+Windows (Developer PowerShell for VS, or copy the cross-built exe from a Mac):
+```powershell
+cmake --preset windows-clang-cl-dev
+cmake --build --preset windows-clang-cl-dev --target de-lan-probe
+# binary: build\windows-clang-cl-dev\tools\lan_probe\de-lan-probe.exe
+```
+Cross build on the Mac (needs xwin), then copy the exe to the PC:
+```sh
+cmake --preset windows-xwin-dev
+cmake --build --preset windows-xwin-dev --target de-lan-probe
+# binary: build/windows-xwin-dev/tools/lan_probe/de-lan-probe.exe
+```
+
+## Steps
+
+Run each pass twice: once with the Mac as host and once with the Windows PC as host.
+
+1. On the host device:
+   ```sh
+   de-lan-probe host --name "Owner test" --seconds 300
+   ```
+   Expect: `HOSTING name="Owner test" port=<port> game=count21 seats=2`.
+
+2. On the other device:
+   ```sh
+   de-lan-probe browse --seconds 10
+   ```
+   Expect, within a few seconds: `FOUND name="Owner test" address=<host IPv4>:<port> game=count21 seats=1/2`.
+   Exit code 0.
+
+3. On the other device:
+   ```sh
+   de-lan-probe join --player Ana --seconds 20
+   ```
+   Expect: `FOUND ...`, `TICKET from <address>`, `JOINED seat=1`. Exit code 0.
+   On the host, expect `tickets=1 connected=1`.
+
+4. Run step 3 again on the same session. The one remote seat is taken, so expect
+   `no ticket from ... (state 2, refusal 1)` (REFUSED, FULL) and exit code 1.
+
+5. Stop the host (Ctrl+C). Run step 2 again. Expect no `FOUND` line for "Owner test" after a few
+   seconds, or `hosts=0`, and exit code 1.
+
+6. Optional, the advert holds no secret. While the host runs, on a Mac:
+   ```sh
+   dns-sd -B _dengine-lan._udp local.
+   dns-sd -L "Owner test" _dengine-lan._udp local.
+   ```
+   Expect the TXT keys `v=1 g=count21 gv=1 so=1 st=2 p=...` and nothing else. Stop each with
+   Ctrl+C. On Windows: `Resolve-DnsName -Name _dengine-lan._udp.local -Type PTR` does not work
+   for mDNS, so use the Mac for this step.
+
+7. Optional, join by address (no discovery). Use the address from step 1 or step 2:
+   ```sh
+   de-lan-probe join --address <host IPv4>:<port> --player Bo
+   ```
+   Start a new host first (step 1), because step 3 took the only seat.
+
+## Recording the result
+
+Comment on DENG-1088 with, for each direction (Mac host and Windows host): the OS versions, pass
+or fail for steps 2 to 5, and the output of any failing step.
+
+## iOS
+
+An iOS app that uses LAN discovery passes `LAN_DISCOVERY` to `de_ios_bundle()` (or through
+`de_add_game(IOS_BUNDLE LAN_DISCOVERY ...)`). This writes `NSLocalNetworkUsageDescription` and
+`NSBonjourServices` (`_dengine-lan._udp`) into the Info.plist. Without both keys, iOS 14 and later
+blocks the browse and the advert and shows no prompt. `LOCAL_NETWORK_USAGE "<text>"` sets the
+prompt text and `BONJOUR_SERVICES <type>...` sets the types. `ctest -R ios_plist_window_keys` checks
+the keys. A device run is not part of this page.

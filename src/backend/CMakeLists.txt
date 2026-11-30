@@ -70,6 +70,12 @@
 # for LAN and online clients. It needs the net module (OPTIONAL_DEPS net, `#if DE_HAS_NET`);
 # without it the create functions return DE_ERR_UNSUPPORTED.
 #
+# LAN discovery (DENG-1088, DBE-R16): session_lan.c advertises a LAN session host over DNS-SD
+# (de_mdns.h, platform module), browses for hosts, and hands a joining device its join ticket and
+# connect token over a direct encrypted connection, in the DENG-1097 ticket reply format, so
+# de_session_udp_client_create_from_ticket() joins (include/dengine/de_session_lan.h). The TXT
+# advert carries no secret. The host and the join need the net module; the codecs do not.
+#
 # Session host service (DENG-1089, DBE-R16): session_service.c reads the `de-session-host` config
 # file and composes the backend (auth, tenancy, lobbies, leaderboards), the plug-ins, the pool and
 # one UDP socket into one headless process (include/dengine/de_session_service.h), run by
@@ -138,6 +144,7 @@ de_add_module(
         session_service.c
         session_worker.c
         session_udp.c
+        session_lan.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_DEPS net

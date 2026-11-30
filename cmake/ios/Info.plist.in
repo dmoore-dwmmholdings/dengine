@@ -45,6 +45,7 @@
 	     size, not at the device's native resolution. -->
 @DE_IOS_LAUNCH_XML@
 @DE_IOS_REQUIRES_FULLSCREEN_XML@
+@DE_IOS_LOCAL_NETWORK_XML@
 	<key>UIStatusBarHidden</key>
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

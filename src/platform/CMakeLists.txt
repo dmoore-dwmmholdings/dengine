@@ -27,6 +27,9 @@ endif()
 if(WIN32)
     list(APPEND _de_platform_libs dbghelp) # MiniDumpWriteDump (crash_win32.c, DENG-251)
 endif()
+if(WIN32)
+    list(APPEND _de_platform_libs dnsapi) # DnsServiceRegister/Browse/Resolve (mdns_win32.c, DENG-1088)
+endif()
 
 de_add_module(
     NAME platform
@@ -195,6 +198,21 @@ if(TARGET de_platform)
         set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_share_frameworks})
     else()
         target_sources(de_platform PRIVATE share_stub.c)
+    endif()
+endif()
+
+# ---- DNS-SD service discovery (DENG-1088) ----
+# mdns_common.c (name and type checks, TXT helpers) on every platform. The system backend is
+# mdns_dnssd.c (dns_sd in libSystem, no extra link) on Apple platforms, mdns_win32.c (dnsapi) on
+# Windows, and mdns_stub.c (DE_ERR_UNSUPPORTED) everywhere else. Tests inject their own backend.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE mdns_internal.h mdns_common.c)
+    if(APPLE)
+        target_sources(de_platform PRIVATE mdns_dnssd.c)
+    elseif(WIN32)
+        target_sources(de_platform PRIVATE mdns_win32.c)
+    else()
+        target_sources(de_platform PRIVATE mdns_stub.c)
     endif()
 endif()
 

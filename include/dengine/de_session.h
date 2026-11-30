@@ -82,6 +82,9 @@ struct de_allocator; /* de_memory.h */
 #define DE_SESSION_TICKET_MAX 64u
 /** Size of a host-issued join ticket, in bytes. */
 #define DE_SESSION_TICKET_BYTES 32u
+/** Length of a host-issued ticket as base64url text (no padding). JOIN may carry either form; the
+ * LAN ticket reply (de_session_lan.h, DENG-1088) sends the text form, as DENG-1105 expects. */
+#define DE_SESSION_TICKET_TEXT_BYTES 43u
 /** Size of the session seed, in bytes. */
 #define DE_SESSION_SEED_BYTES 32u
 /** Wire protocol version sent in WELCOME. 2 added the seed commitment and reveal (DENG-953). */

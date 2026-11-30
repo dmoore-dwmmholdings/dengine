@@ -1,4 +1,4 @@
-# DENG-897: configure-time check of the iOS Info.plist keys that come from game.toml [window]
+# DENG-897 (and DENG-1088, the local network keys): configure-time check of the iOS Info.plist keys that come from game.toml [window]
 # (requires_fullscreen, orientations) and the de_ios_bundle() overrides. Runs in script mode:
 # it includes cmake/DeIos.cmake, resolves the keys, configures the real cmake/ios/Info.plist.in
 # and checks the text. Inputs: DE_ROOT_DIR, DE_TEST_DIR.
@@ -14,6 +14,7 @@ set(DE_IOS_PLATFORM_NAME iPhoneSimulator)
 set(DE_IOS_MIN_OS 16.0)
 set(DE_IOS_DEVICE_FAMILY_XML "<integer>1</integer>")
 set(DE_IOS_LAUNCH_XML "")
+set(DE_IOS_LOCAL_NETWORK_XML "")
 
 file(REMOVE_RECURSE "${DE_TEST_DIR}")
 file(MAKE_DIRECTORY "${DE_TEST_DIR}")
@@ -100,4 +101,44 @@ check(arg_overrides "[window]\nrequires_fullscreen = true\norientations = \"all\
       "REQUIRES_FULLSCREEN;OFF;ORIENTATIONS;landscape;IPAD_ORIENTATIONS;portrait"
       fullscreen=no phone=LandscapeLeft,LandscapeRight ipad=Portrait)
 check(arg_fullscreen NONE "REQUIRES_FULLSCREEN;ON;ORIENTATIONS;all" fullscreen=yes phone=${ALL} ipad=${ALL})
+
+# DENG-1088: the local network keys of de_ios_bundle(LAN_DISCOVERY ...).
+de__ios_window_plist(t)
+function(check_lan name args)
+    math(EXPR n "${_n} + 1")
+    set(_n ${n} PARENT_SCOPE)
+    de__ios_local_network_plist(t "My Game" ${args})
+    configure_file("${DE_ROOT_DIR}/cmake/ios/Info.plist.in" "${DE_TEST_DIR}/${n}.plist" @ONLY)
+    file(READ "${DE_TEST_DIR}/${n}.plist" plist)
+    foreach(e IN LISTS ARGN)
+        if(e MATCHES "^!(.*)$")
+            string(FIND "${plist}" "${CMAKE_MATCH_1}" at)
+            if(NOT at EQUAL -1)
+                message(FATAL_ERROR "${name}: unexpected '${CMAKE_MATCH_1}'\n${plist}")
+            endif()
+        else()
+            string(FIND "${plist}" "${e}" at)
+            if(at EQUAL -1)
+                message(FATAL_ERROR "${name}: missing '${e}'\n${plist}")
+            endif()
+        endif()
+    endforeach()
+    find_program(_plutil plutil)
+    if(_plutil)
+        execute_process(COMMAND "${_plutil}" -lint -s "${DE_TEST_DIR}/${n}.plist"
+                        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name}: plutil -lint failed: ${out}")
+        endif()
+    endif()
+    message(STATUS "ok: ${name}")
+endfunction()
+check_lan(lan_off "" "!NSLocalNetworkUsageDescription" "!NSBonjourServices")
+check_lan(lan_default "LAN_DISCOVERY"
+          "<key>NSLocalNetworkUsageDescription</key>"
+          "<string>My Game finds and hosts games on your local network.</string>"
+          "<key>NSBonjourServices</key>" "<string>_dengine-lan._udp</string>")
+check_lan(lan_custom "LOCAL_NETWORK_USAGE;Play with friends <nearby> & more;BONJOUR_SERVICES;_a-game._udp;_b._tcp"
+          "Play with friends &lt;nearby&gt; &amp; more" "<string>_a-game._udp</string>"
+          "<string>_b._tcp</string>" "!_dengine-lan._udp")
 message(STATUS "check_ios_plist: all ${_n} cases passed")
