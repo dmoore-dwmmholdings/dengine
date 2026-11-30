@@ -57,6 +57,14 @@ option(DE_WITH_NAV "Build the navigation module" ON)
 option(DE_WITH_VIDEO "Build the video module" ON)
 # Off by default: the Steamworks SDK is never vendored; the user supplies its path (§21.1).
 option(DE_WITH_STEAM "Build the Steam services module (needs the Steamworks SDK)" OFF)
+# The backend service core (DENG-938, DBE-R1): a server-side module, so it is off on iOS.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(_de_backend_default OFF)
+else()
+    set(_de_backend_default ON)
+endif()
+option(DE_WITH_BACKEND "Build the backend service core (HTTP/JSON server and SQLite)"
+    ${_de_backend_default})
 
 # ---- GPU backends, defaulted per platform (SPEC §3.1) ----
 set(_de_d3d12_default OFF)
@@ -96,9 +104,10 @@ de__has(DE_HAS_VFX DE_WITH_VFX)
 de__has(DE_HAS_NAV DE_WITH_NAV)
 de__has(DE_HAS_VIDEO DE_WITH_VIDEO)
 de__has(DE_HAS_STEAM DE_WITH_STEAM)
+de__has(DE_HAS_BACKEND DE_WITH_BACKEND)
 
 set(DE_OPTIONAL_MODULES
-    GPU RENDER GPU_D3D12 GPU_VULKAN GPU_METAL AUDIO UI NET PHYSICS VFX NAV VIDEO STEAM)
+    GPU RENDER GPU_D3D12 GPU_VULKAN GPU_METAL AUDIO UI NET PHYSICS VFX NAV VIDEO STEAM BACKEND)
 
 foreach(_m IN LISTS DE_OPTIONAL_MODULES)
     if(DE_HAS_${_m})

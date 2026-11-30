@@ -676,3 +676,18 @@ license_file = "License.txt"
 files = ["Recast/Include/*", "Recast/Source/*", "Detour/Include/*", "Detour/Source/*",
          "DetourTileCache/Include/*", "DetourTileCache/Source/*", "DetourCrowd/Include/*",
          "DetourCrowd/Source/*"]
+
+[[lib]]
+name = "sqlite"
+# SQLite amalgamation for the backend service's storage (src/backend, DENG-938; Disegno DBE-R1:
+# "SQLite storage", DBE v1 approved by the owner). Not in the SPEC §22 table: added by DENG-938
+# (third_party/README.md, "SPEC §22 additions"). Server-side only: the de_backend module links it;
+# no runtime, editor or game module does.
+version = "3.50.4"
+url = "https://www.sqlite.org/2025/sqlite-autoconf-3500400.tar.gz"
+sha256 = "a3db587a1b92ee5ddac2f66b3edb41b26f9c867275782d46c3a088977d6a5b18"
+license = "blessing"
+# The archive has no licence file: SQLite is in the public domain, and the blessing is the comment
+# at the top of sqlite3.h, so that file is also copied to LICENSE.
+license_file = "sqlite3.h"
+files = ["sqlite3.c", "sqlite3.h"]

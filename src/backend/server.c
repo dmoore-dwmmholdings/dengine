@@ -1,0 +1,1328 @@
+/* server.c: the backend HTTP/1.1 server (DENG-938, DBE-R1).
+ *
+ * One thread, non-blocking sockets and poll. Each connection moves through
+ *     READ_HEAD -> READ_BODY -> WRITE -> (READ_HEAD again | DRAIN -> closed)
+ * Routing runs as soon as the head is parsed, so 404, 405 and 413 go out before the body is read
+ * (DBE-R1.AC1). A connection that answers before reading its body closes afterwards: the server
+ * shuts down its write side and drains the input for a short time, so the client sees the
+ * response instead of a reset. Keep-alive and pipelining work one request at a time.
+ *
+ * Logs (DBE-R1 "structured logs without secrets"): one line per request with the id, method,
+ * path, tenant, route, status, error code, duration and sizes. Never headers, the query string
+ * or the body. */
+#include "backend/backend_internal.h"
+
+#include <dengine/de_platform.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define MAX_SEGMENTS   16u
+#define DRAIN_MS       1000u
+#define READ_CHUNK     4096u
+#define ID_LEN         21u /* "req_" + 16 hex + NUL */
+#define ERR_CODE_MAX   48u
+#define TENANT_ID_MAX  32u
+
+/* ---------- Types ---------- */
+
+typedef struct route_seg {
+    de_str text; /* literal, or the parameter name */
+    bool param;
+} route_seg;
+
+typedef struct route {
+    de_backend_method method;
+    de_backend_scope scope;
+    route_seg segs[MAX_SEGMENTS];
+    u32 seg_count;
+    u32 literal_count;
+    u32 max_body_bytes;
+    de_backend_handler_fn handler;
+    void *user;
+    char *text; /* owned copy of pattern, name and tenant: "pattern\0name\0tenant\0" */
+    size_t text_size;
+    const char *name;
+    const char *tenant; /* NULL = every tenant */
+} route;
+
+typedef struct tenant {
+    char id[TENANT_ID_MAX + 1];
+    size_t id_len;
+    u32 max_body_bytes;
+    void *user;
+} tenant;
+
+typedef enum conn_state { CS_READ_HEAD, CS_READ_BODY, CS_WRITE, CS_DRAIN, CS_DEAD } conn_state;
+
+struct de_backend_response {
+    u16 status;
+    bool written;
+    bool using_writer;
+    bool no_body;
+    de_backend_jw jw;    /* also the body of respond_json / respond_error */
+    de_strbuf headers;   /* extra "Name: value\r\n" lines */
+    char error_code[ERR_CODE_MAX];
+};
+
+typedef struct conn conn;
+
+struct de_backend_request {
+    de_backend_server *srv;
+    conn *c;
+    de__http_head head;
+    const route *rt;
+    const tenant *tn;
+    de_backend_scope scope;
+    de_str segs[MAX_SEGMENTS]; /* path segments after the scope prefix */
+    u32 seg_count;
+    de_str body;
+    char id[ID_LEN];
+    de__barena arena;
+};
+
+struct conn {
+    de__bsock sock;
+    conn_state state;
+    de_strbuf in;   /* received bytes; a request is in[0 .. head_len + body_len) */
+    de_strbuf out;  /* bytes to send */
+    size_t out_off;
+    size_t head_len;
+    size_t body_len;
+    bool close_after;
+    bool continue_sent;
+    u64 accepted_ns;
+    u64 first_byte_ns; /* of the current head; 0 until a byte arrives */
+    u64 head_done_ns;
+    u64 last_io_ns;
+    u64 req_start_ns;
+    u64 bytes_in;
+    de__http_header *headers; /* limits.max_headers entries */
+    struct de_backend_request req;
+    struct de_backend_response resp;
+};
+
+struct de_backend_server {
+    const de_allocator *alloc;
+    u32 tag;
+    de_backend_limits limits;
+    de_backend_db *db;
+    char bind_address[64];
+    u16 port_req;
+    u16 port;
+    de__bsock listener;
+    bool sockets_started;
+    de_backend_log_fn log;
+    void *log_user;
+    de_backend_auth_fn auth;
+    void *auth_user;
+    de_log_category log_cat;
+    route *routes;
+    u32 route_count, route_cap;
+    tenant *tenants;
+    u32 tenant_count, tenant_cap;
+    conn **conns;
+    u32 conn_count;
+    de__bpoll *pollset;
+    u64 id_counter;
+};
+
+/* ---------- Small helpers ---------- */
+
+static const char *const k_method_names[DE_BACKEND_METHOD_COUNT_] = {"GET", "POST", "PUT",
+                                                                      "PATCH", "DELETE"};
+
+static u64 mix64(u64 x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static bool grow(const de_allocator *a, void **p, u32 *cap, u32 need, size_t elem, u32 tag) {
+    if (need <= *cap)
+        return true;
+    u32 nc = *cap ? *cap * 2 : 8;
+    while (nc < need)
+        nc *= 2;
+    void *np = DE_REALLOC(a, *p, (size_t)*cap * elem, (size_t)nc * elem, 16, tag);
+    if (!np)
+        return false;
+    *p = np;
+    *cap = nc;
+    return true;
+}
+
+static char lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool ieq_cstr(const char *a, const char *b) {
+    while (*a && *b) {
+        if (lower(*a) != lower(*b))
+            return false;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static bool valid_tenant_id(const char *id) {
+    const size_t n = strlen(id);
+    if (n < 2 || n > TENANT_ID_MAX || !(id[0] >= 'a' && id[0] <= 'z'))
+        return false;
+    for (size_t i = 1; i < n; ++i) {
+        const char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return strcmp(id, "account") != 0;
+}
+
+static u32 limit_or(u32 v, u32 d) {
+    return v ? v : d;
+}
+
+/* ---------- Server lifetime ---------- */
+
+static de_result add_route_internal(de_backend_server *srv, const de_backend_route_desc *d);
+
+static void health_handler(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)req;
+    (void)user;
+    de_backend_respond_json(resp, 200, DE_STR("{\"status\":\"ok\"}"));
+}
+
+de_result de_backend_server_create(const de_backend_server_desc *desc, de_backend_server **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_create: NULL out");
+    *out = NULL;
+    const de_backend_server_desc d = desc ? *desc : (de_backend_server_desc){0};
+    const de_allocator *a = d.allocator ? d.allocator : de_heap_allocator();
+    const char *addr = d.bind_address ? d.bind_address : "127.0.0.1";
+    if (strlen(addr) >= 64)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_create: bind_address too long");
+    bool loopback = false;
+    DE_TRY(de__bs_check_address(addr, &loopback));
+    if (!loopback && !d.allow_non_loopback)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_server_create: %s is not loopback; TLS ends at the proxy, so "
+                       "set allow_non_loopback to bind it",
+                       addr);
+
+    const u32 tag = de__backend_tag();
+    de_backend_server *srv = DE_NEW(a, de_backend_server, tag);
+    if (!srv)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_server_create: no memory");
+    memset(srv, 0, sizeof *srv);
+    srv->alloc = a;
+    srv->tag = tag;
+    srv->listener = DE__BSOCK_INVALID;
+    memcpy(srv->bind_address, addr, strlen(addr) + 1);
+    srv->port_req = d.port;
+    srv->log = d.log;
+    srv->log_user = d.log_user;
+    srv->auth = d.auth;
+    srv->auth_user = d.auth_user;
+    srv->log_cat = de_log_register_category("backend", DE_LOG_INFO);
+    srv->id_counter = mix64((u64)(uintptr_t)srv ^ de_time_now_ns());
+
+    de_backend_limits L = d.limits;
+    L.max_header_bytes = limit_or(L.max_header_bytes, 16384);
+    L.max_headers = limit_or(L.max_headers, 64);
+    if (L.max_headers > DE__HTTP_MAX_HEADERS_HARD)
+        L.max_headers = DE__HTTP_MAX_HEADERS_HARD;
+    L.max_body_bytes = limit_or(L.max_body_bytes, 65536);
+    L.max_json_depth = limit_or(L.max_json_depth, DE_BACKEND_JSON_DEPTH_DEFAULT);
+    if (L.max_json_depth > DE_BACKEND_JSON_DEPTH_MAX)
+        L.max_json_depth = DE_BACKEND_JSON_DEPTH_MAX;
+    L.header_timeout_ms = limit_or(L.header_timeout_ms, 10000);
+    L.body_timeout_ms = limit_or(L.body_timeout_ms, 30000);
+    L.idle_timeout_ms = limit_or(L.idle_timeout_ms, 60000);
+    L.max_connections = limit_or(L.max_connections, 256);
+    if (L.max_header_bytes < 64)
+        L.max_header_bytes = 64;
+    srv->limits = L;
+
+    de_result r = de__bs_startup();
+    if (r != DE_OK) {
+        DE_FREE(a, srv, sizeof *srv);
+        return r;
+    }
+    srv->sockets_started = true;
+
+    const de_backend_db_desc dd = {a, d.db_path, 0};
+    r = de_backend_db_open(&dd, &srv->db);
+    if (r == DE_OK)
+        r = de_backend_db_migrate(srv->db, "core", de__backend_core_migrations,
+                                  de__backend_core_migration_count);
+    if (r == DE_OK && d.enable_health) {
+        const de_backend_route_desc h = {.method = DE_BACKEND_GET,
+                                         .scope = DE_BACKEND_SCOPE_PUBLIC,
+                                         .pattern = "_health",
+                                         .handler = health_handler,
+                                         .name = "health"};
+        r = add_route_internal(srv, &h);
+    }
+    if (r != DE_OK) {
+        de_backend_server_destroy(srv);
+        return r;
+    }
+    *out = srv;
+    return DE_OK;
+}
+
+static void conn_free(de_backend_server *srv, conn *c);
+
+void de_backend_server_destroy(de_backend_server *srv) {
+    if (!srv)
+        return;
+    const de_allocator *a = srv->alloc;
+    for (u32 i = 0; i < srv->conn_count; ++i)
+        conn_free(srv, srv->conns[i]);
+    if (srv->conns)
+        DE_FREE(a, srv->conns, sizeof(conn *) * srv->limits.max_connections);
+    if (srv->pollset)
+        DE_FREE(a, srv->pollset, sizeof(de__bpoll) * (srv->limits.max_connections + 1));
+    de__bs_close(srv->listener);
+    for (u32 i = 0; i < srv->route_count; ++i)
+        DE_FREE(a, srv->routes[i].text, srv->routes[i].text_size);
+    if (srv->routes)
+        DE_FREE(a, srv->routes, sizeof(route) * srv->route_cap);
+    if (srv->tenants)
+        DE_FREE(a, srv->tenants, sizeof(tenant) * srv->tenant_cap);
+    de_backend_db_close(srv->db);
+    if (srv->sockets_started)
+        de__bs_cleanup();
+    DE_FREE(a, srv, sizeof *srv);
+}
+
+de_backend_db *de_backend_server_db(de_backend_server *srv) {
+    return srv ? srv->db : NULL;
+}
+
+/* ---------- Routes and tenants ---------- */
+
+static bool pattern_char_ok(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-' || c == '.' || c == '~';
+}
+
+static de_result add_route_internal(de_backend_server *srv, const de_backend_route_desc *d) {
+    if ((unsigned)d->method >= DE_BACKEND_METHOD_COUNT_ ||
+        (unsigned)d->scope > DE_BACKEND_SCOPE_PUBLIC || !d->handler || !d->pattern)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad method, scope, handler or pattern");
+    if (d->tenant && d->scope != DE_BACKEND_SCOPE_TENANT)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: 'tenant' is for the tenant scope only");
+    if (d->tenant && !valid_tenant_id(d->tenant))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad tenant id '%s'", d->tenant);
+    const size_t plen = strlen(d->pattern);
+    const char *name = d->name ? d->name : d->pattern;
+    const size_t nlen = strlen(name);
+    const size_t tlen = d->tenant ? strlen(d->tenant) : 0;
+    if (plen == 0 || plen > 512 || nlen > 128)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: pattern or name length");
+
+    route rt;
+    memset(&rt, 0, sizeof rt);
+    rt.method = d->method;
+    rt.scope = d->scope;
+    rt.max_body_bytes = d->max_body_bytes;
+    rt.handler = d->handler;
+    rt.user = d->user;
+    rt.text_size = plen + 1 + nlen + 1 + tlen + 1;
+    rt.text = (char *)DE_ALLOC(srv->alloc, rt.text_size, 1, srv->tag);
+    if (!rt.text)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "add_route: no memory");
+    memcpy(rt.text, d->pattern, plen + 1);
+    memcpy(rt.text + plen + 1, name, nlen + 1);
+    rt.name = rt.text + plen + 1;
+    if (d->tenant) {
+        memcpy(rt.text + plen + 1 + nlen + 1, d->tenant, tlen + 1);
+        rt.tenant = rt.text + plen + 1 + nlen + 1;
+    } else {
+        rt.text[plen + 1 + nlen + 1] = 0;
+    }
+
+    /* Split the pattern. */
+    de_result r = DE_OK;
+    size_t i = 0;
+    while (r == DE_OK && i <= plen) {
+        size_t j = i;
+        while (j < plen && rt.text[j] != '/')
+            j++;
+        const de_str seg = {rt.text + i, j - i};
+        if (seg.len == 0 || rt.seg_count >= MAX_SEGMENTS) {
+            r = DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: '%s' has an empty segment or more "
+                                                 "than %u",
+                        d->pattern, MAX_SEGMENTS);
+            break;
+        }
+        route_seg *rs = &rt.segs[rt.seg_count++];
+        if (seg.ptr[0] == '{') {
+            if (seg.len < 3 || seg.ptr[seg.len - 1] != '}') {
+                r = DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad parameter in '%s'",
+                            d->pattern);
+                break;
+            }
+            rs->param = true;
+            rs->text = (de_str){seg.ptr + 1, seg.len - 2};
+        } else {
+            rs->text = seg;
+            rt.literal_count++;
+        }
+        for (size_t k = 0; k < rs->text.len; ++k) {
+            if (!pattern_char_ok(rs->text.ptr[k])) {
+                r = DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad character in '%s'",
+                            d->pattern);
+                break;
+            }
+        }
+        i = j + 1;
+    }
+    if (r == DE_OK) {
+        const de_str first = rt.segs[0].text;
+        const bool underscore = !rt.segs[0].param && first.ptr[0] == '_';
+        if (d->scope == DE_BACKEND_SCOPE_PUBLIC &&
+            (!underscore || de_str_eq(first, DE_STR("_admin"))))
+            r = DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                        "add_route: a public pattern starts with '_' (not '_admin'): '%s'",
+                        d->pattern);
+        else if (d->scope != DE_BACKEND_SCOPE_PUBLIC && underscore)
+            r = DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                        "add_route: only public patterns start with '_': '%s'", d->pattern);
+    }
+    /* Same method, scope, tenant and shape (literals equal, parameters in the same places). */
+    for (u32 k = 0; r == DE_OK && k < srv->route_count; ++k) {
+        const route *o = &srv->routes[k];
+        if (o->method != rt.method || o->scope != rt.scope || o->seg_count != rt.seg_count)
+            continue;
+        if ((o->tenant == NULL) != (rt.tenant == NULL) ||
+            (o->tenant && strcmp(o->tenant, rt.tenant) != 0))
+            continue;
+        bool same = true;
+        for (u32 s = 0; s < rt.seg_count && same; ++s) {
+            if (o->segs[s].param != rt.segs[s].param)
+                same = false;
+            else if (!rt.segs[s].param && !de_str_eq(o->segs[s].text, rt.segs[s].text))
+                same = false;
+        }
+        if (same)
+            r = DE_FAIL(DE_ERR_ALREADY_EXISTS, "add_route: '%s %s' is already registered",
+                        k_method_names[rt.method], d->pattern);
+    }
+    if (r == DE_OK && !grow(srv->alloc, (void **)&srv->routes, &srv->route_cap,
+                            srv->route_count + 1, sizeof(route), srv->tag))
+        r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "add_route: no memory");
+    if (r != DE_OK) {
+        DE_FREE(srv->alloc, rt.text, rt.text_size);
+        return r;
+    }
+    srv->routes[srv->route_count++] = rt;
+    return DE_OK;
+}
+
+de_result de_backend_server_add_route(de_backend_server *srv, const de_backend_route_desc *desc) {
+    if (!srv || !desc)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_add_route: NULL argument");
+    return add_route_internal(srv, desc);
+}
+
+static const tenant *find_tenant(const de_backend_server *srv, de_str id) {
+    for (u32 i = 0; i < srv->tenant_count; ++i) {
+        if (de_str_eq((de_str){srv->tenants[i].id, srv->tenants[i].id_len}, id))
+            return &srv->tenants[i];
+    }
+    return NULL;
+}
+
+de_result de_backend_server_add_tenant(de_backend_server *srv, const de_backend_tenant_desc *desc) {
+    if (!srv || !desc || !desc->id)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_add_tenant: NULL argument");
+    if (!valid_tenant_id(desc->id))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_server_add_tenant: '%s' is not ^[a-z][a-z0-9_-]{1,31}$ (or is "
+                       "reserved)",
+                       desc->id);
+    if (find_tenant(srv, de_str_from_cstr(desc->id)))
+        return DE_FAIL(DE_ERR_ALREADY_EXISTS, "de_backend_server_add_tenant: '%s' exists",
+                       desc->id);
+    if (!grow(srv->alloc, (void **)&srv->tenants, &srv->tenant_cap, srv->tenant_count + 1,
+              sizeof(tenant), srv->tag))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_server_add_tenant: no memory");
+    de_backend_stmt *st;
+    DE_TRY(de_backend_db_prepare(srv->db,
+                                 "INSERT OR IGNORE INTO de_tenant(id, created_at) VALUES(?1, ?2)",
+                                 &st));
+    de_result r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(desc->id));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, (i64)time(NULL));
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, NULL);
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK)
+        return r;
+    tenant *t = &srv->tenants[srv->tenant_count++];
+    memset(t, 0, sizeof *t);
+    t->id_len = strlen(desc->id);
+    memcpy(t->id, desc->id, t->id_len + 1);
+    t->max_body_bytes = desc->max_body_bytes;
+    t->user = desc->user;
+    return DE_OK;
+}
+
+/* ---------- Listening ---------- */
+
+de_result de_backend_server_listen(de_backend_server *srv) {
+    if (!srv)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_listen: NULL server");
+    if (srv->listener != DE__BSOCK_INVALID)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_listen: already listening");
+    const u32 mc = srv->limits.max_connections;
+    if (!srv->conns) {
+        srv->conns = (conn **)DE_ALLOC(srv->alloc, sizeof(conn *) * mc, 16, srv->tag);
+        srv->pollset =
+            (de__bpoll *)DE_ALLOC(srv->alloc, sizeof(de__bpoll) * (mc + 1), 16, srv->tag);
+        if (!srv->conns || !srv->pollset)
+            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_server_listen: no memory");
+    }
+    return de__bs_listen(srv->bind_address, srv->port_req, &srv->listener, &srv->port);
+}
+
+u16 de_backend_server_port(const de_backend_server *srv) {
+    return (srv && srv->listener != DE__BSOCK_INVALID) ? srv->port : 0;
+}
+
+u32 de_backend_server_connection_count(const de_backend_server *srv) {
+    return srv ? srv->conn_count : 0;
+}
+
+/* ---------- Connections ---------- */
+
+static conn *conn_new(de_backend_server *srv, de__bsock s, u64 now) {
+    conn *c = DE_NEW(srv->alloc, conn, srv->tag);
+    if (!c)
+        return NULL;
+    memset(c, 0, sizeof *c);
+    c->headers = (de__http_header *)DE_ALLOC(
+        srv->alloc, sizeof(de__http_header) * srv->limits.max_headers, 16, srv->tag);
+    if (!c->headers) {
+        DE_FREE(srv->alloc, c, sizeof *c);
+        return NULL;
+    }
+    c->sock = s;
+    c->state = CS_READ_HEAD;
+    c->accepted_ns = now;
+    c->last_io_ns = now;
+    de_strbuf_init(&c->in, srv->alloc);
+    de_strbuf_init(&c->out, srv->alloc);
+    c->req.srv = srv;
+    c->req.c = c;
+    de__barena_init(&c->req.arena, srv->alloc, 0, srv->tag);
+    de__jw_init(&c->resp.jw, srv->alloc);
+    de_strbuf_init(&c->resp.headers, srv->alloc);
+    return c;
+}
+
+static void conn_free(de_backend_server *srv, conn *c) {
+    de__bs_close(c->sock);
+    de_strbuf_free(&c->in);
+    de_strbuf_free(&c->out);
+    de__barena_reset(&c->req.arena);
+    de__jw_free(&c->resp.jw);
+    de_strbuf_free(&c->resp.headers);
+    DE_FREE(srv->alloc, c->headers, sizeof(de__http_header) * srv->limits.max_headers);
+    DE_FREE(srv->alloc, c, sizeof *c);
+}
+
+static void request_reset(conn *c) {
+    de__barena_reset(&c->req.arena);
+    de__jw_clear(&c->resp.jw);
+    de_strbuf_clear(&c->resp.headers);
+    c->resp.status = 0;
+    c->resp.written = false;
+    c->resp.using_writer = false;
+    c->resp.no_body = false;
+    c->resp.error_code[0] = 0;
+    c->req.rt = NULL;
+    c->req.tn = NULL;
+    c->req.seg_count = 0;
+    c->req.body = (de_str){NULL, 0};
+    memset(&c->req.head, 0, sizeof c->req.head);
+    c->req.head.headers = c->headers;
+    c->head_len = 0;
+    c->body_len = 0;
+    c->continue_sent = false;
+    c->first_byte_ns = 0;
+}
+
+static void new_request_id(de_backend_server *srv, char out[ID_LEN]) {
+    srv->id_counter++;
+    const u64 v = mix64(srv->id_counter ^ (de_time_now_ns() << 1));
+    (void)snprintf(out, ID_LEN, "req_%016llx", (unsigned long long)v);
+}
+
+/* ---------- Response building ---------- */
+
+static void respond_reset(de_backend_response *resp) {
+    de__jw_clear(&resp->jw);
+    resp->using_writer = false;
+    resp->no_body = false;
+    resp->error_code[0] = 0;
+}
+
+void de_backend_respond_json(de_backend_response *resp, u16 status, de_str json) {
+    if (!resp)
+        return;
+    respond_reset(resp);
+    resp->status = status;
+    resp->written = true;
+    if (de_strbuf_append(&resp->jw.buf, json) != DE_OK)
+        resp->jw.failed = true;
+    resp->jw.done = true;
+}
+
+de_backend_jw *de_backend_respond_writer(de_backend_response *resp, u16 status) {
+    if (!resp)
+        return NULL;
+    respond_reset(resp);
+    resp->status = status;
+    resp->written = true;
+    resp->using_writer = true;
+    return &resp->jw;
+}
+
+void de_backend_respond_empty(de_backend_response *resp, u16 status) {
+    if (!resp)
+        return;
+    respond_reset(resp);
+    resp->status = status;
+    resp->written = true;
+    resp->no_body = true;
+    resp->jw.done = true;
+}
+
+static const char *request_id_of_resp(const de_backend_response *resp) {
+    const conn *c = (const conn *)((const char *)resp - offsetof(conn, resp));
+    return c->req.id;
+}
+
+void de_backend_respond_error(de_backend_response *resp, u16 status, const char *code,
+                              const char *message, de_str details_json) {
+    if (!resp)
+        return;
+    de_backend_jw *jw = de_backend_respond_writer(resp, status);
+    jw->standalone = false;
+    const char *cd = code ? code : "error";
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("error"));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("code"));
+    de_backend_jw_cstr(jw, cd);
+    de_backend_jw_key(jw, DE_STR("message"));
+    de_backend_jw_cstr(jw, message ? message : "");
+    de_backend_jw_key(jw, DE_STR("request_id"));
+    de_backend_jw_cstr(jw, request_id_of_resp(resp));
+    de_backend_jw_key(jw, DE_STR("details"));
+    if (details_json.ptr && details_json.len) {
+        if (!jw->failed && de_strbuf_append(&jw->buf, details_json) != DE_OK)
+            jw->failed = true;
+        jw->want_value = false;
+        jw->need_comma = true;
+    } else {
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_object_end(jw);
+    de_backend_jw_object_end(jw);
+    size_t n = strlen(cd);
+    if (n >= ERR_CODE_MAX)
+        n = ERR_CODE_MAX - 1;
+    memcpy(resp->error_code, cd, n);
+    resp->error_code[n] = 0;
+}
+
+static bool is_token(const char *s) {
+    if (!*s)
+        return false;
+    for (; *s; ++s) {
+        const unsigned char c = (unsigned char)*s;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              strchr("!#$%&'*+-.^_`|~", c)))
+            return false;
+    }
+    return true;
+}
+
+de_result de_backend_response_header(de_backend_response *resp, const char *name,
+                                     const char *value) {
+    if (!resp || !name || !value)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_response_header: NULL argument");
+    if (!is_token(name))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_response_header: bad name");
+    static const char *const reserved[] = {"content-length", "content-type", "connection",
+                                           "transfer-encoding", "x-request-id"};
+    for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; ++i) {
+        if (ieq_cstr(name, reserved[i]))
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_backend_response_header: '%s' is set by the server", name);
+    }
+    for (const char *p = value; *p; ++p) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7F)
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_backend_response_header: control character in the value");
+    }
+    if (de_strbuf_appendf(&resp->headers, "%s: %s\r\n", name, value) != DE_OK)
+        return DE_ERR_OUT_OF_MEMORY;
+    return DE_OK;
+}
+
+/* ---------- Requests ---------- */
+
+de_backend_server *de_backend_request_server(de_backend_request *req) {
+    return req ? req->srv : NULL;
+}
+
+de_backend_method de_backend_request_method(const de_backend_request *req) {
+    return req ? (de_backend_method)req->head.method : DE_BACKEND_GET;
+}
+
+de_str de_backend_request_path(const de_backend_request *req) {
+    return req ? req->head.path : (de_str){NULL, 0};
+}
+
+de_str de_backend_request_tenant(const de_backend_request *req) {
+    if (!req || !req->tn)
+        return (de_str){NULL, 0};
+    return (de_str){req->tn->id, req->tn->id_len};
+}
+
+void *de_backend_request_tenant_user(const de_backend_request *req) {
+    return (req && req->tn) ? req->tn->user : NULL;
+}
+
+void *de_backend_request_alloc(de_backend_request *req, size_t size) {
+    return req ? de__barena_push(&req->arena, size, 16) : NULL;
+}
+
+static de_str decode_into_arena(de_backend_request *req, de_str in, bool plus) {
+    char *buf = (char *)de__barena_push(&req->arena, in.len + 1, 1);
+    if (!buf)
+        return (de_str){NULL, 0};
+    size_t n = 0;
+    if (!de__http_pct_decode(in, buf, &n, plus))
+        return (de_str){NULL, 0};
+    buf[n] = 0;
+    return (de_str){buf, n};
+}
+
+de_str de_backend_request_param(const de_backend_request *req, const char *name) {
+    if (!req || !req->rt || !name)
+        return (de_str){NULL, 0};
+    const de_str n = de_str_from_cstr(name);
+    for (u32 i = 0; i < req->rt->seg_count && i < req->seg_count; ++i) {
+        if (req->rt->segs[i].param && de_str_eq(req->rt->segs[i].text, n))
+            return decode_into_arena((de_backend_request *)req, req->segs[i], false);
+    }
+    return (de_str){NULL, 0};
+}
+
+de_str de_backend_request_query(const de_backend_request *req, const char *name) {
+    if (!req || !name)
+        return (de_str){NULL, 0};
+    de_backend_request *r = (de_backend_request *)req;
+    const de_str q = req->head.query;
+    const de_str want = de_str_from_cstr(name);
+    size_t i = 0;
+    while (i < q.len) {
+        size_t j = i;
+        while (j < q.len && q.ptr[j] != '&')
+            j++;
+        const de_str pair = {q.ptr + i, j - i};
+        const char *eq = pair.len ? memchr(pair.ptr, '=', pair.len) : NULL;
+        const de_str k = {pair.ptr, eq ? (size_t)(eq - pair.ptr) : pair.len};
+        const de_str v = eq ? (de_str){eq + 1, pair.len - k.len - 1} : (de_str){pair.ptr, 0};
+        const de_str kd = decode_into_arena(r, k, true);
+        if (kd.ptr && de_str_eq(kd, want)) {
+            const de_str vd = decode_into_arena(r, v, true);
+            return vd.ptr ? vd : (de_str){"", 0};
+        }
+        i = j + 1;
+    }
+    return (de_str){NULL, 0};
+}
+
+de_str de_backend_request_header(const de_backend_request *req, const char *name) {
+    if (!req || !name)
+        return (de_str){NULL, 0};
+    return de__http_find_header(&req->head, name);
+}
+
+de_str de_backend_request_body(const de_backend_request *req) {
+    return req ? req->body : (de_str){NULL, 0};
+}
+
+const char *de_backend_request_id(const de_backend_request *req) {
+    return req ? req->id : "";
+}
+
+static bool is_json_content_type(de_str v) {
+    static const char want[] = "application/json";
+    const size_t n = sizeof want - 1;
+    if (v.len < n)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (lower(v.ptr[i]) != want[i])
+            return false;
+    }
+    return v.len == n || v.ptr[n] == ';' || v.ptr[n] == ' ' || v.ptr[n] == '\t';
+}
+
+de_result de_backend_request_json(de_backend_request *req, de_backend_response *resp,
+                                  const de_backend_json **out) {
+    if (!req || !resp || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_request_json: NULL argument");
+    *out = NULL;
+    if (!is_json_content_type(de__http_find_header(&req->head, "content-type"))) {
+        de_backend_respond_error(resp, 415, "unsupported_media_type",
+                                 "the body must be application/json", (de_str){NULL, 0});
+        return DE_ERR_PARSE;
+    }
+    de_backend_json_error err = {0, NULL};
+    de_backend_json *root = NULL;
+    const de_result r =
+        de__json_parse(&req->arena, req->body, req->srv->limits.max_json_depth, &root, &err);
+    if (r != DE_OK) {
+        if (r == DE_ERR_OUT_OF_MEMORY)
+            de_error_clear();
+        char details[160];
+        (void)snprintf(details, sizeof details, "{\"offset\":%llu,\"reason\":\"%s\"}",
+                       (unsigned long long)err.offset, err.reason ? err.reason : "out_of_memory");
+        de_backend_respond_error(resp, 400, "invalid_json", "the body is not valid JSON",
+                                 de_str_from_cstr(details));
+        return DE_ERR_PARSE;
+    }
+    *out = root;
+    return DE_OK;
+}
+
+/* ---------- Routing ---------- */
+
+typedef enum route_outcome {
+    RO_OK,
+    RO_NOT_FOUND,
+    RO_TENANT_NOT_FOUND,
+    RO_METHOD_NOT_ALLOWED
+} route_outcome;
+
+/* Splits the path and finds the route. On RO_METHOD_NOT_ALLOWED `*allow_mask` holds the methods
+ * that do match the path. */
+static route_outcome route_request(de_backend_server *srv, de_backend_request *req,
+                                   u32 *allow_mask) {
+    *allow_mask = 0;
+    const de_str path = req->head.path;
+    if (path.len < 4 || memcmp(path.ptr, "/v1/", 4) != 0)
+        return RO_NOT_FOUND;
+    de_str all[MAX_SEGMENTS + 1];
+    u32 n = 0;
+    size_t i = 4;
+    for (;;) {
+        size_t j = i;
+        while (j < path.len && path.ptr[j] != '/')
+            j++;
+        if (j == i || n > MAX_SEGMENTS)
+            return RO_NOT_FOUND; /* empty segment, trailing slash, or too deep */
+        all[n++] = (de_str){path.ptr + i, j - i};
+        if (j >= path.len)
+            break;
+        i = j + 1;
+    }
+    u32 skip = 1;
+    const de_str first = all[0];
+    if (de_str_eq(first, DE_STR("account"))) {
+        req->scope = DE_BACKEND_SCOPE_ACCOUNT;
+    } else if (de_str_eq(first, DE_STR("_admin"))) {
+        req->scope = DE_BACKEND_SCOPE_ADMIN;
+    } else if (first.ptr[0] == '_') {
+        req->scope = DE_BACKEND_SCOPE_PUBLIC;
+        skip = 0;
+    } else {
+        req->scope = DE_BACKEND_SCOPE_TENANT;
+        req->tn = find_tenant(srv, first);
+        if (!req->tn)
+            return RO_TENANT_NOT_FOUND;
+    }
+    if (n - skip == 0 || n - skip > MAX_SEGMENTS)
+        return RO_NOT_FOUND;
+    req->seg_count = n - skip;
+    for (u32 k = 0; k < req->seg_count; ++k)
+        req->segs[k] = all[k + skip];
+
+    const route *best = NULL;
+    u32 best_score = 0;
+    for (u32 r = 0; r < srv->route_count; ++r) {
+        const route *rt = &srv->routes[r];
+        if (rt->scope != req->scope || rt->seg_count != req->seg_count)
+            continue;
+        if (rt->tenant && (!req->tn || strcmp(rt->tenant, req->tn->id) != 0))
+            continue;
+        bool ok = true;
+        for (u32 k = 0; k < rt->seg_count && ok; ++k) {
+            if (!rt->segs[k].param && !de_str_eq(rt->segs[k].text, req->segs[k]))
+                ok = false;
+        }
+        if (!ok)
+            continue;
+        if ((int)rt->method != req->head.method) {
+            *allow_mask |= 1u << rt->method;
+            continue;
+        }
+        const u32 score = 1 + rt->literal_count * 2 + (rt->tenant ? 1u : 0u);
+        if (score > best_score) {
+            best = rt;
+            best_score = score;
+        }
+    }
+    if (best) {
+        req->rt = best;
+        return RO_OK;
+    }
+    return *allow_mask ? RO_METHOD_NOT_ALLOWED : RO_NOT_FOUND;
+}
+
+/* ---------- Response serialisation and logs ---------- */
+
+static void log_request(de_backend_server *srv, conn *c, u64 now, size_t bytes_out) {
+    const de_backend_request *req = &c->req;
+    de_backend_log_line line;
+    memset(&line, 0, sizeof line);
+    line.request_id = req->id;
+    line.method = req->head.method_text;
+    line.path = req->head.path;
+    line.tenant = req->tn ? (de_str){req->tn->id, req->tn->id_len} : (de_str){"", 0};
+    line.route = req->rt ? req->rt->name : "";
+    line.error_code = c->resp.error_code;
+    line.status = c->resp.status;
+    line.duration_us = now > c->req_start_ns ? (now - c->req_start_ns) / 1000u : 0;
+    line.bytes_in = (u64)(c->head_len + c->body_len);
+    line.bytes_out = (u64)bytes_out;
+    if (srv->log)
+        srv->log(&line, srv->log_user);
+    /* The method and path were checked to be printable ASCII by the head parser. */
+    DE_INFO(srv->log_cat,
+            "request id=%s method=%.*s path=%.*s tenant=%.*s route=%s status=%u error=%s "
+            "duration_us=%llu in=%llu out=%llu",
+            line.request_id, (int)line.method.len, line.method.ptr ? line.method.ptr : "",
+            (int)line.path.len, line.path.ptr ? line.path.ptr : "", (int)line.tenant.len,
+            line.tenant.ptr, line.route, (unsigned)line.status, line.error_code,
+            (unsigned long long)line.duration_us, (unsigned long long)line.bytes_in,
+            (unsigned long long)line.bytes_out);
+}
+
+/* Moves the response into c->out and logs the request. */
+static void finish_response(de_backend_server *srv, conn *c, u64 now) {
+    de_backend_response *resp = &c->resp;
+    if (!resp->written || (resp->using_writer && (resp->jw.failed || !resp->jw.done)) ||
+        (!resp->using_writer && resp->jw.failed) || resp->status < 200 || resp->status > 599) {
+        de_strbuf_clear(&resp->headers);
+        de_backend_respond_error(resp, 500, "internal_error", "the handler wrote no valid "
+                                                              "response",
+                                 (de_str){NULL, 0});
+    }
+    const u16 st = resp->status;
+    const bool bodyless = resp->no_body || st == 204 || st == 304;
+    const de_str body = bodyless ? (de_str){"", 0} : de_strbuf_view(&resp->jw.buf);
+    const size_t before = c->out.len;
+    de_result r = de_strbuf_appendf(&c->out, "HTTP/1.1 %u %s\r\n", (unsigned)st,
+                                    de__http_reason(st));
+    if (r == DE_OK && !bodyless)
+        r = de_strbuf_appendf(&c->out,
+                              "Content-Type: application/json; charset=utf-8\r\n"
+                              "Content-Length: %llu\r\n",
+                              (unsigned long long)body.len);
+    else if (r == DE_OK && st != 204 && st != 304)
+        r = de_strbuf_append_cstr(&c->out, "Content-Length: 0\r\n");
+    if (r == DE_OK)
+        r = de_strbuf_appendf(&c->out,
+                              "X-Request-Id: %s\r\nCache-Control: no-store\r\n"
+                              "X-Content-Type-Options: nosniff\r\n",
+                              c->req.id);
+    if (r == DE_OK && resp->headers.len)
+        r = de_strbuf_append(&c->out, de_strbuf_view(&resp->headers));
+    if (r == DE_OK && c->close_after)
+        r = de_strbuf_append_cstr(&c->out, "Connection: close\r\n");
+    if (r == DE_OK)
+        r = de_strbuf_append_cstr(&c->out, "\r\n");
+    if (r == DE_OK && body.len)
+        r = de_strbuf_append(&c->out, body);
+    if (r != DE_OK) {
+        de_error_clear();
+        c->state = CS_DEAD; /* no memory even for the response: drop the connection */
+        return;
+    }
+    log_request(srv, c, now, c->out.len - before);
+    c->state = CS_WRITE;
+    c->last_io_ns = now;
+}
+
+/* An answer before (or instead of) reading the body: the connection closes afterwards when a
+ * body is outstanding or the head was bad. */
+static void early_error(de_backend_server *srv, conn *c, u64 now, u16 status, const char *code,
+                        const char *message, bool must_close) {
+    if (must_close)
+        c->close_after = true;
+    de_backend_respond_error(&c->resp, status, code, message, (de_str){NULL, 0});
+    finish_response(srv, c, now);
+}
+
+static void dispatch(de_backend_server *srv, conn *c, u64 now) {
+    de_backend_request *req = &c->req;
+    de_backend_response *resp = &c->resp;
+    req->body = (de_str){c->in.ptr + c->head_len, c->body_len};
+    /* The arena may hold this many bytes: parsed JSON is a small multiple of its text. */
+    const size_t body_limit = c->body_len < 65536 ? 65536 : c->body_len;
+    req->arena.cap = body_limit * 64 + (size_t)1024 * 1024;
+    bool run = true;
+    if (req->rt->scope != DE_BACKEND_SCOPE_PUBLIC) {
+        if (srv->auth) {
+            run = srv->auth(req, resp, req->rt->scope, srv->auth_user);
+            if (!run && !resp->written)
+                de_backend_respond_error(resp, 401, "unauthenticated",
+                                         "authentication is required", (de_str){NULL, 0});
+        } else if (req->rt->scope == DE_BACKEND_SCOPE_ADMIN) {
+            run = false;
+            de_backend_respond_error(resp, 403, "forbidden", "no admin authentication is set up",
+                                     (de_str){NULL, 0});
+        }
+    }
+    if (run) {
+        resp->written = false;
+        req->rt->handler(req, resp, req->rt->user);
+    }
+    finish_response(srv, c, now);
+}
+
+/* Handles a complete head in c->in. */
+static void on_head(de_backend_server *srv, conn *c, u64 now, i64 used) {
+    de_backend_request *req = &c->req;
+    c->head_len = (size_t)used;
+    c->head_done_ns = now;
+    c->req_start_ns = c->first_byte_ns ? c->first_byte_ns : now;
+    if (!req->head.keep_alive)
+        c->close_after = true;
+    const i64 cl = req->head.content_length < 0 ? 0 : req->head.content_length;
+
+    u32 allow = 0;
+    const route_outcome ro = route_request(srv, req, &allow);
+    if (ro == RO_TENANT_NOT_FOUND) {
+        early_error(srv, c, now, 404, "tenant_not_found", "no such tenant", cl > 0);
+        return;
+    }
+    if (ro == RO_NOT_FOUND) {
+        early_error(srv, c, now, 404, "not_found", "no such route", cl > 0);
+        return;
+    }
+    if (ro == RO_METHOD_NOT_ALLOWED) {
+        c->close_after = c->close_after || cl > 0;
+        de_backend_respond_error(&c->resp, 405, "method_not_allowed",
+                                 "the route does not take this method", (de_str){NULL, 0});
+        char allow_text[64];
+        size_t o = 0;
+        allow_text[0] = 0;
+        for (u32 m = 0; m < DE_BACKEND_METHOD_COUNT_; ++m) {
+            if (allow & (1u << m))
+                o += (size_t)snprintf(allow_text + o, sizeof allow_text - o, "%s%s",
+                                      o ? ", " : "", k_method_names[m]);
+        }
+        (void)de_backend_response_header(&c->resp, "Allow", allow_text);
+        finish_response(srv, c, now);
+        return;
+    }
+    const u32 limit = req->rt->max_body_bytes
+                          ? req->rt->max_body_bytes
+                          : (req->tn && req->tn->max_body_bytes ? req->tn->max_body_bytes
+                                                                : srv->limits.max_body_bytes);
+    if (cl > (i64)limit) {
+        char msg[96];
+        (void)snprintf(msg, sizeof msg, "the body is larger than %u bytes", (unsigned)limit);
+        early_error(srv, c, now, 413, "payload_too_large", msg, true); /* DBE-R1.AC1 */
+        return;
+    }
+    c->body_len = (size_t)cl;
+    /* Make room for the whole body now, so c->in never moves while the head points into it. */
+    const char *old = c->in.ptr;
+    const size_t need = c->head_len + c->body_len;
+    if (need > c->in.len && de_strbuf_reserve(&c->in, need - c->in.len) != DE_OK) {
+        de_error_clear();
+        early_error(srv, c, now, 503, "unavailable", "out of memory", true);
+        return;
+    }
+    if (c->in.ptr != old) {
+        const de__http_limits hl = {srv->limits.max_header_bytes, srv->limits.max_headers};
+        const char *code = NULL;
+        (void)de__http_parse_head(c->in.ptr, c->in.len, &hl, c->headers, &req->head, &code);
+        u32 unused = 0;
+        const tenant *tn = req->tn;
+        req->tn = NULL;
+        (void)route_request(srv, req, &unused);
+        req->tn = tn;
+    }
+    if (req->head.expect_continue && c->body_len > 0 && c->in.len < need) {
+        (void)de_strbuf_append_cstr(&c->out, "HTTP/1.1 100 Continue\r\n\r\n");
+        c->continue_sent = true;
+    }
+    c->state = CS_READ_BODY;
+}
+
+/* Runs the state machine over buffered input. */
+static void process_input(de_backend_server *srv, conn *c, u64 now) {
+    for (;;) {
+        if (c->state == CS_READ_HEAD) {
+            if (c->in.len == 0)
+                return;
+            if (c->first_byte_ns == 0)
+                c->first_byte_ns = now;
+            const de__http_limits hl = {srv->limits.max_header_bytes, srv->limits.max_headers};
+            const char *code = NULL;
+            const i64 used =
+                de__http_parse_head(c->in.ptr, c->in.len, &hl, c->headers, &c->req.head, &code);
+            if (used == 0)
+                return;
+            new_request_id(srv, c->req.id);
+            if (used < 0) {
+                c->req_start_ns = c->first_byte_ns;
+                c->head_len = 0;
+                c->close_after = true;
+                const u16 st = (u16)(-used);
+                const char *msg = st == 431   ? "the request head is too large"
+                                  : st == 505 ? "only HTTP/1.1 is served"
+                                  : st == 501 ? "not implemented"
+                                  : st == 417 ? "only Expect: 100-continue is supported"
+                                              : "malformed request";
+                /* The head did not parse, so log nothing of it. */
+                memset(&c->req.head, 0, sizeof c->req.head);
+                c->req.head.headers = c->headers;
+                early_error(srv, c, now, st, code ? code : "malformed_request", msg, true);
+                return;
+            }
+            on_head(srv, c, now, used);
+            if (c->state != CS_READ_BODY)
+                return;
+        }
+        if (c->state == CS_READ_BODY) {
+            if (c->in.len < c->head_len + c->body_len)
+                return;
+            dispatch(srv, c, now);
+            return;
+        }
+        return;
+    }
+}
+
+/* After a response is fully sent. */
+static void after_write(de_backend_server *srv, conn *c, u64 now) {
+    if (c->close_after) {
+        de__bs_shutdown_write(c->sock);
+        c->state = CS_DRAIN;
+        c->last_io_ns = now;
+        de_strbuf_clear(&c->in);
+        return;
+    }
+    const size_t used = c->head_len + c->body_len;
+    const size_t rest = c->in.len - used;
+    if (rest)
+        memmove(c->in.ptr, c->in.ptr + used, rest);
+    c->in.len = rest;
+    if (c->in.ptr)
+        c->in.ptr[rest] = 0;
+    request_reset(c);
+    c->state = CS_READ_HEAD;
+    c->last_io_ns = now;
+    process_input(srv, c, now); /* a pipelined request may already be here */
+}
+
+static void flush_output(de_backend_server *srv, conn *c, u64 now) {
+    while (c->out_off < c->out.len) {
+        const i64 n = de__bs_send(c->sock, c->out.ptr + c->out_off, c->out.len - c->out_off);
+        if (n == -1)
+            return;
+        if (n < 0) {
+            c->state = CS_DEAD;
+            return;
+        }
+        c->out_off += (size_t)n;
+        c->last_io_ns = now;
+    }
+    de_strbuf_clear(&c->out);
+    c->out_off = 0;
+    if (c->state == CS_WRITE)
+        after_write(srv, c, now);
+}
+
+static void read_input(de_backend_server *srv, conn *c, u64 now) {
+    for (;;) {
+        size_t room;
+        if (c->state == CS_DRAIN) {
+            char sink[READ_CHUNK];
+            const i64 n = de__bs_recv(c->sock, sink, sizeof sink);
+            if (n == -1)
+                return;
+            if (n <= 0) {
+                c->state = CS_DEAD;
+                return;
+            }
+            continue;
+        }
+        if (c->state == CS_READ_HEAD) {
+            const size_t cap = (size_t)srv->limits.max_header_bytes + READ_CHUNK;
+            if (c->in.len >= cap)
+                return; /* the parser answers 431 */
+            room = cap - c->in.len;
+            if (room > READ_CHUNK)
+                room = READ_CHUNK;
+        } else if (c->state == CS_READ_BODY) {
+            const size_t need = c->head_len + c->body_len;
+            if (c->in.len >= need)
+                return;
+            room = need - c->in.len;
+            if (room > 65536)
+                room = 65536;
+        } else {
+            return;
+        }
+        if (c->state == CS_READ_HEAD && de_strbuf_reserve(&c->in, room) != DE_OK) {
+            de_error_clear();
+            c->state = CS_DEAD;
+            return;
+        }
+        const i64 n = de__bs_recv(c->sock, c->in.ptr + c->in.len, room);
+        if (n == -1)
+            return;
+        if (n <= 0) {
+            c->state = CS_DEAD; /* the client closed or reset */
+            return;
+        }
+        c->in.len += (size_t)n;
+        c->in.ptr[c->in.len] = 0;
+        c->bytes_in += (u64)n;
+        c->last_io_ns = now;
+        process_input(srv, c, now);
+        if (c->state != CS_READ_HEAD && c->state != CS_READ_BODY)
+            return;
+    }
+}
+
+static void check_timeouts(de_backend_server *srv, conn *c, u64 now) {
+    const de_backend_limits *L = &srv->limits;
+    const u64 ms = 1000000u;
+    switch (c->state) {
+    case CS_READ_HEAD:
+        if (c->in.len == 0) {
+            if (now - c->last_io_ns > (u64)L->idle_timeout_ms * ms)
+                c->state = CS_DEAD; /* idle keep-alive: close quietly */
+        } else if (c->first_byte_ns && now - c->first_byte_ns > (u64)L->header_timeout_ms * ms) {
+            new_request_id(srv, c->req.id);
+            c->req_start_ns = c->first_byte_ns;
+            memset(&c->req.head, 0, sizeof c->req.head);
+            c->req.head.headers = c->headers;
+            early_error(srv, c, now, 408, "request_timeout", "the request head took too long",
+                        true);
+        }
+        break;
+    case CS_READ_BODY:
+        if (now - c->head_done_ns > (u64)L->body_timeout_ms * ms) {
+            c->req.rt = NULL;
+            early_error(srv, c, now, 408, "request_timeout", "the request body took too long",
+                        true);
+        }
+        break;
+    case CS_WRITE:
+        if (now - c->last_io_ns > (u64)L->idle_timeout_ms * ms)
+            c->state = CS_DEAD;
+        break;
+    case CS_DRAIN:
+        if (now - c->last_io_ns > (u64)DRAIN_MS * ms)
+            c->state = CS_DEAD;
+        break;
+    case CS_DEAD: break;
+    }
+}
+
+static const char k_busy_response[] =
+    "HTTP/1.1 503 Service Unavailable\r\n"
+    "Content-Type: application/json; charset=utf-8\r\n"
+    "Content-Length: 94\r\n"
+    "Connection: close\r\n"
+    "Cache-Control: no-store\r\n"
+    "\r\n"
+    "{\"error\":{\"code\":\"unavailable\",\"message\":\"too many connections\",\"request_id\":\"\","
+    "\"details\":{}}}";
+
+static void accept_all(de_backend_server *srv, u64 now) {
+    for (;;) {
+        const de__bsock s = de__bs_accept(srv->listener);
+        if (s == DE__BSOCK_INVALID)
+            return;
+        if (srv->conn_count >= srv->limits.max_connections) {
+            (void)de__bs_send(s, k_busy_response, sizeof k_busy_response - 1);
+            de__bs_shutdown_write(s);
+            de__bs_close(s);
+            continue;
+        }
+        conn *c = conn_new(srv, s, now);
+        if (!c) {
+            de__bs_close(s);
+            continue;
+        }
+        request_reset(c);
+        srv->conns[srv->conn_count++] = c;
+    }
+}
+
+de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
+    if (!srv || srv->listener == DE__BSOCK_INVALID)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_poll: not listening");
+    de__bpoll *ps = srv->pollset;
+    ps[0] = (de__bpoll){srv->listener, true, false, false, false, false};
+    for (u32 i = 0; i < srv->conn_count; ++i) {
+        const conn *c = srv->conns[i];
+        const bool pending_out = c->out_off < c->out.len;
+        ps[i + 1] = (de__bpoll){c->sock,
+                                c->state == CS_READ_HEAD || c->state == CS_READ_BODY ||
+                                    c->state == CS_DRAIN,
+                                pending_out, false, false, false};
+    }
+    int wait = timeout_ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)timeout_ms;
+    const int ready = de__bs_poll(ps, srv->conn_count + 1, wait);
+    if (ready < 0)
+        return DE_FAIL(DE_ERR_NETWORK, "de_backend_server_poll: poll failed");
+    const u64 now = de_time_now_ns();
+    const u32 polled = srv->conn_count;
+    for (u32 i = 0; i < polled; ++i) {
+        conn *c = srv->conns[i];
+        const de__bpoll *p = &ps[i + 1];
+        if (p->readable && c->state != CS_DEAD)
+            read_input(srv, c, now);
+        if (c->state != CS_DEAD && c->out_off < c->out.len)
+            flush_output(srv, c, now); /* also writes what read_input just produced */
+        if (c->state != CS_DEAD)
+            check_timeouts(srv, c, now);
+        if (c->state != CS_DEAD && c->out_off < c->out.len)
+            flush_output(srv, c, now);
+    }
+    if (ps[0].readable)
+        accept_all(srv, now);
+    /* Drop dead connections, keeping the order of the others. */
+    u32 w = 0;
+    for (u32 i = 0; i < srv->conn_count; ++i) {
+        conn *c = srv->conns[i];
+        if (c->state == CS_DEAD)
+            conn_free(srv, c);
+        else
+            srv->conns[w++] = c;
+    }
+    srv->conn_count = w;
+    return DE_OK;
+}
