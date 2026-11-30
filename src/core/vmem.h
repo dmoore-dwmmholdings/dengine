@@ -62,4 +62,42 @@ void *de__vmem_reserve_fallback(const char *what, size_t want, size_t min_bytes,
 void de__vmem_set_reserve_hook(void *(*fn)(size_t size));
 void de__vmem_set_log_hook(void (*fn)(const char *line));
 
+/* ---- Address-space budget (vmem_reserve.c, DENG-921) ----
+ *
+ * On an address-capped host the heap, the frame arenas and every thread's scratch arenas share
+ * one total, DE_VM_BUDGET_MIB, so their sum stays well under the OS cap (the rest of the cap is
+ * left to the renderer, other arenas, large heap blocks and system libraries). Desktop hosts do
+ * not use a budget: their defaults are unchanged. */
+
+#ifndef DE_VM_BUDGET_MIB
+#define DE_VM_BUDGET_MIB 3072
+#endif
+
+/** Per-item reservation sizes in bytes. 0 means "use the module's own default". */
+typedef struct de__vm_budget {
+    size_t heap;        /* the default heap's reservation */
+    size_t frame_arena; /* each frame arena */
+    size_t scratch;     /* each thread scratch arena (two per thread) */
+    u32 threads;        /* threads the scratch share was split over */
+} de__vm_budget;
+
+/**
+ * Splits `total` bytes (pure; no logging):
+ * - scratch: a quarter of `total` over `threads` x 2 arenas, rounded down to a power of two,
+ *   clamped to [8 MiB, 64 MiB];
+ * - frame_arena: three eighths of `total` over `frames` arenas, rounded down to 1 MiB, clamped to
+ *   [64 MiB, 1 GiB];
+ * - heap: what is left, at least 256 MiB (so the sum can exceed a very small `total`).
+ * `frames` and `threads` of 0 count as 1.
+ */
+void de__vm_budget_split(size_t total, u32 frames, u32 threads, de__vm_budget *out);
+
+/**
+ * The process budget. On an address-capped host: de__vm_budget_split(DE_VM_BUDGET_MIB MiB,
+ * DE_FRAME_ARENA_DEFAULT_COUNT, cores + cores / 4 + 4), which covers the frame workers, the main
+ * thread, the background workers and a few host threads; the sizes are logged once per process.
+ * Elsewhere every field is 0. Safe to call from any thread.
+ */
+de__vm_budget de__vm_budget_get(void);
+
 #endif /* DE_CORE_VMEM_H */

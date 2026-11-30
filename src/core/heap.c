@@ -35,13 +35,9 @@
 #define DE__MIB ((size_t)1 << 20)
 #define DE__GIB ((size_t)1 << 30)
 
-/* iOS caps the address space of a process, and the heap would take most of what is left to the
- * arenas, so it asks for less there (the fallback still applies). */
-#if DE__VMEM_ADDRESS_CAPPED
-#define DE__HEAP_RESERVE ((size_t)4 * DE__GIB)
-#else
+/* Desktop reservation. iOS caps the address space of a process, so there the heap takes its
+ * share of the VM budget (de__vm_budget_get, DENG-921) instead; the fallback still applies. */
 #define DE__HEAP_RESERVE ((size_t)64 * DE__GIB)
-#endif
 #define DE__HEAP_MIN_RESERVE    ((size_t)256 * DE__MIB)
 #define DE__HEAP_POOL_STEP      ((size_t)4 * DE__MIB)
 #define DE__HEAP_MAX_TLSF_ALIGN ((size_t)64 << 10)
@@ -88,7 +84,9 @@ static bool de__is_pow2(size_t v) {
 
 static bool de__heap_init(void) {
     size_t size = 0;
-    u8 *base = (u8 *)de__vmem_reserve_fallback("heap", DE__HEAP_RESERVE, DE__HEAP_MIN_RESERVE, &size);
+    const size_t budget = de__vm_budget_get().heap;
+    const size_t want = budget ? budget : DE__HEAP_RESERVE;
+    u8 *base = (u8 *)de__vmem_reserve_fallback("heap", want, DE__HEAP_MIN_RESERVE, &size);
     if (base == NULL)
         return false;
     if (!de__vmem_commit(base, DE__HEAP_POOL_STEP)) {

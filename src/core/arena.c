@@ -14,6 +14,7 @@
 #include <dengine/de_memory.h>
 
 #include "core/de_compiler.h"
+#include "core/mem_internal.h"
 #include "core/vmem.h"
 #include "platform/de_atomic.h"
 
@@ -78,6 +79,10 @@ static void de__debug_fill(void *p, int byte, size_t n) {
 /* ---- Creation ---------------------------------------------------------------------------- */
 
 de_result de_arena_create(const de_arena_desc *desc, de_arena **out) {
+    return de__arena_create_min(desc, DE__ARENA_MIN_FALLBACK, out);
+}
+
+de_result de__arena_create_min(const de_arena_desc *desc, size_t min_reserve, de_arena **out) {
     if (out == NULL)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_arena_create: out is NULL");
     *out = NULL;
@@ -99,8 +104,10 @@ de_result de_arena_create(const de_arena_desc *desc, de_arena **out) {
         want = de__align_up(step, gran);
 
     size_t size = 0;
-    u8 *base = (u8 *)de__vmem_reserve_fallback(d.name ? d.name : "arena", want,
-                                               DE__ARENA_MIN_FALLBACK, &size);
+    /* Never below one commit step, or the header page would not fit. */
+    min_reserve = de__align_up(min_reserve > step ? min_reserve : step, gran);
+    u8 *base =
+        (u8 *)de__vmem_reserve_fallback(d.name ? d.name : "arena", want, min_reserve, &size);
     if (base == NULL)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_arena_create(%s): cannot reserve %zu bytes",
                        d.name ? d.name : "arena", want);

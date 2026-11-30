@@ -41,6 +41,18 @@ void de__mem_report_alloc(void *ptr, size_t size, u32 tag);
 /** Records a free (hooks, then stats). Call before the block can be reused. */
 void de__mem_report_free(void *ptr, size_t size, u32 tag);
 
+/* ---- arena.c ---- */
+
+/** de_arena_create, but a failed reservation is halved down to `min_reserve` (rounded to the
+ * reserve granularity) instead of the 64 MiB floor. Thread scratch uses it (DENG-921). */
+de_result de__arena_create_min(const de_arena_desc *desc, size_t min_reserve, de_arena **out);
+
+/* ---- scratch.c ---- */
+
+/** Test hook: sets the reservation the next new thread scratch arena asks for; 0 restores the
+ * default. */
+void de__scratch_set_reserve(size_t bytes);
+
 /* ---- heap.c / tracking_alloc.c ---- */
 
 void *de__heap_alloc_fn(void *user, size_t size, size_t align, u32 tag);
