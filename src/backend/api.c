@@ -119,7 +119,7 @@ static bool route_path(const de_backend_route_info *ri, char *out, size_t cap) {
     default:
         break;
     }
-    const int n = snprintf(out, cap, "%s%s%s%s", prefix, mid, mid[0] ? "/" : "", ri->pattern);
+    const int n = snprintf(out, cap, "%s%s%s%s", prefix, mid, mid[0] && ri->pattern[0] ? "/" : "", ri->pattern);
     return n > 0 && (size_t)n < cap;
 }
 

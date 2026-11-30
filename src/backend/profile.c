@@ -183,6 +183,29 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     return tq(db, "DELETE FROM profile_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
 }
 
+/* One player's profile (DBE-R43, DBE-R44). Deleting it means the next sign-in to the tenant
+ * starts a fresh profile (DBE-R43.AC3). */
+static de_result account_export(de_backend_db *db, const char *tenant, i64 account,
+                                de_backend_jw *jw, void *user) {
+    de_backend_profiles *p = user;
+    static const table_dump tables[] = {
+        {"profile",
+         "SELECT display_name, avatar_item, fields, created_at, updated_at FROM profile"
+         " WHERE tenant = ?1 AND account_id = ?2",
+         "display_name,avatar_item,fields,created_at,updated_at", "tiiii"},
+    };
+    return play_dump_account(p->alloc, p->tag, db, tenant, account, jw, tables, 1);
+}
+
+static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
+                               void *user) {
+    (void)whole;
+    (void)user;
+    const arg args[] = {AI(account)};
+    return tq(db, "DELETE FROM profile WHERE tenant = ?1 AND account_id = ?2",
+              de_str_from_cstr(tenant), args, 1, NULL, NULL);
+}
+
 /* ---------- Routes ---------- */
 
 typedef struct reqctx {
@@ -538,7 +561,14 @@ de_result de_backend_profiles_create(de_backend_server *srv, const de_backend_pr
         r = de_backend_tenancy_add_section(p->tc, &sec);
     }
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc data = {"profiles", data_export, data_purge, p};
+        const de_backend_tenant_data_desc data = {
+            .name = "profiles",
+            .export_fn = data_export,
+            .purge_fn = data_purge,
+            .user = p,
+            .account_export_fn = account_export,
+            .account_purge_fn = account_purge,
+        };
         r = de_backend_tenancy_add_data(p->tc, &data);
     }
     const play_route routes[] = {

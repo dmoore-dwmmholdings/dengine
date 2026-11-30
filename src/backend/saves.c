@@ -128,6 +128,28 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     return tq(db, "DELETE FROM save_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
 }
 
+/* One player's slots (DBE-R43, DBE-R44). */
+static de_result account_export(de_backend_db *db, const char *tenant, i64 account,
+                                de_backend_jw *jw, void *user) {
+    de_backend_saves *s = user;
+    static const table_dump tables[] = {
+        {"slots",
+         "SELECT slot, schema, version, size, hash, updated_at, data FROM save_slot"
+         " WHERE tenant = ?1 AND account_id = ?2 ORDER BY slot",
+         "slot,schema,version,size,hash,updated_at,data", "ttiitib"},
+    };
+    return play_dump_account(s->alloc, s->tag, db, tenant, account, jw, tables, 1);
+}
+
+static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
+                               void *user) {
+    (void)whole;
+    (void)user;
+    const arg args[] = {AI(account)};
+    return tq(db, "DELETE FROM save_slot WHERE tenant = ?1 AND account_id = ?2",
+              de_str_from_cstr(tenant), args, 1, NULL, NULL);
+}
+
 /* ---------- Routes ---------- */
 
 typedef struct reqctx {
@@ -492,7 +514,14 @@ de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves
         r = de_backend_tenancy_add_section(s->tc, &sec);
     }
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc data = {"saves", data_export, data_purge, s};
+        const de_backend_tenant_data_desc data = {
+            .name = "saves",
+            .export_fn = data_export,
+            .purge_fn = data_purge,
+            .user = s,
+            .account_export_fn = account_export,
+            .account_purge_fn = account_purge,
+        };
         r = de_backend_tenancy_add_data(s->tc, &data);
     }
     const u32 put_body = (u32)de__b64url_encoded_len(DE_BACKEND_SAVE_BYTES_MAX) + 1024u;

@@ -289,6 +289,71 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     return tq(db, "DELETE FROM lobby_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
 }
 
+/* One player's lobby records (DBE-R43, DBE-R44). Join ticket hashes are bearer secrets and stay
+ * out of the export (DBE-R31). */
+static de_result account_export(de_backend_db *db, const char *tenant, i64 account,
+                                de_backend_jw *jw, void *user) {
+    de_backend_lobbies *l = user;
+    static const table_dump tables[] = {
+        {"hosted",
+         "SELECT id, state, min_seats, max_seats, content_item, content_version, settings,"
+         " match_key, created_at, started_at FROM lobby WHERE tenant = ?1 AND host = ?2"
+         " ORDER BY id",
+         "id,state,min_seats,max_seats,content_item,content_version,settings,match_key,"
+         "created_at,started_at",
+         "iiiiiittii"},
+        {"seats",
+         "SELECT lobby_id, seat, joined_at FROM lobby_seat WHERE tenant = ?1 AND account_id = ?2"
+         " ORDER BY lobby_id",
+         "lobby_id,seat,joined_at", "iii"},
+        {"invites",
+         "SELECT lobby_id, account_id, invited_by, at FROM lobby_invite WHERE tenant = ?1"
+         " AND (account_id = ?2 OR invited_by = ?2) ORDER BY lobby_id, account_id",
+         "lobby_id,account_id,invited_by,at", "iiii"},
+        {"queue",
+         "SELECT match_key, group_size, enqueued_at, lobby_id FROM lobby_queue"
+         " WHERE tenant = ?1 AND account_id = ?2",
+         "match_key,group_size,enqueued_at,lobby_id", "tiii"},
+        {"tickets",
+         "SELECT lobby_id, seat, expires_at, used_at FROM join_ticket WHERE tenant = ?1"
+         " AND account_id = ?2 ORDER BY lobby_id, expires_at",
+         "lobby_id,seat,expires_at,used_at", "iiii"},
+    };
+    return play_dump_account(l->alloc, l->tag, db, tenant, account, jw, tables,
+                             (u32)(sizeof tables / sizeof tables[0]));
+}
+
+/* Removes the player from every lobby and queue. A lobby they host passes to the lowest seat
+ * left, as on leave; one with nobody left is closed with no host (0). */
+static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
+                               void *user) {
+    (void)whole;
+    (void)user;
+    const de_str t = de_str_from_cstr(tenant);
+    const arg a[] = {AI(account)};
+    DE_TRY(tq(db, "DELETE FROM join_ticket WHERE tenant = ?1 AND account_id = ?2", t, a, 1, NULL,
+              NULL));
+    DE_TRY(tq(db, "DELETE FROM lobby_queue WHERE tenant = ?1 AND account_id = ?2", t, a, 1, NULL,
+              NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM lobby_invite WHERE tenant = ?1 AND (account_id = ?2 OR invited_by = ?2)",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM lobby_seat WHERE tenant = ?1 AND account_id = ?2", t, a, 1, NULL,
+              NULL));
+    DE_TRY(tq(db,
+              "UPDATE lobby SET host = (SELECT s.account_id FROM lobby_seat s WHERE s.tenant = ?1"
+              " AND s.lobby_id = lobby.id ORDER BY s.seat LIMIT 1) WHERE tenant = ?1 AND host = ?2"
+              " AND EXISTS(SELECT 1 FROM lobby_seat s WHERE s.tenant = ?1 AND s.lobby_id = lobby.id)",
+              t, a, 1, NULL, NULL));
+    const arg closed[] = {AI(account), AI(LOBBY_CLOSED)};
+    DE_TRY(tq(db,
+              "DELETE FROM lobby_invite WHERE tenant = ?1 AND lobby_id IN"
+              " (SELECT id FROM lobby WHERE tenant = ?1 AND host = ?2)",
+              t, a, 1, NULL, NULL));
+    return tq(db, "UPDATE lobby SET state = ?3, host = 0 WHERE tenant = ?1 AND host = ?2", t,
+              closed, 2, NULL, NULL);
+}
+
 /* ---------- Lobby rows ---------- */
 
 static de_result lobby_load(de_backend_db *db, de_str tenant, i64 id, lobby *lb, bool *found) {
@@ -1421,7 +1486,14 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
         r = de_backend_tenancy_add_section(l->tc, &sec);
     }
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc data = {"lobbies", data_export, data_purge, l};
+        const de_backend_tenant_data_desc data = {
+            .name = "lobbies",
+            .export_fn = data_export,
+            .purge_fn = data_purge,
+            .user = l,
+            .account_export_fn = account_export,
+            .account_purge_fn = account_purge,
+        };
         r = de_backend_tenancy_add_data(l->tc, &data);
     }
     const de_backend_route_class cls = DE_BACKEND_CLASS_LOBBY;

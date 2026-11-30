@@ -207,7 +207,8 @@ static void path_of(const de_backend_route_info *ri, char *out, size_t cap) {
         snprintf(out, cap, "/v1/%s/%s", ri->tenant ? ri->tenant : "{tenant}", ri->pattern);
         break;
     case DE_BACKEND_SCOPE_ACCOUNT:
-        snprintf(out, cap, "/v1/account/%s", ri->pattern);
+        /* "" is /v1/account itself (DBE-R44). */
+        snprintf(out, cap, "/v1/account%s%s", ri->pattern[0] ? "/" : "", ri->pattern);
         break;
     case DE_BACKEND_SCOPE_ADMIN:
         snprintf(out, cap, "/v1/_admin/%s", ri->pattern);
