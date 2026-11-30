@@ -897,3 +897,20 @@ void de_session_seed_commitment(const u8 seed[DE_SESSION_SEED_BYTES],
     de__sha256_update(&c, seed, DE_SESSION_SEED_BYTES);
     de__sha256_final(&c, out);
 }
+
+/* ---------- endpoint (DENG-1087) ---------- */
+
+static de_result ep_connect(void *user, u64 conn) {
+    return de_session_host_on_connect((de_session_host *)user, conn);
+}
+static void ep_message(void *user, u64 conn, const void *data, u32 size) {
+    de_session_host_on_message((de_session_host *)user, conn, data, size);
+}
+static void ep_disconnect(void *user, u64 conn) {
+    de_session_host_on_disconnect((de_session_host *)user, conn);
+}
+
+de_session_endpoint de_session_host_endpoint(de_session_host *h) {
+    return (de_session_endpoint){.on_connect = ep_connect, .on_message = ep_message,
+                                 .on_disconnect = ep_disconnect, .user = h};
+}

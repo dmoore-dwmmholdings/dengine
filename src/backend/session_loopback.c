@@ -1,6 +1,7 @@
 /* session_loopback.c: the in-process transport of the session host (DENG-942, Disegno DBE-R16).
  *
- * Client messages go straight into de_session_host_on_message(); host messages wait in a
+ * Client messages go straight into the bound endpoint (a host's de_session_host_on_message(), or
+ * a tenant's session pool, DENG-1087); host messages wait in a
  * per-connection FIFO until the client pops them. Used by tests, dev mode and a LAN host's own
  * player, who plays on the host device without a socket. It also counts the bytes sent to each
  * connection, so tests can show that nothing reaches a client before it joins (DBE-R16.AC1). */
@@ -24,7 +25,7 @@ typedef struct lb_conn {
 
 struct de_session_loopback {
     const de_allocator *alloc;
-    de_session_host *host;
+    de_session_endpoint ep; /* the host or pool that receives client messages */
     lb_conn *conns;
     u32 count, cap;
     u64 next_id;
@@ -101,12 +102,17 @@ void de_session_loopback_destroy(de_session_loopback *lb) {
 
 void de_session_loopback_bind(de_session_loopback *lb, de_session_host *h) {
     if (lb)
-        lb->host = h;
+        lb->ep = h ? de_session_host_endpoint(h) : (de_session_endpoint){0};
+}
+
+void de_session_loopback_bind_endpoint(de_session_loopback *lb, const de_session_endpoint *ep) {
+    if (lb)
+        lb->ep = ep ? *ep : (de_session_endpoint){0};
 }
 
 de_result de_session_loopback_connect(de_session_loopback *lb, u64 *out_conn) {
-    if (!lb || !lb->host || !out_conn)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL loopback, unbound host or NULL out");
+    if (!lb || !lb->ep.on_connect || !out_conn)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL loopback, unbound endpoint or NULL out");
     if (lb->count == lb->cap) {
         u32 n = lb->cap ? lb->cap * 2u : 8u;
         lb_conn *p = (lb_conn *)DE_REALLOC(lb->alloc, lb->conns, sizeof(lb_conn) * lb->cap,
@@ -118,7 +124,7 @@ de_result de_session_loopback_connect(de_session_loopback *lb, u64 *out_conn) {
     }
     u64 id = lb->next_id++;
     lb->conns[lb->count++] = (lb_conn){.id = id, .open = true};
-    de_result r = de_session_host_on_connect(lb->host, id);
+    de_result r = lb->ep.on_connect(lb->ep.user, id);
     if (r != DE_OK) {
         lb->conns[lb->count - 1].open = false;
         return r;
@@ -133,7 +139,8 @@ de_result de_session_loopback_send(de_session_loopback *lb, u64 conn, const void
     if (!c || !c->open)
         return DE_FAIL(DE_ERR_NETWORK, "loopback connection %llu is closed",
                        (unsigned long long)conn);
-    de_session_host_on_message(lb->host, conn, data, size);
+    if (lb->ep.on_message)
+        lb->ep.on_message(lb->ep.user, conn, data, size);
     return DE_OK;
 }
 
@@ -159,7 +166,8 @@ void de_session_loopback_close(de_session_loopback *lb, u64 conn) {
     if (!c || !c->open)
         return;
     c->open = false;
-    de_session_host_on_disconnect(lb->host, conn);
+    if (lb->ep.on_disconnect)
+        lb->ep.on_disconnect(lb->ep.user, conn);
 }
 
 bool de_session_loopback_is_open(const de_session_loopback *lb, u64 conn) {

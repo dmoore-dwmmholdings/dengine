@@ -11,13 +11,16 @@
 # test_secrets.c covers the Windows secret-file ACL rules on synthetic ACLs (every host) and real
 # files (Windows), and the OS secret store (DENG-1074, DENG-1054, DBE-R31). Its Keychain round
 # trip uses a temporary keychain and runs only with DE_TEST_KEYCHAIN=1.
+# test_session_pool.c covers online mode (DENG-1087, DBE-R16): the session pool behind lobbies,
+# join tickets and leaderboards, playing tests/unit/session/count21_plugin.c linked in.
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
                 test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c
-                test_secrets.c
+                test_secrets.c test_session_pool.c
+                "${DE_ROOT_DIR}/tests/unit/session/count21_plugin.c"
                 backend_test_client.c backend_test_client.h
                 auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
