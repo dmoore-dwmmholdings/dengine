@@ -302,7 +302,9 @@ typedef enum de_gpu_blend {
     DE_BLEND_OPAQUE,
     DE_BLEND_ALPHA,
     DE_BLEND_PREMUL,
-    DE_BLEND_ADD
+    DE_BLEND_ADD,
+    DE_BLEND_MULTIPLY, /* DENG-985 */
+    DE_BLEND_SCREEN    /* DENG-985 */
 } de_gpu_blend;
 
 /**
@@ -322,7 +324,9 @@ typedef enum de_gpu_blend {
  *   - Depth test (`depth_test`): reverse-Z, a fragment passes when its depth is >= the stored one
  *     (GREATER_EQUAL). Depth is not clamped. No stencil.
  *   - Blend (color, alpha): OPAQUE off; ALPHA (src*sa + dst*(1-sa), a + da*(1-sa)); PREMUL
- *     (src + dst*(1-sa), a + da*(1-sa)); ADD (src + dst, a + da). All channels are written.
+ *     (src + dst*(1-sa), a + da*(1-sa)); ADD (src + dst, a + da); MULTIPLY
+ *     (src*dst + dst*(1-sa), a + da*(1-sa)); SCREEN (src + dst*(1-src), a + da*(1-sa)). Colors
+ *     are premultiplied for MULTIPLY and SCREEN. All channels are written.
  *   - Viewport and scissor are command state (de_gpu_cmd_viewport, de_gpu_cmd_scissor), set to
  *     the whole render area by de_gpu_cmd_begin_render. One sample per pixel.
  */

@@ -834,7 +834,7 @@ TEST_F(mtl, pipeline_validation, pipe_fx) {
                                 .color_formats = {DE_FMT_RGBA8_UNORM},
                                 .depth_format = DE_FMT_D32_FLOAT,
                                 .depth_test = true};
-    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_ADD; ++blend) {
+    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_SCREEN; ++blend) {
         pd.blend[0] = (de_gpu_blend)blend;
         pd.cull = (de_gpu_cull)(blend % 3u);
         pd.vs.entry = blend == 0 ? "" : vs.blob.entry;

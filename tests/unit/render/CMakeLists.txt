@@ -1416,3 +1416,14 @@ if(TARGET test_render_rt_lazy)
         endif()
     endif()
 endif()
+
+# DENG-985: 2D materials, screen-space quads and posts (src/render/sprite/material_2d.c),
+# executable test_material_2d; CTest names material_2d.<test>. Null backend only: creation and
+# validation, parameters, batch splitting by material/layer/view/stage/post, limits, hook frames.
+de_add_test(NAME material_2d
+    SOURCES test_material_2d.c
+    LIBS de_render de_asset de_gpu de_ecs de_reflect de_task de_platform de_test_support
+    LABELS unit render)
+if(TARGET test_material_2d)
+    target_include_directories(test_material_2d PRIVATE "${DE_ROOT_DIR}/src")
+endif()

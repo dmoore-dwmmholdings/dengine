@@ -121,6 +121,9 @@ de_engine_shader(pixel_palette pixel/palette_dither.slang)
 # DENG-317 bindless retained UI (rounded rect/image/MSDF and bitmap text).
 de_engine_shader(ui ui/ui.slang)
 
+# DENG-985: 2D sprite/UI materials (src/render/sprite/material_2d.c).
+de_engine_shader(sprite2d sprite2d/sprite2d.slang)
+
 # DENG-322 world-space retained UI reuses the screen UI and shared lighting modules.
 de_engine_shader(ui_world ui/ui_world.slang)
 

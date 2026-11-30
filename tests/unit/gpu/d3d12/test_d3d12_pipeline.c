@@ -1442,7 +1442,7 @@ TEST_F(d3d12, pipeline_validation, pipe_fx) {
     need_pipelines(f, f->d, "creating the valid pipelines");
     /* The same pipeline with its color format is fine; so are the blend and cull modes, with and
      * without depth. */
-    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_ADD; ++blend) {
+    for (u32 blend = DE_BLEND_OPAQUE; blend <= DE_BLEND_SCREEN; ++blend) {
         pd.color_count = 1;
         pd.color_formats[0] = DE_FMT_RGBA8_UNORM;
         pd.blend[0] = (de_gpu_blend)blend;

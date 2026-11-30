@@ -40,6 +40,7 @@
 #include "render/scene/gpu_scene.h"
 #include "render/rt/rt_internal.h"
 #include "render/world/render_world.h"
+#include "render/sprite/material_2d.h"
 
 #include "gpu/gpu_backend.h" /* de__gpu_get_texture: the target's size and format */
 
@@ -103,6 +104,7 @@ static void renderer_free(de_renderer *r) {
     de__probes_destroy(r, r->probes);
     de__rt_scene_destroy(r);
     de__skin_destroy(r);
+    de__r2d_destroy(r); /* DENG-985: before the views, which own its hooks */
     de__views_destroy(r); /* DENG-176: view graphs, outputs, the composite */
     de__upscalers_destroy(r);
     de__tonemappers_destroy(r);
@@ -281,6 +283,10 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
         res = DE_FAIL_WRAP(res, "de_renderer_create: brdf LUT");
         goto fail;
     }
+
+    res = de__r2d_create(r); /* DENG-985: GPU resources are created on first use */
+    if (res != DE_OK)
+        goto fail;
 
     res = de__tonemappers_create(r);
     if (res != DE_OK)
@@ -523,6 +529,7 @@ void de__renderer_kick_prepare(de_renderer *r) {
     if (r == NULL)
         return;
     de__tonemappers_prepare(r);
+    de__r2d_prepare(r); /* DENG-985: sort and batch the 2D draws of this frame */
     if (r->uploader != NULL) {
         de_render_uploader_flush(r->uploader); /* also frees unloads whose frames completed */
         (void)de_render_uploader_acquire_submit(r->uploader);
