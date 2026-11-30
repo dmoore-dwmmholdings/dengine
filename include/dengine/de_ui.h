@@ -74,7 +74,8 @@ typedef enum de_ui_widget_type {
     DE_UI_WIDGET_TABS,
     DE_UI_WIDGET_TREE,
     DE_UI_WIDGET_CANVAS,
-    DE_UI_WIDGET_COLOR_PICKER /**< DeUiColorPicker root and its area/hue parts (DENG-931). */
+    DE_UI_WIDGET_COLOR_PICKER, /**< DeUiColorPicker root and its area/hue parts (DENG-931). */
+    DE_UI_WIDGET_DATA_GRID     /**< DeUiDataGrid root (DENG-933). */
 } de_ui_widget_type;
 typedef struct DeUiWidgetType {
     de_ui_widget_type type;
@@ -498,7 +499,12 @@ typedef enum de_ui_event_kind {
     DE_UI_EV_BIND_ITEM, /**< target is pooled row, value is the newly visible item index. */
     /** target is a DeUiColorPicker whose eyedropper was pressed. Answer with
      * de_ui_color_picker_sample(). */
-    DE_UI_EV_EYEDROPPER
+    DE_UI_EV_EYEDROPPER,
+    /** target is a DeUiDataGrid whose sortable header was clicked: action = the column id,
+     * value = the column index. The app sorts its rows, then writes sort_column and sort. */
+    DE_UI_EV_SORT,
+    /** target is a DeUiDataGrid whose selection or cursor changed: value = the cursor row. */
+    DE_UI_EV_SELECT
 } de_ui_event_kind;
 typedef struct de_ui_event {
     de_ui_event_kind kind;
@@ -559,6 +565,155 @@ typedef struct DeUiColorPicker {
 DE_API de_result de_ui_color_picker_sample(de_ui *ui, de_entity picker, const u32 *rgba);
 /** True while `picker` waits for de_ui_color_picker_sample(). */
 DE_API bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker);
+
+/* ---------- Data grid (DENG-933) ----------
+ * A virtualized table: a frozen header row and a body that builds only the visible rows (plus
+ * two), so the per-frame cost depends on the viewport, not on row_count (PFL-R86.AC1). The grid
+ * owns no data. The app gives it a de_ui_data_grid_source that writes the text of one cell on
+ * request and accepts or rejects edits. The app also sorts: a header click sends DE_UI_EV_SORT
+ * and the grid only shows the sort_column and sort that the app writes back.
+ *
+ * Rows and columns are display indices (0 .. row_count - 1, 0 .. column_count - 1). After the
+ * app sorts or filters, it calls de_ui_data_grid_clear_selection() or selects again, and
+ * de_ui_data_grid_invalidate() so the visible cells are read again.
+ *
+ * Input. Mouse, pen and touch use the shared pointer route (de_ui_pointer_inject() for a host
+ * touch or pen source):
+ * - Press on a cell: move the cursor there and focus the grid. With DE_UI_GRID_SELECT_ROWS the
+ *   row is selected. With DE_UI_GRID_SELECT_MULTI, Shift selects the range from the anchor row
+ *   and Ctrl or Cmd toggles the row (Ctrl+Shift adds the range). A mouse or pen drag selects the
+ *   range from the press row. A second press on the same cell within 0.45 s starts editing
+ *   when it is released.
+ * - Touch: a drag scrolls the body; a tap selects like a press. With touch_toggle (a "select"
+ *   mode on a tablet) a tap toggles the row instead, and a double tap does not edit.
+ * - Header click: a DE_UI_GRID_COLUMN_SORTABLE column sends DE_UI_EV_SORT. With
+ *   DE_UI_GRID_SELECT_COLUMNS the click selects the column (Shift: range, Ctrl or Cmd: toggle);
+ *   a sortable column then sorts only from the right 24 px of its header cell.
+ * Keyboard, while the grid has focus: arrows, Page Up and Page Down move the cursor; Home and End
+ * go to the first and last column, and with Ctrl or Cmd to the first and last row. Shift extends
+ * the row range. Space toggles the cursor row, Shift+Space selects it, Ctrl+Space selects the
+ * cursor column. Ctrl+A (or Cmd+A) selects all rows. Return or F2 edits the cursor cell. Keys do
+ * not auto-repeat. In the editor, Return commits and Escape cancels. Moving focus away, opening
+ * another editor, or scrolling the edited row out of view also commits; a value the source
+ * rejects then is discarded.
+ *
+ * Selection is row ranges (at most DE_UI_GRID_RANGE_MAX disjoint ranges) or a column set; the
+ * two are exclusive. The grid sends DE_UI_EV_SELECT when user input or a select call changes
+ * the selection, or when user input moves the cursor. An accepted edit sends
+ * DE_UI_EV_CHANGED with target = the grid, action = the column id, value = the row. No call
+ * allocates. Call the functions below on the main thread, outside a running schedule. */
+#define DE_UI_GRID_COLUMN_MAX 32u
+#define DE_UI_GRID_RANGE_MAX 128u
+/** Bytes of one cell's text, NUL included. Longer text is cut at a UTF-8 boundary. */
+#define DE_UI_GRID_CELL_TEXT_MAX 256u
+typedef enum de_ui_grid_column_flags {
+    DE_UI_GRID_COLUMN_SORTABLE = 1u << 0, /**< A header click sends DE_UI_EV_SORT. */
+    DE_UI_GRID_COLUMN_EDITABLE = 1u << 1  /**< Cells edit in place (needs a commit callback). */
+} de_ui_grid_column_flags;
+typedef enum de_ui_grid_select_flags {
+    DE_UI_GRID_SELECT_ROWS = 1u << 0,    /**< Pressing a cell selects its row. */
+    DE_UI_GRID_SELECT_COLUMNS = 1u << 1, /**< Clicking a header selects its column. */
+    DE_UI_GRID_SELECT_MULTI = 1u << 2    /**< Ranges and toggles; otherwise one row or column. */
+} de_ui_grid_select_flags;
+typedef enum de_ui_grid_sort {
+    DE_UI_GRID_SORT_NONE,
+    DE_UI_GRID_SORT_ASCENDING,
+    DE_UI_GRID_SORT_DESCENDING
+} de_ui_grid_sort;
+/** Flags a source cell callback returns. */
+typedef enum de_ui_grid_cell_flags {
+    DE_UI_GRID_CELL_ERROR = 1u << 0 /**< Draw the cell with an error border (invalid value). */
+} de_ui_grid_cell_flags;
+/** Data grid widget. Give the root a DeUiNode with a size (and a DeUiText for the cells' font).
+ * The grid spawns and owns its header, body, row and cell nodes as children. Column i is
+ * described by column_ids[i] (sent back in events), column_titles[i] (a localization id; the
+ * header shows its translation, else the source's header text, else the id's string),
+ * column_widths[i] (reference pixels; 0 shares the free width) and column_flags[i]. */
+typedef struct DeUiDataGrid {
+    u32 row_count;
+    f32 row_height;    /**< Reference pixels; 0 means 28. */
+    f32 header_height; /**< Reference pixels; 0 means row_height. */
+    de_name column_ids[DE_UI_GRID_COLUMN_MAX];
+    de_name column_titles[DE_UI_GRID_COLUMN_MAX];
+    f32 column_widths[DE_UI_GRID_COLUMN_MAX];
+    u32 column_flags[DE_UI_GRID_COLUMN_MAX]; /**< de_ui_grid_column_flags */
+    u32 column_count;                        /**< At most DE_UI_GRID_COLUMN_MAX. */
+    u32 sort_column;                         /**< Shown with `sort`; the app sorts. */
+    u32 sort;                                /**< de_ui_grid_sort */
+    u32 select;                              /**< de_ui_grid_select_flags */
+    bool read_only;                          /**< No cell edits, whatever the columns say. */
+    bool touch_toggle;                       /**< A touch tap toggles its row (needs MULTI). */
+} DeUiDataGrid;
+typedef struct de_ui_data_grid_source {
+    /** Write the text of (row, column) as a NUL-terminated string of at most `capacity` bytes
+     * (DE_UI_GRID_CELL_TEXT_MAX). @return de_ui_grid_cell_flags. Called only for visible cells,
+     * and again only after a rebind or de_ui_data_grid_invalidate(). */
+    u32 (*cell)(void *user, u32 row, u32 column, char *text, u32 capacity);
+    /** Optional header text for `column` when its title has no translation. */
+    void (*header)(void *user, u32 column, char *text, u32 capacity);
+    /** Accept an edit of (row, column). Return DE_OK to accept; any other result rejects it. On
+     * Return the editor then stays open with an error border; on a blur the text is discarded.
+     * NULL makes every cell read-only. */
+    de_result (*commit)(void *user, u32 row, u32 column, de_str text);
+    void *user;
+} de_ui_data_grid_source;
+typedef struct de_ui_data_grid_cell {
+    u32 row, column;
+} de_ui_data_grid_cell;
+typedef struct de_ui_data_grid_range {
+    u32 first, count;
+} de_ui_data_grid_range;
+typedef enum de_ui_grid_select_op {
+    DE_UI_GRID_SET,    /**< Replace the selection with the range. */
+    DE_UI_GRID_ADD,    /**< Add the range. */
+    DE_UI_GRID_REMOVE, /**< Remove the range. */
+    DE_UI_GRID_TOGGLE  /**< Toggle each index of the range. */
+} de_ui_grid_select_op;
+/** Set the data source (copied; `user` is borrowed). NULL clears it and the cells show empty.
+ * The visible cells are read again in the next frame.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `grid` is not a live DeUiDataGrid). */
+DE_API de_result de_ui_data_grid_set_source(de_ui *ui, de_entity grid,
+                                            const de_ui_data_grid_source *source);
+/** Read the visible cells and headers again in the next frame (after the data changed). */
+DE_API void de_ui_data_grid_invalidate(de_ui *ui, de_entity grid);
+/** The cursor cell. @return false (and `*out` zeroed) when `grid` has no rows or columns. */
+DE_API bool de_ui_data_grid_cursor(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out);
+/** Move the cursor (clamped to the grid) and scroll it into view. Does not change the selection.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_ui_data_grid_set_cursor(de_ui *ui, de_entity grid, de_ui_data_grid_cell cell);
+/** Change the row selection by `count` rows from `first` (clamped to row_count). A row change
+ * clears the column selection. Sends DE_UI_EV_SELECT when the selection changes.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT, or DE_ERR_OUT_OF_MEMORY when the result would need
+ *         more than DE_UI_GRID_RANGE_MAX ranges (the selection is then unchanged). */
+DE_API de_result de_ui_data_grid_select_rows(de_ui *ui, de_entity grid, u32 first, u32 count,
+                                             de_ui_grid_select_op op);
+/** Change the column selection, like de_ui_data_grid_select_rows(). Clears the row selection.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_ui_data_grid_select_columns(de_ui *ui, de_entity grid, u32 first, u32 count,
+                                                de_ui_grid_select_op op);
+DE_API void de_ui_data_grid_clear_selection(de_ui *ui, de_entity grid);
+DE_API bool de_ui_data_grid_row_selected(const de_ui *ui, de_entity grid, u32 row);
+DE_API bool de_ui_data_grid_column_selected(const de_ui *ui, de_entity grid, u32 column);
+/** Number of selected rows. */
+DE_API u32 de_ui_data_grid_selected_row_count(const de_ui *ui, de_entity grid);
+/** Copy up to `capacity` selected row ranges, in ascending order, into `out` (may be NULL).
+ * @return the total number of ranges. */
+DE_API u32 de_ui_data_grid_selected_ranges(const de_ui *ui, de_entity grid,
+                                           de_ui_data_grid_range *out, u32 capacity);
+/** The selected columns as a bit set (bit i is column i). */
+DE_API u32 de_ui_data_grid_selected_columns(const de_ui *ui, de_entity grid);
+/** Open the in-place editor on `cell`: move the cursor there, scroll it into view, and focus a
+ * text field seeded with the cell text in the next frame.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (not a live grid, or the cell is out of range) or
+ *         DE_ERR_UNSUPPORTED (read-only grid, column not editable, or no commit callback). */
+DE_API de_result de_ui_data_grid_begin_edit(de_ui *ui, de_entity grid, de_ui_data_grid_cell cell);
+/** True while an editor is open or pending; `out` (optional) gets its cell. */
+DE_API bool de_ui_data_grid_editing(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out);
+/** Close the editor without committing. */
+DE_API void de_ui_data_grid_cancel_edit(de_ui *ui, de_entity grid);
+/** The sort a click on `column` asks for: ascending, or descending when `column` is already
+ * sorted ascending. A helper for a DE_UI_EV_SORT handler. */
+DE_API de_ui_grid_sort de_ui_data_grid_next_sort(const DeUiDataGrid *grid, u32 column);
 
 /* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
  * The UI routes the mouse (and touch through de_input pointer emulation) by itself each

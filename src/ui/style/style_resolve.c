@@ -8,7 +8,7 @@
 static const char *const widget_names[] = {"panel",   "button",   "toggle", "slider", "text",
                                            "image",   "progress", "input",  "scroll", "dropdown",
                                            "tooltip", "list",     "tabs",   "tree",   "canvas",
-                                           "color_picker"};
+                                           "color_picker", "data_grid"};
 static u32 state_bits(const DeUiInteractionState *s) {
     return s ? (s->hovered ? 1u : 0u) | (s->focused ? 2u : 0u) | (s->pressed ? 4u : 0u) |
                    (s->disabled ? 8u : 0u)
@@ -381,14 +381,15 @@ void de_ui__style_attach(de_ui *ui) {
         {"scroll", DE_UI_WIDGET_SCROLL},     {"dropdown", DE_UI_WIDGET_DROPDOWN},
         {"tooltip", DE_UI_WIDGET_TOOLTIP},   {"list", DE_UI_WIDGET_LIST},
         {"tabs", DE_UI_WIDGET_TABS},         {"tree", DE_UI_WIDGET_TREE},
-        {"canvas", DE_UI_WIDGET_CANVAS},     {"color_picker", DE_UI_WIDGET_COLOR_PICKER}};
+        {"canvas", DE_UI_WIDGET_CANVAS},     {"color_picker", DE_UI_WIDGET_COLOR_PICKER},
+        {"data_grid", DE_UI_WIDGET_DATA_GRID}};
     if (!de_type_find(types, "de_ui_widget_type").id &&
         de_enum_register(types, "de_ui_widget_type", values, DE_UI_STYLE_COUNT(values), false) !=
             DE_OK)
         return;
     static const de_field_info fields[] = {
         DE_FIELD_EX(DeUiWidgetType, type, DE_FK_ENUM, DE_FIELD_SERIALIZE | DE_FIELD_SNAPSHOT,
-                    {0, 15, NULL, "Widget selector tag", "de_ui_widget_type", 0})};
+                    {0, 16, NULL, "Widget selector tag", "de_ui_widget_type", 0})};
     de_type_id id = de_type_find(types, "DeUiWidgetType");
     if (!id.id && de_type_register_ex(types,
                                       &(de_type_desc){.name = "DeUiWidgetType",

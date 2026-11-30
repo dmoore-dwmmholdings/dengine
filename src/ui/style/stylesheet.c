@@ -73,7 +73,7 @@ static bool known_widget(const char *name, size_t length) {
     static const char *const widgets[] = {"panel",   "button",   "toggle", "slider", "text",
                                           "image",   "progress", "input",  "scroll", "dropdown",
                                           "tooltip", "list",     "tabs",   "tree",   "canvas",
-                                          "color_picker"};
+                                          "color_picker", "data_grid"};
     for (u32 i = 0; i < DE_UI_STYLE_COUNT(widgets); ++i)
         if (strlen(widgets[i]) == length && !memcmp(name, widgets[i], length))
             return true;
