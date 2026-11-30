@@ -9,7 +9,15 @@
  * browser_found_lost_filter                                   browse list, game filter, bad adverts
  * join_over_udp                     discover, ticket, connect token, JOIN with the text ticket,
  *                                   WELCOME (full path through create_from_ticket)
- * refused_when_full, refused_not_open, refused_bad_address    the host's refusals */
+ * refused_when_full, refused_not_open, refused_bad_address    the host's refusals
+ *
+ * Host authentication (DENG-1112, CPace over the join code):
+ * request_codec_auth                version 2 requests
+ * auth_wrong_code                   a wrong code is refused and counted; no ticket
+ * auth_attempt_limit                the host locks after max_failed_attempts; a new code unlocks
+ * auth_mitm_relay                   a relay with its own keys learns nothing and joins nobody
+ * auth_downgrade                    a clear reply to an authenticating join fails it
+ * auth_opt_out                      v1 needs both explicit opt-outs; a join needs a valid code */
 #include <stdio.h>
 #include <string.h>
 
@@ -17,6 +25,7 @@
 #include <dengine/de_platform.h>
 #include <dengine/de_session.h>
 #include <dengine/de_session_lan.h>
+#include <dengine/de_net.h>
 #include <dengine/de_session_net.h>
 
 #include "de_test.h"
@@ -260,7 +269,7 @@ typedef struct lan_fx {
     char address[DE_MDNS_ADDRESS_MAX];
 } lan_fx;
 
-static void lan_open(lan_fx *f, u32 seats, bool bind) {
+static void lan_open_ex(lan_fx *f, u32 seats, bool bind, u32 max_failed, bool allow_unauth) {
     memset(f, 0, sizeof *f);
     f->net = fake_mdns_net_create();
     ASSERT_TRUE(f->net != NULL);
@@ -270,7 +279,9 @@ static void lan_open(lan_fx *f, u32 seats, bool bind) {
                                    .name = "Test host",
                                    .advert = sample_advert(),
                                    .bind_address = "127.0.0.1:0",
-                                   .first_remote_seat = 1};
+                                   .first_remote_seat = 1,
+                                   .max_failed_attempts = max_failed,
+                                   .allow_unauthenticated = allow_unauth};
     ld.advert.seats_total = seats;
     ld.advert.seats_open = seats - 1u;
     de_session_transport t;
@@ -285,6 +296,24 @@ static void lan_open(lan_fx *f, u32 seats, bool bind) {
         de_session_lan_host_bind(f->lan, f->host, f->sid);
     snprintf(f->address, sizeof f->address, "127.0.0.1:%u",
              (unsigned)de_session_lan_host_port(f->lan));
+}
+
+static void lan_open(lan_fx *f, u32 seats, bool bind) { lan_open_ex(f, seats, bind, 0, false); }
+
+/* The host's code, read through the public API (what the host's screen shows). */
+static const char *lan_code(lan_fx *f) {
+    static char code[DE_SESSION_LAN_CODE_DIGITS + 1];
+    if (!de_session_lan_host_code(f->lan, code))
+        code[0] = '\0';
+    return code;
+}
+
+/* A well-formed code that is not the host's. */
+static const char *wrong_code(lan_fx *f, u32 k) {
+    static char code[DE_SESSION_LAN_CODE_DIGITS + 1];
+    memcpy(code, lan_code(f), sizeof code);
+    code[0] = (char)('0' + (code[0] - '0' + 1 + (int)(k % 9u)) % 10);
+    return code;
 }
 
 static void lan_close(lan_fx *f) {
@@ -323,9 +352,10 @@ static u32 wait_msg(lan_fx *f, de_session_udp_client *c, u8 *buf, u32 cap) {
     }
 }
 
-static de_session_lan_join *join_to(const char *address, const char *name) {
+static de_session_lan_join *join_to(const char *address, const char *name, const char *code) {
     de_session_lan_join *j = NULL;
-    const de_session_lan_join_desc jd = {.host_address = address, .player_name = name};
+    const de_session_lan_join_desc jd = {.host_address = address, .player_name = name,
+                                         .code = code};
     ASSERT_EQ(de_session_lan_join_create(&jd, &j), DE_OK);
     return j;
 }
@@ -333,6 +363,9 @@ static de_session_lan_join *join_to(const char *address, const char *name) {
 TEST(session_lan, join_over_udp) {
     lan_fx f;
     lan_open(&f, 2, true);
+    char code[DE_SESSION_LAN_CODE_DIGITS + 1];
+    ASSERT_TRUE(de_session_lan_host_code(f.lan, code));
+    EXPECT_EQ(strlen(code), (size_t)DE_SESSION_LAN_CODE_DIGITS);
 
     /* The joining device finds the host through DNS-SD. */
     de_session_lan_browser *b = NULL;
@@ -347,9 +380,11 @@ TEST(session_lan, join_over_udp) {
     EXPECT_EQ(hi.advert.seats_open, 1u);
 
     /* Ticket, connect token, JOIN with the ticket, WELCOME for seat 1. */
-    de_session_lan_join *j = join_to(hi.address, "Ana");
+    de_session_lan_join *j = join_to(hi.address, "Ana", code);
     ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
     EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_NONE);
+    EXPECT_TRUE(de_session_lan_join_authenticated(j));
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 0u);
     de_session_udp_client *c = de_session_lan_join_take_client(j);
     ASSERT_TRUE(c != NULL);
     EXPECT_TRUE(de_session_lan_join_take_client(j) == NULL);
@@ -405,10 +440,10 @@ TEST(session_lan, advert_has_no_secret) {
 TEST(session_lan, refused_when_full) {
     lan_fx f;
     lan_open(&f, 2, true); /* seat 0 is the host's player: one remote seat */
-    de_session_lan_join *j = join_to(f.address, "Ana");
+    de_session_lan_join *j = join_to(f.address, "Ana", lan_code(&f));
     ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
     de_session_lan_join_destroy(j); /* also destroys the client nobody took */
-    j = join_to(f.address, "Ben");
+    j = join_to(f.address, "Ben", lan_code(&f));
     ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
     EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_FULL);
     EXPECT_TRUE(de_session_lan_join_take_client(j) == NULL);
@@ -419,7 +454,7 @@ TEST(session_lan, refused_when_full) {
 TEST(session_lan, refused_not_open) {
     lan_fx f;
     lan_open(&f, 2, false);
-    de_session_lan_join *j = join_to(f.address, NULL);
+    de_session_lan_join *j = join_to(f.address, NULL, lan_code(&f));
     ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
     EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_NOT_OPEN);
     de_session_lan_join_destroy(j);
@@ -466,7 +501,7 @@ TEST(session_lan, refused_bad_address) {
     de_session_udp_client_destroy(c);
 
     de_session_lan_join *j = NULL;
-    de_session_lan_join_desc jd = {.host_address = "localhost:1"};
+    de_session_lan_join_desc jd = {.host_address = "localhost:1", .code = "123456"};
     EXPECT_EQ(de_session_lan_join_create(&jd, &j), DE_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(de_session_lan_join_create(NULL, &j), DE_ERR_INVALID_ARGUMENT);
     EXPECT_TRUE(j == NULL);
@@ -482,6 +517,310 @@ TEST(session_lan, refused_bad_address) {
     lan_close(&f);
 }
 
+/* ---- host authentication (DENG-1112) ---- */
+
+/* A raw ticket connection to `address`, connected. */
+static de_session_udp_client *raw_conn(lan_fx *f, const char *address) {
+    de_session_udp_client *c = NULL;
+    const de_session_udp_client_desc cd = {.server_address = address};
+    ASSERT_EQ(de_session_udp_client_create(&cd, &c), DE_OK);
+    const u64 end = de_time_now_ns() + (u64)WAIT_MS * 1000000ull;
+    while (de_session_udp_client_get_state(c) == DE_SESSION_UDP_CLIENT_CONNECTING &&
+           de_time_now_ns() < end)
+        lan_step(f, c);
+    return c;
+}
+
+static void random32(u8 out[32]) { ASSERT_EQ(de_net_server_key_generate(out), DE_OK); }
+
+TEST(session_lan, request_codec_auth) {
+    u8 sid[DE_SESSION_LAN_SID_BYTES], share[DE_SESSION_LAN_SHARE_BYTES];
+    for (u32 i = 0; i < sizeof sid; ++i)
+        sid[i] = (u8)(i + 1);
+    for (u32 i = 0; i < sizeof share; ++i)
+        share[i] = (u8)(0xA0 + i);
+    u8 m[DE_SESSION_LAN_REQUEST_MAX];
+    u32 n = 0;
+    de_session_lan_request r;
+    ASSERT_EQ(de_session_lan_request_encode_auth("192.168.1.20:7777", "Ana", sid, share, m,
+                                                 sizeof m, &n),
+              DE_OK);
+    ASSERT_EQ(de_session_lan_request_decode(m, n, &r), DE_OK);
+    EXPECT_EQ(r.version, 2u);
+    EXPECT_STREQ(r.address, "192.168.1.20:7777");
+    EXPECT_STREQ(r.player_name, "Ana");
+    EXPECT_EQ(memcmp(r.sid, sid, sizeof sid), 0);
+    EXPECT_EQ(memcmp(r.share, share, sizeof share), 0);
+    EXPECT_EQ(de_session_lan_request_decode(m, n - 1, &r), DE_ERR_PARSE);
+    EXPECT_EQ(de_session_lan_request_decode(m, n + 1, &r), DE_ERR_PARSE);
+    EXPECT_EQ(de_session_lan_request_decode(m, 40, &r), DE_ERR_PARSE); /* cut in the share */
+    EXPECT_EQ(de_session_lan_request_encode_auth("1.2.3.4:5", "x", NULL, share, m, sizeof m, &n),
+              DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_lan_request_encode_auth("1.2.3.4", "x", sid, share, m, sizeof m, &n),
+              DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_lan_request_encode_auth("1.2.3.4:5", "x", sid, share, m, 30, &n),
+              DE_ERR_OUT_OF_MEMORY);
+    ASSERT_EQ(de_session_lan_request_encode("1.2.3.4:5", "x", m, sizeof m, &n), DE_OK);
+    ASSERT_EQ(de_session_lan_request_decode(m, n, &r), DE_OK);
+    EXPECT_EQ(r.version, 1u);
+    de_error_clear();
+}
+
+TEST(session_lan, auth_wrong_code) {
+    lan_fx f;
+    lan_open(&f, 2, true);
+    de_session_lan_join *j = join_to(f.address, "Ana", wrong_code(&f, 0));
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
+    EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_BAD_CODE);
+    EXPECT_FALSE(de_session_lan_join_authenticated(j));
+    EXPECT_TRUE(de_session_lan_join_take_client(j) == NULL);
+    de_session_lan_join_destroy(j);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 1u);
+    EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 0u);
+
+    /* The right code still joins, and a success does not clear the count. */
+    j = join_to(f.address, "Ana", lan_code(&f));
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
+    EXPECT_TRUE(de_session_lan_join_authenticated(j));
+    de_session_lan_join_destroy(j);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 1u);
+    EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 1u);
+    lan_close(&f);
+}
+
+TEST(session_lan, auth_attempt_limit) {
+    lan_fx f;
+    lan_open_ex(&f, 2, true, 3, false);
+    for (u32 i = 0; i < 3; ++i) {
+        de_session_lan_join *j = join_to(f.address, "Mallory", wrong_code(&f, i));
+        ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
+        EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_BAD_CODE);
+        de_session_lan_join_destroy(j);
+    }
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 3u);
+
+    /* Locked: even the right code is refused before any key exchange. */
+    char old[DE_SESSION_LAN_CODE_DIGITS + 1];
+    memcpy(old, lan_code(&f), sizeof old);
+    de_session_lan_join *j = join_to(f.address, "Ana", old);
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
+    EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_LOCKED);
+    de_session_lan_join_destroy(j);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 3u);
+    EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 0u);
+
+    /* A new code unlocks the host. */
+    ASSERT_EQ(de_session_lan_host_new_code(f.lan), DE_OK);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 0u);
+    j = join_to(f.address, "Ana", lan_code(&f));
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
+    EXPECT_TRUE(de_session_lan_join_authenticated(j));
+    de_session_lan_join_destroy(j);
+    EXPECT_EQ(de_session_lan_host_new_code(NULL), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    lan_close(&f);
+}
+
+/* ---- a man in the middle: a UDP server the victim dials, a client to the real host ---- */
+
+typedef struct mitm {
+    de_session_udp *udp;
+    de_session_transport t;
+    u64 conn;
+    u32 got;     /* messages from the victim */
+    u8 last[DE_SESSION_LAN_REQUEST_MAX];
+    u32 last_len;
+    char address[DE_MDNS_ADDRESS_MAX];
+} mitm;
+
+static de_result mitm_connect(void *user, u64 conn) {
+    ((mitm *)user)->conn = conn;
+    return DE_OK;
+}
+static void mitm_message(void *user, u64 conn, const void *data, u32 size) {
+    mitm *m = (mitm *)user;
+    (void)conn;
+    m->last_len = size < sizeof m->last ? size : (u32)sizeof m->last;
+    memcpy(m->last, data, m->last_len);
+    ++m->got;
+}
+static void mitm_disconnect(void *user, u64 conn) { (void)user, (void)conn; }
+static bool mitm_route(void *user, const de_session_udp_peer *peer, de_session_endpoint *out) {
+    (void)peer;
+    *out = (de_session_endpoint){mitm_connect, mitm_message, mitm_disconnect, user};
+    return true;
+}
+
+static void mitm_open(mitm *m) {
+    memset(m, 0, sizeof *m);
+    const de_session_udp_desc ud = {.bind_address = "127.0.0.1:0", .route = mitm_route,
+                                    .route_user = m};
+    ASSERT_EQ(de_session_udp_create(&ud, &m->udp, &m->t), DE_OK);
+    snprintf(m->address, sizeof m->address, "127.0.0.1:%u", (unsigned)de_session_udp_port(m->udp));
+}
+
+/* Polls the victim's join, the relay and the host until the relay has `count` messages or the
+ * join ends. */
+static de_session_lan_join_state mitm_wait(lan_fx *f, mitm *m, de_session_lan_join *j, u32 count) {
+    const u64 end = de_time_now_ns() + (u64)WAIT_MS * 1000000ull;
+    de_session_lan_join_state s = DE_SESSION_LAN_JOIN_PENDING;
+    while ((s = de_session_lan_join_poll(j)) == DE_SESSION_LAN_JOIN_PENDING && m->got < count &&
+           de_time_now_ns() < end) {
+        de_session_udp_poll(m->udp);
+        lan_step(f, NULL);
+    }
+    return s;
+}
+
+static de_session_lan_join_state mitm_finish(lan_fx *f, mitm *m, de_session_lan_join *j) {
+    const u64 end = de_time_now_ns() + (u64)WAIT_MS * 1000000ull;
+    de_session_lan_join_state s = DE_SESSION_LAN_JOIN_PENDING;
+    while ((s = de_session_lan_join_poll(j)) == DE_SESSION_LAN_JOIN_PENDING &&
+           de_time_now_ns() < end) {
+        de_session_udp_poll(m->udp);
+        lan_step(f, NULL);
+    }
+    return s;
+}
+
+TEST(session_lan, auth_mitm_relay) {
+    lan_fx f;
+    lan_open(&f, 2, true);
+    mitm m;
+    mitm_open(&m);
+
+    /* The victim found the relay (it can advertise "Test host" too) and types the right code. */
+    de_session_lan_join *j = join_to(m.address, "Ana", lan_code(&f));
+    ASSERT_EQ(mitm_wait(&f, &m, j, 1), DE_SESSION_LAN_JOIN_PENDING);
+    ASSERT_EQ(m.got, 1u);
+    de_session_lan_request vr;
+    ASSERT_EQ(de_session_lan_request_decode(m.last, m.last_len, &vr), DE_OK);
+    EXPECT_EQ(vr.version, 2u);
+
+    /* Toward the host: the relay's own request, with its own share for the host address. */
+    de_session_udp_client *up = raw_conn(&f, f.address);
+    u8 sid[DE_SESSION_LAN_SID_BYTES], share[32], req[DE_SESSION_LAN_REQUEST_MAX];
+    random32(share);
+    memcpy(sid, share, sizeof sid);
+    random32(share);
+    u32 n = 0;
+    ASSERT_EQ(de_session_lan_request_encode_auth(f.address, "Ana", sid, share, req, sizeof req, &n),
+              DE_OK);
+    ASSERT_EQ(de_session_udp_client_send(up, req, n), DE_OK);
+    u8 hm[64];
+    ASSERT_EQ(wait_msg(&f, up, hm, sizeof hm), 33u);
+    EXPECT_EQ(hm[0], 0xC2); /* CHALLENGE */
+
+    /* Toward the victim: a CHALLENGE with the relay's own share. */
+    u8 ch[33];
+    ch[0] = 0xC2;
+    random32(ch + 1);
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, ch, sizeof ch), DE_OK);
+    ASSERT_EQ(mitm_wait(&f, &m, j, 2), DE_SESSION_LAN_JOIN_PENDING);
+    ASSERT_EQ(m.got, 2u);
+    ASSERT_EQ(m.last_len, 33u);
+    EXPECT_EQ(m.last[0], 0x42); /* the victim's CONFIRM */
+
+    /* The victim's CONFIRM, relayed to the host, does not match the host's keys. */
+    ASSERT_EQ(de_session_udp_client_send(up, m.last, m.last_len), DE_OK);
+    ASSERT_EQ(wait_msg(&f, up, hm, sizeof hm), 5u);
+    EXPECT_EQ(hm[0], 0xC1);
+    EXPECT_EQ(hm[1], (u8)DE_SESSION_LAN_REFUSED_BAD_CODE);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(f.lan), 1u);
+    EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 0u);
+    de_session_udp_client_destroy(up);
+
+    /* A sealed reply under any key but the victim's fails the join. */
+    u8 sealed[1 + 24 + 16 + 64];
+    memset(sealed, 0x5A, sizeof sealed);
+    sealed[0] = 0xC3;
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, sealed, sizeof sealed), DE_OK);
+    EXPECT_EQ(mitm_finish(&f, &m, j), DE_SESSION_LAN_JOIN_FAILED);
+    EXPECT_FALSE(de_session_lan_join_authenticated(j));
+    EXPECT_TRUE(de_session_lan_join_take_client(j) == NULL);
+    de_session_lan_join_destroy(j);
+
+    de_session_udp_destroy(m.udp);
+    lan_close(&f);
+}
+
+TEST(session_lan, auth_downgrade) {
+    lan_fx f;
+    lan_open(&f, 2, true);
+    mitm m;
+    mitm_open(&m);
+    /* The relay answers an authenticating join with a clear TICKET_REPLY (the opt-out form). */
+    de_session_lan_join *j = join_to(m.address, "Ana", lan_code(&f));
+    ASSERT_EQ(mitm_wait(&f, &m, j, 1), DE_SESSION_LAN_JOIN_PENDING);
+    static const char reply[] = "\xC0{\"ticket\":\"x\"}";
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, reply, sizeof reply - 1u), DE_OK);
+    EXPECT_EQ(mitm_finish(&f, &m, j), DE_SESSION_LAN_JOIN_FAILED);
+    de_session_lan_join_destroy(j);
+
+    /* A second CHALLENGE after CONFIRM fails it too. */
+    j = join_to(m.address, "Ana", lan_code(&f));
+    const u32 base = m.got;
+    ASSERT_EQ(mitm_wait(&f, &m, j, base + 1), DE_SESSION_LAN_JOIN_PENDING);
+    u8 ch[33];
+    ch[0] = 0xC2;
+    random32(ch + 1);
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, ch, sizeof ch), DE_OK);
+    ASSERT_EQ(mitm_wait(&f, &m, j, base + 2), DE_SESSION_LAN_JOIN_PENDING);
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, ch, sizeof ch), DE_OK);
+    EXPECT_EQ(mitm_finish(&f, &m, j), DE_SESSION_LAN_JOIN_FAILED);
+    de_session_lan_join_destroy(j);
+
+    /* A low-order share (all zero) in CHALLENGE fails without sending CONFIRM. */
+    j = join_to(m.address, "Ana", lan_code(&f));
+    const u32 base2 = m.got;
+    ASSERT_EQ(mitm_wait(&f, &m, j, base2 + 1), DE_SESSION_LAN_JOIN_PENDING);
+    memset(ch + 1, 0, 32);
+    ASSERT_EQ(m.t.send(m.t.user, m.conn, ch, sizeof ch), DE_OK);
+    EXPECT_EQ(mitm_finish(&f, &m, j), DE_SESSION_LAN_JOIN_FAILED);
+    EXPECT_EQ(m.got, base2 + 1);
+    de_session_lan_join_destroy(j);
+
+    de_session_udp_destroy(m.udp);
+    lan_close(&f);
+}
+
+TEST(session_lan, auth_opt_out) {
+    /* A default host refuses the unauthenticated request. */
+    lan_fx f;
+    lan_open(&f, 2, true);
+    de_session_lan_join *j = NULL;
+    de_session_lan_join_desc jd = {.host_address = f.address, .skip_host_auth = true};
+    ASSERT_EQ(de_session_lan_join_create(&jd, &j), DE_OK);
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_REFUSED);
+    EXPECT_EQ(de_session_lan_join_refusal(j), DE_SESSION_LAN_REFUSED_AUTH_REQUIRED);
+    de_session_lan_join_destroy(j);
+
+    /* A join needs a code of exactly six digits unless it opts out. */
+    const char *bad[] = {NULL, "", "12345", "1234567", "12345a", " 12345"};
+    jd.skip_host_auth = false;
+    for (u32 i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        jd.code = bad[i];
+        EXPECT_EQ(de_session_lan_join_create(&jd, &j), DE_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(j == NULL);
+    }
+    de_error_clear();
+    lan_close(&f);
+
+    /* With both opt-outs, the old clear ticket works; the authenticated join still works. */
+    lan_open_ex(&f, 3, true, 0, true);
+    jd = (de_session_lan_join_desc){.host_address = f.address, .skip_host_auth = true};
+    ASSERT_EQ(de_session_lan_join_create(&jd, &j), DE_OK);
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
+    EXPECT_FALSE(de_session_lan_join_authenticated(j));
+    de_session_lan_join_destroy(j);
+    j = join_to(f.address, "Ana", lan_code(&f));
+    ASSERT_EQ(run_join(&f, j), DE_SESSION_LAN_JOIN_READY);
+    EXPECT_TRUE(de_session_lan_join_authenticated(j));
+    de_session_lan_join_destroy(j);
+    EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 2u);
+    lan_close(&f);
+}
+
 #else
 
 TEST(session_lan, unsupported_without_net) {
@@ -490,6 +829,14 @@ TEST(session_lan, unsupported_without_net) {
     EXPECT_EQ(de_session_lan_host_create(NULL, &l, &t), DE_ERR_UNSUPPORTED);
     de_session_lan_join *j = NULL;
     EXPECT_EQ(de_session_lan_join_create(NULL, &j), DE_ERR_UNSUPPORTED);
+    const de_session_lan_join_desc jd = {.host_address = "127.0.0.1:1", .code = "123456"};
+    EXPECT_EQ(de_session_lan_join_create(&jd, &j), DE_ERR_UNSUPPORTED);
+    char code[DE_SESSION_LAN_CODE_DIGITS + 1];
+    EXPECT_FALSE(de_session_lan_host_code(l, code));
+    EXPECT_EQ(de_session_lan_host_new_code(l), DE_ERR_UNSUPPORTED);
+    EXPECT_EQ(de_session_lan_host_failed_attempts(l), 0u);
+    EXPECT_FALSE(de_session_lan_join_authenticated(j));
+    de_error_clear();
 }
 
 #endif

@@ -3,13 +3,17 @@
  * The first input byte picks the parser, the rest is its input:
  *   0: a DNS-SD TXT record into de_mdns_txt_valid(), de_mdns_txt_find() and
  *      de_session_lan_advert_decode(); a decoded advert must encode again and decode the same
- *   1: a TICKET_REQUEST into de_session_lan_request_decode(); a parsed request must encode again
- *      to the same bytes
- *   2: an advert as a browse event through a browser (a fake DNS-SD backend that replays it) */
+ *   1: a TICKET_REQUEST (version 1 or the authenticated version 2 of DENG-1112) into
+ *      de_session_lan_request_decode(); a parsed request must encode again to the same bytes
+ *   2: an advert as a browse event through a browser (a fake DNS-SD backend that replays it)
+ *   3: a ticket connection message (TICKET_REPLY, REFUSED, CHALLENGE, CONFIRM, SEALED_REPLY) into
+ *      de__session_lan_msg_parse(); every pointer it returns must lie inside the input */
 #include <stdlib.h>
 #include <string.h>
 
 #include <dengine/de_session_lan.h>
+
+#include "backend/backend_internal.h"
 
 static const u8 *g_txt;
 static u32 g_len;
@@ -61,9 +65,12 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size) {
         if (de_session_lan_request_decode(in, n, &r) == DE_OK) {
             u8 m[DE_SESSION_LAN_REQUEST_MAX];
             u32 len = 0;
-            if (de_session_lan_request_encode(r.address, r.player_name, m, sizeof m, &len) !=
-                    DE_OK ||
-                len != n || memcmp(m, in, n) != 0)
+            const de_result e =
+                r.version == 2u
+                    ? de_session_lan_request_encode_auth(r.address, r.player_name, r.sid, r.share,
+                                                         m, sizeof m, &len)
+                    : de_session_lan_request_encode(r.address, r.player_name, m, sizeof m, &len);
+            if (e != DE_OK || len != n || memcmp(m, in, n) != 0)
                 abort();
         }
     } else if (mode == 2) {
@@ -77,6 +84,17 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size) {
             if (de_session_lan_browser_count(b) != 0)
                 abort();
             de_session_lan_browser_destroy(b);
+        }
+    } else if (mode == 3) {
+        de__session_lan_msg m;
+        if (de__session_lan_msg_parse(in, n, &m)) {
+            const u8 *end = in + n;
+#define FZ_IN(p, len) ((p) >= in && (p) + (len) <= end)
+            if (m.type != in[0] || (m.key && !FZ_IN(m.key, 32u)) ||
+                (m.nonce && !FZ_IN(m.nonce, 24u)) || (m.tag && !FZ_IN(m.tag, 16u)) ||
+                (m.body && !FZ_IN(m.body, m.body_len)) || m.body_len > DE__SESSION_LAN_BODY_MAX)
+                abort();
+#undef FZ_IN
         }
     }
     de_error_clear();

@@ -13,16 +13,23 @@ page is the check on a real network, which only the owner runs.
    (DENG-1097 token, DENG-1105 `de_session_udp_client_create_from_ticket`), joins and gets
    WELCOME for seat 1.
 3. The advert holds only public keys: `v`, `g`, `gv`, `so`, `st`, `p`. It holds no ticket and no token.
+4. Host authentication (DENG-1112): the joiner types the 6-digit code that the host shows. The
+   code goes into a CPace key exchange, so only the real host can seal the ticket. A wrong code is
+   refused and counted, and the host locks after 5 wrong codes.
 
 ## The tool: `de-lan-probe`
 
 `tools/lan_probe`. It hosts a `count21` session (the sample game plug-in) or browses and joins one.
 
 ```
-de-lan-probe host   [--name <instance name>] [--seats 2..8] [--seconds N]   (default 300 s)
-de-lan-probe browse [--seconds N]                                           (default 10 s)
-de-lan-probe join   [--address <ip:port>] [--player <name>] [--seconds N]   (default 20 s)
+de-lan-probe host   [--name <instance name>] [--seats 2..8] [--seconds N] [--no-auth]
+                                                                  (default 300 s)
+de-lan-probe browse [--seconds N]                                 (default 10 s)
+de-lan-probe join   (--code <6 digits> | --no-auth) [--address <ip:port>] [--player <name>]
+                    [--seconds N]                                 (default 20 s)
 ```
+
+`--no-auth` is the explicit opt-out from host authentication. Use it only in step 8.
 
 Exit codes: 0 pass, 1 fail (nothing found, refused, timed out), 2 usage error, 3 no DNS-SD on this
 platform (Linux has none yet).
@@ -65,7 +72,8 @@ Run each pass twice: once with the Mac as host and once with the Windows PC as h
    ```sh
    de-lan-probe host --name "Owner test" --seconds 300
    ```
-   Expect: `HOSTING name="Owner test" port=<port> game=count21 seats=2`.
+   Expect: `HOSTING name="Owner test" port=<port> game=count21 seats=2`, then
+   `CODE=<6 digits>`. Write down the code. In a game, the host's screen shows this code.
 
 2. On the other device:
    ```sh
@@ -74,38 +82,57 @@ Run each pass twice: once with the Mac as host and once with the Windows PC as h
    Expect, within a few seconds: `FOUND name="Owner test" address=<host IPv4>:<port> game=count21 seats=1/2`.
    Exit code 0.
 
-3. On the other device:
+3. The code step. On the other device, type a wrong code first (change one digit of the code
+   from step 1):
    ```sh
-   de-lan-probe join --player Ana --seconds 20
+   de-lan-probe join --code <wrong code> --player Ana --seconds 20
    ```
-   Expect: `FOUND ...`, `TICKET from <address>`, `JOINED seat=1`. Exit code 0.
-   On the host, expect `tickets=1 connected=1`.
+   Expect: `no ticket from ... (state 2, refusal 6)` (REFUSED, BAD_CODE) and exit code 1. On the
+   host, expect `wrong_codes=1`.
 
-4. Run step 3 again on the same session. The one remote seat is taken, so expect
+4. On the other device, type the code from step 1:
+   ```sh
+   de-lan-probe join --code <code from step 1> --player Ana --seconds 20
+   ```
+   Expect: `FOUND ...`, `TICKET from <address> authenticated=1`,
+   `JOINED seat=1 authenticated=1`. Exit code 0. On the host, expect `tickets=1 connected=1`.
+
+5. Run step 4 again on the same session. The one remote seat is taken, so expect
    `no ticket from ... (state 2, refusal 1)` (REFUSED, FULL) and exit code 1.
 
-5. Stop the host (Ctrl+C). Run step 2 again. Expect no `FOUND` line for "Owner test" after a few
+6. Stop the host (Ctrl+C). Run step 2 again. Expect no `FOUND` line for "Owner test" after a few
    seconds, or `hosts=0`, and exit code 1.
 
-6. Optional, the advert holds no secret. While the host runs, on a Mac:
+7. Optional, the advert holds no secret and no code. While the host runs, on a Mac:
    ```sh
    dns-sd -B _dengine-lan._udp local.
    dns-sd -L "Owner test" _dengine-lan._udp local.
    ```
-   Expect the TXT keys `v=1 g=count21 gv=1 so=1 st=2 p=...` and nothing else. Stop each with
+   Expect the TXT keys `v=1 g=count21 gv=1 so=1 st=2 p=...` and nothing else (not the code). Stop each with
    Ctrl+C. On Windows: `Resolve-DnsName -Name _dengine-lan._udp.local -Type PTR` does not work
    for mDNS, so use the Mac for this step.
 
-7. Optional, join by address (no discovery). Use the address from step 1 or step 2:
+8. Optional, join by address (no discovery), and the opt-out. Start a new host first (step 1),
+   because step 4 took the only seat. Use the address and code from step 1:
    ```sh
-   de-lan-probe join --address <host IPv4>:<port> --player Bo
+   de-lan-probe join --no-auth --address <host IPv4>:<port> --player Bo
    ```
-   Start a new host first (step 1), because step 3 took the only seat.
+   Expect `refusal 5` (REFUSED, AUTH_REQUIRED): a default host refuses a join without the code.
+   Then:
+   ```sh
+   de-lan-probe join --code <code> --address <host IPv4>:<port> --player Bo
+   ```
+   Expect `JOINED seat=1 authenticated=1`.
+
+9. Optional, the attempt limit. Start a new host (step 1). Run step 3 five times with wrong
+   codes, then step 4 with the right code. Expect `refusal 7` (REFUSED, LOCKED) for the right
+   code: the host needs a new code (a restart of the probe, or `de_session_lan_host_new_code()` in
+   a game).
 
 ## Recording the result
 
 Comment on DENG-1088 with, for each direction (Mac host and Windows host): the OS versions, pass
-or fail for steps 2 to 5, and the output of any failing step.
+or fail for steps 2 to 6, and the output of any failing step.
 
 ## iOS
 

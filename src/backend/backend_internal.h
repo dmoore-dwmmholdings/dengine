@@ -167,6 +167,21 @@ size_t de__b64url_encode(const void *data, size_t n, char *out);
 bool de__b64url_decode(de_str in, u8 *out, size_t cap, size_t *out_len);
 de_result de__backend_random(void *out, size_t bytes);
 
+/* session_lan.c (DENG-1112): one message on a LAN ticket connection other than TICKET_REQUEST
+ * (TICKET_REPLY, TICKET_REFUSED, CHALLENGE, CONFIRM or SEALED_REPLY; de_session_lan.h has the
+ * layouts). Checks only the type and the sizes; every pointer points into `msg`. For the fuzz
+ * target and the two ends of the ticket connection. */
+#define DE__SESSION_LAN_BODY_MAX 1024u /* largest reply JSON */
+typedef struct de__session_lan_msg {
+    u8 type;
+    u32 refusal;                /* TICKET_REFUSED */
+    const u8 *key;              /* CHALLENGE: the host share; CONFIRM: the mac (32 bytes) */
+    const u8 *nonce, *tag;      /* SEALED_REPLY: 24 and 16 bytes */
+    const u8 *body;             /* TICKET_REPLY JSON, or SEALED_REPLY ciphertext */
+    u32 body_len;               /* 1..DE__SESSION_LAN_BODY_MAX */
+} de__session_lan_msg;
+bool de__session_lan_msg_parse(const void *msg, u32 size, de__session_lan_msg *out);
+
 #define DE__RSA_MIN_BYTES 256u /* 2048-bit keys at least */
 #define DE__RSA_MAX_BYTES 512u /* 4096-bit keys at most */
 /* out = base^exp mod mod, all big-endian; base and out are mod_len bytes. False on a bad modulus
