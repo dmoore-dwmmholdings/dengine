@@ -39,6 +39,7 @@ struct de_task_system; /* de_task.h */
     X(CONFIRMATION_REQUIRED, "confirmation_required") \
     X(CONTENT_UNAVAILABLE, "content_unavailable") \
     X(CREDENTIAL_IN_USE, "credential_in_use") \
+    X(DISPLAY_NAME_REJECTED, "display_name_rejected") \
     X(ENTRY_NOT_FOUND, "entry_not_found") \
     X(EXPECTATION_FAILED, "expectation_failed") \
     X(FORBIDDEN, "forbidden") \
@@ -52,6 +53,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_ACCESS_TOKEN, "invalid_access_token") \
     X(INVALID_ACCOUNT_ID, "invalid_account_id") \
     X(INVALID_ACCOUNTS, "invalid_accounts") \
+    X(INVALID_AVATAR, "invalid_avatar") \
     X(INVALID_BASE_VERSION, "invalid_base_version") \
     X(INVALID_BODY, "invalid_body") \
     X(INVALID_CHANGELOG, "invalid_changelog") \
@@ -61,6 +63,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_CURSOR, "invalid_cursor") \
     X(INVALID_DATA, "invalid_data") \
     X(INVALID_DESCRIPTION, "invalid_description") \
+    X(INVALID_DISPLAY_NAME, "invalid_display_name") \
     X(INVALID_FILTER, "invalid_filter") \
     X(INVALID_IDEMPOTENCY_KEY, "invalid_idempotency_key") \
     X(INVALID_JSON, "invalid_json") \
@@ -69,6 +72,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_METADATA, "invalid_metadata") \
     X(INVALID_NOTE, "invalid_note") \
     X(INVALID_PERIOD, "invalid_period") \
+    X(INVALID_PROFILE, "invalid_profile") \
     X(INVALID_RANGE, "invalid_range") \
     X(INVALID_REASON, "invalid_reason") \
     X(INVALID_REFRESH_TOKEN, "invalid_refresh_token") \
@@ -113,6 +117,7 @@ struct de_task_system; /* de_task.h */
     X(OWN_ITEM, "own_item") \
     X(PAYLOAD_TOO_LARGE, "payload_too_large") \
     X(PENDING_REVIEW, "pending_review") \
+    X(PROFILE_NOT_FOUND, "profile_not_found") \
     X(PROVIDER_BANNED, "provider_banned") \
     X(PROVIDER_DISABLED, "provider_disabled") \
     X(PROVIDER_UNAVAILABLE, "provider_unavailable") \

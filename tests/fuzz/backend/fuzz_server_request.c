@@ -305,7 +305,7 @@ static const de_type_registry *deck_registry(void) {
 
 static de_backend_server *make_server(bool echo, de_backend_auth **auth,
                                       de_backend_ratelimit **rl, de_backend_tenancy **tc,
-                                      de_backend_content **ct) {
+                                      de_backend_content **ct, de_backend_profiles **pf) {
     de_backend_server_desc d = {0};
     d.enable_health = true;
     d.log = on_log;
@@ -389,11 +389,25 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
         deck.registry = deck_registry();
         deck.schema_type = "FuzzDeck";
         check(de_backend_content_register_type(*ct, &deck) == DE_OK, "content type deck");
+        /* profiles (DENG-950): me/profile and profiles/{id}, with deck fields in "play" */
+        de_backend_profiles_desc pd = {0};
+        pd.auth = *auth;
+        pd.tenancy = *tc;
+        pd.content = *ct;
+        pd.clock = wall_clock;
+        check(de_backend_profiles_create(srv, &pd, pf) == DE_OK, "profiles create");
+        de_backend_profile_schema_desc ps = {0};
+        ps.tenant = "play";
+        ps.registry = deck_registry();
+        ps.schema_type = "FuzzDeck";
+        ps.public_fields = "name,cards";
+        check(de_backend_profiles_register(*pf, &ps) == DE_OK, "profile schema");
         check(de_backend_tenancy_apply(
                   *tc,
                   DE_STR("{\"id\":\"play\",\"version\":1,\"environment\":\"dev\","
                          "\"auth\":{\"providers\":[\"dev\",\"device\"]},"
-                         "\"hooks\":{\"timeout_ms\":50,\"publish_default\":\"review\"}}"),
+                         "\"hooks\":{\"timeout_ms\":50,\"publish_default\":\"review\"},"
+                         "\"profiles\":{\"avatar_type\":\"level\",\"display_name_max\":8}}"),
                   false, NULL) == DE_OK,
               "tenancy apply dev");
     }
@@ -427,7 +441,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     de_backend_ratelimit *rl = NULL;
     de_backend_tenancy *tc = NULL;
     de_backend_content *ct = NULL;
-    de_backend_server *srv = make_server(echo, &auth, &rl, &tc, &ct);
+    de_backend_profiles *pf = NULL;
+    de_backend_server *srv = make_server(echo, &auth, &rl, &tc, &ct, &pf);
     de_strbuf out;
     de_strbuf_init(&out, de_heap_allocator());
     check(de__backend_server_feed(srv, peer, data + 1, size - 1, chunk, 1000000000ull, &out) ==
@@ -435,6 +450,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
           "feed failed");
     check_output(de_strbuf_view(&out));
     de_strbuf_free(&out);
+    de_backend_profiles_destroy(pf);
     de_backend_content_destroy(ct);
     de_backend_tenancy_destroy(tc);
     de_backend_ratelimit_destroy(rl);

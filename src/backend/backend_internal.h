@@ -305,6 +305,51 @@ de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *use
 de_result de__rl_validate_tenant_json(const de_backend_ratelimit *rl, de_str json,
                                       const char **reason);
 
+/* Called inside the sign-in transaction, after the account's account_tenant row is written (the
+ * first sign-in to the tenant, or any later one). Profiles use it to create the tenant profile
+ * (DENG-950, DBE-R3). A result other than DE_OK fails the sign-in with 500. */
+typedef de_result (*de__auth_join_fn)(de_backend_db *db, i64 account_id, de_str tenant, i64 now,
+                                      void *user);
+void de__auth_set_join_hook(de_backend_auth *a, de__auth_join_fn fn, void *user);
+
+/* ---------- Reflected field schemas (content.c; content metadata and profiles) ---------- */
+
+#define DE__META_NAME_MAX 47u
+
+typedef enum de__mkind { DE__MK_BOOL = 0, DE__MK_INT, DE__MK_NUMBER, DE__MK_STRING } de__mkind;
+
+typedef struct de__meta_field {
+    char name[DE__META_NAME_MAX + 1];
+    de__mkind kind;
+    u32 flags;   /* de_field_flags */
+    bool ranged; /* min/max apply */
+    f64 min, max;
+    u32 max_len; /* DE__MK_STRING */
+} de__meta_field;
+
+struct de_type_registry;
+/* The JSON Schema type name of a kind: "boolean", "integer", "number" or "string". */
+const char *de__meta_kind_name(de__mkind k);
+/* Derives the fields of the reflected struct `type_name` (its DE_FIELD_SERIALIZE fields of kind
+ * bool, number or char[N]) into `out`. `who` starts the error messages. */
+de_result de__meta_derive(const struct de_type_registry *registry, const char *type_name,
+                          const char *who, de__meta_field *out, u32 cap, u32 *count,
+                          u32 *version);
+/* Checks the JSON object `m` against `fields`. On failure names the field and what was expected
+ * ("no such field" for an undeclared one). */
+bool de__meta_valid(const de__meta_field *fields, u32 count, const de_backend_json *m,
+                    de_str *field, const char **expected);
+
+/* Runs a text filter hook under the tenant's hook limits (DBE-R25) with ctx->text = `text`. True
+ * when it allows the text; otherwise answers `resp` (422 `code` with the reasons, or 503) and
+ * returns false. NULL `fn` allows everything. */
+bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn fn, void *user,
+                             const char *tenant, i64 account, de_str text,
+                             de_backend_response *resp, const char *code, const char *msg);
+/* Owner, type and listing state of a content item of `tenant`; `*found` false when none. */
+de_result de__content_item_brief(de_backend_content *c, de_str tenant, i64 id, bool *found,
+                                 i64 *owner, char type[33], de_backend_listing *state);
+
 /* ---------- Database ---------- */
 
 /* Core schema of the server (component "core"). */

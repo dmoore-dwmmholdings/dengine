@@ -1340,6 +1340,67 @@ DE_API de_result de_backend_saves_create(de_backend_server *srv, const de_backen
                                          de_backend_saves **out);
 DE_API void de_backend_saves_destroy(de_backend_saves *s);
 
+/* ---------- Profiles (DENG-950, Disegno DBE-R3) ---------- */
+
+/*
+ * Player profiles. A deployment account has one profile per tenant it has used, created at its
+ * first sign-in to that tenant; each tenant's profile is independent (DBE-R3.AC3) and is never
+ * readable from another tenant (DBE-R3.AC2). A profile has a display name, an avatar (a content
+ * item of the tenant's "avatar_type" that the player owns, link_shared or public, so it has the
+ * content upload limits and moderation) and extra fields that the game declares with a reflected
+ * struct. A field the schema does not declare, or a value of the wrong type, is 422
+ * invalid_profile with details {"field","expected"} (DBE-R3.AC1). Display names pass the
+ * schema's text filter hook with the content module's hook limits (DBE-R25). Other players see
+ * the display name, the avatar and the public fields only.
+ *
+ * Routes (tenant scope, class api, all need a token):
+ *   GET   me/profile      {"account_id","display_name","avatar_item"|null,"fields":{...},
+ *                          "created_at","updated_at"}
+ *   PATCH me/profile      any of {"display_name","avatar_item"|null,"fields":{...}}; "fields"
+ *                         replaces all extra fields. 200 the profile; 422 invalid_display_name,
+ *                         display_name_rejected (details {"reasons":[...]}), invalid_avatar,
+ *                         invalid_profile
+ *   GET   profiles/{id}   {"account_id","display_name","avatar_item"|null,"fields":{public}};
+ *                         404 profile_not_found
+ * An avatar that is later taken down or made private reads as null.
+ *
+ * Tenant config section "profiles": {"avatar_type": "<content type id>" (none = no avatars),
+ * "display_name_max": 32 (1..64 code points)}
+ */
+
+typedef struct de_backend_profiles de_backend_profiles;
+
+typedef struct de_backend_profiles_desc {
+    de_backend_auth *auth;       /**< required: profiles are created at the first sign-in */
+    de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    /** Avatars and the display name text filter; NULL = no avatars and no filter. */
+    de_backend_content *content;
+    de_backend_clock_fn clock; /**< NULL = time() */
+    void *clock_user;
+} de_backend_profiles_desc;
+
+typedef struct de_backend_profile_schema_desc {
+    const char *tenant; /**< the one tenant this schema is for; NULL = every other tenant */
+    /** The reflected struct whose DE_FIELD_SERIALIZE fields are the extra fields (bool, numbers,
+     * char[N]). Both NULL: the tenant has no extra fields. */
+    const struct de_type_registry *registry;
+    const char *schema_type;
+    const char *public_fields; /**< comma-separated field names other players see; NULL = none */
+    /** Display name filter (ctx->text is the name); NULL = every name passes. */
+    de_backend_content_hook_fn text_filter;
+    void *user;
+} de_backend_profile_schema_desc;
+
+/** Adds the "profiles" schema, config section, tenant data and routes, and the sign-in hook. */
+DE_API de_result de_backend_profiles_create(de_backend_server *srv,
+                                            const de_backend_profiles_desc *desc,
+                                            de_backend_profiles **out);
+/** Registers the extra-field schema and display name filter of one tenant (or of all). At most
+ * 16; DE_ERR_ALREADY_EXISTS for a second schema of the same tenant. */
+DE_API de_result de_backend_profiles_register(de_backend_profiles *p,
+                                              const de_backend_profile_schema_desc *desc);
+DE_API void de_backend_profiles_destroy(de_backend_profiles *p);
+
 /* ---------- game.toml [backend] (DENG-954, Disegno DBE-R23) ---------- */
 
 /*
