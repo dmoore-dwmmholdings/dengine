@@ -61,6 +61,11 @@
 # behind de_backend (include/dengine/de_session_pool.h): it is the lobbies' assign_host hook,
 # redeems de_backend join tickets at JOIN, and sends each report back as leaderboard scores, a
 # lobby close and an on_result callback.
+#
+# Network transport (DENG-1086, DBE-R16): session_udp.c carries session messages over de_net's
+# encrypted UDP connection layer and reliable-ordered channel (include/dengine/de_session_net.h),
+# for LAN and online clients. It needs the net module (OPTIONAL_DEPS net, `#if DE_HAS_NET`);
+# without it the create functions return DE_ERR_UNSUPPORTED.
 set(_de_backend_secret_defs "")
 if(WIN32)
     set(_de_backend_os win32)
@@ -121,8 +126,10 @@ de_add_module(
         session_log.c
         session_loopback.c
         session_pool.c
+        session_udp.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
+    OPTIONAL_DEPS net
     OPTIONAL_OPTION DE_WITH_BACKEND
     LIBS ${_de_backend_libs}
 )
