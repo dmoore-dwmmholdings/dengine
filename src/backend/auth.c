@@ -86,6 +86,8 @@ struct de_backend_auth {
     bool allow_dev; /* the dev provider may be enabled (dev mode only, DBE-R26) */
     de__auth_ban_fn ban_fn; /* tenant bans (DENG-951) */
     void *ban_user;
+    de__auth_deployment_ban_fn dban_fn; /* deployment bans (DENG-994) */
+    void *dban_user;
     de__auth_join_fn join_fn; /* profiles (DENG-950) */
     void *join_user;
     de__auth_merge_fn merge_fn; /* tenant data of a merge (DENG-993, DBE-R42) */
@@ -598,14 +600,80 @@ static de_result make_refresh(de_backend_auth *a, i64 family, i64 now, char out[
              NULL, 0, NULL);
 }
 
+/* ---------- Bans (DENG-951, DENG-994, DBE-R45) ---------- */
+
+typedef struct ban_state {
+    const char *scope; /* "deployment", "tenant" or NULL (not banned) */
+    i64 expires_at;    /* 0 = no expiry */
+} ban_state;
+
+/* The ban in force on `account`: a deployment ban first, then a ban in `tenant` (none checked for
+ * an empty `tenant`). Expired bans do not count. */
+static de_result ban_in_force(de_backend_auth *a, i64 account, de_str tenant, ban_state *out) {
+    out->scope = NULL;
+    out->expires_at = 0;
+    de__ban b = {0};
+    if (a->dban_fn) {
+        DE_TRY(a->dban_fn(account, &b, a->dban_user));
+        if (b.banned) {
+            out->scope = "deployment";
+            out->expires_at = b.expires_at;
+            return DE_OK;
+        }
+    }
+    if (a->ban_fn && tenant.len) {
+        b = (de__ban){0};
+        DE_TRY(a->ban_fn(account, tenant, &b, a->ban_user));
+        if (b.banned) {
+            out->scope = "tenant";
+            out->expires_at = b.expires_at;
+        }
+    }
+    return DE_OK;
+}
+
+/* Writes the ban as {"scope","expires_at"} (expires_at null for a ban without expiry). */
+static void ban_json(char *buf, size_t size, const ban_state *b) {
+    if (b->expires_at > 0)
+        (void)snprintf(buf, size, "{\"scope\":\"%s\",\"expires_at\":%lld}", b->scope,
+                       (long long)b->expires_at);
+    else
+        (void)snprintf(buf, size, "{\"scope\":\"%s\",\"expires_at\":null}", b->scope);
+}
+
+/* 403 account_banned with details {"scope","expires_at"} (DBE-R45). */
+static void fail_banned(de_backend_response *resp, const ban_state *b) {
+    char details[96];
+    ban_json(details, sizeof details, b);
+    de_backend_respond_error(resp, 403, "account_banned",
+                             strcmp(b->scope, "deployment") == 0
+                                 ? "the account is banned on this deployment"
+                                 : "the account is banned in this game",
+                             de_str_from_cstr(details));
+}
+
 static void respond_tokens(de_backend_auth *a, de_backend_response *resp, i64 account,
-                           bool created, const char *access, const char *refresh) {
+                           bool created, const char *access, const char *refresh,
+                           const ban_state *ban) {
     de_backend_jw *w = de_backend_respond_writer(resp, 200);
     de_backend_jw_object_begin(w);
     de_backend_jw_key(w, DE_STR("account_id"));
     de_backend_jw_i64(w, account);
     de_backend_jw_key(w, DE_STR("created"));
     de_backend_jw_bool(w, created);
+    if (ban && ban->scope) {
+        /* The tokens reach only the account's export and deletion routes (DBE-R45.AC4). */
+        de_backend_jw_key(w, DE_STR("banned"));
+        de_backend_jw_object_begin(w);
+        de_backend_jw_key(w, DE_STR("scope"));
+        de_backend_jw_cstr(w, ban->scope);
+        de_backend_jw_key(w, DE_STR("expires_at"));
+        if (ban->expires_at > 0)
+            de_backend_jw_i64(w, ban->expires_at);
+        else
+            de_backend_jw_null(w);
+        de_backend_jw_object_end(w);
+    }
     de_backend_jw_key(w, DE_STR("access_token"));
     de_backend_jw_cstr(w, access);
     de_backend_jw_key(w, DE_STR("token_type"));
@@ -893,22 +961,17 @@ static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_resp
             goto db_error;
         created = true;
     }
-    if (found && a->ban_fn) {
-        bool banned = false;
-        if (a->ban_fn(account, tenant, &banned, a->ban_user) != DE_OK)
-            goto db_error;
-        if (banned) {
-            (void)de_backend_db_rollback(a->db);
-            fail(resp, 403, "account_banned", "the account is banned in this game");
-            return;
-        }
-    }
+    /* A banned account still signs in, but its tokens reach only its own export and deletion
+     * routes (DBE-R45.AC4); the reply says so, and no tenant profile is made for it. */
+    ban_state ban = {0};
+    if (found && ban_in_force(a, account, tenant, &ban) != DE_OK)
+        goto db_error;
     const arg mem[] = {AI(account), AS(tenant), AI(now)};
     if (q(a->db,
           "INSERT OR IGNORE INTO account_tenant(account_id, tenant, first_seen) VALUES(?,?,?)",
           mem, 3, NULL, 0, NULL) != DE_OK)
         goto db_error;
-    if (a->join_fn && a->join_fn(a->db, account, tenant, now, a->join_user) != DE_OK)
+    if (!ban.scope && a->join_fn && a->join_fn(a->db, account, tenant, now, a->join_user) != DE_OK)
         goto db_error;
     const arg fam[] = {AI(account), AS(tenant), AI(now)};
     /* Family ids are never reused, even after a tenant's families are purged: the next id is
@@ -927,7 +990,7 @@ static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_resp
         make_access(a, account, tenant, family, now, access, sizeof access) != DE_OK ||
         de_backend_db_commit(a->db) != DE_OK)
         goto db_error;
-    respond_tokens(a, resp, account, created, access, refresh);
+    respond_tokens(a, resp, account, created, access, refresh, &ban);
     memset(refresh, 0, sizeof refresh);
     return;
 db_error:
@@ -1065,7 +1128,7 @@ static void h_refresh(de_backend_request *req, de_backend_response *resp, void *
         make_access(a, account, tenant, family, now, access, sizeof access) != DE_OK ||
         de_backend_db_commit(a->db) != DE_OK)
         goto db_error;
-    respond_tokens(a, resp, account, false, access, refresh);
+    respond_tokens(a, resp, account, false, access, refresh, NULL);
     memset(refresh, 0, sizeof refresh);
     return;
 db_error:
@@ -1229,6 +1292,13 @@ static const char *merge_refusal(de_backend_auth *a, i64 from, i64 to, u16 *stat
             return "operator_account";
         }
     }
+    ban_state dban = {0};
+    if ((*r = ban_in_force(a, from, (de_str){NULL, 0}, &dban)) != DE_OK)
+        return NULL;
+    if (dban.scope) {
+        *status = 403;
+        return "account_banned";
+    }
     if (a->ban_fn && a->srv) {
         const u32 n = de_backend_server_tenant_count(a->srv);
         for (u32 i = 0; i < n; ++i) {
@@ -1237,10 +1307,10 @@ static const char *merge_refusal(de_backend_auth *a, i64 from, i64 to, u16 *stat
                 de_error_clear();
                 continue;
             }
-            bool banned = false;
-            if ((*r = a->ban_fn(from, de_str_from_cstr(info.id), &banned, a->ban_user)) != DE_OK)
+            de__ban b = {0};
+            if ((*r = a->ban_fn(from, de_str_from_cstr(info.id), &b, a->ban_user)) != DE_OK)
                 return NULL;
-            if (banned) {
+            if (b.banned) {
                 *status = 403;
                 return "account_banned";
             }
@@ -1342,7 +1412,7 @@ static void h_cred_link(de_backend_request *req, de_backend_response *resp, void
         if (refused) {
             (void)de_backend_db_rollback(a->db);
             fail(resp, status, refused,
-                 status == 403 ? "the other account is banned in a tenant"
+                 status == 403 ? "the other account is banned"
                  : strcmp(refused, "operator_account") == 0
                      ? "the other account is a deployment operator"
                      : "this account has merged too many accounts");
@@ -1497,15 +1567,21 @@ static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_bac
         if (!live)
             code = "token_revoked";
     }
-    if (!code && scope == DE_BACKEND_SCOPE_TENANT && a->ban_fn) {
-        /* A tenant ban closes only this tenant; the account works elsewhere (DBE-R9.AC4). */
-        bool banned = false;
-        if (a->ban_fn(box->p.account_id, box->p.tenant, &banned, a->ban_user) != DE_OK) {
+    if (!code && (scope == DE_BACKEND_SCOPE_TENANT || scope == DE_BACKEND_SCOPE_ACCOUNT) &&
+        !de__backend_request_allow_banned(req)) {
+        /* A tenant ban closes only this tenant; the account works elsewhere (DBE-R9.AC4). A
+         * deployment ban closes every tenant and the account routes. Each is checked on every
+         * request, so it holds at once (DBE-R45.AC1, AC2); the account's own export and deletion
+         * stay open (AC4). */
+        ban_state ban;
+        if (ban_in_force(a, box->p.account_id,
+                         scope == DE_BACKEND_SCOPE_TENANT ? box->p.tenant : (de_str){NULL, 0},
+                         &ban) != DE_OK) {
             fail_db(a, resp, false);
             return false;
         }
-        if (banned) {
-            fail(resp, 403, "account_banned", "the account is banned in this game");
+        if (ban.scope) {
+            fail_banned(resp, &ban);
             return false;
         }
     }
@@ -1712,6 +1788,7 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
         rd.skip_auth = routes[i].open;
         rd.max_body_bytes = 32768;
         rd.route_class = routes[i].cls;
+        rd.allow_banned = routes[i].fn == h_logout; /* a banned account may end its session */
         r = de_backend_server_add_route(srv, &rd);
     }
     if (r != DE_OK) {
@@ -1830,6 +1907,14 @@ void de__auth_set_ban_check(de_backend_auth *a, de__auth_ban_fn fn, void *user) 
         return;
     a->ban_fn = fn;
     a->ban_user = fn ? user : NULL;
+}
+
+void de__auth_set_deployment_ban_check(de_backend_auth *a, de__auth_deployment_ban_fn fn,
+                                       void *user) {
+    if (!a)
+        return;
+    a->dban_fn = fn;
+    a->dban_user = fn ? user : NULL;
 }
 
 void de__auth_set_join_hook(de_backend_auth *a, de__auth_join_fn fn, void *user) {

@@ -70,6 +70,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_DATA, "invalid_data") \
     X(INVALID_DESCRIPTION, "invalid_description") \
     X(INVALID_DISPLAY_NAME, "invalid_display_name") \
+    X(INVALID_EXPIRY, "invalid_expiry") \
     X(INVALID_FILTER, "invalid_filter") \
     X(INVALID_IDEMPOTENCY_KEY, "invalid_idempotency_key") \
     X(INVALID_JSON, "invalid_json") \
@@ -86,6 +87,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_REVIEW, "invalid_review") \
     X(INVALID_ROLE, "invalid_role") \
     X(INVALID_SCHEMA, "invalid_schema") \
+    X(INVALID_SCOPE, "invalid_scope") \
     X(INVALID_SEATS, "invalid_seats") \
     X(INVALID_SETTINGS, "invalid_settings") \
     X(INVALID_SLOT, "invalid_slot") \

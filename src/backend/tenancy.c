@@ -71,6 +71,9 @@ static const de_backend_migration k_tenancy_migrations[] = {
         " expires_at INTEGER NOT NULL) STRICT;"
         "CREATE TABLE tenancy_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor INTEGER,"
         " tenant TEXT, event TEXT NOT NULL, detail TEXT) STRICT;"},
+    /* DENG-994: deployment bans, issued by an operator, block every tenant (DBE-R45). */
+    {2, "CREATE TABLE deployment_ban(account_id INTEGER PRIMARY KEY, reason TEXT NOT NULL,"
+        " banned_by INTEGER NOT NULL, at INTEGER NOT NULL, expires_at INTEGER) STRICT;"},
 };
 
 static const char *const k_role_names[] = {"player", "creator", "moderator", "admin"};
@@ -803,6 +806,33 @@ static de_result operator_check(i64 account_id, bool *is_operator, void *user) {
     return de_backend_tenancy_is_operator((de_backend_tenancy *)user, account_id, is_operator);
 }
 
+/* A deployment ban in force now: one without an expiry, or whose expiry is ahead (DBE-R45). */
+static de_result deployment_ban_check(i64 account_id, de__ban *out, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    const arg args[] = {AI(account_id), AI(now_s(tc))};
+    i64 exp = 0;
+    out->banned = false;
+    out->expires_at = 0;
+    DE_TRY(q(tc->db,
+             "SELECT coalesce(expires_at, 0) FROM deployment_ban WHERE account_id = ?1"
+             " AND (expires_at IS NULL OR expires_at > ?2)",
+             args, 2, &exp, &out->banned));
+    if (out->banned)
+        out->expires_at = exp;
+    return DE_OK;
+}
+
+de_result de_backend_tenancy_is_deployment_banned(de_backend_tenancy *tc, i64 account_id,
+                                                  bool *out) {
+    if (!tc || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_tenancy_is_deployment_banned: NULL argument");
+    de__ban b = {0};
+    DE_TRY(deployment_ban_check(account_id, &b, tc));
+    *out = b.banned;
+    return DE_OK;
+}
+
 de_result de_backend_tenancy_grant_operator_db(de_backend_db *db, i64 account_id) {
     if (!db || account_id <= 0)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenancy_grant_operator_db: bad argument");
@@ -1444,6 +1474,40 @@ static void h_me_delete(de_backend_request *req, de_backend_response *resp, void
 
 /* GET /v1/account/export: the account, its linked providers (no secrets) and its data in every
  * tenant it signed in to or holds a role in (DBE-R44.AC1). */
+/* "deployment_ban": the account's deployment ban record ({"reason","at","expires_at"}), or null
+ * (DBE-R45). Kept after expiry as the record. */
+static de_result write_deployment_ban(de_backend_tenancy *tc, de_backend_jw *jw, i64 account) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(tc->db,
+                                 "SELECT reason, at, expires_at FROM deployment_ban"
+                                 " WHERE account_id = ?1",
+                                 &st));
+    de_result r = de_backend_stmt_bind_i64(st, 1, account);
+    bool row = false;
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK) {
+        de_backend_jw_key(jw, DE_STR("deployment_ban"));
+        if (!row) {
+            de_backend_jw_null(jw);
+        } else {
+            de_backend_jw_object_begin(jw);
+            de_backend_jw_key(jw, DE_STR("reason"));
+            de_backend_jw_string(jw, de_backend_stmt_column_text(st, 0));
+            de_backend_jw_key(jw, DE_STR("at"));
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 1));
+            de_backend_jw_key(jw, DE_STR("expires_at"));
+            if (de_backend_stmt_column_is_null(st, 2))
+                de_backend_jw_null(jw);
+            else
+                de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 2));
+            de_backend_jw_object_end(jw);
+        }
+    }
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
 static void h_account_export(de_backend_request *req, de_backend_response *resp, void *user) {
     de_backend_tenancy *tc = (de_backend_tenancy *)user;
     de_backend_principal p;
@@ -1474,6 +1538,8 @@ static void h_account_export(de_backend_request *req, de_backend_response *resp,
     }
     de_backend_jw_key(jw, DE_STR("operator"));
     de_backend_jw_bool(jw, op);
+    if (r == DE_OK)
+        r = write_deployment_ban(tc, jw, p.account_id);
     de_backend_jw_key(jw, DE_STR("tenants"));
     de_backend_jw_object_begin(jw);
     const u32 n = de_backend_server_tenant_count(tc->srv);
@@ -1703,6 +1769,104 @@ static void h_operator(de_backend_request *req, de_backend_response *resp, void 
     de_backend_respond_empty(resp, 204);
 }
 
+/* PUT|DELETE /v1/_admin/bans/{account_id}: a deployment ban (DBE-R45). Only operators reach the
+ * admin scope, so a tenant moderator or admin gets 403 operator_required (AC3). The ban reason is
+ * the admin request's ?reason=; the body may hold "expires_at" (future Unix seconds, or null). */
+static void h_deployment_ban(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    i64 account = 0;
+    if (!parse_account(de_backend_request_param(req, "account_id"), &account)) {
+        fail(resp, 400, "invalid_account_id", "the account id must be a positive integer");
+        return;
+    }
+    const bool ban = de_backend_request_method(req) == DE_BACKEND_PUT;
+    const de_str reason = de_backend_request_query(req, "reason");
+    if (reason.len < 1 || reason.len > 500) {
+        fail(resp, 400, "reason_required", "a ban change needs ?reason= (1..500 bytes)");
+        return;
+    }
+    const i64 now = now_s(tc);
+    i64 expires_at = 0;
+    if (ban && de_backend_request_body(req).len) {
+        const de_backend_json *body = NULL;
+        if (de_backend_request_json(req, resp, &body) != DE_OK) {
+            de_error_clear();
+            return;
+        }
+        const de_backend_json *ev = de_backend_json_get(body, "expires_at");
+        if (de_backend_json_type_of(body) != DE_BACKEND_JSON_OBJECT ||
+            (ev && de_backend_json_type_of(ev) != DE_BACKEND_JSON_NULL &&
+             (!de_backend_json_i64(ev, &expires_at) || expires_at <= now))) {
+            fail(resp, 400, "invalid_expiry", "expires_at must be a future Unix time in seconds");
+            return;
+        }
+    }
+    const arg one[] = {AI(account)};
+    bool exists = false, op = false;
+    if (q(tc->db, "SELECT 1 FROM account WHERE id = ?1 AND deleted_at IS NULL", one, 1, NULL,
+          &exists) != DE_OK ||
+        (ban && exists && operator_check(account, &op, tc) != DE_OK)) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    if (!exists) {
+        fail(resp, 404, "account_not_found", "no such account");
+        return;
+    }
+    if (op) {
+        fail(resp, 409, "operator_account", "revoke the operator role before banning the account");
+        return;
+    }
+    const i64 actor = actor_of(req);
+    char detail[64];
+    if (expires_at > 0)
+        (void)snprintf(detail, sizeof detail, "expires_at=%lld", (long long)expires_at);
+    else
+        (void)snprintf(detail, sizeof detail, "expires_at=none");
+    if (de_backend_db_begin(tc->db) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    de_result r;
+    if (ban) {
+        const arg args[] = {AI(account), AS(reason), AI(actor), AI(now),
+                            expires_at > 0 ? AI(expires_at) : ANULL};
+        r = q(tc->db,
+              "INSERT INTO deployment_ban(account_id, reason, banned_by, at, expires_at)"
+              " VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account_id) DO UPDATE SET"
+              " reason = excluded.reason, banned_by = excluded.banned_by, at = excluded.at,"
+              " expires_at = excluded.expires_at",
+              args, 5, NULL, NULL);
+    } else {
+        r = q(tc->db, "DELETE FROM deployment_ban WHERE account_id = ?1", one, 1, NULL, NULL);
+    }
+    if (r != DE_OK ||
+        audit_t(tc->db, now, actor, NULL, ban ? "deployment_ban" : "deployment_unban",
+                ban ? detail : NULL, account) != DE_OK ||
+        de_backend_db_commit(tc->db) != DE_OK) {
+        fail_db(tc, resp, true);
+        return;
+    }
+    if (!ban) {
+        de_backend_respond_empty(resp, 204);
+        return;
+    }
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("account_id"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("banned"));
+    de_backend_jw_bool(jw, true);
+    de_backend_jw_key(jw, DE_STR("scope"));
+    de_backend_jw_cstr(jw, "deployment");
+    de_backend_jw_key(jw, DE_STR("expires_at"));
+    if (expires_at > 0)
+        de_backend_jw_i64(jw, expires_at);
+    else
+        de_backend_jw_null(jw);
+    de_backend_jw_object_end(jw);
+}
+
 /* ---------- Create and destroy ---------- */
 
 de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_tenancy_desc *desc,
@@ -1758,6 +1922,8 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
          h_admin_role, 0},
         {DE_BACKEND_PUT, DE_BACKEND_SCOPE_ADMIN, "operators/{account_id}", h_operator, 0},
         {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ADMIN, "operators/{account_id}", h_operator, 0},
+        {DE_BACKEND_PUT, DE_BACKEND_SCOPE_ADMIN, "bans/{account_id}", h_deployment_ban, 0},
+        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ADMIN, "bans/{account_id}", h_deployment_ban, 0},
         {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "roles/me", h_roles_me, 0},
         {DE_BACKEND_PUT, DE_BACKEND_SCOPE_TENANT, "roles/{account_id}/{role}", h_tenant_role, 0},
         {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_TENANT, "roles/{account_id}/{role}", h_tenant_role,
@@ -1776,6 +1942,9 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         rd.user = tc;
         rd.max_body_bytes = routes[i].body ? routes[i].body : 4096u;
         rd.route_class = DE_BACKEND_CLASS_API;
+        /* A banned account keeps its own export and deletion (DBE-R45.AC4). */
+        rd.allow_banned = routes[i].fn == h_me_export || routes[i].fn == h_me_delete ||
+                          routes[i].fn == h_account_export || routes[i].fn == h_account_delete;
         r = de_backend_server_add_route(srv, &rd);
     }
     if (r != DE_OK) {
@@ -1783,6 +1952,7 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         return r;
     }
     de__auth_set_operator_check(tc->auth, operator_check, tc);
+    de__auth_set_deployment_ban_check(tc->auth, deployment_ban_check, tc);
     de__auth_set_merge_hook(tc->auth, merge_tenant, tc);
     *out = tc;
     return DE_OK;
@@ -1792,6 +1962,7 @@ void de_backend_tenancy_destroy(de_backend_tenancy *tc) {
     if (!tc)
         return;
     de__auth_set_operator_check(tc->auth, NULL, NULL);
+    de__auth_set_deployment_ban_check(tc->auth, NULL, NULL);
     de__auth_set_merge_hook(tc->auth, NULL, NULL);
     DE_FREE(tc->alloc, tc, sizeof *tc);
 }

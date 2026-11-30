@@ -883,6 +883,7 @@ static const struct {
     {"auth_challenge", RULE_NONE},
     {"auth_audit", RULE_NONE},       /* deployment sign-in log, not per tenant */
     {"deployment_operator", RULE_NONE},
+    {"deployment_ban", RULE_NONE},   /* deployment-wide, never one tenant's (DBE-R45) */
     {"audit_anchor", RULE_NONE},     /* the restored audit log is one tenant's subset */
 };
 

@@ -307,6 +307,9 @@ typedef struct de_backend_route_desc {
     /** Run the handler without calling the auth hook (sign-in and refresh routes). Not for the
      * admin scope. */
     bool skip_auth;
+    /** Let a banned account in (DBE-R45.AC4): only for the account's own export and deletion
+     * routes. Every other route answers a banned account 403 account_banned. */
+    bool allow_banned;
     /** The route's rate-limit class (DBE-R35); 0 = DE_BACKEND_CLASS_API. */
     de_backend_route_class route_class;
     /** A deprecated route: the date it goes away, as an HTTP date (IMF-fixdate, for example
@@ -558,7 +561,9 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  *                                            "merge"?: true}
  *   DELETE /v1/account/credentials/{id}      unlinks one (never the last)
  * A sign-in answers 200 {"account_id","created","access_token","token_type":"Bearer",
- * "expires_in","refresh_token","refresh_expires_in"}.
+ * "expires_in","refresh_token","refresh_expires_in"}. A banned account still signs in, and the
+ * answer adds "banned":{"scope":"tenant"|"deployment","expires_at":<unix s>|null}; its tokens reach
+ * only its own export and deletion and logout (DBE-R45.AC4).
  *
  * Every other non-public route then needs `Authorization: Bearer <access token>` for the request's
  * tenant (account routes take a token of any tenant); a valid token of another tenant gets 403
@@ -567,7 +572,8 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  * invalid_request, provider_disabled (403), invalid_credential (401), provider_unavailable (503),
  * provider_banned (403), unauthenticated, invalid_access_token, token_expired, token_revoked,
  * invalid_refresh_token, refresh_token_reused (all 401), tenant_mismatch (403), credential_in_use,
- * last_credential, operator_account and merge_limit (409), account_banned (403).
+ * last_credential, operator_account and merge_limit (409), account_banned (403, details
+ * {"scope":"tenant"|"deployment","expires_at":<unix s>|null}; DBE-R45).
  *
  * Linked credentials and merges (DENG-993, DBE-R40, DBE-R42): one account store serves every
  * tenant of the deployment, and a credential belongs to one account. Linking a credential that
@@ -858,6 +864,11 @@ DE_API de_result de_backend_secret_file_read(const char *path, u8 *out, u32 cap,
  *                                                   10 minutes (409 confirmation_required)
  *   PUT|DELETE /v1/_admin/tenants/{id}/roles/{account_id}/{role}    204
  *   PUT|DELETE /v1/_admin/operators/{account_id}                    204 (409 last_operator)
+ *   PUT|DELETE /v1/_admin/bans/{account_id}?reason=<text>   deployment ban (DBE-R45); PUT takes
+ *       {"expires_at"?: <future unix s>|null} and answers 200 {"account_id","banned","scope":
+ *       "deployment","expires_at"}; DELETE answers 204. 400 reason_required or invalid_expiry,
+ *       404 account_not_found, 409 operator_account. A banned account gets 403 account_banned
+ *       (scope deployment) on every tenant and account route on its next request.
  * Tenant routes:
  *   GET    /v1/{tenant}/roles/me                    {"account_id","roles":[...]}
  *   PUT|DELETE /v1/{tenant}/roles/{account_id}/{role}   tenant admin only; 204
@@ -998,6 +1009,10 @@ DE_API de_result de_backend_tenancy_grant_role(de_backend_tenancy *tc, const cha
 DE_API de_result de_backend_tenancy_revoke_role(de_backend_tenancy *tc, const char *tenant,
                                                 i64 account_id, de_backend_role role);
 DE_API de_result de_backend_tenancy_is_operator(de_backend_tenancy *tc, i64 account_id, bool *out);
+/** Whether a deployment ban is in force on the account now (DBE-R45): one without an expiry, or
+ * whose expiry is ahead. Issue and lift one with PUT|DELETE /v1/_admin/bans/{account_id}. */
+DE_API de_result de_backend_tenancy_is_deployment_banned(de_backend_tenancy *tc, i64 account_id,
+                                                        bool *out);
 /** Grants the deployment operator role straight on a database, before the service runs: the
  * service host makes the first operator with it (later ones use PUT /v1/_admin/operators/{id}).
  * Applies the "tenancy" schema first. */
@@ -1365,10 +1380,12 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   GET   moderation/queue[?status=open|resolved]
  *   POST  moderation/queue/{entry}/approve|reject|dismiss|takedown   {"reason"}
  *   POST  moderation/items/{id}/takedown|restore                     {"reason"}
- *   POST  moderation/accounts/{account_id}/ban|unban                 {"reason"}
+ *   POST  moderation/accounts/{account_id}/ban|unban                 {"reason","scope"?:"tenant",
+ *                                                                     "expires_at"?: unix s|null}
  *   GET   moderation/audit              actor, action, target, reason and time of every action
- * A tenant ban answers 403 account_banned on that tenant's routes and sign-ins only; the account
- * still works in every other tenant (DBE-R9.AC4).
+ * A tenant ban answers 403 account_banned (scope tenant) on that tenant's routes only; the account
+ * still works in every other tenant (DBE-R9.AC4, DBE-R45.AC1). It stops at "expires_at" (AC5).
+ * "scope":"deployment" answers 403 operator_required: only operators issue deployment bans (AC3).
  *
  * Tenant config section "content" (de_backend_tenancy):
  *   "content": {"types": {"<type>": {"states": ["private","link_shared","public"],

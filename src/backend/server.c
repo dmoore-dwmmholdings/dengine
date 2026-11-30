@@ -43,6 +43,7 @@ typedef struct route {
     de_backend_handler_fn handler;
     void *user;
     bool skip_auth;
+    bool allow_banned; /* the account's own export and deletion (DBE-R45.AC4) */
     de_backend_route_class route_class;
     char *text; /* owned copy of pattern, name and tenant: "pattern\0name\0tenant\0" */
     size_t text_size;
@@ -402,6 +403,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     rt.handler = d->handler;
     rt.user = d->user;
     rt.skip_auth = d->skip_auth;
+    rt.allow_banned = d->allow_banned;
     rt.route_class = d->route_class;
     if (d->sunset)
         memcpy(rt.sunset, d->sunset, strlen(d->sunset) + 1);
@@ -948,6 +950,10 @@ de_result de__backend_server_set_admin_gate(de_backend_server *srv, de__backend_
 
 de_backend_route_class de__backend_request_class(const de_backend_request *req) {
     return req->rt ? req->rt->route_class : DE_BACKEND_CLASS_API;
+}
+
+bool de__backend_request_allow_banned(const de_backend_request *req) {
+    return req->rt && req->rt->allow_banned;
 }
 
 bool de__backend_request_needs_auth(const de_backend_request *req) {
