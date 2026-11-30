@@ -90,8 +90,8 @@ static mpack_node_t info(water_fx *f, u64 e) {
     de_ep_write_water_params(params(f), &(de_ep_water_params){e});
     return invoke(f, DE_EP_METHOD_WATER_INFO);
 }
-static mpack_node_t surface(water_fx *f, u64 e, float x, float z, float size, u32 res) {
-    de_ep_write_water_surface_params(params(f), &(de_ep_water_surface_params){e, x, z, size, res});
+static mpack_node_t surface(water_fx *f, u64 e, float x, float y, float size, u32 res) {
+    de_ep_write_water_surface_params(params(f), &(de_ep_water_surface_params){e, x, y, size, res});
     return invoke(f, DE_EP_METHOD_WATER_SURFACE);
 }
 static mpack_node_t flow_map(water_fx *f, u64 e, u32 res) {
@@ -147,7 +147,7 @@ static de_entity body(water_fx *f, de_water_kind kind, double x, double y, doubl
     w->spectrum = DE_WAVE_PIERSON_MOSKOWITZ;
     w->wind = (de_vec2){5, 0};
     w->choppiness = 1;
-    w->extent = (de_vec3){64, 8, 64};
+    w->extent = (de_vec3){64, 64, 8}; /* Z-up: 64 x 64 m of ground, 8 m deep */
     w->width = 4;
     w->flow_speed = 1;
     place(f, e, x, y, z);
@@ -158,8 +158,8 @@ static DeWater *water(water_fx *f, de_entity e) {
     ASSERT_TRUE(w != NULL);
     return w;
 }
-/* A straight spline at height y from (x0, y, 0) to (x1, y, 0). */
-static de_entity line(water_fx *f, float x0, float x1, float y) {
+/* A straight spline at height z from (x0, 0, z) to (x1, 0, z). */
+static de_entity line(water_fx *f, float x0, float x1, float z) {
     de_spline_ids ids;
     ASSERT_EQ(de__spline_register(f->engine.world, &ids), DE_OK);
     const de_entity e = de_entity_spawn(f->engine.world);
@@ -168,11 +168,12 @@ static de_entity line(water_fx *f, float x0, float x1, float y) {
     memset(s, 0, sizeof *s);
     s->kind = DE_SPLINE_CATMULL_ROM;
     s->count = 2;
-    s->points[0].position = (de_vec3){x0, y, 0};
-    s->points[1].position = (de_vec3){x1, y, 0};
+    s->points[0].position = (de_vec3){x0, 0, z};
+    s->points[1].position = (de_vec3){x1, 0, z};
     return e;
 }
-/* A buoyant body with the default probes (the bottom corners of a 1 m box, radius 0.25). */
+/* A buoyant body with the default probes (the bottom corners of a 1 m box, z = -0.5, radius
+ * 0.25). */
 static de_entity floater(water_fx *f, double x, double y, double z) {
     de_component c;
     ASSERT_EQ(de__water_register(f->engine.world, &c), DE_OK);
@@ -191,15 +192,15 @@ static void advance(water_fx *f, u32 ticks) {
 static double ref_hs(double wind, double k) {
     return k * 0.21 * wind * wind / 9.81;
 }
-static double ref_wave(double wx, double wz, double chop, double x, double z, double t) {
-    const double hs = ref_hs(hypot(wx, wz), 1.0), speed = fmax(hypot(wx, wz), 0.5);
-    const double dir = atan2(wz, wx), kp = 9.81 / ((1.14 * speed) * (1.14 * speed));
+static double ref_wave(double wx, double wy, double chop, double x, double y, double t) {
+    const double hs = ref_hs(hypot(wx, wy), 1.0), speed = fmax(hypot(wx, wy), 0.5);
+    const double dir = atan2(wy, wx), kp = 9.81 / ((1.14 * speed) * (1.14 * speed));
     const double waves[4][3] = {
         {1.0, 0.6, 0}, {1.5, 0.25, 0.3}, {2.2, 0.1, -0.4}, {3.1, 0.05, 0.6}};
     double h = 0;
     for (int i = 0; i < 4; ++i) {
         const double k = kp * waves[i][0], a = 0.5 * hs * waves[i][1];
-        const double th = k * (cos(dir + waves[i][2]) * x + sin(dir + waves[i][2]) * z) -
+        const double th = k * (cos(dir + waves[i][2]) * x + sin(dir + waves[i][2]) * y) -
                           sqrt(9.81 * k) * t;
         h += a * (cos(th) + 0.5 * chop * k * a * cos(2 * th));
     }
@@ -312,7 +313,7 @@ TEST_F(editor_water, surface_params_are_checked, water_fx) {
 
 /* AC: the ocean surface is the mock's waves, and it moves with game time. */
 TEST_F(editor_water, ocean_surface_moves_with_game_time, water_fx) {
-    const de_entity e = body(f, DE_WATER_OCEAN, 0, 1, 0);
+    const de_entity e = body(f, DE_WATER_OCEAN, 0, 0, 1);
     water(f, e)->surface_height = 0.5f;
     mpack_node_t r = result_of(surface(f, e.bits, 3, -2, 20, 5));
     EXPECT_FLOAT_EQ(num(r, "time"), 0.0f, 0.0f);
@@ -321,9 +322,9 @@ TEST_F(editor_water, ocean_surface_moves_with_game_time, water_fx) {
     float before[25];
     for (u32 j = 0; j < 5; ++j)
         for (u32 i = 0; i < 5; ++i) {
-            const double x = 3 - 10 + 5.0 * i, z = -2 - 10 + 5.0 * j;
+            const double x = 3 - 10 + 5.0 * i, y = -2 - 10 + 5.0 * j;
             before[j * 5 + i] = at(h, j * 5 + i);
-            EXPECT_FLOAT_EQ(before[j * 5 + i], (float)(1.5 + ref_wave(5, 0, 1, x, z, 0)), 1e-3f);
+            EXPECT_FLOAT_EQ(before[j * 5 + i], (float)(1.5 + ref_wave(5, 0, 1, x, y, 0)), 1e-3f);
         }
     advance(f, 30);
     r = result_of(surface(f, e.bits, 3, -2, 20, 5));
@@ -332,15 +333,15 @@ TEST_F(editor_water, ocean_surface_moves_with_game_time, water_fx) {
     bool moved = false;
     for (u32 j = 0; j < 5; ++j)
         for (u32 i = 0; i < 5; ++i) {
-            const double x = 3 - 10 + 5.0 * i, z = -2 - 10 + 5.0 * j;
-            EXPECT_FLOAT_EQ(at(h, j * 5 + i), (float)(1.5 + ref_wave(5, 0, 1, x, z, 0.5)), 1e-3f);
+            const double x = 3 - 10 + 5.0 * i, y = -2 - 10 + 5.0 * j;
+            EXPECT_FLOAT_EQ(at(h, j * 5 + i), (float)(1.5 + ref_wave(5, 0, 1, x, y, 0.5)), 1e-3f);
             moved |= fabsf(at(h, j * 5 + i) - before[j * 5 + i]) > 1e-3f;
         }
     EXPECT_TRUE(moved);
 }
 
 TEST_F(editor_water, lakes_and_rivers_are_flat_at_their_level, water_fx) {
-    const de_entity lake = body(f, DE_WATER_LAKE, 0, 2, 0);
+    const de_entity lake = body(f, DE_WATER_LAKE, 0, 0, 2);
     water(f, lake)->surface_height = 0.5f;
     mpack_node_t h = mpack_node_map_cstr(result_of(surface(f, lake.bits, 0, 0, 4, 3)), "heights");
     for (u32 i = 0; i < 9; ++i)
@@ -387,19 +388,19 @@ TEST_F(editor_water, river_flow_map_follows_the_spline, water_fx) {
                        ? de__ed_entity_rev(&f->editor, river)
                        : de__ed_entity_rev(&f->editor, sp));
 
-    /* Turn the spline along +z: the flow turns with it, and the revision moves on. */
+    /* Turn the spline along +y: the flow turns with it, and the revision moves on. */
     advance(f, 1);
     de_spline_ids ids;
     ASSERT_EQ(de__spline_register(f->engine.world, &ids), DE_OK);
     DeSpline *spl = (DeSpline *)de_entity_get(f->engine.world, sp, ids.spline);
     ASSERT_TRUE(spl != NULL);
-    spl->points[1].position = (de_vec3){0, 0, 10};
+    spl->points[1].position = (de_vec3){0, 10, 0};
     r = result_of(flow_map(f, river.bits, 14));
     EXPECT_GT(mpack_node_u64(mpack_node_map_cstr(r, "revision")), rev);
     EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(r, "width")), 4u);
     EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(r, "height")), 14u);
     flow = mpack_node_map_cstr(r, "flow");
-    /* Texel (1, 5) at (-0.5, 3.5): along +z. */
+    /* Texel (1, 5) at (-0.5, 3.5): along +y. */
     EXPECT_FLOAT_EQ(at(flow, 2 * (5 * 4 + 1)), 0.0f, 1e-5f);
     EXPECT_FLOAT_EQ(at(flow, 2 * (5 * 4 + 1) + 1), 2.0f * (1.0f - 0.0625f), 1e-4f);
 }
@@ -421,7 +422,7 @@ TEST_F(editor_water, flow_map_is_for_rivers_with_a_spline, water_fx) {
 /* AC: a body in a lake floats: its probes are wet, at their depth, with the force rho g V s. */
 TEST_F(editor_water, probes_float_in_a_lake, water_fx) {
     body(f, DE_WATER_LAKE, 0, 0, 0);
-    const de_entity in = floater(f, 1, 0, 1), out = floater(f, 100, 0, 0);
+    const de_entity in = floater(f, 1, 1, 0), out = floater(f, 100, 0, 0);
     const u64 ask[2] = {in.bits, out.bits};
     mpack_node_t r = result_of(probes(f, ask, 2, true));
     mpack_node_t ents = mpack_node_map_cstr(r, "entities");
@@ -433,22 +434,22 @@ TEST_F(editor_water, probes_float_in_a_lake, water_fx) {
     for (u32 k = 0; k < 8; ++k) {
         const bool first = k < 4;
         EXPECT_EQ(mpack_node_u64(mpack_node_array_at(ents, k)), first ? in.bits : out.bits);
-        EXPECT_FLOAT_EQ(at(pos, 3 * k + 1), -0.5f, 1e-5f);
+        EXPECT_FLOAT_EQ(at(pos, 3 * k + 2), -0.5f, 1e-5f); /* the probes' height is z */
         EXPECT_EQ(mpack_node_bool(mpack_node_array_at(wet, k)), first);
         EXPECT_FLOAT_EQ(at(depth, k), first ? 0.5f : 0.0f, 1e-5f);
         EXPECT_FLOAT_EQ(at(force, k), first ? full : 0.0f, 0.01f);
     }
     /* The probes are in world space: the first is at the body + (-0.5, -0.5, -0.5). */
     EXPECT_FLOAT_EQ(at(pos, 0), 0.5f, 1e-5f);
-    EXPECT_FLOAT_EQ(at(pos, 2), 0.5f, 1e-5f);
+    EXPECT_FLOAT_EQ(at(pos, 1), 0.5f, 1e-5f);
     /* Half out of the water, half the force; a body raised clear of it, none. */
     DeTransform *t = (DeTransform *)de_entity_get(f->engine.world, in,
                                                   de_builtin_components(f->engine.world).transform);
-    t->position.y = 0.5;
+    t->position.z = 0.5;
     r = result_of(probes(f, &in.bits, 1, true));
     EXPECT_FLOAT_EQ(at(mpack_node_map_cstr(r, "depths"), 0), 0.0f, 1e-5f);
     EXPECT_FLOAT_EQ(at(mpack_node_map_cstr(r, "forces"), 0), full * 0.5f, 0.01f);
-    t->position.y = 2;
+    t->position.z = 2;
     r = result_of(probes(f, &in.bits, 1, true));
     EXPECT_TRUE(mpack_node_bool(mpack_node_array_at(mpack_node_map_cstr(r, "wet"), 0)));
     EXPECT_FLOAT_EQ(at(mpack_node_map_cstr(r, "depths"), 0), -1.5f, 1e-5f);

@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.28"
-#define DE_EP_SCHEMA_HASH "2b238a35742db907"
+#define DE_EP_PROTOCOL_VERSION "1.29"
+#define DE_EP_SCHEMA_HASH "5541d097dfd5e182"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -2977,11 +2977,11 @@ struct de_ep_view_show_flags_params {
 /* A river's flow map, generated from its spline: inside width / 2 of the curve the water flows along the curve, fastest (flowSpeed) at the centre and 0 at the banks; outside it is 0. The engine regenerates it in the frame that applies an edit to the river or its spline. */
 struct de_ep_water_flow_map {
     uint64_t revision; /* the river entity revision; the spline's edits bump it too */
-    de_ep_list_f32 origin; /* world [x, z] of the map's first texel corner */
-    de_ep_list_f32 size; /* [width along x, depth along z] in metres */
+    de_ep_list_f32 origin; /* world [x, y] of the map's first texel corner (1.29; before, [x, z]) */
+    de_ep_list_f32 size; /* [width along x, depth along y] in metres */
     uint32_t width; /* texels along x */
-    uint32_t height; /* texels along z */
-    de_ep_list_f32 flow; /* world velocity [x, z] in m/s, 2 values per texel, rows along +z */
+    uint32_t height; /* texels along y */
+    de_ep_list_f32 flow; /* world velocity [x, y] in m/s, 2 values per texel, rows along +y (1.29; before, [x, z] and rows along +z) */
     float max_speed; /* the fastest texel in m/s */
 };
 
@@ -3021,13 +3021,13 @@ struct de_ep_water_surface {
     uint64_t revision; /* the entity revision the surface was built from */
     float time; /* game time in seconds the surface is at */
     float wave_height; /* as WaterInfo.waveHeight */
-    de_ep_list_f32 heights; /* world y, resolution x resolution, rows along +z, each row along +x */
+    de_ep_list_f32 heights; /* world z (the height), resolution x resolution, rows along +y, each row along +x (1.29; before, heights were y and rows ran along +z) */
 };
 
 struct de_ep_water_surface_params {
     uint64_t entity;
     float x; /* world x of the square's centre */
-    float z; /* world z of the square's centre */
+    float y; /* world y of the square's centre, the forward axis (1.29; before, this field was z) */
     float size; /* side of the square in metres, above 0 */
     uint32_t resolution; /* samples per side, 2 to 64 */
 };
