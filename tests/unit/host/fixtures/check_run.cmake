@@ -1,7 +1,7 @@
 # check_run.cmake: runs a command and checks its exit code and output (DENG-92 host tests).
 #
 #   cmake -DCMD=<a|b|c> -DEXPECT_EXIT=<n> [-DEXPECT=<re1|re2>] [-DREJECT=<re1|re2>]
-#         [-DWORKDIR=<dir>] -P check_run.cmake
+#         [-DWORKDIR=<dir>] [-DEMULATOR=<x|y>] -P check_run.cmake
 #
 # CMD, EXPECT and REJECT are lists separated by '|' (a ';' would split the CTest argument).
 # Every EXPECT regex must match the combined stdout and stderr, no REJECT regex may match, and
@@ -11,6 +11,11 @@ if(NOT DEFINED CMD OR NOT DEFINED EXPECT_EXIT)
     message(FATAL_ERROR "check_run.cmake: CMD and EXPECT_EXIT are required")
 endif()
 string(REPLACE "|" ";" cmd "${CMD}")
+if(EMULATOR)
+    # A cross build runs CMD through the emulator (DE_TEST_RUN_EMULATOR_ARG, DeTesting.cmake).
+    string(REPLACE "|" ";" emulator "${EMULATOR}")
+    list(PREPEND cmd ${emulator})
+endif()
 string(REPLACE "|" ";" expect "${EXPECT}")
 string(REPLACE "|" ";" reject "${REJECT}")
 if(NOT WORKDIR)

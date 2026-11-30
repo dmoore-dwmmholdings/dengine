@@ -6,8 +6,12 @@
 
 #include <dengine/de_memory.h>
 
+#include "core/mem_internal.h"
+#include "core/vmem.h"
+
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -208,4 +212,159 @@ TEST(scratch, thread_isolation) {
             EXPECT_TRUE(all[i] != all[j]);
     }
     de_scratch_end(mine);
+}
+
+/* ---- Address-space cap (DENG-921) ----------------------------------------------------------
+ * A reserve hook stands in for the iOS address-space cap: a reservation fails when it is larger
+ * than CAP_MAX_ONE or than what is left of the total. Worker threads must all get their scratch
+ * arenas without a panic, and after the first fallback they must ask for the size that worked. */
+
+#define MIB ((size_t)1 << 20)
+enum { CAP_THREADS = 7 };
+#define CAP_MAX_ONE ((size_t)16 * MIB)
+
+static atomic_size_t cap_max_one; /* largest single reservation the "OS" grants */
+static atomic_size_t cap_left;
+static atomic_uint cap_attempts;
+static atomic_uint cap_logs;
+static char cap_first_log[160];
+
+static void *cap_reserve(size_t size) {
+    atomic_fetch_add(&cap_attempts, 1);
+    if (size > atomic_load(&cap_max_one))
+        return NULL;
+    size_t left = atomic_load(&cap_left);
+    do {
+        if (size > left)
+            return NULL;
+    } while (!atomic_compare_exchange_weak(&cap_left, &left, left - size));
+    void *p = de__vmem_reserve(size);
+    if (p == NULL)
+        atomic_fetch_add(&cap_left, size);
+    return p;
+}
+
+static void cap_log(const char *line) {
+    if (atomic_fetch_add(&cap_logs, 1) == 0)
+        snprintf(cap_first_log, sizeof cap_first_log, "%s", line);
+}
+
+typedef struct cap_probe {
+    size_t reserved[2];
+    int failures;
+} cap_probe;
+
+static void cap_worker(cap_probe *pr) {
+    de_scratch a = de_scratch_begin(NULL, 0);
+    de_scratch b = de_scratch_begin(&a.arena, 1);
+    pr->reserved[0] = de_arena_get_info(a.arena).reserved;
+    pr->reserved[1] = de_arena_get_info(b.arena).reserved;
+    /* The arenas are usable: commit and write into both (fits the 4 MiB floor). */
+    u8 *p = (u8 *)de_arena_push(a.arena, 2 * MIB, 16);
+    u8 *q = (u8 *)de_arena_push(b.arena, 1 * MIB, 16);
+    if (p == NULL || q == NULL || a.arena == b.arena)
+        pr->failures++;
+    else {
+        memset(p, 0x5A, 2 * MIB);
+        memset(q, 0xA5, 1 * MIB);
+    }
+    de_scratch_end(b);
+    de_scratch_end(a);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall cap_thread(void *p) {
+    cap_worker((cap_probe *)p);
+    return 0;
+}
+#else
+static void *cap_thread(void *p) {
+    cap_worker((cap_probe *)p);
+    return NULL;
+}
+#endif
+
+/* Runs `n` cap workers at once and waits for them (their arenas are released at thread exit). */
+static void cap_run(cap_probe *probes, int n) {
+#if defined(_WIN32)
+    HANDLE th[CAP_THREADS];
+    for (int i = 0; i < n; ++i)
+        th[i] = (HANDLE)_beginthreadex(NULL, 0, cap_thread, &probes[i], 0, NULL);
+    for (int i = 0; i < n; ++i) {
+        WaitForSingleObject(th[i], INFINITE);
+        CloseHandle(th[i]);
+    }
+#else
+    pthread_t th[CAP_THREADS];
+    for (int i = 0; i < n; ++i)
+        pthread_create(&th[i], NULL, cap_thread, &probes[i]);
+    for (int i = 0; i < n; ++i)
+        pthread_join(th[i], NULL);
+#endif
+}
+
+TEST(scratch, worker_threads_fall_back_under_address_cap) {
+    cap_probe probes[CAP_THREADS];
+    memset(probes, 0, sizeof probes);
+    /* Room for every thread's two 16 MiB arenas at once, and no more. */
+    atomic_store(&cap_max_one, CAP_MAX_ONE);
+    atomic_store(&cap_left, (size_t)CAP_THREADS * 2 * CAP_MAX_ONE);
+    atomic_store(&cap_attempts, 0);
+    atomic_store(&cap_logs, 0);
+    de__scratch_set_reserve(0);
+    de__vmem_set_reserve_hook(cap_reserve);
+    de__vmem_set_log_hook(cap_log);
+
+    /* First worker alone: it probes down from the default and logs the fallback once. */
+    cap_run(probes, 1);
+    const unsigned first_attempts = atomic_load(&cap_attempts);
+    EXPECT_TRUE(first_attempts > 2u);
+    EXPECT_EQ(atomic_load(&cap_logs), 1u);
+    char expect[160];
+    snprintf(expect, sizeof expect, "dengine: scratch0 reservation of %zu MiB failed; using 16 MiB",
+             (DE__VMEM_ADDRESS_CAPPED ? de__vm_budget_get().scratch : (size_t)64 << 30) >> 20);
+    EXPECT_STREQ(cap_first_log, expect);
+
+    /* The rest together: each arena is one reservation at the size that worked, no new log. */
+    atomic_store(&cap_attempts, 0);
+    cap_run(probes + 1, CAP_THREADS - 1);
+    EXPECT_EQ(atomic_load(&cap_attempts), (unsigned)(CAP_THREADS - 1) * 2u);
+    EXPECT_EQ(atomic_load(&cap_logs), 1u);
+
+    de__vmem_set_reserve_hook(NULL);
+    de__vmem_set_log_hook(NULL);
+    de__scratch_set_reserve(0);
+    for (int i = 0; i < CAP_THREADS; ++i) {
+        EXPECT_EQ(probes[i].failures, 0);
+        EXPECT_EQ(probes[i].reserved[0], CAP_MAX_ONE);
+        EXPECT_EQ(probes[i].reserved[1], CAP_MAX_ONE);
+    }
+}
+
+TEST(scratch, worker_threads_shrink_below_budget_without_panic) {
+    /* The cap tightens part-way (other reservations took the room): later threads halve again
+     * (16 -> 8 -> 4 MiB) and still get arenas instead of panicking. Threads 0-2 see a 16 MiB
+     * limit, threads 3-5 an 8 MiB one, thread 6 a 4 MiB one. */
+    cap_probe probes[CAP_THREADS];
+    memset(probes, 0, sizeof probes);
+    atomic_store(&cap_left, (size_t)1 << 30);
+    atomic_store(&cap_logs, 0);
+    de__scratch_set_reserve(CAP_MAX_ONE);
+    de__vmem_set_reserve_hook(cap_reserve);
+    de__vmem_set_log_hook(cap_log);
+    for (int i = 0; i < CAP_THREADS; ++i) {
+        atomic_store(&cap_max_one, i < 3 ? CAP_MAX_ONE : (i < 6 ? 8 * MIB : 4 * MIB));
+        cap_run(probes + i, 1);
+    }
+    de__vmem_set_reserve_hook(NULL);
+    de__vmem_set_log_hook(NULL);
+    de__scratch_set_reserve(0);
+
+    for (int i = 0; i < CAP_THREADS; ++i) {
+        const size_t want = i < 3 ? CAP_MAX_ONE : (i < 6 ? 8 * MIB : 4 * MIB);
+        EXPECT_EQ(probes[i].failures, 0);
+        EXPECT_EQ(probes[i].reserved[0], want);
+        EXPECT_EQ(probes[i].reserved[1], want);
+    }
+    EXPECT_EQ(atomic_load(&cap_logs), 2u); /* 16 -> 8 (thread 3), 8 -> 4 (thread 6) */
 }

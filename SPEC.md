@@ -80,6 +80,7 @@ DEngine is an open-source, C11 game engine for desktop platforms. It renders 2D 
 | Windows 10 22H2+ / 11 | x86-64 | D3D12 (Agility SDK) | SDL3 | WASAPI |
 | Linux (glibc 2.31+), SteamOS | x86-64 | Vulkan 1.3 | SDL3 (Wayland + X11) | PipeWire, ALSA fallback |
 | macOS 14+ | arm64 | Metal 3 | SDL3 | Core Audio (AudioUnit) |
+| iOS / iPadOS 17+ (DENG-884) | arm64 | Metal 3 (A14+ for the Base tier) | SDL3 (UIKit) | none yet (null backend) |
 | Headless server | x86-64 Linux, Windows | none | none | none |
 
 Stretch (not v1): Windows on ARM, Linux arm64. Intel Macs are out of scope (open question Q3).
@@ -98,6 +99,7 @@ Stretch (not v1): Windows on ARM, Linux arm64. Intel Macs are out of scope (open
   - Linux host → Windows: `clang-cl` + `lld-link` with a downloaded Windows SDK / CRT (e.g. via `xwin`; the user accepts Microsoft's license).
   - Windows host → Linux: `clang` + a Linux sysroot.
   - macOS builds run on macOS hosts (local or CI). Cross-compiling to macOS from non-Apple hardware is not supported.
+  - macOS host → iOS: Ninja with `cmake/toolchains/ios-arm64.cmake` (device) or `ios-simulator-arm64.cmake` (simulator). Packs and shaders are cooked by a macOS host build (`DE_HOST_TOOLS_DIR`). See `docs/building.md`.
   - Toolchain files ship in `cmake/toolchains/`.
 
 ### 3.3 GPU baseline
@@ -236,7 +238,8 @@ Applies to modules marked deterministic: ECS simulation schedules, physics, anim
   - High-resolution time, sleep, frame pacing.
   - Dynamic library loading (game DLL hot reload).
   - Crash handling (§18.5).
-- **Graphics surface creation:** HWND (from SDL properties) for D3D12, `SDL_Vulkan_CreateSurface` for Vulkan, `SDL_Metal_CreateView` → `CAMetalLayer` for Metal.
+- **Graphics surface creation:** HWND (from SDL properties) for D3D12, `SDL_Vulkan_CreateSurface` for Vulkan, `SDL_Metal_CreateView` → `CAMetalLayer` for Metal (macOS and iOS).
+- **iOS app lifecycle (DENG-886):** `de_platform_run_main` starts `UIApplicationMain` through SDL3. Background, terminating and low-memory events reach a synchronous callback (`de_platform_set_app_event_callback`) inside the UIKit callback, so the host pauses the loop and runs its save hooks before iOS suspends the app. macOS-only APIs are behind `TARGET_OS_OSX`.
 - The platform layer exposes engine types only. No SDL type appears in a public engine header.
 
 ---
@@ -766,6 +769,7 @@ All vendored and pinned in `third_party/`, each with its license file. ✔ = pla
 | tinyexr or own | EXR import | C++ | BSD-3 | ? |
 | libktx / Basis Universal | KTX2 import, transcoding | C/C++ | Apache-2.0 | ✔ (tools) |
 | bc7enc_rdo or similar | BC compression | C/C++ | MIT / public domain | ✔ (tools) |
+| astc-encoder | ASTC LDR compression (iOS cooks, DENG-895) | C++ | Apache-2.0 | ✔ (tools) |
 | meshoptimizer | meshlets, LOD, quantization | C++ (C API) | MIT | ✔ (tools) |
 | dr_wav, dr_flac | WAV/FLAC | C | MIT / public domain | ✔ |
 | libopus | Opus streams | C | BSD-3 | ? (Q11) |

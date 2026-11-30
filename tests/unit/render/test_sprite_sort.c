@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 #include "render/sprite/sprite_sort.h"
+#include "sprite_sort_bench.h"
 #include "render/passes/forward/forward.h"
 #include <dengine/de_platform.h>
 #include <stdlib.h>
@@ -39,27 +40,11 @@ TEST(sprite_sort, mixed_meshes) {
         ASSERT_EQ(a[i].entity, expected[i]);
 }
 TEST(sprite_sort, bench_fifty_thousand) {
-    const u32 n = 50000;
-    de__transparent_item *items = calloc(n, sizeof *items), *scratch = calloc(n, sizeof *scratch);
-    ASSERT_TRUE(items != NULL && scratch != NULL);
-    u64 elapsed = 0;
-    for (u32 trial = 0; trial < 20; ++trial) {
-        for (u32 i = 0; i < n; ++i)
-            items[i] = (de__transparent_item){.entity = n - i,
-                                              .layer = (i16)((i * 71) % 11 - 5),
-                                              .order = (i16)((i * 13) % 17 - 8),
-                                              .depth = (f32)((i * 1709) % 100000) / 100};
-        u64 t = de_time_now_ns();
-        de__transparent_sort(items, n, scratch);
-        elapsed += de_time_now_ns() - t;
-        for (u32 i = 1; i < n; ++i)
-            ASSERT_FALSE(de__transparent_before(&items[i], &items[i - 1]));
-    }
-    double ms = (double)elapsed / 20e6;
-    printf("50k mixed layer/order/depth sprites: %.4f ms average (20 trials)\n", ms);
-    free(items);
-    free(scratch);
-    EXPECT_TRUE(ms < 1.0);
+    /* Correctness plus a loaded-machine budget. The strict 1 ms budget (typical here: 0.85 ms,
+     * so only ~15% margin) is checked by sprite_sort_strict (label bench, Release/Shipping). */
+    double ms = sprite_sort_bench_run();
+    ASSERT_TRUE(ms >= 0.0);
+    EXPECT_TRUE(ms < SPRITE_SORT_BENCH_LOADED_BUDGET_MS);
 }
 
 static int reference_order(const void *pa, const void *pb) {

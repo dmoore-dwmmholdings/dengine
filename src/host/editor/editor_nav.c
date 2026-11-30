@@ -1,11 +1,11 @@
 /* editor_nav.c: world.nav (DENG-582; DIDE protocol 1.25, DIDE-128, DIDE-R174; DENG-863: 1.27).
  *
  * Methods nav.info, nav.configure, nav.bake, nav.cancelBake, nav.tiles, nav.tileMesh,
- * nav.testPath, nav.testPath2d and nav.overlay, and the topic nav.bake. The service keeps one editor de_nav per
- * agent type, bound (not attached) to the engine's world, and bakes the protocol's tiles one
- * de_nav_rebuild_tiles call each on the nav's task system, a few in flight at a time. The
- * reflected components DeNavLink and DeNavModifier (src/gameplay/nav/nav_components.c) go into
- * every bake as off-mesh links and area or carve volumes. DeNavGrid2D is registered and
+ * nav.testPath, nav.testPath2d and nav.overlay, and the topic nav.bake. The service keeps one
+ * editor de_nav per agent type, bound (not attached) to the engine's world, and bakes the
+ * protocol's tiles one de_nav_rebuild_tiles call each on the nav's task system, a few in flight at
+ * a time. The reflected components DeNavLink and DeNavModifier (src/gameplay/nav/nav_components.c)
+ * go into every bake as off-mesh links and area or carve volumes. DeNavGrid2D is registered and
  * reflected here and the service attaches the `nav2d.grid` system (DENG-832,
  * de_nav2d_grid_attach) to the editor world, unless a game already did. nav.testPath2d runs
  * de_nav2d_find_path on the built grid of a DeNavGrid2D entity; NavInfo.plane2d reports the
@@ -22,10 +22,25 @@
  *
  * Persistence (DENG-833): the settings (agents, areas, bounds, tileSize, autoRebake) live in the
  * project file `nav.toml` beside the root manifest (de_nav_settings_*, de_gameplay.h). The service
- * loads it when the project is known (register, and when the manifest path changes) and nav.configure
- * rewrites it, so a restart keeps them and the game runtime reads the same file.
+ * loads it when the project is known (register, and when the manifest path changes) and
+ * nav.configure rewrites it, so a restart keeps them and the game runtime reads the same file.
  *
- * Limits: the navmeshes are not saved with the scene. tileSize / cellSize must be a whole number of cells from 8 to 1024 (Recast tiles).
+ * Baked tiles (DENG-864): when a bake ends (done, canceled or failed) the service writes every
+ * agent type's baked tiles, with their fingerprints, polygon and link counts, to `nav.tiles`
+ * beside nav.toml (docs/formats/nav_tiles.md). With a new world or project it loads them back
+ * into the agent types of the same name, grid and build settings, so a restart needs no rebake;
+ * tiles whose inputs differ in this world show DIRTY and rebake as usual.
+ *
+ * Per scene (DENG-877): the file is keyed by the active scene. A scene opened from a file
+ * (`scenes/main.scene`) has `scenes/main.nav.tiles` beside it (de_nav_scene_tiles_path); the game
+ * scene, or no scene, has the legacy `nav.tiles` beside nav.toml. A scene with no file of its own
+ * loads the legacy file as a fallback; a save always writes the active key. When the active
+ * scene changes (and no bake runs) the baked tiles are dropped and the new key's file loads. The
+ * fingerprints are de_nav's (de__nav_fp_*), so the runtime check de_nav_settings_check_tiles
+ * agrees with the editor.
+ *
+ * Limits: additive scenes share one world, and the file is the active scene's. tileSize / cellSize
+ * must be a whole number of cells from 8 to 1024 (Recast tiles).
  */
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS /* snprintf */
@@ -112,6 +127,8 @@ typedef struct nv_state {
     u32 tiles_x, tiles_y;
     bool auto_rebake;
     char settings_path[1024]; /* the nav.toml last loaded or written; empty = no project */
+    bool tiles_pending;       /* the tiles file to load (new world, project or scene) */
+    char tiles_path[1024];    /* DENG-877: the tiles file key: the active scene's, else legacy */
     u64 revision;
     u64 frame;
 
@@ -186,15 +203,6 @@ static bool bounds_ok(const de_ep_nav_bounds *b) {
         if (!(b->max.items[i] > b->min.items[i]))
             return false;
     return true;
-}
-
-static u64 fnv(u64 h, const void *p, size_t n) {
-    const unsigned char *b = (const unsigned char *)p;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= b[i];
-        h *= 0x100000001b3ull;
-    }
-    return h;
 }
 
 /* ---------- Tiles ---------- */
@@ -418,81 +426,31 @@ static void refresh_inputs(de__editor *ed) {
 
 /* ---------- Fingerprints ---------- */
 
-static u64 settings_hash(const nv_agent *a) {
-    u64 h = 0xcbf29ce484222325ull;
-    h = fnv(h, &a->radius, sizeof(f32) * 6);
-    h = fnv(h, &a->collision_mask, sizeof a->collision_mask);
-    h = fnv(h, &g_nv.tile_size, sizeof g_nv.tile_size);
-    for (u32 i = 0; i < g_nv.area_count; ++i) {
-        h = fnv(h, &g_nv.areas[i].id, sizeof(u32));
-        h = fnv(h, &g_nv.areas[i].cost, sizeof(f32));
-    }
-    return h;
-}
-
-/* Folds element hash `eh` into the tiles a Recast-space xz box (origin 0) meets. */
-static void fold(u64 *fp, f64 margin, f32 rx0, f32 rz0, f32 rx1, f32 rz1, u64 eh) {
-    /* Recast x = world x, Recast z = -world y. */
-    i32 ix0, iy0, ix1, iy1;
-    if (!tile_range((f64)rx0 - margin, -(f64)rz1 - margin, (f64)rx1 + margin,
-                    -(f64)rz0 + margin, &ix0, &iy0, &ix1, &iy1))
-        return;
-    for (i32 y = iy0; y <= iy1; ++y)
-        for (i32 x = ix0; x <= ix1; ++x) {
-            u64 *h = &fp[(u32)y * g_nv.tiles_x + (u32)x];
-            *h = (*h ^ eh) * 0x100000001b3ull;
-        }
-}
-
-static void fold_floats(u64 *fp, f64 margin, const f32 *v, u32 n, const f32 *xz, u32 corners) {
-    f32 x0 = xz[0], x1 = xz[0], z0 = xz[1], z1 = xz[1];
-    for (u32 c = 1; c < corners; ++c) {
-        const f32 x = xz[c * 2], z = xz[c * 2 + 1];
-        x0 = x < x0 ? x : x0;
-        x1 = x > x1 ? x : x1;
-        z0 = z < z0 ? z : z0;
-        z1 = z > z1 ? z : z1;
-    }
-    fold(fp, margin, x0, z0, x1, z1, fnv(0xcbf29ce484222325ull, v, sizeof(f32) * n));
-}
-
-/* Fills navs[i].fp with the current fingerprint of every tile (inputs must be refreshed). */
+/* Fills navs[i].fp with the current fingerprint of every tile (inputs must be refreshed). The
+ * hash is de_nav's (DENG-877), so the runtime check de_nav_settings_check_tiles gives the same. */
 static void fingerprints(u32 i) {
     nv_nav *n = &g_nv.navs[i];
     const nv_agent *a = &g_nv.agents[i];
-    const u32 tc = tile_count();
-    const u64 seed = settings_hash(a);
-    for (u32 t = 0; t < tc; ++t)
-        n->fp[t] = seed;
-    if (n->nav == NULL)
+    de_nav_agent_settings as;
+    memset(&as, 0, sizeof as);
+    as.radius = a->radius, as.height = a->height, as.max_slope_deg = a->max_slope_deg;
+    as.step_height = a->step_height, as.cell_size = a->cell_size;
+    as.cell_height = a->cell_height, as.collision_mask = a->collision_mask;
+    de_nav_area_settings areas[NV_MAX_AREAS];
+    for (u32 k = 0; k < g_nv.area_count; ++k)
+        areas[k].id = g_nv.areas[k].id, areas[k].cost = g_nv.areas[k].cost;
+    const de__nav_fp_grid grid = {g_nv.bmin[0], g_nv.bmin[1], g_nv.tile_size, g_nv.tiles_x,
+                                  g_nv.tiles_y};
+    const u64 seed = de__nav_fp_seed(&as, g_nv.tile_size, areas, g_nv.area_count);
+    if (n->nav == NULL) {
+        de__nav_fp_tiles(&grid, &as, seed, NULL, n->fp);
         return;
+    }
     de__nav_soup soup;
     const de_dvec3 zero = {0, 0, 0};
     de__nav_soup_init(&soup, heap(), zero);
     de__nav_gather_input(n->nav, &soup, a->collision_mask);
-    const f64 margin = (f64)a->radius + 4.0 * (f64)a->cell_size;
-    for (u32 k = 0; k < soup.tri_count; ++k) {
-        f32 v[9], xz[6];
-        for (u32 c = 0; c < 3; ++c) {
-            const f32 *p = &soup.verts[(u32)soup.tris[k * 3 + c] * 3];
-            v[c * 3] = p[0], v[c * 3 + 1] = p[1], v[c * 3 + 2] = p[2];
-            xz[c * 2] = p[0], xz[c * 2 + 1] = p[2];
-        }
-        fold_floats(n->fp, margin, v, 9, xz, 3);
-    }
-    for (u32 k = 0; k < soup.obstacle_count; ++k) {
-        const f32 *o = &soup.obstacles[k * DE__NAV_RC_OBSTACLE_FLOATS];
-        fold_floats(n->fp, margin, o, DE__NAV_RC_OBSTACLE_FLOATS, o, 4);
-    }
-    for (u32 k = 0; k < soup.area_vol_count; ++k) {
-        const f32 *o = &soup.area_vols[k * DE__NAV_RC_AREA_VOL_FLOATS];
-        fold_floats(n->fp, margin, o, DE__NAV_RC_AREA_VOL_FLOATS, o, 4);
-    }
-    for (u32 k = 0; k < soup.offmesh_count; ++k) {
-        const f32 *o = &soup.offmesh[k * DE__NAV_RC_OFFMESH_FLOATS];
-        const f32 xz[2] = {o[0], o[2]}; /* built into the tile of its start */
-        fold_floats(n->fp, margin, o, DE__NAV_RC_OFFMESH_FLOATS, xz, 1);
-    }
+    de__nav_fp_tiles(&grid, &as, seed, &soup, n->fp);
     de__nav_soup_free(&soup);
 }
 
@@ -575,10 +533,13 @@ static void enqueue(u32 agent, u32 t) {
     ++g_nv.total;
 }
 
+static void save_tiles(de__editor *ed);
+
 static void fail_bake(de__editor *ed, const char *why) {
     clear_queue();
     send_progress(ed, DE_EP_NAV_BAKE_STATE_FAILED, why);
     g_nv.running = false;
+    save_tiles(ed); /* the tiles that landed */
 }
 
 /* Applies finished rebuilds and records their tiles. */
@@ -721,6 +682,7 @@ static void sync_world(de__editor *ed) {
     drop_all();
     g_nv.world = w;
     g_nv.has_ids = false;
+    g_nv.tiles_pending = w != NULL;
     if (w != NULL) {
         (void)ensure_ids(ed);
         /* DENG-863: the 2D grids nav.testPath2d and the grid overlay read. A no-op when the
@@ -840,6 +802,7 @@ static void load_project(de__editor *ed) {
     if (g_nv.running || any_baked())
         return;
     memcpy(g_nv.settings_path, path, sizeof path);
+    g_nv.tiles_pending = true;
     de_nav_settings s;
     const de_result r = de_nav_settings_load(path, &s);
     if (r == DE_OK) {
@@ -862,6 +825,182 @@ static void save_project(de__editor *ed) {
         DE_WARN(ed->log, "nav: could not write %s: %s", path, de_error_last()->message);
         de_error_clear();
     }
+}
+
+/* ---------- Baked tiles nav.tiles (DENG-864) ---------- */
+
+static bool same_desc(const de_navmesh_build_desc *a, const de_navmesh_build_desc *b) {
+    return a->tile_size == b->tile_size && a->cell_size == b->cell_size &&
+           a->cell_height == b->cell_height && a->agent_radius == b->agent_radius &&
+           a->agent_height == b->agent_height && a->agent_max_climb == b->agent_max_climb &&
+           a->agent_max_slope_rad == b->agent_max_slope_rad &&
+           a->collision_mask == b->collision_mask;
+}
+
+/* The legacy project-level tiles file beside nav.toml (DENG-864). */
+static bool legacy_tiles_vpath(de__editor *ed, char *out, size_t cap) {
+    char toml[1024];
+    return settings_vpath(ed, toml, sizeof toml) && de__nav_tiles_path(toml, out, cap);
+}
+
+/* DENG-877: the tiles file of the active scene, beside its file (".scene" -> ".nav.tiles"). A
+ * vpath scene keeps its mount; a project-relative one is placed below the root manifest's folder.
+ * false for the game scene and for a path that is neither (absolute, "..", a drive letter). */
+static bool scene_tiles_vpath(de__editor *ed, char *out, size_t cap) {
+    char scene[512];
+    if (!de__ed_scene_active_path(ed, scene, sizeof scene))
+        return false;
+    if (strstr(scene, ":/") != NULL && scene[1] != ':')
+        return de_nav_scene_tiles_path(scene, out, cap);
+    if (scene[0] == '/' || scene[0] == '\\' || strchr(scene, ':') != NULL ||
+        strstr(scene, "..") != NULL)
+        return false;
+    char vp[1024];
+    return de__ed_project_vpath(ed, scene, vp, sizeof vp) && de_nav_scene_tiles_path(vp, out, cap);
+}
+
+/* DENG-877: keys the baked tiles by the active scene. A new key drops the baked tiles (they are
+ * the old scene's, already saved) and loads the new key's file. Waits while a bake runs, so the
+ * bake saves to the key it started under. */
+static void update_key(de__editor *ed) {
+    char want[1024];
+    if (!scene_tiles_vpath(ed, want, sizeof want) && !legacy_tiles_vpath(ed, want, sizeof want))
+        want[0] = '\0';
+    if (strcmp(want, g_nv.tiles_path) == 0 || g_nv.running || bake_in_flight())
+        return;
+    if (any_baked()) {
+        drop_all();
+        ++g_nv.revision;
+    }
+    memcpy(g_nv.tiles_path, want, sizeof want);
+    g_nv.tiles_pending = true;
+}
+
+static de__nav_tile_record g_records[NV_MAX_AGENTS][NV_MAX_TILES];
+static i32 g_txz[NV_MAX_TILES * 2];
+
+/* Writes the baked tiles of every agent type, with their fingerprints, to nav.tiles. Called when
+ * a bake ends; a tile baked empty is a record with no Detour data. */
+static void save_tiles(de__editor *ed) {
+    const char *path = g_nv.tiles_path;
+    if (path[0] == '\0')
+        return; /* no project yet */
+    de__nav_tiles_agent ags[NV_MAX_AGENTS];
+    u8 *dnav[NV_MAX_AGENTS] = {NULL};
+    memset(ags, 0, sizeof ags);
+    bool ok = true;
+    for (u32 i = 0; i < g_nv.agent_count; ++i) {
+        de__nav_tiles_agent *g = &ags[i];
+        const nv_nav *n = &g_nv.navs[i];
+        snprintf(g->name, sizeof g->name, "%s", g_nv.agents[i].name);
+        g->bmin_x = g_nv.bmin[0], g->bmin_y = g_nv.bmin[1];
+        g->tile_size = g_nv.tile_size;
+        g->tiles_x = g_nv.tiles_x, g->tiles_y = g_nv.tiles_y;
+        g->records = g_records[i];
+        if (n->tiles == NULL || n->nav == NULL)
+            continue;
+        u32 pairs = 0;
+        for (u32 t = 0; t < tile_count(); ++t) {
+            const nv_tile *r = &n->tiles[t];
+            if (!r->baked)
+                continue;
+            g_records[i][g->record_count++] = (de__nav_tile_record){t, r->polys, r->links, r->fp};
+            i32 tx, tz;
+            if (engine_tile(n, t, &tx, &tz)) {
+                g_txz[pairs * 2u] = tx;
+                g_txz[pairs * 2u + 1u] = tz;
+                ++pairs;
+            }
+        }
+        if (de__nav_write_container(n->nav, heap(), g_txz, pairs, &dnav[i], &g->dnav_size) !=
+            DE_OK) {
+            ok = false;
+            break;
+        }
+        g->dnav = dnav[i];
+    }
+    u8 *file = NULL;
+    u64 size = 0;
+    if (ok && de__nav_tiles_write(heap(), ags, g_nv.agent_count, &file, &size) == DE_OK) {
+        if (de_file_write_all_atomic(path, file, size) != DE_OK) {
+            DE_WARN(ed->log, "nav: could not write %s: %s", path, de_error_last()->message);
+            de_error_clear();
+        }
+        DE_FREE(heap(), file, (size_t)size);
+    } else {
+        DE_WARN(ed->log, "nav: could not encode %s", path);
+    }
+    for (u32 i = 0; i < NV_MAX_AGENTS; ++i)
+        if (dnav[i] != NULL)
+            DE_FREE(heap(), dnav[i], (size_t)ags[i].dnav_size);
+}
+
+/* Loads nav.tiles into agent types of the same name, grid and build settings, so a restart keeps
+ * the bake. Only into a world with no tile baked and no bake running. The tiles keep their saved
+ * fingerprints, so the ones whose inputs differ in this world are DIRTY (and auto rebake redoes
+ * them). A missing file is quiet; a bad one is logged and ignored (the next bake rewrites it). */
+static void load_tiles(de__editor *ed) {
+    g_nv.tiles_pending = false;
+    char path[1024];
+    if (g_nv.world == NULL || g_nv.running || any_baked() || g_nv.tiles_path[0] == '\0')
+        return;
+    memcpy(path, g_nv.tiles_path, sizeof path);
+    void *data = NULL;
+    u64 size = 0;
+    if (de_file_read_all(path, heap(), &data, &size) != DE_OK) {
+        de_error_clear();
+        /* DENG-877: a scene with no file of its own reads the legacy project-level file. */
+        if (!legacy_tiles_vpath(ed, path, sizeof path) || strcmp(path, g_nv.tiles_path) == 0 ||
+            de_file_read_all(path, heap(), &data, &size) != DE_OK) {
+            de_error_clear();
+            return;
+        }
+    }
+    const u8 *bytes = (const u8 *)data;
+    u32 count = 0;
+    const char *why = NULL;
+    if (!de__nav_tiles_read(bytes, size, &count, &why)) {
+        DE_WARN(ed->log, "nav: %s ignored: %s", path, why != NULL ? why : "malformed");
+        count = 0;
+    }
+    for (u32 k = 0; k < count; ++k) {
+        de__nav_tiles_agent g;
+        if (!de__nav_tiles_agent_at(bytes, size, k, &g))
+            continue;
+        const i32 i = agent_index(de_ep_cstr(g.name));
+        if (i < 0 || g.bmin_x != g_nv.bmin[0] || g.bmin_y != g_nv.bmin[1] ||
+            g.tile_size != g_nv.tile_size || g.tiles_x != g_nv.tiles_x || g.tiles_y != g_nv.tiles_y)
+            continue; /* another grid or agent type: the tiles do not apply */
+        if (g.dnav_size > 0) {
+            de__nav_container_info info;
+            const de_navmesh_build_desc d = desc_of(&g_nv.agents[i]);
+            if (!de__nav_container_read(g.dnav, g.dnav_size, &info, NULL) ||
+                !same_desc(&info.desc, &d))
+                continue; /* baked with other agent settings */
+        }
+        if (!nav_ensure(ed, (u32)i))
+            continue;
+        nv_nav *n = &g_nv.navs[i];
+        if (g.dnav_size > 0 && de__nav_add_container(n->nav, g.dnav, g.dnav_size) != DE_OK) {
+            DE_WARN(ed->log, "nav: %s: tiles of %s skipped: %s", path, g.name,
+                    de_error_last()->message);
+            de_error_clear();
+            nav_reset(n);
+            continue;
+        }
+        for (u32 r = 0; r < g.record_count; ++r) {
+            de__nav_tile_record rec;
+            de__nav_tiles_record(&g, r, &rec);
+            nv_tile *t = &n->tiles[rec.tile];
+            t->baked = true;
+            t->revision = ++g_nv.revision;
+            t->polys = rec.polys;
+            t->links = rec.links;
+            t->fp = rec.fp;
+            t->ms = 0.0f;
+        }
+    }
+    DE_FREE(heap(), data, (size_t)size + 1);
 }
 
 /* ---------- nav.info ---------- */
@@ -1258,6 +1397,7 @@ static void on_cancel(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
     de_ep_write_response_nav_cancel_bake(w, req->id, &o);
     send_progress(ed, DE_EP_NAV_BAKE_STATE_CANCELED, NULL);
     g_nv.running = false;
+    save_tiles(ed); /* the tiles that landed */
 }
 
 /* ---------- nav.tiles and nav.tileMesh ---------- */
@@ -1748,6 +1888,9 @@ static void tick(de__editor *ed) {
     load_project(ed);
     if (g_nv.world == NULL)
         return;
+    update_key(ed);
+    if (g_nv.tiles_pending)
+        load_tiles(ed);
     ++g_nv.frame;
     land(ed);
     if (g_nv.running) {
@@ -1757,6 +1900,7 @@ static void tick(de__editor *ed) {
         if (g_nv.qcount == 0 && !bake_in_flight()) {
             send_progress(ed, DE_EP_NAV_BAKE_STATE_DONE, NULL);
             g_nv.running = false;
+            save_tiles(ed);
         } else if (g_nv.landed_count > 0) {
             send_progress(ed, DE_EP_NAV_BAKE_STATE_RUNNING, NULL);
         }
@@ -1787,6 +1931,9 @@ void de__ed_nav_register(de__editor *ed) {
     load_project(ed);
     g_nv.cat = de_draw_category_register("navigation", 0x60e060, false);
     sync_world(ed);
+    update_key(ed);
+    if (g_nv.tiles_pending)
+        load_tiles(ed);
     de__ed_on(ed, DE_EP_METHOD_NAV_INFO, on_info);
     de__ed_on(ed, DE_EP_METHOD_NAV_CONFIGURE, on_configure);
     de__ed_on(ed, DE_EP_METHOD_NAV_BAKE, on_bake);

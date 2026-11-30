@@ -157,6 +157,23 @@ bool de_platform_text_input_active(de_window w) {
     return false;
 }
 
+de_result de_platform_text_input_start_ex(de_window w, const de_platform_text_area *area,
+                                          const de_platform_text_options *opts) {
+    (void)w;
+    (void)area;
+    (void)opts;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "text input: headless build");
+}
+
+bool de_platform_screen_keyboard_supported(void) {
+    return false;
+}
+
+bool de_platform_screen_keyboard_shown(de_window w) {
+    (void)w;
+    return false;
+}
+
 /* ---------- file dialogs ---------- */
 
 de_result de_platform_file_dialog(const de_file_dialog_desc *desc, de_file_dialog_fn fn,

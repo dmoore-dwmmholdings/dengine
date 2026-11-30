@@ -15,8 +15,16 @@
 
 #include <dengine/de_platform.h>
 
-/* Watching is compiled in Debug and Dev builds only (SPEC §6: dev only). */
-#if (defined(DE_DEBUG) || defined(DE_DEV)) && !defined(DE_SHIPPING)
+/* Watching is compiled in Debug and Dev builds only (SPEC §6: dev only). iOS and iPadOS have no
+ * FSEvents and no source tree to watch (assets come cooked in the bundle), so there the watch
+ * functions are the stubs too (DENG-885). */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#define DE__WATCH_IOS TARGET_OS_IPHONE
+#else
+#define DE__WATCH_IOS 0
+#endif
+#if (defined(DE_DEBUG) || defined(DE_DEV)) && !defined(DE_SHIPPING) && !DE__WATCH_IOS
 #define DE__WATCH_ENABLED 1
 #else
 #define DE__WATCH_ENABLED 0

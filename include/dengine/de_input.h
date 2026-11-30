@@ -64,11 +64,21 @@ DE_HANDLE(de_gamepad);
  *   that last had keyboard focus (de_input_app_event(), or the window of a key or mouse event).
  * - `pad_sensors_off`: true keeps gamepad gyros and accelerometers off. By default de_input turns
  *   them on when a pad that has them connects, so de_pad_gyro() / de_pad_accel() get samples.
+ * - `touch_pointer`: whether the primary touch drives the mouse (pointer emulation, DENG-887).
+ *   DE_INPUT_TOUCH_POINTER_DEFAULT is on for iOS and Android builds and off for desktop builds.
+ *   Change it later with de_touch_set_pointer_emulation().
  */
+typedef enum de_input_touch_pointer {
+    DE_INPUT_TOUCH_POINTER_DEFAULT = 0, /**< on for iOS / Android, off for desktop */
+    DE_INPUT_TOUCH_POINTER_ON,
+    DE_INPUT_TOUCH_POINTER_OFF
+} de_input_touch_pointer;
+
 typedef struct de_input_desc {
     const de_allocator *allocator;
     de_window window;
     bool pad_sensors_off;
+    de_input_touch_pointer touch_pointer;
 } de_input_desc;
 
 /**
@@ -552,6 +562,145 @@ DE_API void de_text_input_stop(de_input *in);
 /** This frame's text and the current composition. Committed text is collected also when text
  * input was not started through de_input (the platform decides what it sends). */
 DE_API void de_text_input_get(const de_input *in, de_text_input_state *out);
+
+/**
+ * de_text_input_start() with on-screen keyboard hints (keyboard kind, capitalization,
+ * autocorrect, multiline; de_platform_text_input_start_ex()). `opts` may be NULL. Desktop
+ * keyboards ignore the hints, so this is safe to call on every platform.
+ * @return the same results as de_text_input_start().
+ */
+DE_API de_result de_text_input_start_ex(de_input *in, const de_platform_text_area *area,
+                                        const de_platform_text_options *opts);
+/** True while an on-screen keyboard is shown for the input's window (always false on desktop and
+ * headless). Use it to move a text field above the keyboard. Main thread only. */
+DE_API bool de_text_input_screen_keyboard_shown(const de_input *in);
+
+/* ---------- Touch (DENG-887) ----------
+ * Fingers on a direct touchscreen (iPhone, iPad, touch monitors). Each de_input_begin_frame()
+ * applies the frame's DE_RAW_TOUCH events: a touch is listed from the frame its finger goes down
+ * through the frame it goes up (phase ENDED or CANCELED), and is gone in the frame after that.
+ *
+ * Positions come in three spaces: window pixels (`position`), [0, 1] normalized to the window
+ * (`position_norm`) and logical points (`position_pt`, the space of de_mouse_position()).
+ *
+ * The primary touch is the finger that went down while no other finger was down. It stays
+ * primary until it goes up; it is not handed to another finger. With pointer emulation on
+ * (de_touch_set_pointer_emulation()), the primary touch also drives the mouse: it moves the
+ * cursor and holds DE_MOUSE_LEFT, as synthetic DE_RAW_MOUSE_MOVE / DE_RAW_MOUSE_BUTTON events
+ * from device DE_INPUT_TOUCH_MOUSE_DEVICE, so mouse queries, action bindings and rebinding see
+ * it. The platform turns SDL's own touch-to-mouse events off, so a finger never clicks twice.
+ */
+
+/** Most touches tracked at once. Fingers beyond it are ignored until a slot is free. */
+#define DE_INPUT_MAX_TOUCHES 16
+/** Most gestures reported in one frame (de_gestures()). */
+#define DE_INPUT_MAX_GESTURES 16
+/** The `device` of the mouse events that pointer emulation synthesizes. */
+#define DE_INPUT_TOUCH_MOUSE_DEVICE 0xFFFFFFFFu
+
+/** What a touch did in this frame. */
+typedef enum de_input_touch_phase {
+    DE_INPUT_TOUCH_BEGAN = 0,  /**< the finger went down this frame (it may also have moved) */
+    DE_INPUT_TOUCH_MOVED,      /**< it moved this frame */
+    DE_INPUT_TOUCH_STATIONARY, /**< it is down and did not move */
+    DE_INPUT_TOUCH_ENDED,      /**< it went up this frame */
+    DE_INPUT_TOUCH_CANCELED    /**< the OS took it away this frame: do not act on it */
+} de_input_touch_phase;
+
+/** One touch, as de_touch_at() / de_touch_find() report it. */
+typedef struct de_touch {
+    u64 id;            /**< finger id; unique among the fingers down on `device` */
+    u32 device;        /**< touch device */
+    de_window window;  /**< window the finger is on */
+    de_input_touch_phase phase;
+    bool began;        /**< went down this frame (also true when it went up in the same frame) */
+    bool primary;      /**< the primary touch (see above) */
+    de_vec2 position;      /**< window pixels */
+    de_vec2 position_norm; /**< [0, 1] of the window */
+    de_vec2 position_pt;   /**< logical points */
+    de_vec2 delta;         /**< movement this frame, pixels */
+    de_vec2 delta_pt;      /**< movement this frame, points */
+    de_vec2 start_pt;      /**< where it went down, points */
+    f32 pressure;          /**< [0, 1]; a constant on screens without pressure */
+    f32 held_seconds;      /**< frame time since it went down */
+} de_touch;
+
+/** Touches listed this frame (down, plus the ones that went up this frame). */
+DE_API u32 de_touch_count(const de_input *in);
+/** Touch `index` (0 .. de_touch_count() - 1), oldest first. False (and `*out` zeroed) when out of
+ * range. */
+DE_API bool de_touch_at(const de_input *in, u32 index, de_touch *out);
+/** The touch of finger `id` on `device`. False (and `*out` zeroed) when it is not listed. */
+DE_API bool de_touch_find(const de_input *in, u32 device, u64 id, de_touch *out);
+/** The primary touch, if one is listed. */
+DE_API bool de_touch_primary(const de_input *in, de_touch *out);
+
+/** Turns pointer emulation on or off. Turning it off while the primary touch holds the left
+ * button releases the button. */
+DE_API void de_touch_set_pointer_emulation(de_input *in, bool on);
+DE_API bool de_touch_pointer_emulation(const de_input *in);
+
+/* Gestures. Recognized from the touches in de_input_begin_frame(), with frame time (`dt`), so a
+ * replay with the same events and frame times gives the same gestures. Distances are in points.
+ *
+ * - TAP: one finger, down and up within `tap_max_s`, moved at most `tap_slop_pt`, while no other
+ *   finger was down. One ENDED event. `taps` counts quick taps in a row (2 = double tap): the
+ *   next tap within `double_tap_s` and `double_tap_slop_pt` of the last one counts up.
+ * - LONG_PRESS: one finger held `long_press_s` without moving `tap_slop_pt`. BEGAN, then CHANGED
+ *   while it moves, ENDED when it goes up (CANCELED if a second finger goes down or the OS
+ *   cancels). A long press is not also a tap.
+ * - PAN: two fingers (the two oldest) whose midpoint moves `pan_slop_pt`. BEGAN, CHANGED, ENDED
+ *   when either finger goes up.
+ * - PINCH: the same two fingers, when their distance changes by `pinch_slop_pt`. `scale` is the
+ *   distance over the distance when the second finger went down.
+ * Pan and pinch can run together. */
+typedef enum de_gesture_kind {
+    DE_GESTURE_TAP = 0,
+    DE_GESTURE_LONG_PRESS,
+    DE_GESTURE_PAN,
+    DE_GESTURE_PINCH
+} de_gesture_kind;
+
+typedef enum de_gesture_phase {
+    DE_GESTURE_BEGAN = 0,
+    DE_GESTURE_CHANGED,
+    DE_GESTURE_ENDED,   /**< also the only phase of a tap */
+    DE_GESTURE_CANCELED
+} de_gesture_phase;
+
+typedef struct de_gesture {
+    de_gesture_kind kind;
+    de_gesture_phase phase;
+    de_window window;
+    de_vec2 position;    /**< points: the finger (tap, long press) or the midpoint (pan, pinch) */
+    de_vec2 delta;       /**< points moved since the last event of this gesture */
+    de_vec2 translation; /**< points moved since the gesture's touches went down */
+    f32 scale;           /**< pinch: current distance / start distance; 1 otherwise */
+    f32 scale_delta;     /**< pinch: scale change factor since the last event; 1 otherwise */
+    u32 taps;            /**< tap: taps in a row (1, 2, ...); 0 otherwise */
+    u32 touches;         /**< fingers in the gesture */
+} de_gesture;
+
+/** Recognizer thresholds. Distances in logical points, times in seconds. */
+typedef struct de_gesture_config {
+    f32 tap_slop_pt;        /**< 10 */
+    f32 tap_max_s;          /**< 0.35 */
+    f32 double_tap_s;       /**< 0.3: most time from one tap's up to the next tap's up */
+    f32 double_tap_slop_pt; /**< 40 */
+    f32 long_press_s;       /**< 0.5 */
+    f32 pan_slop_pt;        /**< 10 */
+    f32 pinch_slop_pt;      /**< 10 */
+} de_gesture_config;
+
+/** The default thresholds (the values in de_gesture_config's comments). */
+DE_API de_gesture_config de_gesture_config_default(void);
+/** Current thresholds. */
+DE_API de_gesture_config de_gesture_config_get(const de_input *in);
+/** Sets the thresholds. Negative values are clamped to 0. Running gestures keep going. */
+DE_API void de_gesture_config_set(de_input *in, const de_gesture_config *cfg);
+/** This frame's gesture events, in order; `*out` (may be NULL) points at them until the next
+ * de_input_begin_frame(). Returns how many. */
+DE_API u32 de_gestures(const de_input *in, const de_gesture **out);
 
 /* ---------- Haptics and sensors ----------
  * Haptics (DENG-87). The engine owns effect durations: de_input_begin_frame() counts them down

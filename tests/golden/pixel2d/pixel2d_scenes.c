@@ -144,19 +144,27 @@ static void px_run(de_golden_ctx *ctx, u32 variant) {
         return;
     }
     p.bundle = de_asset_load_bundle(p.assets, "pixel2d", 0);
+    /* DENG-909: flush the uploader but render no frame while the bundle loads (as anim_scenes.c
+     * does). A frame per wait made the number of frames before capture, and so the renderer's
+     * state, depend on host load. The references hold one empty-world frame before the scene is
+     * instantiated (the usual count when the wait rendered), so exactly one is rendered below. */
     u64 deadline = de_time_now_ns() + 120ull * 1000000000;
     de_load_state state = DE_LOAD_PENDING;
     while (de_time_now_ns() < deadline) {
         state = de_asset_wait(p.assets, p.bundle, 10000000);
         if (state == DE_LOAD_READY || state == DE_LOAD_FAILED || state == DE_LOAD_PARTIAL)
             break;
-        if (!px_frame(&p))
-            break;
+        de_render_uploader_flush(p.r->uploader);
+        (void)de_render_uploader_acquire_submit(p.r->uploader);
     }
     if (state != DE_LOAD_READY) {
         de_load_info info = {0};
         (void)de_asset_status(p.assets, p.bundle, &info);
         de_golden_fail(ctx, "pixel2d bundle: %s", info.first_error_msg);
+        px_close(&p);
+        return;
+    }
+    if (!px_frame(&p)) {
         px_close(&p);
         return;
     }

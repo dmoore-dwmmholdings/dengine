@@ -14,12 +14,12 @@ set_target_properties(test_selftest_fail PROPERTIES FOLDER "dengine/tests")
 
 # A failing test prints [FAIL] file:line and exits non-zero; a skip exits 77.
 add_test(NAME selftest.deliberate_failure
-    COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:test_selftest_fail>"
+    COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:test_selftest_fail>" ${DE_TEST_RUN_EMULATOR_ARG}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_failure.cmake")
 
 # --list, --filter, --repeat and --shuffle --seed (same order on every run).
 add_test(NAME selftest.runner_cli
-    COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:test_selftest>"
+    COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:test_selftest>" ${DE_TEST_RUN_EMULATOR_ARG}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/runner_cli.cmake")
 
 set_tests_properties(selftest.deliberate_failure selftest.runner_cli PROPERTIES

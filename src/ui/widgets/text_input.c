@@ -208,15 +208,23 @@ void de_ui__input_refresh(de_ui *ui, de_entity e) {
     char *display = de_ui__input_display_reserve(s, (u32)required);
     if (!display)
         return;
-    s->preedit_start = s->preedit_end = 0;
+    s->preedit_start = s->preedit_end = s->clause_start = s->clause_end = 0;
     for (u32 i = 0; i < n; ++i) {
         if (b[i] == in->caret) {
             s->displayed_caret = used;
             s->preedit_start = used;
             if (typed.composition) {
                 u32 count = bounded(typed.composition, 1023);
-                s->displayed_caret +=
-                    composition_offset(typed.composition, count, typed.composition_cursor);
+                u32 cursor = composition_offset(typed.composition, count, typed.composition_cursor);
+                s->displayed_caret += cursor;
+                /* The IME's target clause: composition_length code points after the cursor. */
+                if (typed.composition_cursor >= 0 && typed.composition_length > 0) {
+                    s->clause_start = used + cursor;
+                    s->clause_end =
+                        used + composition_offset(typed.composition, count,
+                                                  typed.composition_cursor +
+                                                      typed.composition_length);
+                }
                 memcpy(display + used, typed.composition, count);
                 used += count;
             }
@@ -293,9 +301,38 @@ void de_ui__input_submit(de_ui *ui, de_entity e) {
         DeUiInteractionState *s = de_entity_add(ui->world, e, ui->ids.state);
         if (s)
             s->focused = true;
-        if (ui->desc.input)
-            de_text_input_start(ui->desc.input, NULL);
+        if (ui->desc.input) {
+            de_platform_text_options opts = de_ui__input_keyboard(ui, e);
+            de_text_input_start_ex(ui->desc.input, NULL, &opts);
+        }
     }
+}
+/* DENG-934 platform seam: the keyboard hints a text input asks for. Only the SDL backend reads
+ * them (iOS and Android keyboards); desktop and headless ignore them. */
+de_platform_text_options de_ui__input_keyboard(de_ui *ui, de_entity e) {
+    de_platform_text_options opts = {0};
+    const DeUiTextInput *in = de_entity_get_const(ui->world, e, ui->advanced->input);
+    const de_ui_editor *s = de_entity_get_const(ui->world, e, ui->advanced->editor);
+    if (s && s->keyboard_set)
+        opts = s->keyboard;
+    else if (in && in->password) {
+        opts.kind = DE_TEXT_KIND_PASSWORD;
+        opts.autocorrect_off = true;
+    }
+    opts.multiline = in && in->multiline;
+    return opts;
+}
+bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity e, const de_platform_text_options *opts) {
+    if (!ui || !ui->world || !ui->advanced || !de_entity_has(ui->world, e, ui->advanced->input))
+        return false;
+    if (!de_entity_has(ui->world, e, ui->advanced->editor))
+        de_entity_add(ui->world, e, ui->advanced->editor);
+    de_ui_editor *s = de_entity_get(ui->world, e, ui->advanced->editor);
+    if (!s)
+        return false;
+    s->keyboard_set = opts != NULL;
+    s->keyboard = opts ? *opts : (de_platform_text_options){0};
+    return true;
 }
 void de_ui__input_cancel(de_ui *ui, de_entity e) {
     if (ui->advanced->active_input.bits != e.bits)
@@ -315,6 +352,10 @@ void de_ui__input_cancel(de_ui *ui, de_entity e) {
         s->focused = false;
     if (ui->desc.input)
         de_text_input_stop(ui->desc.input);
+    editor = de_entity_get(ui->world, e, ui->advanced->editor);
+    if (editor)
+        editor->composing = editor->was_composing = false;
+    de_ui__complete_close(ui, e);
 }
 void de_ui__input_geometry(de_ui *ui, de_entity e, de_vec2 *offset, f32 *width, void *user) {
     (void)user;
@@ -380,7 +421,8 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
             de_ui__input_submit(ui, e);
         else if (focus.bits != e.bits && a->active_input.bits == e.bits)
             de_ui__input_cancel(ui, e);
-    } else if (clicked && !hit && a->active_input.bits == e.bits)
+    } else if (clicked && !hit && a->active_input.bits == e.bits &&
+               !de_ui__complete_contains(ui, e, ui->widgets->pointer.hovered))
         de_ui__input_cancel(ui, e);
     if (a->active_input.bits != e.bits)
         return;
@@ -396,6 +438,21 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
     bool ctrl = de_key_down(input, DE_KEY_LCTRL) || de_key_down(input, DE_KEY_RCTRL) ||
                 de_key_down(input, DE_KEY_LGUI) || de_key_down(input, DE_KEY_RGUI);
     bool word = ctrl || de_key_down(input, DE_KEY_LALT) || de_key_down(input, DE_KEY_RALT);
+    de_text_input_state typed;
+    de_text_input_get(input, &typed);
+    /* DENG-934: while an IME composes, its keys (arrows, Home, End, Backspace, Delete, Return and
+     * shortcuts) belong to the IME. A commit can arrive in the same frame as the Return that
+     * ended it, so editing keys also wait for one frame after the composition ends. */
+    s->was_composing = s->composing;
+    s->composing = typed.composition && typed.composition[0];
+    bool keys = !s->composing && !s->was_composing;
+    /* An open autocomplete list takes Up, Down, Return and Escape. It may edit the text. */
+    bool completing = keys && de_ui__complete_keys(ui, e, input);
+    in = de_entity_get(ui->world, e, a->input);
+    s = de_entity_get(ui->world, e, a->editor);
+    node = de_entity_get_const(ui->world, e, ui->ids.node);
+    if (!in || !s || !node)
+        return;
     if (clicked && hit) {
         s->dragging = true;
         s->preferred_valid = false;
@@ -429,11 +486,12 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
     }
     if (!de_mouse_down(input, DE_MOUSE_LEFT))
         s->dragging = false;
-    if (de_key_pressed(input, DE_KEY_LEFT))
+    if (keys && de_key_pressed(input, DE_KEY_LEFT))
         de_ui__input_move(in, s, -1, shift, word);
-    if (de_key_pressed(input, DE_KEY_RIGHT))
+    if (keys && de_key_pressed(input, DE_KEY_RIGHT))
         de_ui__input_move(in, s, 1, shift, word);
-    if (in->multiline && (de_key_pressed(input, DE_KEY_UP) || de_key_pressed(input, DE_KEY_DOWN))) {
+    if (keys && !completing && in->multiline &&
+        (de_key_pressed(input, DE_KEY_UP) || de_key_pressed(input, DE_KEY_DOWN))) {
         de_text_layout *l = layout(ui, e, de_ui__input_data(in, s), in->length, width);
         if (l) {
             de_vec4 c = de_text_layout_caret(l, in->caret);
@@ -451,7 +509,7 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
             de_text_layout_free(l);
         }
     }
-    if (de_key_pressed(input, DE_KEY_HOME)) {
+    if (keys && de_key_pressed(input, DE_KEY_HOME)) {
         s->preferred_valid = false;
         s->blink = 0;
         u32 byte = in->caret;
@@ -464,7 +522,7 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
         if (!shift)
             s->anchor = byte;
     }
-    if (de_key_pressed(input, DE_KEY_END)) {
+    if (keys && de_key_pressed(input, DE_KEY_END)) {
         s->preferred_valid = false;
         s->blink = 0;
         u32 byte = in->caret;
@@ -477,6 +535,8 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
         if (!shift)
             s->anchor = byte;
     }
+    if (!keys)
+        ctrl = false; /* No shortcuts during a composition. */
     if (ctrl && de_key_pressed(input, DE_KEY_A)) {
         s->preferred_valid = false;
         s->blink = 0;
@@ -517,22 +577,21 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
             (void)de_ui_text_input_undo(ui, e);
     } else if (ctrl && de_key_pressed(input, DE_KEY_Y))
         (void)de_ui_text_input_redo(ui, e);
-    if (de_key_pressed(input, DE_KEY_BACKSPACE) || de_key_pressed(input, DE_KEY_DELETE)) {
+    if (keys && (de_key_pressed(input, DE_KEY_BACKSPACE) || de_key_pressed(input, DE_KEY_DELETE))) {
         if (s->anchor == in->caret)
             de_ui__input_move(in, s, de_key_pressed(input, DE_KEY_BACKSPACE) ? -1 : 1, true, word);
         changed |= replace(ui, e, in, s, (de_str){"", 0});
     }
-    de_text_input_state typed;
-    de_text_input_get(input, &typed);
     if (typed.text_bytes)
         changed |= replace(ui, e, in, s, (de_str){typed.text, typed.text_bytes});
-    if (de_key_pressed(input, DE_KEY_RETURN)) {
+    if (keys && !completing && de_key_pressed(input, DE_KEY_RETURN)) {
         if (in->multiline)
             changed |= replace(ui, e, in, s, (de_str){"\n", 1});
         else
             de_ui__widget_event(ui, DE_UI_EV_SUBMIT, e, (de_name){0}, 0);
     }
-    if (de_key_pressed(input, DE_KEY_ESCAPE))
+    /* Escape still ends editing during a composition: cancel discards the marked text. */
+    if (!completing && de_key_pressed(input, DE_KEY_ESCAPE))
         de_ui__input_cancel(ui, e);
     if (old_caret != in->caret || old_anchor != s->anchor)
         de_ui__input_notify(
@@ -579,6 +638,31 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
         de_text_input_area(input, &area);
     }
 }
+/* DENG-934: underline display bytes [from, to) one visual line at a time, so a composition that
+ * wraps in a multi-line input is underlined on every line it covers. Returns the line count. */
+u32 de_ui__input_underline(de_text_layout *l, u32 from, u32 to, f32 x, f32 y, f32 thickness,
+                           de_ui_draw_emitter *em) {
+    de_text_line lines[128];
+    u32 n = de_text_layout_lines(l, lines, 128), drawn = 0;
+    n = n > 128 ? 128 : n;
+    for (u32 i = 0; i < n; ++i) {
+        const de_text_line *line = &lines[i];
+        u32 lo = from > line->byte_start ? from : line->byte_start,
+            hi = to < line->byte_end ? to : line->byte_end;
+        if (lo >= hi)
+            continue;
+        f32 left = de_text_layout_caret(l, lo).x;
+        f32 right = hi == line->byte_end ? line->x + line->width : de_text_layout_caret(l, hi).x;
+        if (em)
+            de_ui__emit_rect(em,
+                             (de_vec4){x + fminf(left, right), y + line->y + line->height - 1 -
+                                                                   thickness,
+                                       fmaxf(1, fabsf(right - left)), thickness},
+                             (de_vec4){1, 1, 1, 1}, (de_vec4){0}, 0, 0);
+        ++drawn;
+    }
+    return drawn;
+}
 void de_ui__input_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em) {
     de_ui_advanced *a = ui->advanced;
     if (a->active_input.bits != e.bits)
@@ -610,10 +694,10 @@ void de_ui__input_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
             }
     }
     if (s->preedit_end > s->preedit_start) {
-        de_vec4 c = de_text_layout_caret(l, s->preedit_start),
-                d = de_text_layout_caret(l, s->preedit_end);
-        de_ui__emit_rect(em, (de_vec4){x + fminf(c.x, d.x), y + c.y + c.w - 2, fabsf(d.x - c.x), 1},
-                         (de_vec4){1, 1, 1, 1}, (de_vec4){0}, 0, 0);
+        f32 one = fmaxf(1, input_scale(ui, e));
+        de_ui__input_underline(l, s->preedit_start, s->preedit_end, x, y, one, em);
+        if (s->clause_end > s->clause_start)
+            de_ui__input_underline(l, s->clause_start, s->clause_end, x, y, 2 * one, em);
     }
     if (fmodf(s->blink, 1) < .6f) {
         de_vec4 c = de_text_layout_caret(l, s->displayed_caret);

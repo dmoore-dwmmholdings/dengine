@@ -78,15 +78,15 @@ public struct ResolveParams
     public uint time_bits;         // asfloat: seconds since the renderer started (DENG-771)
 };
 
-/// The material of slot `slot`, or the engine's default (white, dielectric, roughness 0.5) for the
-/// default slot, a slot past the table or a material not loaded yet.
+/// The block of slot `slot` as stored, or the engine's default (white, dielectric, roughness 0.5)
+/// for the default slot, a slot past the table or a material not loaded yet.
 // Keep the large reconstruction records in the caller on Metal. Slang otherwise emits
 // by-value helper boundaries and thread-local copies; inlining before MSL emission lets the
 // native compiler eliminate those copies. Other targets and the reconstruction math are unchanged.
 #if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
 [ForceInline]
 #endif
-public DeGpuMaterial de_resolve_material_of(uint slot, DeSceneConstants sc)
+public DeGpuMaterial de_resolve_material_raw(uint slot, DeSceneConstants sc)
 {
     bool found = sc.materials != DE_BINDLESS_INVALID && slot != DE_GPU_NONE &&
                  slot < sc.material_count;
@@ -114,6 +114,18 @@ public DeGpuMaterial de_resolve_material_of(uint slot, DeSceneConstants sc)
         m.textures[4] = uint4(0, 0, 0, 0);
     }
     return m;
+}
+
+/// The Standard view (de_material_standard_view) of material `slot`, or the default material:
+/// what a reader that shades every model as Standard (ray tracing, the path tracer, forward)
+/// uses. de_resolve_tiles reads the block as it is (de_resolve_material_raw), so a model's own
+/// resolve sees its own rows (the layered model, DENG-935).
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public DeGpuMaterial de_resolve_material_of(uint slot, DeSceneConstants sc)
+{
+    return de_material_standard_view(de_resolve_material_raw(slot, sc));
 }
 
 /// The bindless index of texture slot `s` of `m` (0 = none) and the UV set it samples.
@@ -209,7 +221,7 @@ public void de_resolve_tiles<M : IMaterialModel>(uint3 group, uint t, ResolvePar
         lod.feedback = pc.feedback;
         lod.feedback_capacity = pc.feedback_capacity;
         lod.record = i == record_pixel;
-        DeGpuMaterial m = de_resolve_material_of(de_resolve_material(r), sc);
+        DeGpuMaterial m = de_resolve_material_raw(de_resolve_material(r), sc);
         SurfaceData s = M.resolve_gbuffer(M.load_params(m), v, lod);
         s.model = pc.model;
         DeGbSurface g = de_surface_to_gb(s);

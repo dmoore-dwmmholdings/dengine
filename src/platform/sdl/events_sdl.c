@@ -40,9 +40,6 @@ static bool de__translate(de__platform_sdl_state *st, const SDL_Event *ev, de_ap
     case SDL_EVENT_QUIT:
         out->kind = DE_EV_QUIT;
         return true;
-    case SDL_EVENT_LOW_MEMORY:
-        out->kind = DE_EV_LOW_MEMORY;
-        return true;
 
     case SDL_EVENT_DISPLAY_ADDED:
     case SDL_EVENT_DISPLAY_REMOVED:
@@ -124,6 +121,9 @@ static bool de__translate(de__platform_sdl_state *st, const SDL_Event *ev, de_ap
         out->a = de__platform_sdl_display_index(st, SDL_GetDisplayForWindow(slot->sdl));
         out->b = DE_DISPLAY_HDR;
         return true;
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED: /* DENG-888 */
+        out->kind = DE_EV_WINDOW_SAFE_AREA;
+        return true;
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         out->kind = DE_EV_DISPLAY_CHANGED;
         out->a = de__platform_sdl_display_index(st, SDL_GetDisplayForWindow(slot->sdl));
@@ -132,6 +132,81 @@ static bool de__translate(de__platform_sdl_state *st, const SDL_Event *ev, de_ap
     default:
         return false;
     }
+}
+
+/* ---------- App lifecycle (DENG-886) ---------- */
+
+/* SDL's six app lifecycle events, which SDL3 gives to event watches only (SDL_SendAppEvent);
+ * an SDL_PushEvent() of one also queues it, and the pump skips that copy. */
+static bool de__is_lifecycle(Uint32 type) {
+    return type >= SDL_EVENT_TERMINATING && type <= SDL_EVENT_DID_ENTER_FOREGROUND;
+}
+
+/* The engine event for a lifecycle event. "Will enter background" (the app stops being active:
+ * stop rendering and save now) and "did enter foreground" (active again) are the two that
+ * matter; the "did enter background" and "will enter foreground" halves add nothing. */
+static bool de__translate_lifecycle(Uint32 type, de_app_event *out) {
+    memset(out, 0, sizeof *out);
+    switch (type) {
+    case SDL_EVENT_LOW_MEMORY:
+        out->kind = DE_EV_LOW_MEMORY;
+        return true;
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        out->kind = DE_EV_APP_BACKGROUND;
+        out->a = 1;
+        return true;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        out->kind = DE_EV_APP_BACKGROUND;
+        out->a = 0;
+        return true;
+    case SDL_EVENT_TERMINATING:
+        out->kind = DE_EV_APP_TERMINATING;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SDLCALL de__platform_sdl_app_event_watch(void *user, SDL_Event *ev) {
+    de__platform_sdl_state *st = (de__platform_sdl_state *)user;
+    de_app_event out;
+    if (!st || !de__is_lifecycle(ev->type) || !de__translate_lifecycle(ev->type, &out))
+        return true;
+    /* UIKit calls on the main thread; the callback runs before the OS can suspend the app.
+     * An event pushed from another thread goes to the ring, for the next pump. */
+    if (st->app_event_fn && st->main_thread == de_thread_current_id() &&
+        st->app_event_fn(&out, st->app_event_user))
+        return true;
+    SDL_LockSpinlock(&st->app_events_lock);
+    if (st->app_event_count < (u32)(sizeof st->app_events / sizeof st->app_events[0]))
+        st->app_events[st->app_event_count++] = out;
+    SDL_UnlockSpinlock(&st->app_events_lock);
+    return true;
+}
+
+void de_platform_set_app_event_callback(de_app_event_fn fn, void *user) {
+    de__platform_sdl_state *st = de__platform_sdl_get();
+    if (!st)
+        return;
+    DE__PLATFORM_SDL_ASSERT_MAIN(st);
+    st->app_event_fn = fn;
+    st->app_event_user = fn ? user : NULL;
+}
+
+/* Moves up to `max` kept lifecycle events to `events` (all are dropped when max is 0). */
+/* Moves up to `max` kept lifecycle events to `events`, oldest first. With `drop`, the events
+ * are discarded instead (a pump with no buffer). */
+static u32 de__take_lifecycle(de__platform_sdl_state *st, de_app_event *events, u32 max,
+                              bool drop) {
+    SDL_LockSpinlock(&st->app_events_lock);
+    const u32 n = st->app_event_count < max ? st->app_event_count : max;
+    if (n && !drop)
+        memcpy(events, st->app_events, n * sizeof *events);
+    const u32 rest = st->app_event_count - n;
+    memmove(st->app_events, st->app_events + n, rest * sizeof *events);
+    st->app_event_count = rest;
+    SDL_UnlockSpinlock(&st->app_events_lock);
+    return drop ? 0u : n;
 }
 
 u32 de_platform_pump(de_app_event *events, u32 max_events) {
@@ -154,12 +229,27 @@ u32 de_platform_pump(de_app_event *events, u32 max_events) {
             de__platform_sdl_route_input(&ev);
             continue;
         }
+        /* A lifecycle event pushed with SDL_PushEvent is also queued: the watch kept it
+         * already, so its place in the queue takes the oldest kept one (keeps the order). */
+        if (de__is_lifecycle(ev.type)) {
+            n += de__take_lifecycle(st, events ? events + n : NULL, 1, max_events == 0);
+            continue;
+        }
         de_app_event out;
         if (!de__translate(st, &ev, &out))
             continue;
         if (max_events)
             events[n++] = out;
     }
+    /* Lifecycle events that UIKit sent only to the watch (SDL_SendAppEvent does not queue
+     * them). Any left over when `events` is full wait for the next pump. */
+    if (max_events == 0)
+        de__take_lifecycle(st, NULL, ~0u, true);
+    else
+        n += de__take_lifecycle(st, events + n, max_events - n, false);
+    /* Orientation changes (DENG-888), after the resize and safe-area events of the rotation. */
+    n += de__platform_sdl_orientation_events(st, events ? events + n : NULL,
+                                             max_events ? max_events - n : 0, max_events == 0);
     /* File dialogs that finished since the last pump (DENG-246, dialog_sdl.c). */
     de__platform_sdl_dialogs_dispatch();
     return n;

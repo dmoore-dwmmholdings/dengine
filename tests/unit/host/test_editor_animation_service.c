@@ -256,6 +256,11 @@ TEST_F(editor_animation_service, busy_then_cooked_pose_and_version_elision, anim
     EXPECT_FLOAT_EQ(stale.time, 0, .0001);
     /* Repeated warm requests use only the request arena and the output buffer. */
     de_alloc_guard guard = {0};
+#ifdef MPACK_DEBUG
+    /* MPACK_DEBUG (the Debug preset, DE_MPACK_DEBUG) makes every mpack reader and writer malloc a
+     * tracking array. The engine allocations stay counted. */
+    de_alloc_guard_allow(&guard, DE_ALLOC_GUARD_TAG_RAW);
+#endif
     de_alloc_guard_begin(&guard);
     for (u32 i = 0; i < 100; ++i)
         request(f, 100 + i,

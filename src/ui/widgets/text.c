@@ -7,6 +7,10 @@
 typedef struct de_ui_auto_widget {
     de_ui_widget_type type;
 } de_ui_auto_widget;
+/* Private marker for widget-owned decoration (graph title labels) that must not take presses. */
+typedef struct de_ui_pointer_ignore {
+    u8 unused;
+} de_ui_pointer_ignore;
 static void slider_construct(void *ptr) {
     memset(ptr, 0, sizeof(DeUiSlider));
     ((DeUiSlider *)ptr)->max = 1;
@@ -59,7 +63,10 @@ static de_result reflect_widgets(de_ui *ui) {
                             progress, 2, NULL, true);
     w->auto_widget = component(ui, "de_ui_auto_widget", sizeof(de_ui_auto_widget),
                                _Alignof(de_ui_auto_widget), NULL, 0, NULL, false);
-    return w->button.id && w->toggle.id && w->slider.id && w->progress.id && w->auto_widget.id
+    w->pointer_ignore = component(ui, "de_ui_pointer_ignore", sizeof(de_ui_pointer_ignore),
+                                  _Alignof(de_ui_pointer_ignore), NULL, 0, NULL, false);
+    return w->button.id && w->toggle.id && w->slider.id && w->progress.id && w->auto_widget.id &&
+                   w->pointer_ignore.id
                ? DE_OK
                : DE_ERR_INTERNAL;
 }

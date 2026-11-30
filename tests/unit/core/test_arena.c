@@ -7,6 +7,8 @@
 
 #include <dengine/de_memory.h>
 
+#include "core/vmem.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -559,4 +561,147 @@ TEST(arena, no_heap_after_create) {
     de_frame_arenas_shutdown();
     de_arena_destroy(a);
 #endif
+}
+
+/* ---- Reservation fallback (DENG-921) -------------------------------------------------------
+ * A hook stands in for an address-space cap, like iOS without the extended-virtual-addressing
+ * entitlement: a reservation fails when it is larger than what is left of a budget. */
+
+static size_t cap_left;
+static size_t cap_attempts;
+static char cap_log[8][160];
+static unsigned cap_log_count;
+
+static void *cap_reserve(size_t size) {
+    ++cap_attempts;
+    if (size > cap_left)
+        return NULL;
+    void *p = de__vmem_reserve(size);
+    if (p != NULL)
+        cap_left -= size;
+    return p;
+}
+
+static void cap_log_line(const char *line) {
+    if (cap_log_count < 8)
+        snprintf(cap_log[cap_log_count], sizeof cap_log[0], "%s", line);
+    ++cap_log_count;
+}
+
+static void cap_begin(size_t budget) {
+    cap_left = budget;
+    cap_attempts = 0;
+    cap_log_count = 0;
+    de__vmem_set_reserve_hook(cap_reserve);
+    de__vmem_set_log_hook(cap_log_line);
+}
+
+static void cap_end(void) {
+    de__vmem_set_reserve_hook(NULL);
+    de__vmem_set_log_hook(NULL);
+}
+
+TEST(arena, frame_arenas_fall_back_under_address_cap) {
+    if (DE__VMEM_ADDRESS_CAPPED)
+        SKIP("the VM budget sets the frame arena size on capped hosts (vm_budget tests)");
+    cap_begin(GIB + 512 * MIB);
+    de_result r = de_frame_arenas_init(2);
+    cap_end();
+    ASSERT_EQ(r, DE_OK);
+
+    /* Frame 0 gets 1 GiB, frame 1 what is left (512 MiB). */
+    de_frame_arena_begin(0);
+    EXPECT_EQ(de_arena_get_info(de_frame_arena()).reserved, GIB);
+    de_frame_arena_begin(1);
+    EXPECT_EQ(de_arena_get_info(de_frame_arena()).reserved, 512 * MIB);
+    EXPECT_TRUE(de_arena_push(de_frame_arena(), 4096, 16) != NULL);
+
+    /* The log names the size that worked; both arenas asked for the 64 GiB desktop default. */
+    ASSERT_EQ(cap_log_count, 2u);
+    EXPECT_STREQ(cap_log[0], "dengine: frame0 reservation of 65536 MiB failed; using 1024 MiB");
+    EXPECT_STREQ(cap_log[1], "dengine: frame1 reservation of 65536 MiB failed; using 512 MiB");
+    de_frame_arenas_shutdown();
+}
+
+TEST(arena, frame_arenas_fail_cleanly_below_minimum) {
+    /* Room for frame 0 only (64 MiB is the floor): frame 1 fails, frame 0 is destroyed again. */
+    cap_begin(96 * MIB);
+    de_result r = de_frame_arenas_init(2);
+    cap_end();
+    EXPECT_EQ(r, DE_ERR_OUT_OF_MEMORY);
+    EXPECT_TRUE(de_frame_arena() == NULL);
+    EXPECT_EQ(cap_log_count, 1u); /* frame 0 fell back; frame 1 found nothing to log */
+    /* Not left half-initialised: a later init works. */
+    ASSERT_EQ(de_frame_arenas_init(2), DE_OK);
+    de_frame_arenas_shutdown();
+}
+
+TEST(arena, reserve_fallback_helper_sizes) {
+    size_t got = 1;
+    cap_begin(300 * MIB);
+    void *p = de__vmem_reserve_fallback("probe", 4 * GIB, 64 * MIB, &got);
+    cap_end();
+    ASSERT_TRUE(p != NULL);
+    EXPECT_EQ(got, 256 * MIB); /* 4 GiB halved: 2 GiB, 1 GiB, 512 MiB, 256 MiB */
+    EXPECT_EQ(cap_attempts, 5u);
+    ASSERT_EQ(cap_log_count, 1u);
+    EXPECT_STREQ(cap_log[0], "dengine: probe reservation of 4096 MiB failed; using 256 MiB");
+    de__vmem_release(p, got);
+
+    /* min above want means want: no halving, no log. */
+    cap_begin(0);
+    p = de__vmem_reserve_fallback("probe", 128 * MIB, 1 * GIB, &got);
+    cap_end();
+    EXPECT_TRUE(p == NULL);
+    EXPECT_EQ(got, 0u);
+    EXPECT_EQ(cap_attempts, 1u);
+    EXPECT_EQ(cap_log_count, 0u);
+}
+
+/* ---- VM budget (DENG-921) ------------------------------------------------------------------ */
+
+TEST(arena, vm_budget_split_ios_default) {
+    /* The device case: 3 GiB, 2 frame arenas, 6 cores -> 6 + 1 + 4 = 11 threads (22 scratch). */
+    de__vm_budget b;
+    de__vm_budget_split(3 * GIB, 2, 11, &b);
+    EXPECT_EQ(b.scratch, 32 * MIB);      /* 768 MiB / 22 = 34.9 -> 32 */
+    EXPECT_EQ(b.frame_arena, 576 * MIB); /* 1152 MiB / 2 */
+    EXPECT_EQ(b.heap, 1216 * MIB);       /* 3072 - 1152 - 704 */
+    EXPECT_EQ(b.threads, 11u);
+    EXPECT_EQ(b.heap + 2 * b.frame_arena + 22 * b.scratch, 3 * GIB);
+}
+
+TEST(arena, vm_budget_split_clamps) {
+    de__vm_budget b;
+    /* Many threads: scratch stops at the 8 MiB floor; the heap keeps its 256 MiB floor. */
+    de__vm_budget_split(512 * MIB, 2, 64, &b);
+    EXPECT_EQ(b.scratch, 8 * MIB);
+    EXPECT_EQ(b.frame_arena, 96 * MIB);
+    EXPECT_EQ(b.heap, 256 * MIB);
+    /* A large budget: scratch stops at 64 MiB, frame arenas at 1 GiB, the heap takes the rest. */
+    de__vm_budget_split(64 * GIB, 2, 4, &b);
+    EXPECT_EQ(b.scratch, 64 * MIB);
+    EXPECT_EQ(b.frame_arena, GIB);
+    EXPECT_EQ(b.heap, 64 * GIB - 2 * GIB - 8 * 64 * MIB);
+    /* Zero counts count as one; the sum never exceeds a budget above the floors. */
+    de__vm_budget_split(2 * GIB, 0, 0, &b);
+    EXPECT_EQ(b.threads, 1u);
+    EXPECT_EQ(b.scratch, 64 * MIB);
+    EXPECT_EQ(b.frame_arena, 768 * MIB);
+    EXPECT_TRUE(b.heap + b.frame_arena + 2 * b.scratch <= 2 * GIB);
+}
+
+TEST(arena, vm_budget_desktop_unchanged) {
+    const de__vm_budget b = de__vm_budget_get();
+    if (DE__VMEM_ADDRESS_CAPPED) {
+        EXPECT_TRUE(b.scratch >= 8 * MIB && b.scratch <= 64 * MIB);
+        EXPECT_TRUE(b.heap + DE_FRAME_ARENA_DEFAULT_COUNT * b.frame_arena +
+                        2 * (size_t)b.threads * b.scratch <=
+                    (size_t)DE_VM_BUDGET_MIB * MIB);
+    } else {
+        /* No budget on desktop hosts: every module keeps its own default. */
+        EXPECT_EQ(b.heap, 0u);
+        EXPECT_EQ(b.frame_arena, 0u);
+        EXPECT_EQ(b.scratch, 0u);
+    }
 }

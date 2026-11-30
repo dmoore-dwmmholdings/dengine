@@ -7,11 +7,16 @@
 typedef struct de_ui_edit_storage de_ui_edit_storage;
 typedef struct de_ui_editor {
     u32 anchor, displayed_caret, preedit_start, preedit_end;
+    u32 clause_start, clause_end; /* IME target clause in display bytes (DENG-934) */
     char display[2048];
     de_ui_edit_storage *storage; /* Borrowed; advanced owns storage, keyed by full entity ID. */
     f32 scroll_x, scroll_y, preferred_x, blink, last_click;
     bool preferred_valid;
     bool dragging, initialized, suspended;
+    /* DENG-934: IME composition was active this or the previous frame; editing keys wait. */
+    bool composing, was_composing;
+    bool keyboard_set;
+    de_platform_text_options keyboard;
 } de_ui_editor;
 typedef struct de_ui_scroll_state {
     de_vec2 extent, velocity;
@@ -39,10 +44,111 @@ typedef struct de_ui_tooltip_state {
     de_entity popup, anchor;
     f32 elapsed;
 } de_ui_tooltip_state;
+typedef struct de_ui_color_state {
+    de_entity area, hue_strip, row, preview, hex, alpha, dropper, swatches;
+    u32 rgba, drag_rgba, swatch_count;
+    f32 hue, saturation, value;
+    de_ui_hsv drag_hsv;
+    bool hue_set, dragging, sampling;
+} de_ui_color_state;
+typedef struct de_ui_color_part {
+    de_entity owner;
+    u32 kind, index;
+} de_ui_color_part;
+/* DeUiDataGrid (DENG-933). The source holds borrowed callbacks and a borrowed user pointer. */
+typedef struct de_ui_grid_state {
+    de_entity header, body, editor;
+    de_ui_data_grid_source source;
+    u32 cursor_row, cursor_column, anchor_row, column_anchor, columns_selected;
+    de_ui_data_grid_range ranges[DE_UI_GRID_RANGE_MAX];
+    de_ui_data_grid_range drag_base[DE_UI_GRID_RANGE_MAX];
+    u32 range_count, drag_base_count;
+    u32 generation, header_generation, built_columns;
+    f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
+    u32 edit_row, edit_column;
+    bool edit_pending, edit_live, edit_error;
+    char edit_seed[32]; /* DENG-965: text typed to open the editor; replaces the cell text */
+    /* Pointer press. zone: 0 none, 1 header, 2 body. */
+    de_vec2 press_at;
+    f32 press_offset;
+    u32 press_row, press_column, press_zone, drag_row;
+    bool press_touch, panned, press_add, press_double;
+    u32 last_row, last_column;
+    f32 last_time;
+    bool last_valid;
+} de_ui_grid_state;
+enum { DE_UI__GRID_HEADER_CELL = 1, DE_UI__GRID_CELL, DE_UI__GRID_EDITOR };
+typedef struct de_ui_grid_part {
+    de_entity owner;
+    u32 kind, column, flags;
+} de_ui_grid_part;
+typedef struct de_ui_grid_row {
+    de_entity owner;
+    u32 row, generation;
+    bool bound;
+} de_ui_grid_row;
+/* DeUiNodeGraph (DENG-932). The source holds borrowed callbacks and a borrowed user pointer. */
+typedef struct de_ui_graph_state {
+    de_ui_node_graph_source source;
+    u32 mode;         /* node_graph.c graph_mode */
+    u32 press_button; /* 0 left, touch or pen; 1 middle; 2 right */
+    u32 select_op;    /* the SELECT op the press chose (marquee and release) */
+    u32 generation;   /* bumped by invalidate: labels read their titles again */
+    de_ui_graph_hit press_hit, wire_from, wire_target, last_tap;
+    de_vec2 press_at, last_at, move_total, wire_end, pinch_graph; /* physical / graph */
+    f32 press_time, last_tap_time, pinch_dist, pinch_zoom;
+    u64 finger[2];
+    u32 finger_device[2];
+    bool press_touch, dragged, wire_valid, press_kept, press_double, lock, last_tap_valid;
+    bool held_context, pinching;
+    de_ui_node_graph_stats stats;
+} de_ui_graph_state;
+typedef struct de_ui_graph_label {
+    de_entity owner;
+    u32 node, generation;
+} de_ui_graph_label;
+/* Forms (DENG-934): validation, context menu, modal sheet and autocomplete. */
+typedef struct de_ui_field_state {
+    de_entity message, marked; /* the inline message node; the node that carries the mark */
+} de_ui_field_state;
+typedef struct de_ui_field_mark {
+    de_entity owner; /* the DeUiFormField whose state this node's border shows */
+} de_ui_field_mark;
+typedef struct de_ui_menu_state {
+    de_entity popup, anchor;
+    de_vec2 press_at;
+    f32 press_time;
+    bool open, pressing, moved, was_down;
+} de_ui_menu_state;
+typedef struct de_ui_sheet_state {
+    de_ui_len width, height;
+    u32 display;
+    bool shown;
+} de_ui_sheet_state;
+typedef struct de_ui_complete_state {
+    de_entity popup;
+    char items[DE_UI_COMPLETE_MAX][DE_UI_COMPLETE_TEXT];
+    u32 count, shown, highlight, start, end;
+    bool was_down;
+} de_ui_complete_state;
+enum { DE_UI__PART_MESSAGE = 1, DE_UI__PART_MENU, DE_UI__PART_COMPLETE };
+typedef struct de_ui_form_part {
+    de_entity owner;
+    u32 kind, index;
+} de_ui_form_part;
 typedef struct de_ui_advanced {
     de_ui *ui;
     de_component input, editor, dropdown, popup, scroll, scroll_state, list, list_state;
     de_component tabs, tab_state, tooltip, tooltip_state, item, header;
+    de_component color_picker, color_state, color_part;
+    de_component data_grid, grid_state, grid_part, grid_row;
+    de_component node_graph, graph_state, graph_label;
+    de_component form_field, field_state, field_mark, context_menu, menu_state;
+    de_component sheet, sheet_state, autocomplete, complete_state, form_part;
+    u32 *graph_scratch; /* Edit index arrays for every canvas; grown with ui->alloc. */
+    u32 graph_scratch_capacity;
+    de_action_map grid_map;
+    de_entity grid_map_owner; /* The focused grid whose "ui.grid" map is pushed. */
     de_entity active_input;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
@@ -85,6 +191,9 @@ void de_ui__input_cancel(de_ui *ui, de_entity e);
 void de_ui__input_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__input_geometry(de_ui *ui, de_entity e, de_vec2 *offset, f32 *width, void *user);
 bool de_ui__input_replace(DeUiTextInput *input, de_ui_editor *state, de_str text);
+de_platform_text_options de_ui__input_keyboard(de_ui *ui, de_entity e);
+u32 de_ui__input_underline(de_text_layout *l, u32 from, u32 to, f32 x, f32 y, f32 thickness,
+                           de_ui_draw_emitter *em);
 void de_ui__input_move(DeUiTextInput *input, de_ui_editor *state, i32 direction, bool extend,
                        bool word);
 void de_ui__dropdown_prepare(de_ui *ui, de_entity e);
@@ -102,6 +211,40 @@ void de_ui__tabs_event(de_ui *ui, const de_ui_event *event);
 void de_ui__tabs_submit(de_ui *ui, de_entity e);
 void de_ui__tabs_increment(de_ui *ui, de_entity e);
 void de_ui__tabs_decrement(de_ui *ui, de_entity e);
+void de_ui__color_prepare(de_ui *ui, de_entity e);
+void de_ui__color_event(de_ui *ui, const de_ui_event *event);
+void de_ui__color_increment(de_ui *ui, de_entity e);
+void de_ui__color_decrement(de_ui *ui, de_entity e);
+bool de_ui__color_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__grid_prepare(de_ui *ui, de_entity e);
+void de_ui__grid_frame(de_ui *ui, de_entity e);
+void de_ui__grid_event(de_ui *ui, const de_ui_event *event);
+void de_ui__grid_submit(de_ui *ui, de_entity e);
+bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__grid_release_map(de_ui *ui);
+void de_ui__graph_prepare(de_ui *ui, de_entity e);
+void de_ui__graph_frame(de_ui *ui, de_entity e);
+bool de_ui__graph_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__field_prepare(de_ui *ui, de_entity e);
+void de_ui__field_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__field_release(de_ui *ui, de_entity e);
+void de_ui__menu_prepare(de_ui *ui, de_entity e);
+void de_ui__menu_frame(de_ui *ui, de_entity e);
+void de_ui__menu_event(de_ui *ui, const de_ui_event *event);
+void de_ui__sheet_prepare(de_ui *ui, de_entity e);
+void de_ui__sheet_event(de_ui *ui, const de_ui_event *event);
+void de_ui__sheet_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__sheet_hide(de_ui *ui, de_entity e);
+void de_ui__complete_prepare(de_ui *ui, de_entity e);
+void de_ui__complete_event(de_ui *ui, const de_ui_event *event);
+/* An open list takes Up, Down, Escape and (with a highlight) Return. True when it took a key. */
+bool de_ui__complete_keys(de_ui *ui, de_entity e, de_input *input);
+void de_ui__complete_close(de_ui *ui, de_entity e);
+/* True when `hit` is inside the suggestion list of input `e`. */
+bool de_ui__complete_contains(de_ui *ui, de_entity e, de_entity hit);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {

@@ -18,9 +18,18 @@ if(TARGET test_ui_layout AND DE_BUILD_TOOLS AND DE_HAS_RENDER)
  target_compile_definitions(test_ui_layout PRIVATE "DE_UI_ASSET_ROOT=\"${DE_ROOT_DIR}\"")
 endif()
 
+# Strict 1 ms theme-switch budget: Release/Shipping only (optimised, unloaded), label bench, not in default ctest.
+if(TARGET de_ui)
+ de_add_test(NAME ui_style_strict SOURCES test_style_theme_strict.c LIBS de_ui de_platform de_ecs de_reflect de_tp_tomlc17 de_test_support
+  LABELS bench ui CONFIGURATIONS Release Shipping)
+ if(TARGET test_ui_style_strict)
+  target_include_directories(test_ui_style_strict PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()
+
 # DENG-317 real retained commands, ownership and allocation/performance checks.
 if(TARGET de_ui)
- de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS ui)
+ de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS unit ui)
  target_include_directories(test_ui_draw PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 if(TARGET test_ui_draw AND TARGET de_gpu_metal)
@@ -28,6 +37,9 @@ if(TARGET test_ui_draw AND TARGET de_gpu_metal)
 endif()
 if(TARGET test_ui_draw AND DE_BUILD_TOOLS AND DE_HAS_RENDER)
  target_compile_definitions(test_ui_draw PRIVATE "DE_UI_DRAW_ASSET_ROOT=\"${DE_ROOT_DIR}\"")
+ # DENG-905: the iOS bundle copy (DENG-899) of what the asset manifests below read.
+ set_property(TARGET test_ui_draw PROPERTY DE_IOS_TEST_ROOT_PATHS
+  tests/unit/ui/assets.toml tests/golden/ui tests/data/fonts/latin)
 endif()
 
 # DENG-322 real world-root layout/ray routing and integer internal UI geometry.
@@ -107,4 +119,50 @@ if(TARGET test_ui_stylesheet_fuzz_ownership)
  target_include_directories(test_ui_stylesheet_fuzz_ownership PRIVATE
   "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/fuzz")
 endif()
+endif()
+
+# DENG-931 colour conversions (exhaustive 8-bit round trips) and the colour picker under
+# synthetic mouse, touch and pen input. Headless.
+if(TARGET de_ui)
+ de_add_test(NAME ui_color SOURCES test_color.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_color)
+  target_include_directories(test_ui_color PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+endif()
+
+# DENG-934 form validation, context menu, modal sheet, autocomplete and the IME composition
+# guard under synthetic keyboard, mouse and touch input. Headless.
+if(TARGET de_ui)
+ de_add_test(NAME ui_forms SOURCES test_forms.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_forms)
+  target_include_directories(test_ui_forms PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+endif()
+
+# DENG-933 virtualized data grid (PFL-R86.AC1) under synthetic mouse, touch and keyboard input.
+# Headless. The frame-time bench is opt-in: label bench, Release/Shipping only.
+if(TARGET de_ui)
+ de_add_test(NAME ui_data_grid SOURCES test_data_grid.c LIBS de_ui de_input de_platform de_ecs de_reflect de_tp_tomlc17 LABELS unit ui)
+ if(TARGET test_ui_data_grid)
+  target_include_directories(test_ui_data_grid PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+ de_add_test(NAME ui_data_grid_bench SOURCES test_data_grid_bench.c LIBS de_ui de_platform de_ecs de_reflect
+  LABELS bench ui CONFIGURATIONS Release Shipping)
+ if(TARGET test_ui_data_grid_bench)
+  target_include_directories(test_ui_data_grid_bench PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()
+
+# DENG-932 node-graph canvas (PFL-R86, PFL-R85.AC1) under synthetic mouse, touch, pen and keyboard
+# input. Headless. The draw and hit-test bench is opt-in: label bench, Release/Shipping only.
+if(TARGET de_ui)
+ de_add_test(NAME ui_node_graph SOURCES test_node_graph.c LIBS de_ui de_input de_platform de_ecs de_reflect de_tp_tomlc17 LABELS unit ui)
+ if(TARGET test_ui_node_graph)
+  target_include_directories(test_ui_node_graph PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+ de_add_test(NAME ui_node_graph_bench SOURCES test_node_graph_bench.c LIBS de_ui de_platform de_ecs de_reflect
+  LABELS bench ui CONFIGURATIONS Release Shipping)
+ if(TARGET test_ui_node_graph_bench)
+  target_include_directories(test_ui_node_graph_bench PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
 endif()

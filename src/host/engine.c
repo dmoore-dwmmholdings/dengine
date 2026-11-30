@@ -374,9 +374,20 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
                 wnd.surface = DE_WINDOW_SURFACE_VULKAN;
 #endif
         }
+        wnd.orientations = e->config.window_orientations; /* DENG-888 */
         r = de_window_create(&wnd, &e->pub.window);
         if (r != DE_OK)
             return engine_fail(e, r, "window");
+        /* DENG-888: system UI from game.toml (no effect on desktop). */
+        if (e->config.window_home_indicator != DE_HOME_INDICATOR_DEFAULT)
+            (void)de_window_set_home_indicator(e->pub.window, e->config.window_home_indicator);
+        if (e->config.window_status_bar &&
+            de_window_set_status_bar(e->pub.window, true) != DE_OK) {
+            const de_error *err = de_error_last();
+            DE_LOG(DE_LOG_WARN, e->log_host, "window: could not show the status bar: %s",
+                   err ? err->message : "unknown error");
+            de_error_clear();
+        }
     }
 
     DE_LOG(DE_LOG_DEBUG, e->log_host, "engine created: %u frame workers%s",

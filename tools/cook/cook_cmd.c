@@ -37,6 +37,10 @@
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #ifndef DE_HAS_COOKER
 #define DE_HAS_COOKER 0
 #endif
@@ -106,15 +110,19 @@ static void cc_printf(const de_cook_io *io, de_cook_stream s, const char *fmt, .
 void de_cook_cook_usage(const de_cook_io *io, de_cook_stream s) {
     cc_puts(
         io, s,
-        "usage: de-cook cook <assets.toml> --platform <windows|linux|macos> --out <dir> "
-        "[options]\n"
+        "usage: de-cook cook <assets.toml> --platform <windows|linux|macos|ios|ios-simulator> "
+        "\n"
+        "       --out <dir> [options]\n"
         "\n"
         "Checks the manifest (as --check does), cooks every asset and sub-asset through the\n"
         "cook cache and writes one pack <out>/<pack-name>.dpak with the manifest's bundles.\n"
         "The same inputs give a byte-identical pack, with a cold or warm cache and any --jobs.\n"
         "\n"
         "options:\n"
-        "  --platform <p>         target platform: windows, linux or macos (required)\n"
+        "  --platform <p>         target platform: windows, linux, macos, ios or ios-simulator\n"
+        "                         (required). ios and ios-simulator cook ASTC textures and\n"
+        "                         Metal for that SDK: SDKROOT (when set) must name it, and\n"
+        "                         it is set with xcrun when unset\n"
         "  --out <dir>            output directory, created if missing (required)\n"
         "  --jobs <n>             cook on n threads (default: one per logical core)\n"
         "  --cache <dir>          cook cache directory (default: .decache next to the "
@@ -283,6 +291,12 @@ static int cc_parse_args(int argc, const char *const *argv, cc_options *o, const
             } else if (strcmp(v, "macos") == 0) {
                 o->platform = DE_COOK_PLATFORM_MACOS;
                 o->dpak_platform = DPAK_PLATFORM_MACOS;
+            } else if (strcmp(v, "ios") == 0) {
+                o->platform = DE_COOK_PLATFORM_IOS;
+                o->dpak_platform = DPAK_PLATFORM_IOS;
+            } else if (strcmp(v, "ios-simulator") == 0) {
+                o->platform = DE_COOK_PLATFORM_IOS_SIMULATOR;
+                o->dpak_platform = DPAK_PLATFORM_IOS_SIMULATOR;
             } else {
                 return cc_usage_error(io, "unknown platform", v);
             }
@@ -1159,12 +1173,71 @@ static int cc_write_pack(cc_run *run, cc_totals *t) {
     return rc;
 }
 
+/* ---- The iOS SDK environment (DENG-895) ------------------------------------------------------ */
+
+/* Slang runs the Metal compiler without a target triple, so the compiler takes the platform from
+ * SDKROOT and the deployment target from IPHONEOS_DEPLOYMENT_TARGET (cmake/DeHostTools.cmake).
+ * For --platform ios and ios-simulator: a SDKROOT that names the other SDK (or macOS) is a usage
+ * error, because the metallibs would not load; an unset SDKROOT is set from xcrun, and an unset
+ * deployment target to DE__COOK_IOS_DEPLOYMENT_TARGET (the iOS presets' minimum). Other
+ * platforms leave the environment as it is. */
+#define DE__COOK_IOS_DEPLOYMENT_TARGET "17.0"
+
+static int cc_ios_sdk_env(const de_cook_io *io, const cc_options *o) {
+    if (o->platform != DE_COOK_PLATFORM_IOS && o->platform != DE_COOK_PLATFORM_IOS_SIMULATOR)
+        return -1;
+#if defined(__APPLE__) && !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
+    bool sim = o->platform == DE_COOK_PLATFORM_IOS_SIMULATOR;
+    const char *sdk = sim ? "iphonesimulator" : "iphoneos";
+    const char *want = sim ? "iPhoneSimulator" : "iPhoneOS";
+    const char *root = getenv("SDKROOT");
+    if (root != NULL && root[0] != '\0') {
+        /* Paths look like .../Platforms/iPhoneOS.platform/.../SDKs/iPhoneOS18.2.sdk. */
+        const char *base = strrchr(root, '/');
+        base = base != NULL && base[1] != '\0' ? base + 1 : root;
+        if (strncmp(base, want, strlen(want)) != 0 && strstr(root, want) == NULL) {
+            cc_printf(io, DE_COOK_STDERR,
+                      "de-cook: --platform %s needs SDKROOT to name the %s SDK, not '%s'\n",
+                      o->platform_arg, sdk, root);
+            return DE_COOK_EXIT_USAGE;
+        }
+    } else {
+        char cmd[64];
+        (void)snprintf(cmd, sizeof cmd, "xcrun --sdk %s --show-sdk-path 2>/dev/null", sdk);
+        char path[1024] = {0};
+        FILE *f = popen(cmd, "r");
+        bool ok = f != NULL && fgets(path, sizeof path, f) != NULL;
+        if (f != NULL && pclose(f) != 0)
+            ok = false;
+        size_t n = strlen(path);
+        while (n > 0 && (path[n - 1] == '\n' || path[n - 1] == '\r'))
+            path[--n] = '\0';
+        if (!ok || n == 0 || setenv("SDKROOT", path, 1) != 0) {
+            cc_printf(io, DE_COOK_STDERR,
+                      "de-cook: --platform %s: SDKROOT is unset and `xcrun --sdk %s "
+                      "--show-sdk-path` failed (install Xcode with the iOS SDK)\n",
+                      o->platform_arg, sdk);
+            return DE_COOK_EXIT_USAGE;
+        }
+    }
+    const char *dt = getenv("IPHONEOS_DEPLOYMENT_TARGET");
+    if (dt == NULL || dt[0] == '\0')
+        (void)setenv("IPHONEOS_DEPLOYMENT_TARGET", DE__COOK_IOS_DEPLOYMENT_TARGET, 1);
+    (void)unsetenv("MACOSX_DEPLOYMENT_TARGET");
+#else
+    (void)io;
+#endif
+    return -1; /* go on */
+}
+
 /* ---- The command -------------------------------------------------------------------------- */
 
 static int cc_cook(cc_run *run) {
     u64 t0 = de_time_now_ns();
     de_error_clear();
-    int rc = cc_split_manifest(run);
+    int rc = cc_ios_sdk_env(run->io, run->o);
+    if (rc < 0)
+        rc = cc_split_manifest(run);
     if (rc < 0)
         rc = cc_setup_runtime(run);
     if (rc < 0)

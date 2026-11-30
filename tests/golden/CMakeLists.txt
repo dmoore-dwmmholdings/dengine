@@ -150,6 +150,16 @@ foreach(_golden_backend IN ITEMS metal vulkan d3d12)
             TIMEOUT 300 # cooks its shaders (Slang) first
             SKIP_RETURN_CODE 77
             ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1")
+        if(_golden_backend STREQUAL "metal")
+            # DENG-906, DENG-909: with MTL_SHADER_VALIDATION=1 and several validated Metal
+            # processes at once, one of them gets "Invalid device load ... Out of bounds of user
+            # address space" for every ms_alpha load of its shadow-view raster args, so the alpha
+            # shadow casters draw nothing (pixel2d mean ~0.014 > threshold). The bindless entry,
+            # buffer, heap and residency are correct on the CPU, and the same load runs clean
+            # without shader validation, so this is a validation fault, not an engine one. One
+            # Metal golden at a time; other tests still run in parallel with it.
+            set_tests_properties(${_golden_test} PROPERTIES RESOURCE_LOCK de_golden_metal_gpu)
+        endif()
     endforeach()
 endforeach()
 

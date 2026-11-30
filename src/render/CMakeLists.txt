@@ -32,6 +32,7 @@ de_add_module(
 # headers through the tools/ root (tools/check_layers/layers.toml: render -> cook/importers).
 if(TARGET de_render) # not built in headless builds (DE_HEADLESS)
     target_sources(de_render PRIVATE
+        formats/texture_api.c # DENG-901: the public cooked-texture API (de_texture.h)
         loaders/render_assets.h
         loaders/upload_ring.h
         loaders/upload_ring.c
@@ -126,6 +127,21 @@ if(TARGET de_render)
     if(DE_BUILD_TOOLS AND TARGET de_tp_slang AND NOT CMAKE_CROSSCOMPILING)
         set(_de_esh_cook ON)
     endif()
+    set(_de_esh_tool de_engine_shaders_tool)
+    set(_de_esh_tool_dep de_engine_shaders_tool)
+    # DENG-893: an iOS cross build runs the host's de-engine-shaders (DE_HOST_TOOLS_DIR) with the
+    # SDK environment, so the embedded metallibs are iOS ones (cmake/DeHostTools.cmake).
+    if(NOT _de_esh_cook AND IOS)
+        include(DeHostTools)
+        de_host_tool(_de_esh_host de-engine-shaders)
+        if(_de_esh_host)
+            set(_de_esh_cook ON)
+            set(_de_esh_tool ${DE_HOST_COOK_ENV} "${_de_esh_host}")
+            set(_de_esh_tool_dep "${_de_esh_host}")
+            message(STATUS "Engine shaders: cooked by the host tool ${_de_esh_host} "
+                           "(${DE_IOS_SDK})")
+        endif()
+    endif()
     if(NOT _de_esh_cook)
         message(STATUS "Engine shaders: not cooked at build time (tools off, no Slang, or a cross "
                        "build): only Debug and Dev builds with the cooker have the renderer's own "
@@ -170,10 +186,10 @@ if(TARGET de_render)
             endif()
             add_custom_command(
                 OUTPUT "${_de_esh_dir}/${_name}.dshd"
-                COMMAND de_engine_shaders_tool --root "${DE_ROOT_DIR}/shaders"
+                COMMAND ${_de_esh_tool} --root "${DE_ROOT_DIR}/shaders"
                         --cache "${_de_esh_cache}" --name "${_name}" --source "${_source}"
                         --out "${_de_esh_dir}/${_name}.dshd" ${_args}
-                DEPENDS de_engine_shaders_tool ${_de_esh_slang}
+                DEPENDS ${_de_esh_tool_dep} ${_de_esh_slang}
                 COMMENT "Cooking engine shader ${_name} (${_source})"
                 VERBATIM)
             list(APPEND _de_esh_blobs "${_de_esh_dir}/${_name}.dshd")
@@ -335,12 +351,15 @@ endif()
 # materials/material_params.h and shaders/materials/material_params.slang, the feature bits and
 # resolve permutations, the runtime instance pool, de_material_set_params and friends). The GPU
 # scene packs each referenced material's block (scene/gpu_scene.c); the `.mat.toml` importer is
-# cooker code (tools/cook/importers/material/).
+# cooker code (tools/cook/importers/material/). DENG-935: the engine's "layered" model
+# (materials/layered_material.c; shaders/materials/layered/).
 if(TARGET de_render)
     target_sources(de_render PRIVATE
         materials/material_params.h
         materials/material_instances.h
-        materials/material_instances.c)
+        materials/material_instances.c
+        materials/layered_material.h
+        materials/layered_material.c)
 endif()
 
 # DENG-305: the forward transparent pass (passes/forward/: forward.h the internal API;
@@ -408,6 +427,18 @@ if(TARGET de_render)
     target_sources(de_render PRIVATE shadows/contact_shadows.c shadows/contact_internal.h)
 endif()
 
+# The native Metal libraries below target the build's SDK: macOS by default, the iOS device or
+# simulator SDK under cmake/toolchains/ios-*.cmake (DENG-885).
+set(_de_metal_sdk_args "")
+if(IOS AND DE_IOS_SDK STREQUAL "iphonesimulator")
+    set(_de_metal_sdk_args -sdk iphonesimulator metal
+        "-mios-simulator-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+elseif(IOS AND DE_IOS_SDK)
+    set(_de_metal_sdk_args -sdk "${DE_IOS_SDK}" metal "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+else()
+    set(_de_metal_sdk_args metal)
+endif()
+
 # DENG-44: renderer-owned RT acceleration structures and common query infrastructure.
 if(TARGET de_render)
     target_sources(de_render PRIVATE rt/scene_as.c rt/rt_frame.c rt/rt_internal.h)
@@ -416,7 +447,7 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
     set(_de_rt_library "${CMAKE_CURRENT_BINARY_DIR}/rt_trace.metallib")
     set(_de_rt_embed "${CMAKE_CURRENT_BINARY_DIR}/rt_trace_metal.c")
     add_custom_command(OUTPUT "${_de_rt_library}"
-        COMMAND xcrun metal -std=metal3.1
+        COMMAND xcrun ${_de_metal_sdk_args} -std=metal3.1
             "-fmodules-cache-path=${CMAKE_CURRENT_BINARY_DIR}/rt-metal-cache"
             "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal" -o "${_de_rt_library}"
         DEPENDS "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal"
@@ -461,7 +492,7 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
     set(_de_pt_library "${CMAKE_CURRENT_BINARY_DIR}/pt.metallib")
     set(_de_pt_embed "${CMAKE_CURRENT_BINARY_DIR}/pt_metal.c")
     add_custom_command(OUTPUT "${_de_pt_library}"
-        COMMAND xcrun metal -std=metal3.1
+        COMMAND xcrun ${_de_metal_sdk_args} -std=metal3.1
             "-fmodules-cache-path=${CMAKE_CURRENT_BINARY_DIR}/pt-metal-cache"
             "${DE_ROOT_DIR}/shaders/pathtracer/pt_raygen.metal" -o "${_de_pt_library}"
         DEPENDS "${DE_ROOT_DIR}/shaders/pathtracer/pt_raygen.metal"

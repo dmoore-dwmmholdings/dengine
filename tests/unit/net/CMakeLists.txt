@@ -40,7 +40,8 @@ if(DE_BUILD_TESTS AND TARGET de_net)
         target_compile_definitions(test_net_sim_${_sim_config} PRIVATE
             DE_STATIC
             EXPECT_SHIPPING=$<IF:$<STREQUAL:${_sim_config},shipping>,1,0>)
-        add_test(NAME net_sim_noop_${_sim_config} COMMAND "$<TARGET_FILE:test_net_sim_${_sim_config}>")
+        # The target name, not $<TARGET_FILE>, so a cross build runs it through the emulator.
+        add_test(NAME net_sim_noop_${_sim_config} COMMAND test_net_sim_${_sim_config})
         set_tests_properties(net_sim_noop_${_sim_config} PROPERTIES LABELS "unit;net" TIMEOUT 10)
     endforeach()
 endif()

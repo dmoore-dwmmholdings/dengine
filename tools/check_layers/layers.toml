@@ -109,6 +109,13 @@ paths = ["src/asset"]
 name = "render"
 band = "content"
 paths = ["src/render"]
+headers = ["de_texture.h"]  # DENG-901: the public cooked-texture API (parse DTEX, subresources)
+
+# DENG-936: runtime decode of user PNG and JPEG images (de_image.h), with an optional GPU upload.
+[[module]]
+name = "image"
+band = "content"
+paths = ["src/image"]
 
 # ---------------------------------------------------------------- gameplay
 
@@ -236,6 +243,11 @@ why = "The renderer consumes meshes, textures and materials from the asset syste
 from = "asset"
 to = "gpu"
 why = "GPU-resident asset types (textures, buffers) are created through the RHI (DENG-60: OPTIONAL_DEPS gpu)."
+
+[[allow]]
+from = "image"
+to = "gpu"
+why = "de_image_texture_create uploads a decoded image as a texture through the RHI; de_image.h includes de_gpu.h (DENG-936: OPTIONAL_DEPS gpu)."
 
 [[allow]]
 from = "asset"
@@ -376,7 +388,8 @@ why = "physics, audio and anim never include each other (DENG-2); put the code i
 # Files under examples/ include only public headers (<dengine/de_*.h>), like a game. These
 # entries exempt one file each, with the reason. Remove an entry when its file no longer needs
 # engine internals (the check fails on an entry whose file is gone). None today: DENG-409 gave
-# hello_triangle's shader_glue.c a public API (de_shader.h) and removed it.
+# hello_triangle's shader_glue.c a public API (de_shader.h), and DENG-901 gave ios_sample's
+# sample_texture.c one (de_texture.h).
 
 [[allow]]
 from = "text"

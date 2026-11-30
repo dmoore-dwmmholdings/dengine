@@ -2,6 +2,17 @@
 #define DE_UI_STYLE_TEST_UTIL_H
 #include "ui_test_util.h"
 #include "ui/style/stylesheet_internal.h"
+/* iOS and iPadOS have no OS file watcher (DENG-885), so the hot-reload tests there send the
+ * change notification themselves after each write; elsewhere the OS watcher sends it. */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define STYLE_TEST_NOTIFY_CHANGE(assets, vpath)                                                    \
+    de__asset_reload_on_change((assets), (vpath), DE_WATCH_MODIFIED, false)
+#else
+#define STYLE_TEST_NOTIFY_CHANGE(assets, vpath) ((void)0)
+#endif
 static inline de_result style_install(de_ui *ui, const char *source) {
     de_ui_style_system *state = ui->style;
     /* Isolate cascade tests from the separately verified embedded widget theme. */

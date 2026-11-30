@@ -1,7 +1,7 @@
 // DENG-703: shared cinematic emblem, real font outlines and bounded ray marching.
 import bindless;
 import push_constants;
-struct BrandData { float width,height,time,alpha,text_alpha,pad; uint image,sampler; };
+struct BrandData { float width,height,time,alpha,text_alpha,shine; uint image,sampler; };
 struct SplashVertex { float4 position:SV_Position;float2 uv:TEXCOORD0; };
 float4 brandAtlas(float2 uv,BrandData p){return de_tex2d(p.image).SampleLevel(de_sampler(p.sampler),uv,0);}
 #include "brand_body.slang"

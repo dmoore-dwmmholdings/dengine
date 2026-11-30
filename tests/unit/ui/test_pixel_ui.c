@@ -49,6 +49,58 @@ TEST(ui_pixel, expansion_edges_snap_consistently) {
 }
 #if DE_HAS_RENDER
 #include "render/world/render_world.h"
+#include "render/views_internal.h"
+/* DENG-917: with fit_safe_area the pointer maps through the same rect the image is drawn in. */
+TEST_F(ui_pixel, safe_area_pointer_mapping_uses_render_rect, ui_fx) {
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    ASSERT_EQ(de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_NULL}, &f->device),
+              DE_OK);
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device, .types = f->types},
+                                 &f->renderer),
+              DE_OK);
+    de_view view = de_renderer_main_view(f->renderer);
+    de_pixel_art_settings settings = {.internal_width = 480,
+                                      .internal_height = 270,
+                                      .integer_scale_only = true,
+                                      .fit_safe_area = true};
+    de_view_set_pixel_art(f->renderer, view, &settings);
+    /* Offscreen 1280 x 720; safe rect 62..1218 x 0..700: 2x, 960 x 540 at (160, 80). */
+    de__views_test_safe_area(f->renderer, &(de_window_insets){62, 0, 62, 20});
+    ASSERT_EQ(de_ui_create(
+                  &(de_ui_desc){
+                      .renderer = f->renderer, .view = view, .pixel_art = true, .max_nodes = 8},
+                  &f->ui),
+              DE_OK);
+    ASSERT_TRUE(de_ui__pixel_prepare(f->ui));
+    de_view_frame_info info;
+    ASSERT_TRUE(de_view_layout_info(f->renderer, view, &info));
+    struct de_ui_render *render = f->ui->render;
+    const de_view_frame_info *built = &render->pixel_layout;
+    EXPECT_MEMEQ(&built->content_px, &info.content_px, sizeof info.content_px);
+    EXPECT_FLOAT_EQ(info.content_px.x, 160, 0);
+    EXPECT_FLOAT_EQ(info.content_px.y, 80, 0);
+    /* Corners and a middle point of the image map to internal pixels. */
+    de_vec2 p = de_ui__screen_pointer(f->ui, (de_vec2){160, 80});
+    EXPECT_FLOAT_EQ(p.x, 0, 0);
+    EXPECT_FLOAT_EQ(p.y, 0, 0);
+    p = de_ui__screen_pointer(f->ui, (de_vec2){160 + 2 * 240 + 1, 80 + 2 * 135 + 1});
+    EXPECT_FLOAT_EQ(p.x, 240.5f, 0);
+    EXPECT_FLOAT_EQ(p.y, 135.5f, 0);
+    p = de_ui__screen_pointer(f->ui, (de_vec2){160 + 960, 80 + 540});
+    EXPECT_FLOAT_EQ(p.x, 480, 0);
+    EXPECT_FLOAT_EQ(p.y, 270, 0);
+    /* The inset strip left of the image is outside the internal grid. */
+    p = de_ui__screen_pointer(f->ui, (de_vec2){30, 300});
+    EXPECT_TRUE(p.x < 0);
+    /* New insets: the next prepare follows the new rect. */
+    de__views_test_safe_area(f->renderer, &(de_window_insets){0});
+    ASSERT_TRUE(de_ui__pixel_prepare(f->ui));
+    p = de_ui__screen_pointer(f->ui, (de_vec2){160, 90});
+    EXPECT_FLOAT_EQ(p.x, 0, 0); /* 2x at (160, 90) with zero insets */
+    EXPECT_FLOAT_EQ(p.y, 0, 0);
+    de__views_test_safe_area(f->renderer, NULL);
+}
 TEST_F(ui_pixel, advisory_resize_mismatch_skips_packet_until_matching_extract, ui_fx) {
     de_ui_destroy(f->ui);
     f->ui = NULL;

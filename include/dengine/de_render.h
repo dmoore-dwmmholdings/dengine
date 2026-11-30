@@ -781,6 +781,93 @@ DE_API de_material de_material_create_instance(de_renderer *r, de_material base)
  * default material). Not for asset materials (release their load handles). */
 DE_API void de_material_destroy_instance(de_renderer *r, de_material m);
 
+/* ---------- Layered materials (DENG-935) ----------
+ * The engine model "layered": a Standard base (its base colour, normal, roughness and metallic
+ * parameters and textures) under a stack of up to DE_LAYERED_MAX_LAYERS layers. Each layer has a
+ * colour (x an optional colour texture), a blend, its own roughness, metallic, specular and clear
+ * coat, a coverage (opacity x the layer's channel of the mask texture), and a thin-film
+ * iridescence whose film thickness moves with the view direction, the app's tilt and an optional
+ * pattern texture. The model has no presets: an app or a cooked `.mat.toml` sets the layers.
+ *
+ * Textures (de_layered_material's, or a cooked material's slots `mask`, `layer<i>` and
+ * `pattern<i>`): a mask (linear: R, G, B, A cover layers 0 to 3; none = full coverage), a colour
+ * texture per layer (x the layer's colour), and a pattern per layer (R scales the film, G shifts
+ * its thickness; UVs x pattern_scale). They take the Standard texture slots 5 to 13 (clear coat,
+ * sheen, specular, transmission, thickness), which a layered material does not use.
+ *
+ * Cost per pixel of the resolve (docs/render/layered-material.md): 5 Standard texture fetches,
+ * 1 mask fetch, up to 2 fetches per layer, and one thin-film evaluation (about 30 ALU) per layer
+ * with iridescence > 0; the deferred lighting is Standard's (one specular lobe; the coat is folded
+ * into it). A blended (DE_ALPHA_BLEND) layered material draws in the forward pass as its Standard
+ * base, without layers.
+ */
+#define DE_LAYERED_MAX_LAYERS 4u
+
+/** How a layer's colour combines with the colour below it (then lerped by the coverage). */
+typedef enum de_layer_blend {
+    DE_LAYER_BLEND_MIX = 0,      /**< the layer's colour */
+    DE_LAYER_BLEND_MULTIPLY = 1, /**< below x layer */
+    DE_LAYER_BLEND_ADD = 2,      /**< below + layer */
+    DE_LAYER_BLEND_SCREEN = 3    /**< 1 - (1 - below)(1 - layer) */
+} de_layer_blend;
+
+/** One layer. Ranges are checked by de_layered_material_validate. */
+typedef struct de_material_layer {
+    de_vec4 color;     /**< linear RGB 0..65504, A coverage 0..1 */
+    f32 roughness;     /**< 0..1 */
+    f32 metallic;      /**< 0..1 */
+    f32 specular;      /**< 0..1: dielectric F0 scale */
+    f32 coat;          /**< 0..1: clear coat strength (folded into the specular lobe) */
+    f32 coat_roughness; /**< 0..1 */
+    f32 opacity;       /**< 0..1: scales the coverage */
+    f32 iridescence;   /**< 0..1: thin-film strength (0 skips the film) */
+    f32 iridescence_ior; /**< 1..3 */
+    f32 thickness_min; /**< nm, 0 <= min <= max <= 2000 */
+    f32 thickness_max; /**< nm */
+    f32 pattern_scale; /**< (0, 1024]: the pattern texture's UV scale */
+    u32 blend;         /**< de_layer_blend */
+} de_material_layer;
+
+/** A layer stack. */
+typedef struct de_layered_material {
+    u32 layer_count; /**< 0 to DE_LAYERED_MAX_LAYERS (0: the Standard base alone) */
+    de_material_layer layers[DE_LAYERED_MAX_LAYERS];
+    de_vec2 tilt;    /**< -1..1: the app's tilt (for example a device's attitude), added to the
+                          view in the surface's tangent frame */
+    f32 view_weight; /**< 0..1: how much the real view direction counts (0: the tilt alone) */
+    de_texture mask_tex;                          /**< optional (invalid: full coverage) */
+    de_texture color_tex[DE_LAYERED_MAX_LAYERS];   /**< optional, sRGB */
+    de_texture pattern_tex[DE_LAYERED_MAX_LAYERS]; /**< optional, linear */
+} de_layered_material;
+
+/** No layers, tilt 0, view weight 1; every layer white, roughness 0.5, dielectric, full
+ * coverage, no coat or film, film IOR 1.3 and 100 to 400 nm, pattern scale 1, MIX. */
+DE_API de_layered_material de_layered_material_default(void);
+/** True if `m` is valid; else false with the first problem in `why` (`cap` bytes, nullable). */
+DE_API bool de_layered_material_validate(const de_layered_material *m, char *why, size_t cap);
+/**
+ * The "layered" model, registered on first call from the engine's `material_layered` shader.
+ * Cooked materials with `model = "layered"` render as Standard until this has been called once.
+ * Main thread, between frames.
+ * @return the model; invalid on failure, with the reason in the error context.
+ */
+DE_API de_material_model de_material_model_layered(de_renderer *r);
+/**
+ * Makes material `m` layered with `layers` (validated; copied), or plain Standard again with
+ * NULL (which also clears texture slots 5 to 13). Registers the model if needed. Takes effect at
+ * the next frame. The textures are not kept loaded: keep them while the material uses them. On
+ * a layered material, de_material_set_params leaves the layer textures alone.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT for a bad handle or invalid layers (the error context
+ *         names the field); the registration's error.
+ */
+DE_API de_result de_material_set_layered(de_renderer *r, de_material m,
+                                         const de_layered_material *layers);
+/** Copies `m`'s layers to `out`; false (and `out` the default) if `m` is not layered. */
+DE_API bool de_material_get_layered(de_renderer *r, de_material m, de_layered_material *out);
+/** Sets the tilt of layered material `m` (each clamped to -1..1); cheap, for every frame.
+ * DE_ERR_INVALID_ARGUMENT if `m` is not layered. */
+DE_API de_result de_material_set_tilt(de_renderer *r, de_material m, f32 x, f32 y);
+
 /** Copies model-space pose x inverse-bind matrices. Omitted palettes retain their last pose.
  * Zero joints selects the bind pose. Main-thread PostUpdate; Extract copies an immutable pose
  * for its frame, so later simulation updates cannot affect an already extracted frame.
@@ -817,12 +904,41 @@ typedef struct de_pixel_art_settings {
     de_texture palette_lut; /* optional */
     f32 dither_strength;
     de_vec4 letterbox_color; /**< clear outside the upscaled image; default opaque black */
+    /** DENG-917: fit and centre the image inside the window's safe area (de_window_safe_area)
+     * instead of the whole viewport; see "Viewport and safe area" below. false: unchanged. */
+    bool fit_safe_area;
 } de_pixel_art_settings;
 /** Enables pixel rendering with a copied configuration; NULL disables it. Zero dimensions
  * select 480x270. Rendering ignores render_scale/dynamic resolution and temporal upscalers;
  * output/UI remain at the view's viewport resolution. */
 DE_API void de_view_set_pixel_art(de_renderer *r, de_view v, const de_pixel_art_settings *s);
 DE_API void de_render_set_2d_plane(de_renderer *r, de_plane_2d plane);
+
+/* ---------- Viewport and safe area (DENG-917) ----------
+ * Two ways to keep a pixel-art image clear of notches, rounded corners and the home indicator:
+ *
+ * - de_pixel_art_settings.fit_safe_area: the view's output keeps its viewport, but the image is
+ *   fitted (integer or fractional scale, as integer_scale_only says) and centred inside the part
+ *   of the viewport that is inside de_window_safe_area() of the renderer's window. The rest is
+ *   letterbox_color. The rect is computed again at every Extract, so it follows rotation, resize
+ *   and DE_EV_WINDOW_SAFE_AREA with no call from the game. It applies only to a view that
+ *   renders to the swapchain (zero target); a render-to-texture view or a renderer without a
+ *   window has no insets. When the viewport has no part inside the safe area, the whole
+ *   viewport is used.
+ * - de_view_set_viewport: the game places the view itself.
+ *
+ * Either way de_view_frame_info.content_px (de_view_layout_info, de_renderer_extract_view_info)
+ * is the rect the image is drawn into, and de_ui pointer mapping uses the same rect.
+ */
+/**
+ * Moves view `v` to `viewport`: normalized x, y, w, h of its target (y down), as
+ * de_view_desc.viewport; all zero = the whole target. DE_ERR_INVALID_ARGUMENT (error context
+ * set, view unchanged) for a NULL renderer or viewport, a stale handle, or a viewport that is
+ * not a rectangle inside 0..1. Applies from the next de_renderer_render_frame; it allocates
+ * nothing and rebuilds no pipeline (a view whose internal size follows the viewport resizes its
+ * graph targets, as an output resize does). Main thread.
+ */
+DE_API de_result de_view_set_viewport(de_renderer *r, de_view v, const f32 viewport[4]);
 
 /* DENG-322: immutable view data and forward-pass participants. */
 typedef struct de_view_frame_info {
@@ -1206,6 +1322,12 @@ typedef struct de_render_stats {
     f32 frame_wait_ms;
     /** CPU time inside swapchain acquisition/presentation; zero for offscreen frames. */
     f32 frame_acquire_ms, frame_present_ms;
+    /** DENG-919, written once by de_renderer_create: the pipelines it created, the time pipeline
+     * creation took on the device's thread (the main thread in the host), and how often that
+     * thread's OS event loop was turned between pipelines (iOS only; 0 elsewhere). */
+    u32 create_pipelines;
+    f32 create_pipeline_ms;
+    u32 create_yields;
 } de_render_stats;
 DE_API const de_render_stats *de_renderer_stats(const de_renderer *r);
 

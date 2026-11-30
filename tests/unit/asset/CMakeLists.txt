@@ -99,6 +99,7 @@ endif()
 # dpr:/ and mnt:/. Run under ASan and TSan (labels): untrusted pack bytes, I/O and frame threads.
 if(DE_BUILD_TOOLS)
     de_add_test(NAME asset_pack SOURCES test_dpak_reader.c test_mount.c pack_test_util.h
+                          test_dpak_platform.c
                 LIBS de_asset de_platform de_task de_test_support de_pack_lib de_tp_zstd
                 LABELS unit tsan TIMEOUT 300)
     if(TARGET test_asset_pack)

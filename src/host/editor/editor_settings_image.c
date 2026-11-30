@@ -35,6 +35,18 @@ static const char *name(u32 f) {
         return "BC7";
     case DE_FMT_BC7_SRGB:
         return "BC7 sRGB";
+    case DE_FMT_ASTC_4X4_UNORM:
+        return "ASTC 4x4";
+    case DE_FMT_ASTC_4X4_SRGB:
+        return "ASTC 4x4 sRGB";
+    case DE_FMT_ASTC_6X6_UNORM:
+        return "ASTC 6x6";
+    case DE_FMT_ASTC_6X6_SRGB:
+        return "ASTC 6x6 sRGB";
+    case DE_FMT_ASTC_8X8_UNORM:
+        return "ASTC 8x8";
+    case DE_FMT_ASTC_8X8_SRGB:
+        return "ASTC 8x8 sRGB";
     case DE_FMT_RGBA8_UNORM:
         return "RGBA8";
     case DE_FMT_RGBA8_SRGB:

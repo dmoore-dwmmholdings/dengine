@@ -755,6 +755,21 @@ ID3D12Resource *de__d3d12_buffer_resource(de_gpu_device *d, de_gpu_buffer b) {
     return rec ? DE__GPU_PAYLOAD(d3d12_buffer, rec)->res : NULL;
 }
 
+D3D12_GPU_VIRTUAL_ADDRESS de__d3d12_buffer_address(de_gpu_device *d, de_gpu_buffer b) {
+    de__gpu_buffer *rec = as_d3d12(d) ? de__gpu_get_buffer(d, b) : NULL;
+    return rec && DE__GPU_PAYLOAD(d3d12_buffer, rec)->res ? de__d3d12_buffer_va(rec) : 0;
+}
+
+bool de__d3d12_buffer_pooled(de_gpu_device *d, de_gpu_buffer b) {
+    de__gpu_buffer *rec = as_d3d12(d) ? de__gpu_get_buffer(d, b) : NULL;
+    return rec && DE__GPU_PAYLOAD(d3d12_buffer, rec)->pooled;
+}
+
+u32 de__d3d12_buffer_resource_count(de_gpu_device *d) {
+    d3d12_device *dd = as_d3d12(d);
+    return dd ? de_atomic_load_u32(&dd->buffer_resources, DE_ATOMIC_ACQUIRE) : 0u;
+}
+
 ID3D12Resource *de__d3d12_texture_resource(de_gpu_device *d, de_gpu_texture t) {
     de__gpu_texture *rec = as_d3d12(d) ? de__gpu_get_texture(d, t) : NULL;
     return rec ? DE__GPU_PAYLOAD(d3d12_texture, rec)->res : NULL;

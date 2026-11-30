@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ExportOptions template for `xcodebuild -exportArchive` (DENG-890, docs/ios/testflight.md).
+     tools/ios/archive.sh fills @DE_TEAM@ (DE_IOS_DEVELOPMENT_TEAM) and @DE_METHOD@
+     (app-store-connect for TestFlight; debugging for a development .ipa). Automatic signing:
+     Xcode picks or creates the Apple Distribution certificate and the App Store profile with
+     the Apple ID signed in under Xcode > Settings > Accounts. destination "export" writes the
+     .ipa; the upload is a separate step (altool or Transporter), so no API key is needed here.
+     Never put a key, password or certificate in this file. -->
+<plist version="1.0">
+<dict>
+	<key>method</key>
+	<string>@DE_METHOD@</string>
+	<key>teamID</key>
+	<string>@DE_TEAM@</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
+	<key>destination</key>
+	<string>export</string>
+	<key>uploadSymbols</key>
+	<true/>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+	<key>stripSwiftSymbols</key>
+	<true/>
+</dict>
+</plist>

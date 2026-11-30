@@ -13,6 +13,7 @@
  */
 #include "gpu/d3d12/d3d12_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* WINPIX_EVENT_UNICODE_VERSION (pix3.h): the event data is a UTF-16 string. */
@@ -58,8 +59,22 @@ static ID3D12Object *object_of(de__gpu_kind kind, void *rec) {
     }
 }
 
+/* DENG-417: a sub-allocated buffer keeps its name in its label; the block resource it shares
+ * keeps the block's name. */
+static d3d12_buffer *pooled_buffer(de__gpu_kind kind, void *rec) {
+    if (kind != DE__GPU_BUFFER || !rec)
+        return NULL;
+    d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, (de__gpu_buffer *)rec);
+    return db->pooled ? db : NULL;
+}
+
 void de__d3d12_object_name(de_gpu_device *d, de__gpu_kind kind, void *rec, const char *name) {
     (void)d;
+    d3d12_buffer *pooled = pooled_buffer(kind, rec);
+    if (pooled) {
+        snprintf(pooled->label, sizeof pooled->label, "%s", name ? name : "");
+        return;
+    }
     de__d3d12_set_name(object_of(kind, rec), name);
 }
 
@@ -88,6 +103,11 @@ bool de__d3d12_object_debug_name(de_gpu_device *d, de__gpu_kind kind, u32 id, ch
         break;
     default:
         break;
+    }
+    d3d12_buffer *pooled = pooled_buffer(kind, rec);
+    if (pooled) {
+        snprintf(out, cap, "%s", pooled->label);
+        return pooled->label[0] != '\0';
     }
     ID3D12Object *obj = rec ? object_of(kind, rec) : NULL;
     if (!obj)

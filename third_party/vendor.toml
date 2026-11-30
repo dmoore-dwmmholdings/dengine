@@ -131,22 +131,21 @@ files = [
     "SDL3-3.4.18/wayland-protocols/**",
 ]
 # Not vendored: SDL's own tests and the SDL_test library, examples, docs, and the source trees of
-# platforms the engine does not target (SPEC §3.1: Windows, Linux, macOS). The SDL sources that
-# include headers from these trees do so only under that platform's #ifdef.
+# platforms the engine does not target (SPEC §3.1: Windows, Linux, macOS, iOS and iPadOS). The SDL
+# sources that include headers from these trees do so only under that platform's #ifdef. The
+# ios/ and uikit/ trees are vendored for the iOS and iPadOS host (DENG-884, DENG-886).
 exclude = [
     "SDL3-3.4.18/cmake/test/**",
     "SDL3-3.4.18/src/test/**",
     "SDL3-3.4.18/src/**/android/**",
     "SDL3-3.4.18/src/**/emscripten/**",
     "SDL3-3.4.18/src/**/haiku/**",
-    "SDL3-3.4.18/src/**/ios/**",
     "SDL3-3.4.18/src/**/n3ds/**",
     "SDL3-3.4.18/src/**/ngage/**",
     "SDL3-3.4.18/src/**/ps2/**",
     "SDL3-3.4.18/src/**/psp/**",
     "SDL3-3.4.18/src/**/qnx/**",
     "SDL3-3.4.18/src/**/riscos/**",
-    "SDL3-3.4.18/src/**/uikit/**",
     "SDL3-3.4.18/src/**/vita/**",
     "SDL3-3.4.18/src/video/openvr/**",
 ]
@@ -407,6 +406,21 @@ patches = [
     "patches/0001-ert-hash-defined-behaviour.patch",
     "patches/0002-stdint-includes.patch",
 ]
+
+[[lib]]
+name = "astcenc"
+# ASTC LDR encoder for the texture importer's iOS cooks (DENG-895; SPEC §22 "astc-encoder"). Tools
+# only, C++ behind the importer's C shim tools/cook/importers/texture/texture_astc_enc.cpp
+# (DENG-2 Q1). Arm's reference encoder: invariant builds give the same bits on every host and ISA,
+# which a cook needs. Chosen over the Basis Universal ASTC path, which needs the whole basisu
+# encoder, and over writing an own encoder. Its decompressor is used by the importer tests.
+version = "5.7.1"
+url = "https://github.com/ARM-software/astc-encoder/archive/refs/tags/5.7.1.tar.gz"
+sha256 = "37ff3928c4c156fb3ac0d1adb5df144ff9c5cdbc8a8e1ffeb20229cc7f35c767"
+license = "Apache-2.0"
+license_file = "LICENSE.txt"
+# The codec library only: no command-line tool (astcenccli_*), image loaders, tests or fuzzers.
+files = ["Source/astcenc.h", "Source/astcenc_*.cpp", "Source/astcenc_*.h"]
 
 [[lib]]
 name = "bcdec"

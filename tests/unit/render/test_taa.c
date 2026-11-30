@@ -851,11 +851,19 @@ TEST_F(taa, rendered_view_jitter_resets_motion_and_steady_allocations, taa_scene
     ASSERT_TRUE(de_view_layout_info(f->renderer, f->views[0], &metadata));
     EXPECT_EQ(metadata.internal_width, SCENE_SIZE / 2);
     EXPECT_EQ(metadata.output_width, SCENE_SIZE);
-    for (u32 i = 0; i < 24; ++i)
+    /* DENG-910: the GPU command-list pool grows to the number of lists still in flight. On a
+     * loaded host the GPU retires frames late, so the pool high-water mark (an allocation) moved
+     * into the measured loop. Draining the GPU after each frame pins the in-flight depth in the
+     * warm-up and the measured loop alike; a per-frame allocation still shows. */
+    for (u32 i = 0; i < 24; ++i) {
         scene_frame(f, false);
+        de_gpu_wait_idle(f->device);
+    }
     const de_tracking_stats before = de_tracking_allocator_stats(&f->tracking);
-    for (u32 i = 0; i < 32; ++i)
+    for (u32 i = 0; i < 32; ++i) {
         scene_frame(f, false);
+        de_gpu_wait_idle(f->device);
+    }
     EXPECT_EQ(de_tracking_allocator_stats(&f->tracking).alloc_count, before.alloc_count);
     const de_render_stats *stats = de_renderer_stats(f->renderer);
     u32 temporal_passes = 0;

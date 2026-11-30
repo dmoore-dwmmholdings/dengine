@@ -7,7 +7,8 @@
 #include <string.h>
 static const char *const widget_names[] = {"panel",   "button",   "toggle", "slider", "text",
                                            "image",   "progress", "input",  "scroll", "dropdown",
-                                           "tooltip", "list",     "tabs",   "tree",   "canvas"};
+                                           "tooltip", "list",     "tabs",   "tree",   "canvas",
+                                           "color_picker", "data_grid", "node_graph"};
 static u32 state_bits(const DeUiInteractionState *s) {
     return s ? (s->hovered ? 1u : 0u) | (s->focused ? 2u : 0u) | (s->pressed ? 4u : 0u) |
                    (s->disabled ? 8u : 0u)
@@ -307,6 +308,33 @@ static void resolve(de_ui_style_system *state, de_entity entity) {
                target(property, &node, &style, &text), property_size(property));
     }
 }
+bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de_vec4 *background,
+                               de_vec4 *border_color, de_vec4 *text_color) {
+    if (!ui || !ui->style || !class_name)
+        return false;
+    const de_ui_style_cascade *cascade =
+        cascade_for(ui->style, widget, de_name_from(class_name), 0);
+    DeUiNode node = {0};
+    DeUiStyle style = {.opacity = 1, .text_color = {1, 1, 1, 1}};
+    de_text_style text = {0};
+    bool any = false;
+    for (u32 pending = cascade->mask; pending; pending &= pending - 1u) {
+        const u32 p = de__bitset_ctz64(pending);
+        const de_ui_style_property *property = &de_ui__style_properties[p];
+        if (property->target != DE_UI_TARGET_STYLE || property->kind != DE_UI_PROP_COLOR)
+            continue;
+        de_vec4 *out = !strcmp(property->name, "background")     ? background
+                       : !strcmp(property->name, "border_color") ? border_color
+                       : !strcmp(property->name, "text_color")   ? text_color
+                                                                 : NULL;
+        if (!out)
+            continue;
+        apply_value(ui, property, &cascade->winning[p], &node, &style, &text);
+        memcpy(out, target(property, &node, &style, &text), sizeof *out);
+        any = true;
+    }
+    return any;
+}
 void de_ui__style_tick(de_system_ctx *ctx) {
     de_ui_style_system *state = ctx->user;
     state->entities_restyled = 0;
@@ -380,14 +408,16 @@ void de_ui__style_attach(de_ui *ui) {
         {"scroll", DE_UI_WIDGET_SCROLL},     {"dropdown", DE_UI_WIDGET_DROPDOWN},
         {"tooltip", DE_UI_WIDGET_TOOLTIP},   {"list", DE_UI_WIDGET_LIST},
         {"tabs", DE_UI_WIDGET_TABS},         {"tree", DE_UI_WIDGET_TREE},
-        {"canvas", DE_UI_WIDGET_CANVAS}};
+        {"canvas", DE_UI_WIDGET_CANVAS},     {"color_picker", DE_UI_WIDGET_COLOR_PICKER},
+        {"data_grid", DE_UI_WIDGET_DATA_GRID},
+        {"node_graph", DE_UI_WIDGET_NODE_GRAPH}};
     if (!de_type_find(types, "de_ui_widget_type").id &&
         de_enum_register(types, "de_ui_widget_type", values, DE_UI_STYLE_COUNT(values), false) !=
             DE_OK)
         return;
     static const de_field_info fields[] = {
         DE_FIELD_EX(DeUiWidgetType, type, DE_FK_ENUM, DE_FIELD_SERIALIZE | DE_FIELD_SNAPSHOT,
-                    {0, 14, NULL, "Widget selector tag", "de_ui_widget_type", 0})};
+                    {0, 17, NULL, "Widget selector tag", "de_ui_widget_type", 0})};
     de_type_id id = de_type_find(types, "DeUiWidgetType");
     if (!id.id && de_type_register_ex(types,
                                       &(de_type_desc){.name = "DeUiWidgetType",

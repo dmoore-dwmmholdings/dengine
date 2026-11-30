@@ -6,6 +6,16 @@
  * committed resource would get, but counted in the heap statistics. Transient resources are placed
  * where the render graph says (de__gpu_place_transient_*), without an allocation of their own.
  *
+ * DENG-417, small buffers: a buffer smaller than gpu.d3d12.suballoc_max_bytes (64 KiB by default)
+ * is instead a range of the block resource of a "small" class heap (d3d12_memory.c), at a
+ * 512-byte alignment, so it takes neither a 64 KiB placement nor an ID3D12Resource of its own. Its
+ * `base` is added wherever the buffer is addressed. UPLOAD and READBACK buffers are never in a
+ * barrier, so they are pooled whatever the barrier path. GPU_ONLY buffers are pooled only once
+ * the device has chosen enhanced barriers: those name the block resource and sync whole ranges of
+ * it, which over-synchronizes but stays correct, while legacy barriers keep one state per resource
+ * and two buffers of a block can need different states at once. Acceleration-structure storage
+ * and inputs are never pooled.
+ *
  * Initial states (legacy barriers; enhanced barriers treat them as the COMMON layout): GPU_ONLY
  * resources COMMON, UPLOAD buffers GENERIC_READ, READBACK buffers COPY_DEST. UPLOAD and READBACK
  * buffers stay mapped for their lifetime (b->mapped). Samplers have no D3D12 object: the
@@ -16,6 +26,7 @@
  */
 #include "gpu/d3d12/d3d12_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ---------- Formats ---------- */
@@ -97,6 +108,9 @@ static de_result place_buffer(de_gpu_device *d, de__gpu_buffer *b, const de_gpu_
     if (FAILED(hr))
         return de__d3d12_fail(hr, "d3d12: buffer \"%s\" (%llu bytes)", b->name,
                               (unsigned long long)b->size);
+    de_atomic_fetch_add_u32(&dd->buffer_resources, 1u, DE_ATOMIC_RELAXED);
+    db->base = 0;
+    db->pooled = false;
     de__d3d12_set_name((ID3D12Object *)db->res, b->name);
     if (desc->memory != DE_MEM_GPU_ONLY) {
         /* Persistent mapping. The CPU never reads an upload buffer: empty read range. */
@@ -106,15 +120,53 @@ static de_result place_buffer(de_gpu_device *d, de__gpu_buffer *b, const de_gpu_
         if (FAILED(hr)) {
             ID3D12Resource_Release(db->res);
             db->res = NULL;
+            de_atomic_fetch_sub_u32(&dd->buffer_resources, 1u, DE_ATOMIC_RELAXED);
             return de__d3d12_fail(hr, "d3d12: mapping buffer \"%s\"", b->name);
         }
     }
     return DE_OK;
 }
 
+/* Whether buffer `b` (defaults applied) becomes a range of a small-class block. */
+static bool suballocate(de_gpu_device *d, const de__gpu_buffer *b) {
+    d3d12_device *dd = de__d3d12(d);
+    if ((u32)b->memory > (u32)DE_MEM_READBACK || dd->suballoc_max.id == 0)
+        return false;
+    const i64 max = de_cvar_int(dd->suballoc_max);
+    if (max <= 0 || b->size == 0 || b->size >= (u64)max)
+        return false;
+    if (b->usage & (DE_USAGE_ACCEL_STORAGE | DE_USAGE_ACCEL_INPUT))
+        return false;
+    /* A structured view starts at base / stride: a power-of-two stride up to the alignment. */
+    if (b->stride && ((b->stride & (b->stride - 1u)) || b->stride > DE__D3D12_SUBALLOC_ALIGN))
+        return false;
+    if (b->memory == DE_MEM_GPU_ONLY)
+        return de_atomic_load_u32(&dd->barrier_mode, DE_ATOMIC_ACQUIRE) ==
+               DE__D3D12_BARRIERS_ENHANCED;
+    return true;
+}
+
+static de_result create_pooled(de_gpu_device *d, de__gpu_buffer *b) {
+    d3d12_device *dd = de__d3d12(d);
+    d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, b);
+    de_result r = de__gpu_mem_alloc(d, dd->class_small[b->memory], b->size,
+                                    DE__D3D12_SUBALLOC_ALIGN, DE_MEM_RENDER, &db->alloc);
+    if (r != DE_OK)
+        return DE_FAIL_WRAP(r, "d3d12: memory for small buffer \"%s\"", b->name);
+    db->res = DE__GPU_PAYLOAD(d3d12_heap, db->alloc.heap)->buffer;
+    db->base = db->alloc.offset;
+    db->pooled = true;
+    snprintf(db->label, sizeof db->label, "%s", b->name);
+    if (b->memory != DE_MEM_GPU_ONLY)
+        b->mapped = (u8 *)db->alloc.heap->mapped + db->base;
+    return DE_OK;
+}
+
 de_result de__d3d12_buffer_create(de_gpu_device *d, de__gpu_buffer *b,
                                   const de_gpu_buffer_desc *desc) {
     d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, b);
+    if (suballocate(d, b))
+        return create_pooled(d, b);
     de__gpu_mem_req req;
     DE_TRY(de__d3d12_buffer_requirements(d, desc, &req));
     de_result r =
@@ -136,9 +188,13 @@ de_result de__d3d12_buffer_create_placed(de_gpu_device *d, de__gpu_buffer *b,
 
 void de__d3d12_buffer_destroy(de_gpu_device *d, de__gpu_buffer *b) {
     d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, b);
-    if (db->res)
+    if (db->res && !db->pooled) {
         ID3D12Resource_Release(db->res); /* also unmaps */
+        de_atomic_fetch_sub_u32(&de__d3d12(d)->buffer_resources, 1u, DE_ATOMIC_RELAXED);
+    }
     db->res = NULL;
+    db->pooled = false;
+    db->base = 0;
     b->mapped = NULL;
     de__gpu_mem_free(d, &db->alloc); /* a zero record (placed transient buffer) is ignored */
 }

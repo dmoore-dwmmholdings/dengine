@@ -5,9 +5,11 @@
  *
  * The game's code is the same as in the library build; here it is linked into this executable,
  * and its de_game_get_api() table goes to de_host_run as de_host_desc.static_api. No library is
- * loaded (de_host_desc.game_library stays NULL), and game:/ is this executable's directory.
+ * loaded (de_host_desc.game_library stays NULL), and game:/ is this executable's directory (on
+ * iOS, the .app bundle).
  */
 #include <dengine/de_game.h>
+#include <dengine/de_platform.h>
 
 #include <string.h>
 
@@ -20,7 +22,9 @@
 /* Defined by the game, with DE_GAME_EXPORT. */
 const de_game_api *de_game_get_api(void);
 
-int main(int argc, char **argv) {
+/* The game's real main. On iOS it runs inside UIApplicationMain (DENG-886): main() hands it to
+ * de_platform_run_main, which starts UIKit first. Elsewhere it is called directly. */
+static int de__game_main(int argc, char **argv) {
     de_host_desc desc;
     memset(&desc, 0, sizeof desc);
     desc.static_api = de_game_get_api();
@@ -31,4 +35,8 @@ int main(int argc, char **argv) {
             desc.headless = true;
     }
     return de_host_run(&desc);
+}
+
+int main(int argc, char **argv) {
+    return de_platform_run_main(argc, argv, de__game_main);
 }

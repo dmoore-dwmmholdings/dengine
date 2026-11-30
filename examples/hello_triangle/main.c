@@ -2,12 +2,27 @@
  *
  *   hello_triangle [--backend metal|vulkan|d3d12|default] [--scene triangle|quad] [--frames N]
  *                  [--adapter N] [--offscreen] [--screenshot out.png] [--check]
- *                  [--pack file.dpak] [--assets dir] [--cache-dir dir]
+ *                  [--pack file.dpak] [--assets dir] [--cache-dir dir] [--rotate N]
  *
  * Scene `triangle`: one triangle whose vertices the shader pulls from a bindless buffer, with its
  * colour in the push constants. Scene `quad`: a checker texture, uploaded through an UPLOAD buffer
  * and de_gpu_cmd_copy_buffer_to_texture, sampled through bindless texture and sampler indices.
  * Shaders are `shader` assets (assets.toml), cooked in-process in SOURCE mode or read from a pack.
+ *
+ * iOS and iPadOS (DENG-886): the same program as an app bundle. It reads its shaders from the
+ * pack in the bundle (game:/hello.dpak, cooked on the build host), draws the quad scene by
+ * default, pauses while the app is in the background, and prints "hello_triangle: done" when it
+ * exits after --frames N (tools/ios/sim_smoke.sh). Arguments come from `xcrun simctl launch`.
+ * The iOS simulator's Metal device is below the Base tier (Apple GPU family 2, argument buffers
+ * tier 1: no bindless), so there the program only clears each swapchain image, in a colour that
+ * changes every frame. That still checks the window, the CAMetalLayer swapchain at native scale,
+ * the frame loop and the lifecycle; the quad scene needs a device (A14 or later).
+ *
+ * Rotation (DENG-888): simctl cannot rotate a simulator, so `--rotate N` makes the program do it
+ * through the public API: at frame N it allows landscape only (de_window_set_orientations), at
+ * frame 2N portrait only. It prints the orientation, the window size and the safe-area insets
+ * (points and pixels) at start and on every orientation or safe-area event; sim_smoke.sh takes
+ * a screenshot for each orientation from those lines.
  *
  * Exit status: 0 done, 1 failure (any error logged, or a --check pixel differs), 2 usage,
  * 77 the backend, a Base-tier device or a display is not available here (CTest: skipped).
@@ -27,10 +42,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define HELLO_IOS 1 /* an app bundle: no source tree, shaders from game:/hello.dpak */
+#define HELLO_IOS_SIMULATOR TARGET_OS_SIMULATOR
+#else
+#define HELLO_IOS 0
+#define HELLO_IOS_SIMULATOR 0
+#endif
+
 #define FRAMES_IN_FLIGHT 2u
 #define OFFSCREEN_SIZE   256u /* the --offscreen target; the --check pixels assume it */
 #define EXIT_SKIP        77
 #define WAIT_NS          (120ull * 1000000000ull)
+#define PAUSED_SLEEP_NS  (50ull * 1000000ull) /* the pump interval while in the background */
 
 #if defined(DE_DEBUG) || defined(DE_DEV)
 #define HELLO_VALIDATION true /* the backend's API validation (Vulkan layer, D3D12 debug layer) */
@@ -43,6 +70,7 @@ typedef struct options {
     bool quad, offscreen, check;
     u32 frames;  /* 0 = until the window closes */
     u32 adapter; /* 0 = the best one that meets the Base tier; n = the n-th (de_gpu_device_desc) */
+    u32 rotate;  /* DENG-888: landscape at frame N, portrait at 2N; 0 = never */
     const char *screenshot, *pack, *assets, *cache_dir;
 } options;
 
@@ -53,6 +81,7 @@ typedef struct app {
     de_load_handle load;
     const char *cache_root; /* "hcache" (--cache-dir) or "cache" */
     bool platform;
+    bool clear_only; /* iOS simulator: below the Base tier, clear the swapchain only */
     de_window window;
     de_gpu_device *d;
     de_gpu_backend backend;
@@ -86,18 +115,51 @@ static int fail(const char *what) {
     return e != NULL && e->result == DE_ERR_UNSUPPORTED ? EXIT_SKIP : 1;
 }
 
+static const char *orientation_name(de_orientation o) {
+    switch (o) {
+    case DE_ORIENTATION_PORTRAIT:
+        return "portrait";
+    case DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN:
+        return "portrait_upside_down";
+    case DE_ORIENTATION_LANDSCAPE_LEFT:
+        return "landscape_left";
+    case DE_ORIENTATION_LANDSCAPE_RIGHT:
+        return "landscape_right";
+    default:
+        return "unknown";
+    }
+}
+
+/* DENG-888: one line with the orientation, the window size and the safe-area insets. */
+static void print_window(const app *a, const char *why) {
+    u32 pw = 0, ph = 0, vw = 0, vh = 0;
+    de_window_size_pixels(a->window, &pw, &ph);
+    de_window_size_points(a->window, &vw, &vh);
+    const de_window_insets px = de_window_safe_area(a->window);
+    const de_window_insets pt = de_window_safe_area_points(a->window);
+    printf("hello_triangle: orientation %s (%s): size %ux%u px, %ux%u pt; safe area (l,t,r,b) "
+           "%u,%u,%u,%u pt, %u,%u,%u,%u px\n",
+           orientation_name(de_window_orientation(a->window)), why, pw, ph, vw, vh, pt.left,
+           pt.top, pt.right, pt.bottom, px.left, px.top, px.right, px.bottom);
+}
+
 static int usage(const char *bad) {
     fprintf(stderr,
             "hello_triangle: bad argument '%s'\nusage: hello_triangle [--backend "
             "metal|vulkan|d3d12|default] [--scene triangle|quad] [--frames N] "
             "[--adapter N] [--offscreen] [--screenshot out.png] [--check] [--pack file.dpak] "
-            "[--assets dir] [--cache-dir dir]\n",
+            "[--assets dir] [--cache-dir dir] [--rotate N]\n",
             bad);
     return 2;
 }
 
 static int parse(int argc, char **argv, options *o) {
+#if HELLO_IOS
+    o->assets = NULL; /* the source tree is not on the device */
+    o->quad = true;
+#else
     o->assets = HELLO_ASSET_DIR;
+#endif
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "--offscreen") == 0) {
@@ -125,6 +187,8 @@ static int parse(int argc, char **argv, options *o) {
             o->quad = strcmp(v, "quad") == 0;
         } else if (strcmp(a, "--frames") == 0) {
             o->frames = (u32)strtoul(v, NULL, 10);
+        } else if (strcmp(a, "--rotate") == 0) {
+            o->rotate = (u32)strtoul(v, NULL, 10);
         } else if (strcmp(a, "--adapter") == 0) {
             o->adapter = (u32)strtoul(v, NULL, 10);
         } else if (strcmp(a, "--screenshot") == 0) {
@@ -162,12 +226,12 @@ static int load_assets(app *a) {
         return fail("de_fs_init");
     }
     a->cache_root = a->o.cache_dir != NULL ? "hcache" : "cache";
-    if (de_fs_mount("hello", a->o.assets, 0, 0) != DE_OK)
+    if (a->o.assets != NULL && de_fs_mount("hello", a->o.assets, 0, 0) != DE_OK)
         return fail("mounting the asset directory");
     char decache[32];
     snprintf(decache, sizeof decache, "%s:/decache", a->cache_root);
     de_asset_system_desc ad = {.tasks = a->tasks, .io_threads = 1, .cache_dir = decache};
-    ad.mode = a->o.pack != NULL ? DE_ASSET_MODE_PACKED : DE_ASSET_MODE_SOURCE;
+    ad.mode = a->o.pack != NULL || HELLO_IOS ? DE_ASSET_MODE_PACKED : DE_ASSET_MODE_SOURCE;
     if (de_asset_system_create(&ad, &a->assets) != DE_OK)
         return fail("de_asset_system_create");
     /* The `shader` type (de_shader.h): in Debug and Dev builds with the tools it cooks .slang
@@ -185,6 +249,10 @@ static int load_assets(app *a) {
         if (de_fs_mount("hpack", dir, 0, 0) != DE_OK ||
             de_asset_pack_mount(a->assets, vpath, 0) != DE_OK)
             return fail("mounting --pack");
+    } else if (HELLO_IOS) {
+        /* The pack in the bundle; game:/ is the bundle (de_fs_init). */
+        if (de_asset_pack_mount(a->assets, "game:/hello.dpak", 0) != DE_OK)
+            return fail("mounting game:/hello.dpak");
     } else {
 #if DE_HAS_COOKER /* Debug and Dev builds with the tools: the in-process cooker */
         if (de_asset_manifest_load(a->assets, "hello:/assets.toml") != DE_OK)
@@ -325,14 +393,27 @@ static int make_quad(app *a) {
 static void record_scene(app *a, de_gpu_cmd *c, de_gpu_texture target) {
     de_gpu_attachment color = {
         .texture = target, .clear = true, .clear_color = {0.2f, 0.4f, 0.6f, 1.0f}, .store = true};
+    if (a->clear_only) { /* a colour that moves every frame: the frames are presented */
+        const f32 t = (f32)(a->frame % 120u) / 119.0f;
+        color.clear_color[0] = 0.2f + 0.6f * t;
+        color.clear_color[2] = 0.8f - 0.6f * t;
+        de_gpu_cmd_begin_render(c, &color, 1, NULL);
+        de_gpu_cmd_end_render(c);
+        return;
+    }
     de_gpu_cmd_begin_render(c, &color, 1, NULL);
     de_gpu_cmd_set_pipeline(c, a->pipe);
     if (a->o.quad) {
+        /* A square quad, 75% of the target's shorter side, at the target's current size (a
+         * resize or rotation updates a->width and a->height). A square target (--check) gets
+         * 0.75 on both axes. */
+        const f32 w = (f32)(a->width ? a->width : 1u), h = (f32)(a->height ? a->height : 1u);
+        const f32 side = 0.75f * (w < h ? w : h);
         const struct {
             u32 tex, smp;
-            f32 scale;
+            f32 scale_x, scale_y;
         } pc = {de_gpu_texture_bindless(a->d, a->tex, 0, false),
-                de_gpu_sampler_bindless(a->d, a->smp), 0.75f};
+                de_gpu_sampler_bindless(a->d, a->smp), side / w, side / h};
         de_gpu_cmd_push_constants(c, &pc, sizeof pc);
         de_gpu_cmd_draw(c, 6, 1, 0, 0);
     } else {
@@ -462,6 +543,11 @@ static int run(app *a) {
                                                   : DE_WINDOW_SURFACE_NONE;
         if (de_window_create(&wd, &a->window) != DE_OK)
             return fail("de_window_create");
+        u32 pw = 0, ph = 0, vw = 0, vh = 0;
+        de_window_size_pixels(a->window, &pw, &ph);
+        de_window_size_points(a->window, &vw, &vh);
+        printf("hello_triangle: window %ux%u pixels, %ux%u points (scale %.2f)\n", pw, ph, vw, vh,
+               vw > 0 ? (double)pw / (double)vw : 0.0);
     }
     char pipecache[32];
     snprintf(pipecache, sizeof pipecache, "%s:/pipelines", a->cache_root);
@@ -480,7 +566,13 @@ static int run(app *a) {
     if (!tier.base_ok) {
         fprintf(stderr, "hello_triangle: %s is below the Base tier: %s\n", caps->device_name,
                 tier.base_reason_count > 0 ? tier.base_reasons[0] : "?");
-        return EXIT_SKIP;
+#if HELLO_IOS_SIMULATOR
+        if (!a->o.offscreen) {
+            printf("hello_triangle: clear-only frames on the iOS simulator\n");
+            a->clear_only = true;
+        } else
+#endif
+            return EXIT_SKIP;
     }
     a->fence = de_gpu_fence_create(a->d, 0);
     if (a->o.offscreen) {
@@ -499,22 +591,56 @@ static int run(app *a) {
     }
     if (!DE_HANDLE_VALID(a->fence) || !(DE_HANDLE_VALID(a->offscreen) || DE_HANDLE_VALID(a->sc)))
         return fail("creating the render target");
-    if ((rc = make_pipeline(a)) != 0 || (rc = a->o.quad ? make_quad(a) : make_triangle(a)) != 0)
+    if (!a->clear_only &&
+        ((rc = make_pipeline(a)) != 0 || (rc = a->o.quad ? make_quad(a) : make_triangle(a)) != 0))
         return rc;
 
-    bool quit = false;
+    if (a->platform)
+        print_window(a, "start");
+    bool quit = false, paused = false;
     for (u32 n = 0; !quit && (a->o.frames == 0 || n < a->o.frames); ++n) {
+        if (a->platform && a->o.rotate != 0 && (n == a->o.rotate || n == 2u * a->o.rotate)) {
+            const bool land = n == a->o.rotate;
+            printf("hello_triangle: requesting %s\n", land ? "landscape" : "portrait");
+            if (de_window_set_orientations(a->window, land ? DE_ORIENTATIONS_LANDSCAPE
+                                                           : DE_ORIENTATIONS_PORTRAIT) != DE_OK)
+                return fail("de_window_set_orientations");
+        }
         de_app_event ev[16];
         u32 count = a->platform ? de_platform_pump(ev, 16) : 0u;
         for (u32 i = 0; i < count; ++i) {
-            if (ev[i].kind == DE_EV_QUIT || ev[i].kind == DE_EV_WINDOW_CLOSE)
+            if (ev[i].kind == DE_EV_QUIT || ev[i].kind == DE_EV_WINDOW_CLOSE ||
+                ev[i].kind == DE_EV_APP_TERMINATING)
                 quit = true;
+            /* iOS: no GPU work in the background (the OS may end an app that renders there). */
+            /* UIKit can report a change more than once (app and scene): act on changes only. */
+            if (ev[i].kind == DE_EV_APP_BACKGROUND && (ev[i].a != 0) != paused) {
+                paused = ev[i].a != 0;
+                if (paused)
+                    de_gpu_wait_idle(a->d);
+                printf("hello_triangle: %s\n", paused ? "paused (background)" : "resumed");
+            }
+            if (ev[i].kind == DE_EV_LOW_MEMORY)
+                printf("hello_triangle: low memory warning\n");
+            if (ev[i].kind == DE_EV_WINDOW_SAFE_AREA)
+                print_window(a, "safe area changed");
+            if (ev[i].kind == DE_EV_WINDOW_ORIENTATION) {
+                char why[48];
+                snprintf(why, sizeof why, "rotated from %s",
+                         orientation_name((de_orientation)ev[i].b));
+                print_window(a, why);
+            }
             if (ev[i].kind == DE_EV_WINDOW_RESIZED && ev[i].a > 0 && ev[i].b > 0) {
                 a->width = ev[i].a;
                 a->height = ev[i].b;
                 if (de_gpu_swapchain_resize(a->d, a->sc, a->width, a->height) != DE_OK)
                     return fail("de_gpu_swapchain_resize");
             }
+        }
+        if (paused && !quit) {
+            de_sleep_ns(PAUSED_SLEEP_NS);
+            --n; /* a paused frame is not one of the --frames */
+            continue;
         }
         if ((rc = frame(a, a->o.frames != 0 && n + 1u == a->o.frames)) != 0)
             return rc;
@@ -548,8 +674,12 @@ static void shutdown(app *a) {
     de_fs_shutdown();
 }
 
-int main(int argc, char **argv) {
+/* The program; on iOS it runs inside UIApplicationMain (de_platform_run_main). */
+static int hello_main(int argc, char **argv) {
     static app a; /* zeroed */
+#if HELLO_IOS
+    setvbuf(stdout, NULL, _IOLBF, 0); /* the simulator's console is not a terminal */
+#endif
     int rc = parse(argc, argv, &a.o);
     if (rc != 0)
         return rc;
@@ -565,5 +695,10 @@ int main(int argc, char **argv) {
     de_log_shutdown();
     if (rc == 0)
         printf("hello_triangle: done\n");
+    fflush(stdout);
     return rc;
+}
+
+int main(int argc, char **argv) {
+    return de_platform_run_main(argc, argv, hello_main);
 }

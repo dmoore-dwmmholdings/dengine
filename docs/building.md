@@ -46,6 +46,21 @@ cmake --preset dev -DDE_SANITIZE=address        # a preset plus one extra cache 
 cmake --list-presets=all                        # the presets this host can use
 ```
 
+### Parallel runs and shared resources
+
+`ctest -j` runs most tests at the same time. Some tests share a resource, so CTest keeps them apart:
+
+- Metal goldens (`golden.metal.*`) hold the resource lock `de_golden_metal_gpu`. Only one runs at
+  a time; other tests still run beside it. With `MTL_SHADER_VALIDATION=1` and several Metal
+  goldens on the GPU at once, frames could lose their CSM shadows and fail FLIP (DENG-906).
+- Strict timing checks are in separate tests with the label `bench` that run only in `Release`
+  and `Shipping` (`ctest -C Release -L bench` on an idle host). The default tests use a loaded
+  budget. Examples: `ui_style_strict` (DENG-903) and `audio_streaming_strict`, the 8x streaming
+  pace (DENG-906) plus zero-underrun 1x playback (DENG-910; the default allows 1% underrun
+  blocks), and `text_shape_cache_strict` (DENG-910). `render_taa` drains the GPU each frame
+  in its steady-allocation loop, because the command-list pool grows while a loaded host retires
+  frames late.
+
 ## Prerequisites
 
 Every host needs:
@@ -85,6 +100,7 @@ that can use it (a `condition` on the host system), so `cmake --list-presets` on
 | Windows MSVC | `windows-msvc-debug`, `windows-msvc-release` | Windows | none (`cl` from the VS prompt) | portability check |
 | Windows headless | `windows-headless-release` | Windows | none (`clang-cl`) | `DE_HEADLESS=ON` (server) |
 | Windows cross | `windows-xwin-debug`, `windows-xwin-dev` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
+| iOS / iPadOS | `ios-sim-debug`, `ios-sim-dev`, `ios-device-debug`, `ios-device-release` | macOS | `ios-simulator-arm64.cmake`, `ios-arm64.cmake` | build only: no tests or tools; see [iOS and iPadOS](#ios-and-ipados) |
 | Host alias | `dev` | macOS | `macos-arm64.cmake` | same settings as `macos-dev`, built in `build/dev/` |
 
 `dev` is the host-native Dev preset of the agent build host, which is macOS. On Linux, use
@@ -215,6 +231,374 @@ cmake --build build/linux-sysroot-dev
 
 The output is a Linux program. Run the tests on Linux or in CI.
 
+### iOS and iPadOS
+
+DENG-885 and DENG-886. A macOS host with Xcode (the iOS SDK and the simulator runtimes) builds
+for iOS 17 and later, iPhone and iPad in one bundle (`UIDeviceFamily` 1 and 2), arm64 only.
+
+| Preset | Toolchain | SDK | Output |
+|---|---|---|---|
+| `ios-sim-debug`, `ios-sim-dev` | `cmake/toolchains/ios-simulator-arm64.cmake` | `iphonesimulator` | simulator `.app`, signed ad hoc |
+| `ios-device-debug`, `ios-device-release` | `cmake/toolchains/ios-arm64.cmake` | `iphoneos` | device `.app`, unsigned |
+| `ios-device-signed-debug`, `ios-device-signed-release` | `cmake/toolchains/ios-arm64.cmake` | `iphoneos` | device `.app`, signed for development ([`ios/signing.md`](ios/signing.md)) |
+
+```sh
+cmake --preset dev && cmake --build --preset dev   # the host build: de-cook cooks the iOS packs
+cmake --preset ios-sim-debug && cmake --build --preset ios-sim-debug
+tools/ios/sim_smoke.sh                             # or: ninja -C build/ios-sim-debug ios_sim_smoke
+cmake --preset ios-device-debug && cmake --build --preset ios-device-debug
+```
+
+**Generator.** The iOS presets use Ninja, like every other preset, and CMake's own iOS support
+(`CMAKE_SYSTEM_NAME iOS`). The Xcode generator is multi-config, and the build types that this
+engine sets from `CMAKE_BUILD_TYPE` (Dev, Shipping) and the build-time cook of
+`de_add_game(ASSETS)` need a single-config generator. Ninja also keeps the iOS build the same
+as the macOS build, so a change that breaks one is visible in the other. An Xcode project for
+on-device debugging can come later. Device signing works with Ninja through a one-file Xcode
+stub project ([`ios/signing.md`](ios/signing.md), DENG-890).
+
+**What the build makes.**
+
+- `de_add_game()` builds the static form on iOS for every build type (iOS does not load code at
+  run time), as a flat bundle `<game dir>/<name>.app`, with `game.toml` in the bundle. The bundle
+  is `game:/` at run time. The generated `main()` calls `de_platform_run_main()`, which starts
+  `UIApplicationMain` through SDL3 and then runs the game. The process exits when the game's
+  main function returns (SDL3 alone would leave the app running with no loop).
+- `de_ios_bundle()` (`cmake/DeIos.cmake`) makes any executable a bundle: an `Info.plist` from
+  `cmake/ios/Info.plist.in`, a compiled asset catalog (the app icon), the launch screen, an
+  entitlements file, the `RESOURCES` files at the bundle root, the `RESOURCE_DIRS` trees, and the signature. See
+  "iOS packaging" below.
+- With `ASSETS`, `de_add_game()` cooks the manifest with the host `de-cook` in every iOS build
+  type and puts `<PACK_NAME>.dpak` and the manifest in the bundle. Pass bundle options with
+  `IOS_BUNDLE`.
+- `examples/hello_triangle` is the sample: `hello_triangle.app` renders full screen at the
+  device's native scale (@3x on iPhone, @2x on iPad). On a device at the Base tier (A14 and
+  later) it draws the textured quad scene from `hello.dpak` in the bundle. The iOS simulator's
+  Metal device is below the Base tier (no Metal 3, argument buffers tier 1), so there the sample
+  draws clear-only frames (an animated colour) through the same swapchain. It reads nothing from
+  the source tree.
+
+**Shaders and packs (DENG-893).** A cross build has no cooker (Slang runs on the build host),
+so it cannot cook in-process. It runs the host tools from the build that `DE_HOST_TOOLS_DIR`
+names (default in the presets: `build/dev`; any macOS build directory that has built `de-cook`
+and `de-engine-shaders`). `cmake/DeHostTools.cmake` finds them (`de_host_tool()`) and sets
+`DE_HOST_COOK_ENV`, the command prefix that runs a host tool with `SDKROOT` set to the iOS SDK
+and `IPHONEOS_DEPLOYMENT_TARGET` set: Slang calls the Metal compiler without a target triple,
+so the metallibs it writes are for iOS (`air64-apple-ios17.0.0`, or `...-simulator` in a
+simulator build), not macOS. The cook cache key holds the platform and, for an iOS platform,
+`IPHONEOS_DEPLOYMENT_TARGET` (the Metal target; DENG-895), but not `SDKROOT`, so each cross
+build still keeps its own cache (`<game>_decache_<sdk>` in its binary dir), never the host's.
+
+- Game packs: `de_add_game(ASSETS)` cooks with the host `de-cook` in every build type, because
+  the iOS app cannot cook at run time: `--platform ios` for the device, `--platform
+  ios-simulator` for the simulator (DENG-895). The pack header has the platform, and an iOS app
+  refuses a pack cooked for another platform (also the other iOS one). Without `SDKROOT`,
+  `de-cook --platform ios|ios-simulator` sets it with `xcrun --sdk iphoneos|iphonesimulator`, and
+  sets `IPHONEOS_DEPLOYMENT_TARGET` to 17.0 when it is unset.
+- Textures: an iOS cook stores the compressed textures as ASTC LDR (Arm's astc-encoder,
+  `third_party/astcenc`), where a desktop cook stores BC. sRGB colour textures (BC1, BC3, BC7)
+  become ASTC sRGB; linear BC7, BC4 masks and BC5 normal maps become ASTC UNORM (BC4 stores r in
+  r, g and b; BC5 stores r and g, b 0). The block is 4x4 (8 bits a texel, about the quality of
+  BC7); the texture setting `astc_block = "6x6"` or `"8x8"` trades quality for size, and desktop
+  cooks ignore it. HDR textures and environments (BC6H on desktop) become RGBA16F, because ASTC
+  HDR is not in every Apple GPU family. Every Apple GPU from the A8 (`MTLGPUFamilyApple2`) samples
+  ASTC LDR, the iOS simulator on Apple silicon too; the Metal backend refuses an ASTC texture on
+  a GPU without it. A KTX2 source that is already BC cannot be cooked for iOS. The encode uses
+  `quality` (`fast`, `normal`, `high`: astcenc presets fast, medium, thorough) and is the same
+  for any number of cook threads. `examples/ios_sample` loads its texture as ASTC and logs
+  `ios_sample: texture ready: ASTC_4X4_SRGB ...` (CTest `ios_sim.ios_sample.astc_texture`). It
+  reads the cooked blob with the public `include/dengine/de_texture.h` (DENG-901), which code
+  without a renderer can use to parse a cooked texture and upload its mips with de_gpu. At engine create the host mounts every `*.dpak` in `game:/` (the bundle root) and
+  logs `mounted N pack(s) from game:/`.
+- Engine shaders: the renderer's Slang shaders are cooked by the host `de-engine-shaders` and
+  embedded in the binary, the same as on macOS.
+- The engine's own Metal sources (ray tracing and path tracing in `src/render`) are compiled with
+  `xcrun -sdk iphonesimulator|iphoneos metal` and the iOS deployment target.
+- Without the host tools, configure warns, the game has no pack and the renderer has no embedded
+  shaders. Build the host first: `cmake --build --preset dev --target de-cook
+  de_engine_shaders_tool`.
+
+The simulator mounts the packs, but below the Base tier it makes no pipelines from them.
+
+**Platform layer.** SDL3's UIKit backend gives the window (always full screen, borderless, at
+the screen's native scale with `SDL_WINDOW_HIGH_PIXEL_DENSITY`) and the `CAMetalLayer` that the
+Metal swapchain draws to. iOS always presents in sync with the display, ProMotion included
+(`CADisableMinimumFrameDurationOnPhone` is in the `Info.plist`). macOS-only APIs are behind
+`TARGET_OS_OSX`. On iOS there is no file watching.
+
+**App lifecycle.** The platform reports `DE_EV_APP_BACKGROUND` (`a` = 1 leaving the
+foreground, 0 back), `DE_EV_APP_TERMINATING` and `DE_EV_LOW_MEMORY`. SDL3 sends these from the
+UIKit callbacks to event watches only, so the platform layer watches for them. A callback set
+with `de_platform_set_app_event_callback()` gets them synchronously, inside the UIKit callback,
+before iOS can suspend the app; events that the callback does not handle come out of
+`de_platform_pump()`. The host main loop sets that callback: it waits for the GPU and pauses
+on `a` = 1 (it pumps events only, every 50 ms), resumes on `a` = 0, quits on terminate, and
+frees unused assets on low memory. Engine services can hook these through the host's
+lifecycle hooks (`de__loop_add_lifecycle_hook`, `src/host/loop_internal.h`): a save service
+flushes there, inside the UIKit callback. Pause and resume were checked on the simulator by
+hand (`xcrun simctl launch <udid> com.apple.Preferences`, then launch the app again); the unit
+tests cover the event paths.
+
+**Signing.** Simulator bundles are signed ad hoc (`codesign --sign -`) after the link: the
+simulator does not launch an unsigned app. Device bundles are unsigned unless
+`DE_IOS_DEVELOPMENT_TEAM` is set (the `ios-device-signed-*` presets): then Xcode's automatic
+signing provisions them for that team, with the entitlements (DENG-890,
+[`ios/signing.md`](ios/signing.md)). Simulator runs: `tools/ios/sim_run.sh`; device installs:
+`tools/ios/device_install.sh`; TestFlight: [`ios/testflight.md`](ios/testflight.md).
+
+#### iOS packaging (DENG-889)
+
+`de_add_game()` passes its `IOS_BUNDLE` arguments to `de_ios_bundle()`; other platforms ignore
+them, so one `de_add_game` call serves every platform:
+
+```cmake
+de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml ASSETS assets.toml
+            IOS_BUNDLE DISPLAY_NAME "My Game" DEVICE_FAMILY both
+                       ORIENTATIONS portrait landscape_left landscape_right
+                       LAUNCH_STORYBOARD "${DE_ROOT_DIR}/cmake/ios/LaunchScreen.storyboard")
+```
+
+**Resource directories (DENG-916).** `RESOURCES` copies files flat to the bundle root. A game that
+reads `game:/data/layout.toml` or `game:/assets/...`, as on desktop, uses `RESOURCE_DIRS <dir>...`
+(in `IOS_BUNDLE` too): each directory tree is copied into the bundle root after the link and
+before signing, so the signature covers it and no second signing step is needed. A relative
+directory keeps its path (`data/strings` becomes `<app>/data/strings`); an absolute directory is
+copied under its last name (`/x/staged/data` becomes `<app>/data`). Files added or removed need a
+CMake re-run, a changed file relinks. The CTest check `ios_resource_dirs` (label `check`, macOS)
+builds a tiny simulator bundle and verifies the nested files and the signature; it launches nothing.
+
+```cmake
+de_add_game(NAME my_game SOURCES game.c IOS_BUNDLE RESOURCE_DIRS data assets)
+```
+
+| `de_ios_bundle` option | Default | `Info.plist` key |
+|---|---|---|
+| `BUNDLE_ID` | `<DE_IOS_BUNDLE_ID_PREFIX>.<target>` (prefix `com.dengine`) | `CFBundleIdentifier` |
+| `DISPLAY_NAME` | the target name | `CFBundleDisplayName` |
+| `VERSION`, `BUILD_NUMBER` | `DE_IOS_VERSION` (`1.0.0`), `DE_IOS_BUILD_NUMBER` (`1`) | `CFBundleShortVersionString`, `CFBundleVersion` |
+| `DEVICE_FAMILY iphone\|ipad\|both` | `both` | `UIDeviceFamily` |
+| `ORIENTATIONS ...` | `game.toml` `[window] orientations`, else `DE_IOS_ORIENTATIONS` (portrait, landscape left and right) | `UISupportedInterfaceOrientations` |
+| `IPAD_ORIENTATIONS ...` | `game.toml` `[window] orientations`, else `DE_IOS_IPAD_ORIENTATIONS` (all four) | `UISupportedInterfaceOrientations~ipad` |
+| `REQUIRES_FULLSCREEN ON\|OFF` | `game.toml` `[window] requires_fullscreen`, else off | `UIRequiresFullScreen` (written only when true) |
+| `GAME_TOML <file>` | the `GAME_TOML` of `de_add_game()` | none: the file `[window]` is read from |
+| `ASSET_CATALOG <dir>\|NONE` | `cmake/ios/Assets.xcassets` | `CFBundleIcons` (from `actool`) |
+| `APP_ICON` | `AppIcon` | the icon set in the catalog |
+| `LAUNCH_STORYBOARD <file>` | none: the `UILaunchScreen` keys | `UILaunchStoryboardName` |
+| `INFO_PLIST <file>` | `cmake/ios/Info.plist.in` | the template |
+| `ENTITLEMENTS <file>` | `cmake/ios/Entitlements.plist.in` | not in the plist |
+| `RESOURCES ...` | none | files at the bundle root |
+
+Orientation names are `portrait`, `portrait_upside_down`, `landscape_left` and
+`landscape_right`, plus the shorthands `landscape` (left and right) and `all` (four), the same
+names as `game.toml`.
+
+**`game.toml` and the plist (DENG-897).** `de_add_game()` hands its `GAME_TOML` to
+`de_ios_bundle()`, which reads `[window] requires_fullscreen` and `orientations` at configure
+time (and re-runs configure when the file changes). So one file drives the run-time defaults and
+the plist. For each value the first of these that is set wins: the `de_ios_bundle()` argument
+(`REQUIRES_FULLSCREEN`, `ORIENTATIONS`, `IPAD_ORIENTATIONS`), then `game.toml`, then the default
+(`requires_fullscreen = false`, as at run time, and the `DE_IOS_*` lists). A `game.toml`
+`orientations` list goes to the iPhone and the iPad keys alike; iOS never rotates an iPhone to
+upside-down portrait. `UIRequiresFullScreen` is written only when true, with a configure warning:
+iPadOS 26 deprecates it. `de_window_set_orientations()` can only narrow the plist list, so list
+every orientation the game will ask for. A custom `INFO_PLIST` template gets
+`@DE_IOS_REQUIRES_FULLSCREEN_XML@` for the key. The check `ios_plist_window_keys`
+(`ctest -L check`) covers the default, `requires_fullscreen = true`, `landscape`, `all` and the
+overrides.
+
+- **Info.plist.** CMake configures the template (`@DE_IOS_...@` variables) into
+  `<target>_ios/Info.base.plist`. The build merges `actool`'s partial plist (the icon keys) into
+  it with `PlistBuddy`, checks the result with `plutil -lint`, and copies it into the bundle.
+  A custom template must keep the `@...@` keys it needs.
+- **Asset catalog.** `actool` compiles the catalog for the device family and the deployment
+  target into `Assets.car` and the icon PNGs. The default catalog has a placeholder 1024 pt
+  `AppIcon` and the `LaunchBackground` colour. Give a game its own catalog with an `AppIcon`
+  icon set (one 1024x1024 PNG is enough for iOS 17).
+- **Launch screen.** With `LAUNCH_STORYBOARD`, `ibtool` compiles it to
+  `<name>.storyboardc` in the bundle. Without it, the `Info.plist` has a `UILaunchScreen`
+  dictionary that uses `LaunchBackground` from the catalog (or an empty one with
+  `ASSET_CATALOG NONE`). `cmake/ios/LaunchScreen.storyboard` is a plain black one.
+- **Entitlements.** The file is configured to `<target>_ios/<target>.entitlements` and stored in
+  the target's `DE_IOS_ENTITLEMENTS` property. Device signing with `DE_IOS_DEVELOPMENT_TEAM`
+  adds its keys to the profile's entitlements (DENG-890); simulator ad hoc signing uses none.
+- **Game data.** With `ASSETS`, the pack and the manifest go to the bundle root next to
+  `game.toml`, after the caller's `RESOURCES`. The game loads `game:/<manifest>` as on desktop.
+- `examples/packed_game` is the sample: it loads one shader from its pack and logs
+  `packed_game: shader ready`. `ninja -C build/ios-sim-debug packed_game_sim_smoke` runs it on
+  the simulators.
+
+**Smoke test.** `tools/ios/sim_smoke.sh` creates a new iPhone and iPad simulator
+(`dengine-ios-ci-iphone-1`, `dengine-ios-ci-ipad-2`), boots them headless (no Simulator app),
+installs and launches the app with `--frames 600`, takes a screenshot of each while it renders
+(`xcrun simctl io <udid> screenshot`), checks that the app printed `hello_triangle: done`, and
+deletes the simulators. `--app`, `--expect` and `--frames` run another app (see
+`packed_game_sim_smoke`). The screenshot waits for a `window ... pixels` line in the app's log,
+so a game that is smoke tested should print one. Logs and screenshots go to `build/ios-sim-smoke/`. The
+same script runs as a CTest of the `ios-sim` label (see "iOS simulator tests" below).
+`--args "<arguments>"` passes more arguments to the app (for a host game, `+name value` cvars),
+and `--udids "<iPhone>;<iPad>"` (or `DE_IOS_SIM_UDIDS`) uses simulators that the caller booted
+instead of creating them.
+
+**Audio (DENG-892).** `DE_AUDIO_COREAUDIO` (and `DE_AUDIO_DEFAULT`) on iOS is the RemoteIO
+audio unit (`src/audio/backend/coreaudio_ios.c`). It shares the render callback body with the
+macOS HAL backend (`coreaudio_render.c`): the same float32 interleaved format, ring copy and
+counters. The OS picks the route, so there is one device, `system`. Before the stream starts,
+the audio system sets up and activates the app's `AVAudioSession` (`ios_session.m`) from
+`de_audio_desc.session`:
+
+| `category` | AVAudioSession category | Other apps' audio | Silent switch and screen lock |
+| :- | :- | :- | :- |
+| `DE_AUDIO_SESSION_AMBIENT` (default) | Ambient | mixes | silences the game |
+| `DE_AUDIO_SESSION_SOLO_AMBIENT` | SoloAmbient | stops it | silences the game |
+| `DE_AUDIO_SESSION_PLAYBACK` | Playback | stops it; mixes with `mix_with_others` | the game still plays |
+
+`mode` picks `AVAudioSessionModeDefault`, `MoviePlayback` or `SpokenAudio`. The output pauses
+(the stream stops, the mixer waits on its full ring and `de_audio_clock()` stands still; nothing
+is flushed) while any reason in `de_audio_output_paused()` is set:
+
+- **Background.** The app leaves the foreground. Forward lifecycle events with
+  `de_audio_app_event()` from the `de_platform_set_app_event_callback()` callback: the output
+  stops and the session deactivates inside the UIKit callback. The host does this for games
+  (`src/host/loop.c`). With `background_audio` the game keeps playing in the background. It
+  needs `DE_AUDIO_SESSION_PLAYBACK` and `UIBackgroundModes` = `audio` in the app's
+  `Info.plist` (give `de_ios_bundle()` an `INFO_PLIST` template that has it).
+- **Interruption.** A call, Siri, an alarm or a solo app takes the audio. The output resumes when
+  the interruption ends, with or without the OS's "should resume" hint (game audio is part of
+  the game), or when the app comes back to the foreground. A failed activation (another app
+  holds the audio) is treated as an interruption.
+- **Route.** The headphones or another output go away (Apple's guidelines: do not switch to the
+  speaker by surprise). The output resumes on `de_audio_resume_output()` (for example when the
+  player unpauses) or when a new output is plugged in. `keep_playing_on_route_loss` turns this
+  off.
+
+A media services reset sets the session up again and reopens the stream. Desktop platforms have
+no session: `de_audio_app_event()` and `de_audio_resume_output()` do nothing there, and
+`de_audio_output_paused()` is 0. `tools/ios/audio_smoke.sh` (or the `ios_audio_smoke` target of
+the `ios-sim-debug` build) plays `examples/audio_tone` on a fresh iPhone simulator with a fake
+interruption and a trip to the background, and checks the `audio:` log lines.
+
+**Touch.** Touch input comes through the DENG-887 path only: SDL finger events become
+`DE_RAW_TOUCH` events, and the engine's `de_input` turns on pointer emulation by default on iOS
+(see `docs/input/touch.md`). The iOS host adds no touch code of its own.
+
+**Safe areas, orientation and multitasking (DENG-888).** All of it is in
+`include/dengine/de_platform.h`. On desktop the insets are zero, the orientation is
+`DE_ORIENTATION_UNKNOWN`, and the orientation, home indicator and status bar setters only store
+their value.
+
+- *Safe area.* `de_window_safe_area()` gives the insets in pixels (for the renderer and the
+  viewport), `de_window_safe_area_points()` in points (for touch and UI layout). They change on
+  rotation, on a resize (Split View, Slide Over, Stage Manager) and when the status bar or home
+  indicator changes; `DE_EV_WINDOW_SAFE_AREA` says when. Example insets (points, l,t,r,b):
+  iPhone 17 Pro portrait 0,62,0,34, landscape 62,0,62,20; iPad Pro 13-inch 0,0,0,25 in both.
+- *Orientation.* `de_window_desc.orientations` (or `[window] orientations` in `game.toml`) is a
+  mask of `DE_ORIENTATION_BIT()` values; 0 means the bundle's `UISupportedInterfaceOrientations`.
+  `de_window_set_orientations()` changes it at run time and rotates at once if the current
+  orientation is no longer allowed (`requestGeometryUpdate`). `de_window_lock_orientation()`
+  holds the current orientation until unlocked or until a new mask is set. The OS only
+  rotates to orientations that the `Info.plist` also lists, and never to upside-down portrait
+  on iPhone. `DE_EV_WINDOW_ORIENTATION` (`a` new, `b` old) comes after the rotation's
+  `DE_EV_WINDOW_RESIZED` and `DE_EV_WINDOW_SAFE_AREA`, so the swapchain has the new size first.
+- *No stretched frames.* On iOS the `CAMetalLayer` has `contentsGravity = center`: while UIKit
+  animates a rotation or a resize, a drawable of the old size is shown unscaled (cropped or with
+  a border) until the next frame at the new size, never stretched.
+- *Multitasking.* The window can take any size; the swapchain follows `DE_EV_WINDOW_RESIZED`.
+  A game that needs the full screen sets `[window] requires_fullscreen = true` (default false)
+  for the bundle's `UIRequiresFullScreen` (the bundle step writes it from `game.toml`, DENG-897). iPadOS 26
+  deprecates `UIRequiresFullScreen` and runs every app in a resizable window: there, a
+  landscape request while the iPad is held in portrait gives a landscape-shaped window.
+- *System UI.* `de_window_set_home_indicator()` (`[window] home_indicator`: `default`,
+  `shown`, `auto_hide`, `defer_gestures`; default: edge gestures deferred, as SDL does for
+  full-screen windows) and `de_window_set_status_bar()` (`[window] status_bar`, default
+  hidden). Showing the status bar makes the window bordered, which is how SDL decides it.
+
+`tools/ios/sim_smoke.sh --frames 2000 --rotate 600` checks rotation on the simulators: simctl
+cannot rotate a device, so the sample rotates itself through `de_window_set_orientations()`
+(landscape at frame 600, portrait at 1200), prints the orientation and the insets on every
+change, and the script takes `<device>-portrait.png`, `<device>-landscape.png` and
+`<device>-portrait-again.png`. The unit tests (`window.safe_area_*`, `window.orientation_*`,
+`mtl.swapchain_multitasking_resizes`, `game_toml.window_orientations_and_system_ui`) cover the
+API on macOS, with a test hook in place of UIKit for the orientation.
+
+#### iOS simulator tests (DENG-891)
+
+`tools/ios/run_sim_tests.sh` is the one command that tests iOS on the simulators. It:
+
+1. creates an iPhone and an iPad simulator (`dengine-ios-ci-run-<iphone|ipad>-<pid>`, default
+   types `iPhone 17 Pro` and `iPad Pro 13-inch (M5)`, the newest runtime that supports each)
+   and boots them headless;
+2. builds the host tools in `build/dev` if they are missing, the `ios-sim-debug` preset, and a
+   separate simulator build of the engine unit tests;
+3. runs the unit tests (`ctest -L unit`) in the iPhone simulator, except the tests in
+   `tools/ios/sim_unit_exclude.txt`;
+4. runs the smoke tests (`ctest -L ios-sim` in `build/ios-sim-debug`) on both simulators;
+5. writes the logs, `unit.xml`, `smoke.xml` and the screenshots to `build/ios-sim-results/`
+   (`--out`);
+6. deletes the simulators, also on failure or Ctrl-C (`--keep-sims` keeps them).
+
+It prints one summary line per step and exits 0 (all passed), 1 (a test or a build failed) or 2
+(a setup error). It stops the run when no log grows for 10 minutes (`--idle`), and refuses to
+start with under 20 GB free. `--skip-unit` and `--skip-smoke` run one half. A full run with warm build
+directories takes about 8 minutes on an M-series Mac (4 for the unit tests, 2.5 for the smoke tests); a cold unit test build adds most of the time.
+
+**Unit tests on the simulator.** On iOS `de_add_test()` builds each test as an `.app` bundle.
+The unit test build sets `CMAKE_CROSSCOMPILING_EMULATOR` to `tools/ios/sim_exec.sh`, which runs
+the bundle's executable in the simulator named by `DE_IOS_SIM_UDID` with `xcrun simctl spawn`
+and passes the `DE_TEST_*` and `DE_LOG*` variables on (`SIMCTL_CHILD_*`). Test discovery runs
+the tests at build time, so `DE_IOS_SIM_UDID` must be set for the build too. The build
+directory must be on the internal disk (default `$TMPDIR/dengine-ios-sim-test-<hash>`,
+`--build-dir`): a simulator process cannot open files on an external volume such as `/Volumes`,
+so tests built there fail to load their libraries. This also keeps the rule that a test on the
+simulator never reads repository files by path. The build runs with `-k 0`; the tests that do not
+compile for iOS get a failing `<name>_NOT_BUILT` entry, so a newly broken test fails the run.
+
+**Test data in the bundle (DENG-899).** Tests find their data through path macros
+(`DE_TEST_DATA_DIR="..."` and the like). On iOS, `de_add_test()` copies each such path that is
+under the repository into `<test>.app/test_data/<path from the repository root>` after the build,
+and rewrites the macro to point there, so the test reads its own bundle. A macro that names the
+repository root itself is left alone unless the target sets `DE_IOS_TEST_ROOT_PATHS` to the
+subpaths to copy. A test made with plain `add_executable()` calls `de_ios_test_data(<target>)`.
+Script tests (`cmake -P`) that run a test executable pass `${DE_TEST_RUN_EMULATOR_ARG}`, which
+runs it through `sim_exec.sh` in a cross build. Tests that need what the simulator does not have
+SKIP: a Base-tier GPU (`de_test_require_base_device`, `tests/support/render_device.h`), the
+in-process cooker (`DE_HAS_COOKER`), an OS file watcher (the UI hot-reload tests send the change
+notification themselves).
+
+`tools/ios/sim_unit_exclude.txt` lists, by exact name and grouped by reason, the 14 of the 3369
+unit tests that do not run on the simulator: 5 that do not compile for iOS (macOS-only
+frameworks or tools libraries), 5 that need a desktop platform feature and 4 host-only tests. Remove a name when its test is ported.
+
+**Smoke tests (`ios-sim` label).** `examples/ios_sample` registers them in the `ios-sim-debug`
+build (`RESOURCE_LOCK ios-sim`, so they run one at a time). Without `DE_IOS_SIM_UDIDS` each
+creates and deletes its own simulators, so `ctest -L ios-sim` also works alone.
+
+| Test | What it checks |
+| :- | :- |
+| `ios_sim.ios_sample.launch_touch` | iPhone and iPad: the sample launches, loads its shader from `game.dpak`, lays out the HUD in the safe area, and a tap injected on the button reaches the game (`ios_sample: button pressed (1)`) |
+| `ios_sim.ios_sample.rotate` | iPhone and iPad: landscape at frame 600 and portrait at 1200 (`+sample.rotate 600`), a screenshot in each orientation, and two rotations counted at exit |
+| `ios_sim.ios_sample.lifecycle` | `tools/ios/lifecycle_smoke.sh`: Settings sends the app to the background (`app suspended`), launching it again resumes it (`app resumed`), and the game sees the pause |
+| `ios_sim.hello_triangle` | `sim_smoke.sh` defaults |
+| `ios_sim.packed_game` | `packed_game: shader ready` (the cooked pack) |
+| `ios_sim.audio_tone` | `tools/ios/audio_smoke.sh`: the audio session, an interruption and a background trip |
+
+**The sample (`examples/ios_sample`).** A host game built with `de_add_game(... IOS_BUNDLE
+DEVICE_FAMILY both)`, its orientations in `game.toml` `[window] orientations`. It draws a top
+bar, a bottom bar and a button inside `de_window_safe_area_points()`, and lays them out again on
+every orientation or safe-area change; a tap on the button (`de_gestures()`) plays a beep through
+`de_audio` and changes the colours. The simulator GPU is below the Base tier, so there it draws
+clear-only frames (the clear colour still follows the taps and the orientation) and logs the HUD
+rectangles. Cvars: `+sample.rotate N` (landscape at frame N, portrait at 2N) and `+sample.tap N`
+(inject a tap on the button at frame N). simctl cannot touch the screen, so the injection sends
+a finger down and up through SDL's internal touch entry points (`SDL_AddTouch`,
+`SDL_SendTouch`), the path a UIKit touch takes; it is in `touch_inject.c`, on iOS only. The
+lines the tests look for start with `ios_sample: `.
+
+**CI.** GitHub Actions has no workflow for these tests; run the script on a Mac with Xcode and
+the iOS simulator runtimes.
+
+**Devices.** Device signing, installs and TestFlight are in [`ios/signing.md`](ios/signing.md)
+and [`ios/testflight.md`](ios/testflight.md) (DENG-890).
+
 ## Options
 
 The options most often set on top of a preset:
@@ -284,8 +668,9 @@ de_add_game(NAME my_game SOURCES game.c GAME_TOML game.toml
 - At engine create, Release and Shipping mount every `*.dpak` in `game:/`. A mounted pack
   overrides the manifests' sources, so the same `de_asset_manifest_load` and asset IDs work in
   every build type.
-- The cook needs the host-built `de-cook`: keep `DE_BUILD_TOOLS ON`. A cross build without an
-  emulator, or `DE_BUILD_TOOLS OFF`, prints a warning and cooks nothing. Cook on the host and
+- The cook needs the host-built `de-cook`: keep `DE_BUILD_TOOLS ON`. An iOS build cooks with
+  the host tools in `DE_HOST_TOOLS_DIR` in every build type (see "iOS and iPadOS"). Another
+  cross build without an emulator, or `DE_BUILD_TOOLS OFF`, prints a warning and cooks nothing. Cook on the host and
   copy the `.dpak` into the game directory. Multi-config generators are not supported yet.
 - Shaders: the renderer does not register the `shader` type on `e->assets`. A game that loads
   its own `.slang` assets calls `de_shader_register_type(e->assets, NULL)` once in `init`,

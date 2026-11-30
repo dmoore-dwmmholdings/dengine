@@ -12,7 +12,7 @@
 de_add_test(NAME engine SOURCES test_engine.c LIBS de_host TIMEOUT 300)
 de_add_test(NAME engine_offscreen SOURCES test_engine_offscreen.c LIBS de_host TIMEOUT 300)
 de_add_test(NAME game_toml SOURCES test_game_toml.c LIBS de_host)
-de_add_test(NAME engine_window SOURCES test_engine_window.c LIBS de_host LABELS unit window)
+de_add_test(NAME engine_window SOURCES test_engine_window.c LIBS de_host de_test_support LABELS unit window)
 foreach(_de_host_test test_engine test_engine_offscreen test_game_toml test_engine_window)
     if(TARGET ${_de_host_test})
         target_include_directories(${_de_host_test} PRIVATE "${DE_ROOT_DIR}/src")
@@ -112,7 +112,7 @@ if(DE_BUILD_TESTS)
                 "-DCMD=$<TARGET_FILE:dengine_exe>|--headless|--game|$<TARGET_FILE:test_game>"
                 -DEXPECT_EXIT=0
                 "-DEXPECT=game 'test_game' attached from library|${_de_hg_expect}"
-                -P "${_de_hg_script}")
+                ${DE_TEST_RUN_EMULATOR_ARG} -P "${_de_hg_script}")
             list(APPEND _de_hg_tests host_game_run)
         endif()
     else()
@@ -123,7 +123,7 @@ if(DE_BUILD_TESTS)
             -DEXPECT_EXIT=0
             "-DEXPECT=game 'test_game' attached .statically linked.|${_de_hg_expect}"
             "-DREJECT=attached from library"
-            -P "${_de_hg_script}")
+            ${DE_TEST_RUN_EMULATOR_ARG} -P "${_de_hg_script}")
         list(APPEND _de_hg_tests host_game_run)
     endif()
 
@@ -147,7 +147,7 @@ if(DE_BUILD_TESTS)
                 -DEXPECT_EXIT=0
                 "-DEXPECT=${_de_sg_expect}|Shader Game exited normally"
                 "-DREJECT=shader_game: FAILED"
-                -P "${_de_hg_script}")
+                ${DE_TEST_RUN_EMULATOR_ARG} -P "${_de_hg_script}")
             set_tests_properties(host_game_shader PROPERTIES
                 LABELS "unit;host;shader" TIMEOUT 150 ENVIRONMENT "${_de_hg_env}")
         endif()
@@ -170,7 +170,7 @@ if(DE_BUILD_TESTS)
                 -DEXPECT_EXIT=1
                 "-DEXPECT=${_de_re}|de_host_run failed"
                 "-DREJECT=test_game: calls"
-                -P "${_de_hg_script}")
+                ${DE_TEST_RUN_EMULATOR_ARG} -P "${_de_hg_script}")
             list(APPEND _de_hg_tests host_game_${_de_name})
         endforeach()
     endif()
@@ -316,7 +316,7 @@ endif()
             "-DCMD=$<TARGET_FILE:test_zero_alloc_selftest>"
             -DEXPECT_EXIT=1
             "-DEXPECT=engine allocation, 64 bytes, tag [0-9]+ .alloc_game_selftest.|alloc guard: heap allocation in a guarded region"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/check_run.cmake")
+            ${DE_TEST_RUN_EMULATOR_ARG} -P "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/check_run.cmake")
         set_tests_properties(zero_alloc_selftest_names_tag PROPERTIES
             LABELS "unit;alloc-guard;host" TIMEOUT 300)
     endif()

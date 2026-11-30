@@ -54,7 +54,9 @@
 /* ---------- GPU fixture ---------- */
 
 enum { K_SAMPLE, K_QUAD, K_VOLUME, K_RESOLVE, K_COUNT };
+#if defined(DE_TRN_TEST_COOK) && DE_TRN_TEST_COOK /* only the cooked-shader fixture uses it (not the iOS build) */
 static const char *const k_entries[K_COUNT] = {"cs_sample", "cs_quad", "cs_volume", "cs_resolve"};
+#endif
 
 /** One case of transmission_kernels.slang (five float4: see case_surface there). */
 typedef struct sk_case {

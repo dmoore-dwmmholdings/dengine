@@ -5,7 +5,11 @@
 #include "gpu/gpu_backend.h"
 #include "render/loaders/render_assets.h"
 #include "de_alloc_guard.h"
+#include "render_device.h"
 #include <stdio.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 static DeUiStyle *style(ui_fx *f, de_entity entity, de_vec4 color, f32 opacity) {
     DeUiStyle *s = de_entity_add(f->world, entity, f->ui->ids.style);
     *s = (DeUiStyle){.background = color, .opacity = opacity, .text_color = {1, 1, 1, 1}};
@@ -137,9 +141,15 @@ TEST_F(ui_draw, two_thousand_widgets_static_zero_alloc_build_extract, ui_fx) {
     printf("2000-widget build+Extract mean %.4fms, quads%u\n", total / 1000,
            de_ui_get_render_stats(f->ui).quads);
     printf("2000-widget whole UI frame+Extract mean %.4fms (1000 frames)\n", whole_frame_mean_ms);
-    EXPECT_TRUE(whole_frame_mean_ms <= 2.5);
     EXPECT_EQ(de_ui_get_render_stats(f->ui).quads, 2000u);
+    /* DENG-911: the simulator shares the host CPU with the build and runs Debug: timed, not
+     * budgeted. The zero-alloc assertion above stays on every platform. */
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+    (void)whole_frame_mean_ms;
+#else
+    EXPECT_TRUE(whole_frame_mean_ms <= 2.5);
     EXPECT_TRUE(total / 1000 <= .5);
+#endif
 }
 #if DE_HAS_RENDER
 #include "render/renderer_internal.h"
@@ -148,9 +158,11 @@ static void draw_renderer(ui_fx *f, de_gpu_backend backend) {
     de_fp_env_init_thread();
     de_ui_destroy(f->ui);
     f->ui = NULL;
-    ASSERT_EQ(de_gpu_device_create(
-                  &(de_gpu_device_desc){.backend = backend, .pipeline_cache_dir = ""}, &f->device),
-              DE_OK);
+    de_result device_result = de_gpu_device_create(
+        &(de_gpu_device_desc){.backend = backend, .pipeline_cache_dir = ""}, &f->device);
+    if (backend != DE_GPU_NULL) /* e.g. the iOS simulator GPU, which is below the Base tier */
+        de_test_require_base_device(device_result, f->device);
+    ASSERT_EQ(device_result, DE_OK);
     ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device,
                                                      .assets = f->assets,
                                                      .types = f->types,

@@ -65,7 +65,7 @@ if(TARGET de_audio)
 endif()
 
 # DENG-311: native pure-C HAL output; platform frameworks stay private to the backend.
-if(TARGET de_audio AND APPLE)
+if(TARGET de_audio AND APPLE AND NOT IOS) # iOS: the RemoteIO block below (DENG-892)
     target_sources(de_audio PRIVATE backend/coreaudio.c backend/coreaudio_devices.c
         backend/coreaudio_internal.h)
     target_compile_definitions(de_audio PRIVATE DE_AUDIO_HAS_COREAUDIO=1)
@@ -113,4 +113,23 @@ if(TARGET de_audio AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         message(STATUS "PipeWire headers unavailable: backend omitted (install libpipewire-0.3-dev libspa-0.2-dev)")
     endif()
+endif()
+
+# DENG-892: audio session and output pausing (every platform; only iOS has a session), the Core
+# Audio render body shared by macOS and iOS, and the iOS backend: RemoteIO plus AVAudioSession.
+if(TARGET de_audio)
+    target_sources(de_audio PRIVATE session.c)
+endif()
+if(TARGET de_audio AND APPLE)
+    target_sources(de_audio PRIVATE backend/coreaudio_render.c backend/coreaudio_render.h)
+endif()
+if(TARGET de_audio AND IOS)
+    target_sources(de_audio PRIVATE backend/coreaudio_ios.c backend/ios_session.m)
+    set_source_files_properties(backend/ios_session.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_definitions(de_audio PRIVATE DE_AUDIO_HAS_COREAUDIO=1
+        DE_AUDIO_HAS_IOS_SESSION=1)
+    target_link_libraries(de_audio PRIVATE "-framework AudioToolbox" "-framework AVFoundation"
+        "-framework Foundation")
+    set_property(TARGET de_audio APPEND PROPERTY DE_MODULE_LIBS "-framework AudioToolbox"
+        "-framework AVFoundation" "-framework Foundation")
 endif()

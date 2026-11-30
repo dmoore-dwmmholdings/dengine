@@ -18,6 +18,7 @@
 
 #include "gpu/metal/mtl_internal.h"
 
+#include <TargetConditionals.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +27,13 @@ static const MTLResourceOptions k_untracked = MTLResourceHazardTrackingModeUntra
 /* Whether the device can make a shared-storage placement heap (Apple-family GPUs can; Mac2-family
  * and paravirtual devices only make private heaps). */
 static bool probe_shared_heaps(mtl_device *m, MTLResourceOptions options) {
+#if TARGET_OS_SIMULATOR
+    /* The iOS simulator's device (MTLSimDevice) asserts on a shared heap instead of returning
+     * nil, so do not probe it: it makes private heaps only (DENG-886). */
+    (void)m;
+    (void)options;
+    return false;
+#endif
     @autoreleasepool {
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypePlacement;

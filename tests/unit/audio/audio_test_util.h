@@ -93,7 +93,7 @@ static inline de_audio *test_audio_manual(u32 voices, u32 commands) {
     d.backend = DE_AUDIO_NULL;
     d.max_voices = voices;
     d.command_capacity = commands;
-    de__audio_create_opts o = {true};
+    de__audio_create_opts o = {.null_manual = true};
     de_audio *a = NULL;
     de_result r = de__audio_create_ex(&d, &o, &a);
     ASSERT_EQ(r, DE_OK);

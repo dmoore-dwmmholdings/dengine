@@ -168,6 +168,16 @@ typedef enum de_gpu_format {
     DE_FMT_BC7_UNORM,
     DE_FMT_BC7_SRGB,
     DE_FMT_RGB32_FLOAT, /**< S16: float3 acceleration-structure positions. */
+    /* DENG-895: ASTC LDR (16 bytes per block of the size in the name). Sampled only; Apple GPUs
+     * (Metal, family Apple2 and up: every iOS device and the simulator on Apple silicon) and
+     * Vulkan devices with textureCompressionASTC_LDR. Creating one elsewhere fails with
+     * DE_ERR_UNSUPPORTED. */
+    DE_FMT_ASTC_4X4_UNORM,
+    DE_FMT_ASTC_4X4_SRGB,
+    DE_FMT_ASTC_6X6_UNORM,
+    DE_FMT_ASTC_6X6_SRGB,
+    DE_FMT_ASTC_8X8_UNORM,
+    DE_FMT_ASTC_8X8_SRGB,
     DE_FMT_COUNT_
 } de_gpu_format;
 

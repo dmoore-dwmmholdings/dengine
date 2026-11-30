@@ -196,6 +196,8 @@ static de_result parse_targets(de_asset_import_ctx *ctx, u32 *mask) {
             *mask = (1u << DE__SLANG_DXIL) | (1u << DE__SLANG_SPIRV);
             break;
         case DE_COOK_PLATFORM_MACOS:
+        case DE_COOK_PLATFORM_IOS: /* DENG-895: the same targets as the macOS packs had */
+        case DE_COOK_PLATFORM_IOS_SIMULATOR:
             *mask = (1u << DE__SLANG_METALLIB) | (1u << DE__SLANG_SPIRV);
             break;
         default:

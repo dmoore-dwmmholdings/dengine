@@ -1,0 +1,38 @@
+# tools/ios/sim_unit_exclude.txt: the engine unit tests that tools/ios/run_sim_tests.sh does not
+# run on the iOS simulator (DENG-891, DENG-899), one exact CTest name per line, grouped by
+# reason. It is passed to `ctest --exclude-from-file`. Lines that start with '#' are comments.
+# Measured on the iOS 26.5 simulator (iPhone 17 Pro). A test that is not listed and fails is a
+# failure of the run. Tests that need something the simulator lacks (a Base-tier GPU, the
+# cooker, an OS file watcher) SKIP there instead of being listed. Test data reaches the bundle
+# through de_add_test (DeTesting.cmake, de__ios_bundle_test_data).
+
+# ---- not-built (5): The test target does not compile for iOS. The runner checks that only these fail to build.
+# AudioToolbox HAL device APIs (CoreAudio/AudioHardware.h) are macOS-only.
+audio_coreaudio_NOT_BUILT
+# The helpers use macOS-only Metal API (MTLCopyAllDevices, CAMetalLayer.displaySyncEnabled).
+gpu_metal_NOT_BUILT
+# Needs the tools library (dpak_writer.h); the iOS build has DE_BUILD_TOOLS=OFF.
+render_irradiance_ssgi_NOT_BUILT
+# Links de_cooker, a tools library the iOS build does not have.
+render_pt_reference_NOT_BUILT
+# window_cocoa.m checks NSWindow state through AppKit.
+window_NOT_BUILT
+
+# ---- platform (5): The test needs a desktop platform feature that iOS does not have.
+# SDL on iOS cannot init the events subsystem without video (UIKit owns the event loop).
+de_tp_smoke_sdl3.events_without_video
+# iOS has one full-screen window, created by the host: no second window, no focus loss to another window.
+input_capture_window.native_focus_start_loss_return_and_escape
+input_capture_window.native_replacement_window_and_text_handoff
+# The simulator pasteboard does not round-trip for a process started with simctl spawn (reads return empty).
+devices.clipboard_roundtrip
+# iOS has no mouse cursor shapes (de_platform_cursor_set returns DE_ERR_UNSUPPORTED).
+devices.cursor_and_mouse_modes
+
+# ---- host-only (4): The test runs host tools against the build, or an app the simulator only starts through simctl launch.
+# Python and lldb on the Mac run the visualizer generator and attach to the test binary.
+debugger.generated_formats
+debugger.native_lldb
+# A de_add_game executable is a UIKit app on iOS: simctl spawn never returns from it. The ios_sample smoke tests (ctest -L ios-sim) cover the game host on iOS.
+host_game_run
+host_game_shader

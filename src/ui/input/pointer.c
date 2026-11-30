@@ -40,7 +40,8 @@ de_entity de_ui__hit_test(de_ui *ui, de_entity root, de_vec2 position) {
             point.y += root_rect.y;
         }
         de_entity entity = ui->records[draw->index].entity;
-        if (!de_ui__widget_enabled(ui, entity))
+        if (!de_ui__widget_enabled(ui, entity) ||
+            de_entity_has(ui->world, entity, ui->widgets->pointer_ignore))
             continue;
         const DeUiWidgetType *tag = de_entity_get_const(ui->world, entity, ui->style->widget);
         const DeUiNode *node = de_entity_get_const(ui->world, entity, ui->ids.node);
@@ -72,7 +73,10 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
     pointer->root = root;
     pointer->position = position;
     de_entity hit = de_ui__hit_test(ui, root, position);
+    de_ui_pointer_drag_fn drag = ui->widgets->table.pointer_drag;
     if (pointer->captured.bits && !de_ui__widget_enabled(ui, pointer->captured)) {
+        if (drag)
+            (void)drag(ui, pointer->captured, position, DE_UI__DRAG_CANCEL);
         interaction(ui, pointer->captured, false, false);
         pointer->captured = (de_entity){0};
     }
@@ -86,14 +90,16 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
         if (hit.bits)
             de_ui__widget_event(ui, DE_UI_EV_HOVER, hit, (de_name){0}, 1);
     }
-    if (pressed && !pointer->captured.bits && hit.bits)
+    bool began = false, dragged = false;
+    if (pressed && !pointer->captured.bits && hit.bits) {
         pointer->captured = hit;
+        began = true;
+    }
     if (hit.bits)
         interaction(ui, hit, true, pointer->captured.bits == hit.bits && down);
     if (pointer->captured.bits) {
         interaction(ui, pointer->captured, hit.bits == pointer->captured.bits, down && !released);
-        if ((down || released) &&
-            de_entity_has(ui->world, pointer->captured, ui->widgets->slider)) {
+        if (down || released) {
             de_vec2 physical = position;
             if (root.bits) {
                 const DeUiNode *node = de_entity_get_const(ui->world, root, ui->ids.node);
@@ -102,14 +108,25 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
                     physical.y += node->computed_rect.y;
                 }
             }
-            de_ui__slider_drag(ui, pointer->captured, physical);
+            de_entity captured = pointer->captured;
+            if (de_entity_has(ui->world, captured, ui->widgets->slider))
+                de_ui__slider_drag(ui, captured, physical);
+            else if (drag) {
+                /* A press and release in one route still begins before it ends. */
+                if (began)
+                    dragged = drag(ui, captured, physical, DE_UI__DRAG_BEGIN);
+                else if (down && !released)
+                    dragged = drag(ui, captured, physical, DE_UI__DRAG_MOVE);
+                if (released)
+                    dragged = drag(ui, captured, physical, DE_UI__DRAG_END) || dragged;
+            }
         }
     }
     pointer->consumed = hit.bits || pointer->captured.bits;
     if (released && pointer->captured.bits) {
         de_entity captured = pointer->captured;
         pointer->captured = (de_entity){0};
-        if (hit.bits == captured.bits && de_ui__widget_enabled(ui, captured)) {
+        if (!dragged && hit.bits == captured.bits && de_ui__widget_enabled(ui, captured)) {
             const DeUiWidgetType *tag = de_entity_get_const(ui->world, captured, ui->style->widget);
             de_ui_widget_action submit = tag && (u32)tag->type < DE_UI_WIDGET_TYPE_COUNT
                                              ? ui->widgets->table.entries[tag->type].submit
@@ -125,13 +142,21 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
 bool de_ui_pointer_consumed(const de_ui *ui) {
     return ui && ui->widgets && ui->widgets->pointer.consumed;
 }
-void de_ui__pointer_system(de_system_ctx *ctx) {
-    de_ui_widgets *widgets = ctx->user;
-    de_ui *ui = widgets->ui;
-    widgets->pointer.consumed = false;
-    if (!ui->desc.input)
+void de_ui__pointer_cancel(de_ui *ui) {
+    if (!ui || !ui->widgets)
         return;
-    de_vec2 point = de_mouse_position(ui->desc.input);
+    de_ui_pointer_state *pointer = &ui->widgets->pointer;
+    de_entity captured = pointer->captured;
+    pointer->captured = (de_entity){0};
+    pointer->down = false;
+    if (!captured.bits || !de_entity_alive(ui->world, captured))
+        return;
+    if (ui->widgets->table.pointer_drag)
+        (void)ui->widgets->table.pointer_drag(ui, captured, pointer->position, DE_UI__DRAG_CANCEL);
+    interaction(ui, captured, pointer->hovered.bits == captured.bits, false);
+}
+/* Window logical points to physical pixels, then world panels, then screen roots. */
+static void route_window(de_ui *ui, de_vec2 point, bool pressed, bool released, bool down) {
     if (ui->desc.window.id) {
         u32 logical_w = 0, logical_h = 0, pixel_w = 0, pixel_h = 0;
         de_window_size_points(ui->desc.window, &logical_w, &logical_h);
@@ -141,12 +166,56 @@ void de_ui__pointer_system(de_system_ctx *ctx) {
             point.y *= (f32)pixel_h / logical_h;
         }
     }
-    if (de_ui__world_pointer(ui, point, de_mouse_pressed(ui->desc.input, DE_MOUSE_LEFT),
-                             de_mouse_released(ui->desc.input, DE_MOUSE_LEFT),
-                             de_mouse_down(ui->desc.input, DE_MOUSE_LEFT)))
+    if (de_ui__world_pointer(ui, point, pressed, released, down))
         return;
     point = de_ui__screen_pointer(ui, point);
-    de_ui__pointer_route(ui, (de_entity){0}, point, de_mouse_pressed(ui->desc.input, DE_MOUSE_LEFT),
-                         de_mouse_released(ui->desc.input, DE_MOUSE_LEFT),
-                         de_mouse_down(ui->desc.input, DE_MOUSE_LEFT));
+    de_ui__pointer_route(ui, (de_entity){0}, point, pressed, released, down);
+}
+void de_ui__pointer_system(de_system_ctx *ctx) {
+    de_ui_widgets *widgets = ctx->user;
+    de_ui *ui = widgets->ui;
+    if (widgets->pointer.external) {
+        /* An injected touch or pen owns the capture until its UP or CANCEL. */
+        widgets->pointer.consumed = widgets->pointer.captured.bits != 0;
+        return;
+    }
+    widgets->pointer.consumed = false;
+    if (!ui->desc.input)
+        return;
+    route_window(ui, de_mouse_position(ui->desc.input),
+                 de_mouse_pressed(ui->desc.input, DE_MOUSE_LEFT),
+                 de_mouse_released(ui->desc.input, DE_MOUSE_LEFT),
+                 de_mouse_down(ui->desc.input, DE_MOUSE_LEFT));
+}
+bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input) {
+    if (!ui || !ui->world || !ui->widgets || !input)
+        return false;
+    de_ui_pointer_state *pointer = &ui->widgets->pointer;
+    pointer->last = *input;
+    if (!isfinite(input->position.x) || !isfinite(input->position.y))
+        return false;
+    switch (input->phase) {
+    case DE_UI_POINTER_CANCEL: {
+        bool held = pointer->captured.bits != 0;
+        de_ui__pointer_cancel(ui);
+        pointer->external = false;
+        pointer->consumed = held;
+        return held;
+    }
+    case DE_UI_POINTER_DOWN:
+        pointer->external = true;
+        route_window(ui, input->position, true, false, true);
+        break;
+    case DE_UI_POINTER_UP:
+        route_window(ui, input->position, false, pointer->external, false);
+        pointer->external = false;
+        break;
+    default:
+        route_window(ui, input->position, false, false, pointer->external);
+        break;
+    }
+    return pointer->consumed;
+}
+de_ui_pointer_input de_ui_pointer_last(const de_ui *ui) {
+    return ui && ui->widgets ? ui->widgets->pointer.last : (de_ui_pointer_input){0};
 }
