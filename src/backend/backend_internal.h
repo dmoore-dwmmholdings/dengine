@@ -505,4 +505,10 @@ de_result de__secret_keychain_read(const char *keychain_path, const char *name, 
                                    u32 *len);
 #endif
 
+/* conformance_crash.c: the crash_isolation check (DENG-1093). Returns a DE_BACKEND_CRASH_* value
+ * and, for FAIL and SKIP, a reason in `detail`. */
+enum { DE_BACKEND_CRASH_PASS = 0, DE_BACKEND_CRASH_FAIL = 1, DE_BACKEND_CRASH_SKIP = 2 };
+int de_backend_conformance_crash_isolation(const de_backend_conformance_plugins_desc *d, u32 seats,
+                                           char *detail, size_t cap);
+
 #endif /* DE_BACKEND_INTERNAL_H */

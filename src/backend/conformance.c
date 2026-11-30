@@ -1616,7 +1616,7 @@ typedef struct pc_check {
 } pc_check;
 
 enum { PC_DETERMINISM, PC_SNAPSHOT, PC_ISOLATION, PC_HIDDEN, PC_TIMEOUTS, PC_REJECTED, PC_SEED,
-       PC_COUNT };
+       PC_CRASH, PC_COUNT };
 
 typedef struct pc {
     suite s;
@@ -1974,7 +1974,7 @@ de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_de
     static const char *const names[PC_COUNT] = {"determinism",      "snapshot_restore",
                                                 "view_isolation",   "hidden_data_leak",
                                                 "timeouts",         "rejected_unchanged",
-                                                "seed_in_view"};
+                                                "seed_in_view",      "crash_isolation"};
     for (u32 i = 0; i < PC_COUNT; ++i)
         p->c[i].name = names[i];
     for (u32 g = 0; g < p->games; ++g) {
@@ -1982,6 +1982,13 @@ de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_de
         pc_isolation(p, g);
     }
     pc_hidden(p);
+    char crash_detail[DETAIL_CAP];
+    int crash = de_backend_conformance_crash_isolation(desc, seats, crash_detail,
+                                                       sizeof crash_detail);
+    if (crash == DE_BACKEND_CRASH_FAIL)
+        pc_fail(p, PC_CRASH, "%s", crash_detail);
+    else if (crash == DE_BACKEND_CRASH_PASS)
+        p->c[PC_CRASH].ran = true;
     for (u32 i = 0; i < PC_COUNT; ++i) {
         pc_check *c = &p->c[i];
         if (c->failed)
@@ -1991,6 +1998,8 @@ de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_de
         else if (i == PC_HIDDEN)
             emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name,
                  "no hidden-data pairs given (de_backend_conformance_plugins_desc.hidden)");
+        else if (i == PC_CRASH)
+            emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name, "%s", crash_detail);
         else if (i == PC_TIMEOUTS)
             emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name,
                  "the plug-in set no turn timer in %u games", p->games);
