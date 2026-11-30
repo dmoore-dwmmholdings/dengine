@@ -273,7 +273,9 @@ target_sources(de_cooker PRIVATE importers/aseprite/aseprite_import.c
 # (src/gameplay/nav/nav_build.h). The build code is the de_nav_build library, shared with the
 # runtime. Registered as the built-in `navmesh` importer (engine_importers.c).
 target_sources(de_cooker PRIVATE importers/navmesh/navmesh_import.h
-    importers/navmesh/navmesh_import.c)
+    importers/navmesh/navmesh_import.c
+    # DENG-876: a scene's <scene>.nav.tiles (or the legacy nav.tiles) to `navmesh` sub-assets.
+    importers/navmesh/nav_tiles_import.h importers/navmesh/nav_tiles_import.c)
 target_link_libraries(de_cooker PRIVATE de_nav_build)
 
 # DENG-271: `de-cook world` (world_cells.c): splits the scenes of a [worlds.<name>] world into

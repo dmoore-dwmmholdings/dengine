@@ -12,6 +12,9 @@
  *                               bodies, triggers and other layers are not (needs physics)
  *   nav_asset_cook_roundtrip    a `.navmesh` source cooks to the same bytes twice, loads back
  *                               byte-identical as a `navmesh` asset and adds its tiles
+ *   nav_scene_tiles_cook        DENG-876: a scene's <scene>.nav.tiles (else the legacy nav.tiles)
+ *                               cooks to `navmesh` sub-assets <scene>#nav/<agent>; a malformed
+ *                               file fails the scene; nav_tiles = false opts out (cooker builds)
  *   nav_allocator_hooks         every Recast / Detour allocation goes through the nav allocator
  */
 #include "de_test.h"
@@ -508,6 +511,152 @@ TEST(nav, nav_asset_cook_roundtrip) {
     DE_FREE(a, c2, (size_t)s2);
     de_log_shutdown();
 }
+
+#if DE_HAS_COOKER
+/* ---- DENG-876: a scene's nav tiles cook to `navmesh` sub-assets ---- */
+
+static void put_file(const char *vpath, const void *data, u64 size) {
+    ASSERT_EQ(de_file_write_all_atomic(vpath, data, size), DE_OK);
+}
+
+/* A DNVT file with agent `name` holding `dnav` (4 x 4 tiles of 32 m from the origin, one record
+ * per tile), plus an agent "crawler" with no Detour data when `with_empty`. */
+static void scene_tiles(const char *name, const u8 *dnav, u64 dnav_size, bool with_empty,
+                        u8 **out, u64 *size) {
+    static de__nav_tile_record recs[16];
+    for (u32 i = 0; i < 16u; ++i) {
+        recs[i].tile = i;
+        recs[i].polys = 1u;
+        recs[i].links = 0u;
+        recs[i].fp = 0x1000u + i;
+    }
+    de__nav_tiles_agent g[2];
+    memset(g, 0, sizeof g);
+    for (u32 k = 0; k < 2u; ++k) {
+        g[k].tile_size = 32.0f;
+        g[k].tiles_x = 4u, g[k].tiles_y = 4u;
+    }
+    snprintf(g[0].name, sizeof g[0].name, "%s", name);
+    g[0].record_count = 16u;
+    g[0].records = recs;
+    g[0].dnav = dnav;
+    g[0].dnav_size = dnav_size;
+    snprintf(g[1].name, sizeof g[1].name, "crawler");
+    ASSERT_EQ(de__nav_tiles_write(de_heap_allocator(), g, with_empty ? 2u : 1u, out, size), DE_OK);
+}
+
+static de_load_state load_wait(de_asset_system *s, const char *path, de_load_handle *h,
+                               char *msg, size_t cap) {
+    *h = de_asset_load(s, de_asset_id_from(path), 0);
+    const de_load_state st = de_asset_wait(s, *h, WAIT_NS);
+    de_load_info li;
+    memset(&li, 0, sizeof li);
+    (void)de_asset_status(s, *h, &li);
+    snprintf(msg, cap, "%s", li.first_error_msg);
+    if (st != DE_LOAD_READY)
+        printf("  %s: %s\n", path, li.first_error_msg);
+    return st;
+}
+
+TEST(nav, nav_scene_tiles_cook) {
+    log_quiet();
+    const de_allocator *a = de_heap_allocator();
+    char why[256];
+    u8 *dnav = NULL;
+    u64 dnav_size = 0;
+    ASSERT_EQ(de__nav_cook_source(a, k_source, sizeof k_source - 1u, &dnav, &dnav_size, why,
+                                  sizeof why),
+              DE_OK);
+
+    /* The project: levels/a has its own tiles file, levels/b falls back to the legacy
+     * nav.tiles, levels/c has a malformed file, levels/d opts out with nav_tiles = false. */
+    ASSERT_EQ(de_fs_mount("navst", DE_NAV_TEST_TMP_DIR, DE_MOUNT_WRITABLE, 0), DE_OK);
+    (void)de_dir_create("navst:/levels");
+    de_error_clear();
+    static const char manifest[] =
+        "[project]\nasset_root = \".\"\n\n[assets]\n"
+        "\"levels/a\" = { type = \"scene\", source = \"levels/a.scene\" }\n"
+        "\"levels/b\" = { type = \"scene\", source = \"levels/b.scene\" }\n"
+        "\"levels/c\" = { type = \"scene\", source = \"levels/c.scene\" }\n"
+        "\"levels/d\" = { type = \"scene\", source = \"levels/d.scene\", nav_tiles = false }\n";
+    put_file("navst:/assets.toml", manifest, sizeof manifest - 1u);
+    static const char scene[] = "# an empty scene\n";
+    put_file("navst:/levels/a.scene", scene, sizeof scene - 1u);
+    put_file("navst:/levels/b.scene", scene, sizeof scene - 1u);
+    put_file("navst:/levels/c.scene", scene, sizeof scene - 1u);
+    put_file("navst:/levels/d.scene", scene, sizeof scene - 1u);
+    u8 *own = NULL, *legacy = NULL;
+    u64 own_size = 0, legacy_size = 0;
+    scene_tiles("humanoid", dnav, dnav_size, true, &own, &own_size);
+    scene_tiles("legacy", dnav, dnav_size, false, &legacy, &legacy_size);
+    put_file("navst:/levels/a.nav.tiles", own, own_size);
+    put_file("navst:/nav.tiles", legacy, legacy_size);
+    put_file("navst:/levels/c.nav.tiles", "DNVTgarbage", 11u);
+
+    de_type_registry *reg = NULL;
+    ASSERT_EQ(de_type_registry_create(NULL, &reg), DE_OK);
+    de_task_system *ts = NULL;
+    ASSERT_EQ(de_task_system_create(&(de_task_system_desc){.worker_count = 1}, &ts), DE_OK);
+    de_asset_system *s = NULL;
+    ASSERT_EQ(de_asset_system_create(&(de_asset_system_desc){.tasks = ts,
+                                                             .io_threads = 1,
+                                                             .cache_dir = "nocache:/decache",
+                                                             .types = reg},
+                                     &s),
+              DE_OK);
+    de_nav *n = NULL;
+    ASSERT_EQ(de_nav_create(NULL, NULL, &n), DE_OK);
+    ASSERT_EQ(de_nav_use_assets(n, s), DE_OK);
+    ASSERT_EQ(de_asset_manifest_load(s, "navst:/assets.toml"), DE_OK);
+
+    char msg[256];
+    de_load_handle h[8];
+    /* The scene's own file: one navmesh per agent with Detour data, the DNAV bytes unchanged. */
+    ASSERT_EQ((int)load_wait(s, "levels/a", &h[0], msg, sizeof msg), (int)DE_LOAD_READY);
+    ASSERT_EQ((int)load_wait(s, "levels/a#nav/humanoid", &h[1], msg, sizeof msg),
+              (int)DE_LOAD_READY);
+    const de_navmesh m = de_asset_navmesh(s, de_asset_id_from("levels/a#nav/humanoid"));
+    ASSERT_TRUE(DE_HANDLE_VALID(m));
+    u64 loaded_size = 0;
+    const u8 *loaded = de__nav_asset_bytes(s, m, &loaded_size);
+    ASSERT_TRUE(loaded != NULL);
+    ASSERT_EQ(loaded_size, dnav_size);
+    EXPECT_TRUE(memcmp(loaded, dnav, (size_t)dnav_size) == 0);
+    de_nav_add_navmesh(n, m);
+    EXPECT_EQ(de__nav_tile_count(n), 16u);
+    expect_box_hole(n, 50, 50);
+    /* An agent with no Detour data has no navmesh; the scene's file wins over the legacy one. */
+    EXPECT_NE((int)load_wait(s, "levels/a#nav/crawler", &h[2], msg, sizeof msg),
+              (int)DE_LOAD_READY);
+    EXPECT_NE((int)load_wait(s, "levels/a#nav/legacy", &h[3], msg, sizeof msg),
+              (int)DE_LOAD_READY);
+    /* No file of its own: the legacy nav.tiles. */
+    ASSERT_EQ((int)load_wait(s, "levels/b", &h[4], msg, sizeof msg), (int)DE_LOAD_READY);
+    EXPECT_EQ((int)load_wait(s, "levels/b#nav/legacy", &h[5], msg, sizeof msg),
+              (int)DE_LOAD_READY);
+    /* A malformed file fails the scene's cook and names the file. */
+    EXPECT_EQ((int)load_wait(s, "levels/c", &h[6], msg, sizeof msg), (int)DE_LOAD_FAILED);
+    EXPECT_TRUE(strstr(msg, "nav.tiles") != NULL);
+    /* nav_tiles = false: no sub-asset. */
+    ASSERT_EQ((int)load_wait(s, "levels/d", &h[7], msg, sizeof msg), (int)DE_LOAD_READY);
+    de_load_handle hd;
+    EXPECT_NE((int)load_wait(s, "levels/d#nav/legacy", &hd, msg, sizeof msg),
+              (int)DE_LOAD_READY);
+    de_asset_release(s, hd);
+
+    de_nav_destroy(n);
+    for (u32 i = 0; i < 8u; ++i)
+        de_asset_release(s, h[i]);
+    de_asset_system_destroy(s);
+    de_task_system_destroy(ts);
+    de_type_registry_destroy(reg);
+    DE_FREE(a, own, (size_t)own_size);
+    DE_FREE(a, legacy, (size_t)legacy_size);
+    DE_FREE(a, dnav, (size_t)dnav_size);
+    de_error_clear();
+    de_log_shutdown();
+}
+#endif
 
 TEST(nav, nav_allocator_hooks) {
     log_quiet();

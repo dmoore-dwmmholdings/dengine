@@ -78,6 +78,44 @@ agent types. The format of the two kinds of file is the same.
     `DE_ERR_NOT_FOUND` when the file has no block for the agent type, and
     `DE_ERR_INVALID_ARGUMENT` when the settings are invalid or have no such agent type.
 
+## Cooked navmesh assets
+
+The cooker ships the baked tiles as `navmesh` assets (DENG-876). A packaged game has no
+`nav.tiles` file: it loads the cooked assets.
+
+- The scene importer runs the nav step for every `scene` asset (not for prefabs). It reads the
+  scene's tiles file (`de_nav_scene_tiles_path` of the scene's source path, beside the scene).
+  When the scene has no file of its own, it reads the legacy `nav.tiles` at the asset root.
+- Each agent block with Detour data (`dnav_size` > 0) becomes a sub-asset of the scene:
+  `<scene id>#nav/<agent name>`, of type `navmesh`. Its bytes are the block's DNAV container,
+  unchanged. Tile records and fingerprints are editor data and are not shipped. A block with no
+  Detour data adds no asset.
+- Both paths are read as extra sources of the scene, so a tiles file that is added, changed or
+  removed later invalidates the cooked scene.
+- A malformed file, or an agent name that does not make a valid asset ID, fails the scene's cook.
+  The error names the file.
+- The asset setting `nav_tiles = false` turns the step off for one scene, or for every scene with
+  `[defaults.scene]`.
+- The scene has no dependency on its navmesh assets. A game loads the scene, then the navmesh of
+  the agent type it uses, and adds it:
+
+  ```c
+  de_nav_use_assets(nav, assets); /* registers the navmesh type */
+  /* after levels/a is loaded: */
+  de_load_handle h = de_asset_load(assets, de_asset_id_from("levels/a#nav/humanoid"), 0);
+  /* when h is ready: */
+  de_nav_add_navmesh(nav, de_asset_navmesh(assets, de_asset_id_from("levels/a#nav/humanoid")));
+  ```
+
+Limits:
+
+- The legacy fallback assumes the default layout (asset root = the project folder, beside
+  `nav.toml`). With another asset root the legacy file is not found, and scenes without their own
+  file ship no navmesh.
+- The legacy fallback adds a copy of the legacy navmesh to every scene that has no file of its
+  own, generated world-cell scenes included. Set `nav_tiles = false` on scenes that do not need
+  it.
+
 ## Conventions
 
 - All integers and floats are little-endian. Floats are IEEE 754.
@@ -176,3 +214,5 @@ with a different Detour layout (every current target is little-endian with 64-bi
 - 1 (DENG-877): no byte change. The file is keyed by scene (`<scene>.nav.tiles`); the
   project-level `nav.tiles` stays as the legacy file and the fallback. The runtime check
   `de_nav_settings_check_tiles` reads the fingerprints.
+- 1 (DENG-876): no byte change. The cooker ships each agent block's DNAV container as the
+  `navmesh` sub-asset `<scene id>#nav/<agent>` of the scene ("Cooked navmesh assets").
