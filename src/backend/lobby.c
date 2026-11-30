@@ -66,7 +66,9 @@ struct de_backend_lobbies {
     void *clock_user;
     bool connect;                                 /* connect tokens are issued */
     u8 connect_key[DE_BACKEND_CONNECT_KEY_BYTES]; /* a secret: never logged */
-    char session_address[DE_BACKEND_SESSION_ADDRESS_MAX + 1];
+    char session_address[DE_BACKEND_SESSION_ADDRESS_MAX + 1]; /* "" = none (callback only) */
+    de_backend_session_address_fn session_address_fn;
+    void *session_address_user;
     i64 connect_ttl_s;
 };
 
@@ -508,6 +510,17 @@ static void holder_of(i64 lobby_id, char out[32]) {
 }
 
 /* ---------- Writing a lobby ---------- */
+
+/* A host:port made of the allowed characters (see DE_BACKEND_SESSION_ADDRESS_MAX). */
+static bool address_valid(const char *a, size_t n) {
+    bool ok = a && n > 0 && n <= DE_BACKEND_SESSION_ADDRESS_MAX && memchr(a, ':', n) != NULL;
+    for (size_t i = 0; ok && i < n; ++i) {
+        const char c = a[i];
+        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '.' || c == ':' || c == '[' || c == ']' || c == '%' || c == '-';
+    }
+    return ok;
+}
 
 typedef struct reqctx {
     de_backend_lobbies *l;
@@ -1298,6 +1311,30 @@ static void h_ticket(de_backend_request *req, de_backend_response *resp, void *u
     const i64 now = now_s(rc.l);
     char token[CONNECT_TOKEN_BYTES * 2u];
     size_t token_len = 0;
+    char address[DE_BACKEND_SESSION_ADDRESS_MAX + 1];
+    address[0] = '\0';
+    if (rc.l->connect) {
+        size_t alen = 0;
+        char tc[PLAY_TENANT_MAX + 1];
+        if (rc.l->session_address_fn && !play_cstr(rc.tenant, tc, sizeof tc)) {
+            play_fail(resp, 500, "internal_error", "bad tenant");
+            return;
+        }
+        if (rc.l->session_address_fn) {
+            alen = rc.l->session_address_fn(tc, lb.id, lb.session_host, address,
+                                            sizeof address, rc.l->session_address_user);
+            if (alen >= sizeof address || (alen && strnlen(address, sizeof address) != alen))
+                alen = sizeof address; /* invalid, below */
+        }
+        if (alen == 0) {
+            memcpy(address, rc.l->session_address, sizeof address);
+            alen = strlen(address);
+        }
+        if (!address_valid(address, alen)) {
+            play_fail(resp, 500, "internal_error", "no session address for the session host");
+            return;
+        }
+    }
     if (rc.l->connect && make_connect_token(rc.l, rc.tenant, rc.caller, now, token,
                                             &token_len) != DE_OK) {
         de_error_clear();
@@ -1332,7 +1369,7 @@ static void h_ticket(de_backend_request *req, de_backend_response *resp, void *u
         de_backend_jw_key(jw, DE_STR("connect_expires_in"));
         de_backend_jw_i64(jw, rc.l->connect_ttl_s);
         de_backend_jw_key(jw, DE_STR("session_address"));
-        de_backend_jw_string(jw, de_str_from_cstr(rc.l->session_address));
+        de_backend_jw_string(jw, de_str_from_cstr(address));
     }
     de_backend_jw_object_end(jw);
     crypto_wipe(token, sizeof token);
@@ -1588,18 +1625,12 @@ static de_result connect_desc_check(const de_backend_lobbies_desc *d) {
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
                        "de_backend_lobbies_create: connect_token_ttl_s over %u",
                        DE_BACKEND_CONNECT_TOKEN_TTL_MAX);
-    const char *a = d->session_address;
-    const size_t n = a ? strlen(a) : 0;
-    bool ok = n > 0 && n <= DE_BACKEND_SESSION_ADDRESS_MAX && strchr(a, ':') != NULL;
-    for (size_t i = 0; ok && i < n; ++i) {
-        const char c = a[i];
-        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-             c == '.' || c == ':' || c == '[' || c == ']' || c == '%' || c == '-';
+    if (d->session_address || !d->session_address_fn) {
+        if (!address_valid(d->session_address, d->session_address ? strlen(d->session_address) : 0))
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_backend_lobbies_create: connect_key needs a session_address "
+                           "host:port");
     }
-    if (!ok)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
-                       "de_backend_lobbies_create: connect_key needs a session_address "
-                       "host:port");
     return DE_OK;
 #else
     (void)d;
@@ -1634,7 +1665,10 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
     if (desc->connect_key) {
         l->connect = true;
         memcpy(l->connect_key, desc->connect_key, sizeof l->connect_key);
-        memcpy(l->session_address, desc->session_address, strlen(desc->session_address) + 1);
+        if (desc->session_address)
+            memcpy(l->session_address, desc->session_address, strlen(desc->session_address) + 1);
+        l->session_address_fn = desc->session_address_fn;
+        l->session_address_user = desc->session_address_user;
         l->connect_ttl_s = desc->connect_token_ttl_s ? (i64)desc->connect_token_ttl_s
                                                      : DE_BACKEND_CONNECT_TOKEN_TTL;
     }

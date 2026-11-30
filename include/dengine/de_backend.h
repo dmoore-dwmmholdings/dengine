@@ -1738,7 +1738,8 @@ DE_API de_result de_backend_content_is_banned(de_backend_content *c, const char 
  *   POST   lobbies/{id}/ticket    seated player, started lobby  201 {"ticket","expires_in",
  *                                 "lobby_id","session_host","seat"}; with a connect_key also
  *                                 "connect_token" (128 bytes, base64url), "connect_expires_in"
- *                                 and "session_address" (the host's public address)
+ *                                 and "session_address" (the public address of the lobby's
+ *                                 session host: session_address_fn, else session_address)
  *   POST   matchmaking/queue      {"key":{...}}  202 {"status":"queued"} or
  *                                 200 {"status":"matched","lobby_id"}
  *   GET    matchmaking/queue      {"status":"queued"|"matched"|"none","lobby_id"?}
@@ -1768,6 +1769,15 @@ typedef struct de_backend_lobbies de_backend_lobbies;
 typedef i64 (*de_backend_assign_host_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
                                          u32 count, void *user);
 
+/** Maps a started lobby's session host (the value assign_host chose) to the public address clients
+ * connect to. Writes a NUL-terminated address (the session_address characters, at most
+ * DE_BACKEND_SESSION_ADDRESS_MAX) to `out` (`cap` bytes) and returns its length; 0 = no address
+ * for this host, use the desc's session_address. An address that does not fit or has invalid
+ * characters fails the ticket route with 500 internal_error. Called while the request runs: it
+ * must be quick and must not call back into the backend. */
+typedef size_t (*de_backend_session_address_fn)(const char *tenant, i64 lobby_id, i64 session_host,
+                                                char *out, size_t cap, void *user);
+
 typedef struct de_backend_lobbies_desc {
     de_backend_auth *auth;       /**< required */
     de_backend_tenancy *tenancy; /**< required: config, export and purge */
@@ -1780,8 +1790,14 @@ typedef struct de_backend_lobbies_desc {
      * ticket route issues no connect tokens. Needs the net module. */
     const u8 *connect_key;
     /** The session host's public address for clients (`203.0.113.7:7777`, `[2001:db8::7]:7777`
-     * or `play.example.com:7777`): letters, digits and `.:[]%-` only. Required with connect_key. */
+     * or `play.example.com:7777`): letters, digits and `.:[]%-` only. Required with connect_key
+     * unless session_address_fn is set; with both it is the fallback for a host the callback has
+     * no address for. */
     const char *session_address;
+    /** NULL = every ticket carries session_address. Else picks the address per lobby (several
+     * session hosts). Optional, additive: needs connect_key. */
+    de_backend_session_address_fn session_address_fn;
+    void *session_address_user;
     /** Connect token lifetime in seconds. 0 = DE_BACKEND_CONNECT_TOKEN_TTL; at most
      * DE_BACKEND_CONNECT_TOKEN_TTL_MAX. */
     u32 connect_token_ttl_s;
@@ -1796,7 +1812,8 @@ typedef struct de_backend_join_ticket {
 
 /** Adds lobbies and matchmaking to `srv`. Create it before de_backend_tenancy_load().
  * DE_ERR_INVALID_ARGUMENT for a missing auth or tenancy, an all-zero connect_key, a connect_key
- * without a valid session_address or a connect_token_ttl_s over the maximum;
+ * without a valid session_address (and no session_address_fn), a session_address that is set
+ * but invalid or a connect_token_ttl_s over the maximum;
  * DE_ERR_UNSUPPORTED for a connect_key without the net module. */
 DE_API de_result de_backend_lobbies_create(de_backend_server *srv,
                                            const de_backend_lobbies_desc *desc,
