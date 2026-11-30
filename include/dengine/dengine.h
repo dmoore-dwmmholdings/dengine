@@ -4,6 +4,7 @@
 #include "de_base.h"
 #include "de_memory.h"
 #include "de_math.h"
+#include "de_json.h"
 #include "de_platform.h"
 #include "de_notify.h"
 #include "de_haptics.h"

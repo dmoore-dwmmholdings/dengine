@@ -35,7 +35,7 @@ include_roots = ["src", "tools"]
 name = "core"
 band = "foundation"
 paths = ["src/core"]
-headers = ["de_base.h", "de_memory.h", "de_math.h", "de_debug.h"]
+headers = ["de_base.h", "de_memory.h", "de_math.h", "de_debug.h", "de_json.h"]  # DENG-986 JSON
 
 [[module]]
 name = "platform"

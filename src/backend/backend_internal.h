@@ -13,6 +13,7 @@
 #include <dengine/de_backend.h>
 #include <dengine/de_memory.h>
 
+#include "core/de_json_internal.h"
 #include "core/de_strbuf.h"
 
 /* ---------- Arena ---------- */
@@ -36,17 +37,12 @@ u32 de__backend_tag(void);
 
 /* ---------- JSON ---------- */
 
-struct de_backend_json {
-    u8 type;     /* de_backend_json_type */
-    bool is_int; /* number without fraction/exponent that fits i64 */
-    u32 count;   /* array elements / object members */
-    i64 i;
-    f64 n;
-    const char *s; /* string bytes (decoded) */
-    size_t slen;
-    struct de_backend_json *items; /* array elements / member values */
-    de_str *keys;                  /* member keys (objects) */
-};
+/* The backend's JSON is core's parser and writer (DENG-986): a de_backend_json is a core de_json
+ * (same layout, same type values), and the response writer embeds a core de_json_writer. The
+ * UTF-8 check and string escaping (de__utf8_valid, de__json_append_string) come from there. */
+static inline const de_json *de__bjson(const de_backend_json *v) {
+    return (const de_json *)(const void *)v;
+}
 
 /* Parses into `arena`. On DE_ERR_PARSE fills `err`. Never sets the thread error context for a
  * parse error (request input is not an engine error). */
@@ -57,21 +53,9 @@ de_result de__json_parse(de__barena *arena, de_str text, u32 max_depth, de_backe
 void de__jw_init(de_backend_jw *jw, const de_allocator *alloc);
 void de__jw_free(de_backend_jw *jw);
 void de__jw_clear(de_backend_jw *jw);
-/* Appends a JSON string literal (with quotes) for `s`; false when `s` is not valid UTF-8. */
-bool de__json_append_string(de_strbuf *b, de_str s);
-/* Strict UTF-8 check (no overlongs, no surrogates, at most U+10FFFF). */
-bool de__utf8_valid(const char *p, size_t n);
-
-#define DE__JW_STACK_MAX 64
 
 struct de_backend_jw {
-    de_strbuf buf;
-    u8 stack[DE__JW_STACK_MAX]; /* 1 = array, 2 = object */
-    u32 depth;
-    bool need_comma;
-    bool want_value; /* in an object: a key was written, the value is due */
-    bool done;       /* the top-level value is complete */
-    bool failed;
+    de_json_writer w; /* compact, DE_JSON_DEPTH_DEFAULT levels */
     bool standalone;
 };
 

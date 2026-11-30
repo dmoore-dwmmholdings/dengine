@@ -20,6 +20,8 @@ de_add_module(
         hash.c
         name.c
         str.c
+        de_json_internal.h
+        json.c
         sort.c
         de_strbuf.h
         de_sort.h

@@ -681,9 +681,9 @@ void de_backend_respond_json(de_backend_response *resp, u16 status, de_str json)
     respond_reset(resp);
     resp->status = status;
     resp->written = true;
-    if (de_strbuf_append(&resp->jw.buf, json) != DE_OK)
-        resp->jw.failed = true;
-    resp->jw.done = true;
+    if (de_strbuf_append(&resp->jw.w.buf, json) != DE_OK)
+        resp->jw.w.failed = true;
+    resp->jw.w.done = true;
 }
 
 de_backend_jw *de_backend_respond_writer(de_backend_response *resp, u16 status) {
@@ -703,7 +703,7 @@ void de_backend_respond_empty(de_backend_response *resp, u16 status) {
     resp->status = status;
     resp->written = true;
     resp->no_body = true;
-    resp->jw.done = true;
+    resp->jw.w.done = true;
 }
 
 static const char *request_id_of_resp(const de_backend_response *resp) {
@@ -729,10 +729,10 @@ void de_backend_respond_error(de_backend_response *resp, u16 status, const char 
     de_backend_jw_cstr(jw, request_id_of_resp(resp));
     de_backend_jw_key(jw, DE_STR("details"));
     if (details_json.ptr && details_json.len) {
-        if (!jw->failed && de_strbuf_append(&jw->buf, details_json) != DE_OK)
-            jw->failed = true;
-        jw->want_value = false;
-        jw->need_comma = true;
+        if (!jw->w.failed && de_strbuf_append(&jw->w.buf, details_json) != DE_OK)
+            jw->w.failed = true;
+        jw->w.want_value = false;
+        jw->w.need_comma = true;
     } else {
         de_backend_jw_object_begin(jw);
         de_backend_jw_object_end(jw);
@@ -1092,8 +1092,8 @@ static void log_request(de_backend_server *srv, conn *c, u64 now, size_t bytes_o
 /* Moves the response into c->out and logs the request. */
 static void finish_response(de_backend_server *srv, conn *c, u64 now) {
     de_backend_response *resp = &c->resp;
-    if (!resp->written || (resp->using_writer && (resp->jw.failed || !resp->jw.done)) ||
-        (!resp->using_writer && resp->jw.failed) || resp->status < 200 || resp->status > 599) {
+    if (!resp->written || (resp->using_writer && (resp->jw.w.failed || !resp->jw.w.done)) ||
+        (!resp->using_writer && resp->jw.w.failed) || resp->status < 200 || resp->status > 599) {
         de_strbuf_clear(&resp->headers);
         de_backend_respond_error(resp, 500, "internal_error", "the handler wrote no valid "
                                                               "response",
@@ -1101,7 +1101,7 @@ static void finish_response(de_backend_server *srv, conn *c, u64 now) {
     }
     const u16 st = resp->status;
     const bool bodyless = resp->no_body || st == 204 || st == 304;
-    const de_str body = bodyless ? (de_str){"", 0} : de_strbuf_view(&resp->jw.buf);
+    const de_str body = bodyless ? (de_str){"", 0} : de_strbuf_view(&resp->jw.w.buf);
     const size_t before = c->out.len;
     de_result r = de_strbuf_appendf(&c->out, "HTTP/1.1 %u %s\r\n", (unsigned)st,
                                     de__http_reason(st));

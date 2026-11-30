@@ -22,6 +22,7 @@ de_add_test(NAME core
         test_core_stress.c
         test_prof_off.c
         test_prof_tracy.c
+        test_json.c
     LIBS de_core Threads::Threads
 )
 
