@@ -22,6 +22,8 @@
 
 #include <dengine/de_session.h>
 
+#include <monocypher.h>
+
 #include <string.h>
 #include <time.h>
 
@@ -667,8 +669,18 @@ de_result de_session_issue_ticket(de_session_host *h, u32 session_id, u32 seat,
     return DE_OK;
 }
 
-/* Uses up a host-issued ticket. Every entry is compared, so timing does not show which matched. */
+/* Uses up a host-issued ticket, as its 32 bytes or as their 43-character base64url text (the form
+ * the DENG-1105 ticket reply carries, DENG-1088). Every entry is compared, so timing does not show
+ * which matched. */
 static bool redeem_own(de_session_host *h, const u8 *ticket, u32 size, de_session_ticket_info *out) {
+    if (size == DE_SESSION_TICKET_TEXT_BYTES) {
+        u8 raw[DE_SESSION_TICKET_BYTES];
+        size_t n = 0;
+        bool ok = de__b64url_decode((de_str){(const char *)ticket, size}, raw, sizeof raw, &n) &&
+                  n == DE_SESSION_TICKET_BYTES && redeem_own(h, raw, DE_SESSION_TICKET_BYTES, out);
+        crypto_wipe(raw, sizeof raw);
+        return ok;
+    }
     if (size != DE_SESSION_TICKET_BYTES)
         return false;
     u8 hash[32];

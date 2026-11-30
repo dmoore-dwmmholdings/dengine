@@ -41,7 +41,7 @@ headers = ["de_base.h", "de_memory.h", "de_math.h", "de_debug.h", "de_json.h"]  
 name = "platform"
 band = "foundation"
 paths = ["src/platform"]
-headers = ["de_platform.h", "de_notify.h", "de_haptics.h", "de_share.h", "de_native.h"]  # DENG-982 notifications, DENG-983 haptics, DENG-984 share, DENG-988 native modules
+headers = ["de_platform.h", "de_notify.h", "de_haptics.h", "de_share.h", "de_native.h", "de_mdns.h"]  # DENG-982 notifications, DENG-983 haptics, DENG-984 share, DENG-988 native modules, DENG-1088 mDNS
 
 # ---------------------------------------------------------------- runtime
 
@@ -194,7 +194,7 @@ name = "backend"
 band = "host"
 paths = ["src/backend"]       # the de_backend service core (DENG-938, DBE-R1)
 headers = ["de_backend.h", "de_backend_client.h", "de_session.h", "de_session_pool.h", "de_session_net.h",
-           "de_session_service.h"]
+           "de_session_service.h", "de_session_lan.h"]
 
 # ---------------------------------------------------------------- groups
 # Members of a group may include each other in both directions and count as one node for
