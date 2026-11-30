@@ -5,7 +5,8 @@
  * http.c        HTTP/1.1 request-head parser (pure: no sockets, unit-tested directly)
  * sock_*.c      non-blocking TCP sockets and poll for POSIX and Winsock
  * db.c          SQLite wrapper and forward migrations
- * server.c      routing, tenants, connections, timeouts and request logs */
+ * server.c      routing, tenants, connections, timeouts and request logs
+ * ratelimit.c   token-bucket rate limits per IP, account and tenant (DENG-940, DBE-R35) */
 #ifndef DE_BACKEND_INTERNAL_H
 #define DE_BACKEND_INTERNAL_H
 
@@ -136,8 +137,11 @@ void de__bs_cleanup(void);
 /* Parses a numeric IPv4/IPv6 address; `*loopback` tells whether it is a loopback address. */
 de_result de__bs_check_address(const char *addr, bool *loopback);
 de_result de__bs_listen(const char *addr, u16 port, de__bsock *out, u16 *bound_port);
-/* A non-blocking accepted socket, or DE__BSOCK_INVALID when none is pending. */
-de__bsock de__bs_accept(de__bsock listener);
+/* A non-blocking accepted socket, or DE__BSOCK_INVALID when none is pending. `peer` (may be
+ * NULL) gets the client address as 16 bytes: IPv6, or IPv4 mapped to ::ffff:a.b.c.d. */
+de__bsock de__bs_accept(de__bsock listener, u8 peer[16]);
+/* Parses a numeric IPv4 or IPv6 address (no port, no brackets, no zone) into the 16-byte form. */
+bool de__bs_parse_ip(de_str text, u8 out[16]);
 /* > 0 bytes, 0 at end of stream, -1 would block, -2 error (reset). */
 i64 de__bs_recv(de__bsock s, void *buf, size_t n);
 i64 de__bs_send(de__bsock s, const void *buf, size_t n);
@@ -189,6 +193,53 @@ void de__backend_request_set_auth(de_backend_request *req, void *principal);
 void *de__backend_request_auth(const de_backend_request *req);
 de__barena *de__backend_request_arena(de_backend_request *req);
 const de_allocator *de__backend_server_alloc(const de_backend_server *srv);
+
+/* ---------- Server hooks for rate limits (server.c, DENG-940) ---------- */
+
+typedef enum de__limit_phase {
+    DE__LIMIT_BEFORE_AUTH = 0, /* the head is parsed and routed; the body is not read yet */
+    DE__LIMIT_AUTH_FAILED,     /* the auth hook refused the request (the return is ignored) */
+    DE__LIMIT_AFTER_AUTH       /* the auth hook accepted it (or the route needs none) */
+} de__limit_phase;
+
+/* Return false to refuse the request; the hook has written the response. */
+typedef bool (*de__backend_limit_fn)(de_backend_request *req, de_backend_response *resp,
+                                     de__limit_phase phase, void *user);
+
+/* Sets (or with `fn` NULL clears) the limiter. DE_ERR_ALREADY_EXISTS when one is set. */
+de_result de__backend_server_set_limiter(de_backend_server *srv, de__backend_limit_fn fn,
+                                         void *user);
+/* The TCP peer address of the request's connection (16 bytes, see de__bs_accept). */
+const u8 *de__backend_request_peer(const de_backend_request *req);
+de_backend_route_class de__backend_request_class(const de_backend_request *req);
+/* True when the matched route runs the auth hook (not public, not skip_auth). */
+bool de__backend_request_needs_auth(const de_backend_request *req);
+/* The value of the last header field `name` (case-insensitive), or {NULL, 0}. A proxy that adds a
+ * second forwarded header after a client's own one is read correctly this way. */
+de_str de__backend_request_last_header(const de_backend_request *req, const char *name);
+
+/* ---------- Rate-limit parsers (ratelimit.c), exposed for unit tests and the fuzz target ------ */
+
+/* The client address of a request: `peer`, or, when `peer` is trusted, the rightmost address of
+ * the forwarded header `fwd` (comma-separated) that is not trusted. An entry that does not parse
+ * stops the walk (the address to its right is used). `trusted` holds `count` 16-byte addresses;
+ * `trust_loopback` also trusts 127.0.0.0/8 and ::1. */
+void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+                      bool trust_loopback, u8 out[16]);
+
+/* Parses a tenant's JSON rate config (see de_backend_ratelimit_set_tenant_json) into `out`.
+ * Fields left out are 0 (they keep following the defaults). Returns DE_ERR_PARSE (not JSON, an
+ * unknown key, a value that is not an integer) or DE_ERR_INVALID_ARGUMENT (an integer outside
+ * 1..DE_BACKEND_RATE_MAX) with a static reason in `*reason`; never sets the error context. The
+ * ceiling check is de__rl_check_config. */
+de_result de__rl_parse_config(const de_allocator *alloc, de_str json, de_backend_rate_config *out,
+                              const char **reason);
+
+/* DE_OK when every set rule of `cfg` is in range and, with `ceiling` not NULL, at most the
+ * ceiling rule (a set field compared field by field). Else DE_ERR_INVALID_ARGUMENT and a static
+ * reason. */
+de_result de__rl_check_config(const de_backend_rate_config *cfg,
+                              const de_backend_rate_config *ceiling, const char **reason);
 
 /* ---------- Auth parsers (auth.c), exposed for unit tests and the fuzz target ---------- */
 

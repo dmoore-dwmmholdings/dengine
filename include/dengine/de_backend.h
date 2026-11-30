@@ -270,6 +270,21 @@ DE_API void de_backend_server_destroy(de_backend_server *srv);
 /** The server's database, for handlers and for a game's own migrations. */
 DE_API de_backend_db *de_backend_server_db(de_backend_server *srv);
 
+/**
+ * What kind of work a route does, for rate limits (DBE-R35). Each class has its own token buckets,
+ * so for example a flood of sign-ins does not use up the search budget.
+ */
+typedef enum de_backend_route_class {
+    DE_BACKEND_CLASS_API = 0, /**< every other route */
+    DE_BACKEND_CLASS_AUTH,    /**< sign-in, refresh, credential linking */
+    DE_BACKEND_CLASS_UPLOAD,
+    DE_BACKEND_CLASS_SEARCH,
+    DE_BACKEND_CLASS_REPORTS,
+    DE_BACKEND_CLASS_LOBBY,
+    DE_BACKEND_CLASS_SAVES,
+    DE_BACKEND_CLASS_COUNT_
+} de_backend_route_class;
+
 typedef struct de_backend_route_desc {
     de_backend_method method;
     de_backend_scope scope;
@@ -286,6 +301,8 @@ typedef struct de_backend_route_desc {
     /** Run the handler without calling the auth hook (sign-in and refresh routes). Not for the
      * admin scope. */
     bool skip_auth;
+    /** The route's rate-limit class (DBE-R35); 0 = DE_BACKEND_CLASS_API. */
+    de_backend_route_class route_class;
 } de_backend_route_desc;
 
 /** Adds a route. A second route with the same method, scope, tenant and shape is
@@ -490,6 +507,135 @@ typedef struct de_backend_principal {
 
 /** True and `*out` filled when the request carried a valid access token. */
 DE_API bool de_backend_auth_principal(const de_backend_request *req, de_backend_principal *out);
+
+/* ---------- Rate limits and abuse controls (DENG-940, Disegno DBE-R35) ---------- */
+
+/*
+ * de_backend_ratelimit adds token-bucket rate limits to a server. Every request is counted in
+ * three buckets of its route's class: one per client IP, one per account (once the auth hook has
+ * found the caller) and one per tenant. Each bucket belongs to one tenant, so one tenant's traffic
+ * never uses up another tenant's buckets, and a tenant at its limit is refused before the auth
+ * hook, the body parser or the handler run. Routes outside the tenant scope (account, admin and
+ * public routes) share one deployment-wide set of buckets.
+ *
+ * A refused request gets 429 rate_limited with a Retry-After header (whole seconds) and the
+ * details {"limit":"ip"|"account"|"tenant","class":"auth",...,"retry_after":<seconds>}.
+ *
+ * The IP and tenant buckets are checked as soon as the request head is parsed, before the body is
+ * read. A route that needs auth is also refused while the client IP is out of auth-class tokens,
+ * and every request the auth hook turns down costs one auth-class token, so guessing tokens on any
+ * route is held to the auth limit and an IP over it never reaches token verification
+ * (DBE-R35.AC1). The account bucket is checked after the auth hook accepts the request.
+ *
+ * Client IP: the TCP peer address. When the peer is a trusted proxy, the rightmost address of the
+ * forwarded header that is not itself a trusted proxy is used. IPv6 clients are counted per /64.
+ *
+ * Threading: like the server, on the poll thread only.
+ */
+
+typedef struct de_backend_ratelimit de_backend_ratelimit;
+
+/** Which bucket of a class. */
+typedef enum de_backend_rate_scope {
+    DE_BACKEND_RATE_IP = 0,
+    DE_BACKEND_RATE_ACCOUNT,
+    DE_BACKEND_RATE_TENANT,
+    DE_BACKEND_RATE_SCOPE_COUNT_
+} de_backend_rate_scope;
+
+/** Largest per_minute and burst of a rule. */
+#define DE_BACKEND_RATE_MAX 1000000u
+
+/** One token bucket: it holds at most `burst` tokens and refills `per_minute` tokens a minute.
+ * A request takes one token. A 0 field is "not set": it takes the value from the level above. */
+typedef struct de_backend_rate_rule {
+    u32 per_minute; /**< 1..DE_BACKEND_RATE_MAX */
+    u32 burst;      /**< 1..DE_BACKEND_RATE_MAX */
+} de_backend_rate_rule;
+
+/** A rule for every class and bucket. Levels: built-in defaults, deployment defaults, tenant. */
+typedef struct de_backend_rate_config {
+    de_backend_rate_rule rules[DE_BACKEND_CLASS_COUNT_][DE_BACKEND_RATE_SCOPE_COUNT_];
+} de_backend_rate_config;
+
+/** A monotonic clock in nanoseconds (any epoch; tests drive their own). */
+typedef u64 (*de_backend_mono_clock_fn)(void *user);
+
+typedef struct de_backend_ratelimit_desc {
+    /** The deployment's defaults. A 0 field takes the built-in generic default (see
+     * de_backend_ratelimit_builtin_defaults). */
+    de_backend_rate_config defaults;
+    /** The highest value a tenant's config may set for each field; a 0 field = the deployment
+     * default. So by default a tenant may only lower its limits (DBE-R30). */
+    de_backend_rate_config ceiling;
+    /** IP and account buckets kept in memory [65536]. When the table is full, buckets that have
+     * refilled are dropped first, then the least recently used. 64 to 4194304. */
+    u32 max_entries;
+    /** Numeric addresses of the reverse proxies whose forwarded header is trusted. NULL (count 0)
+     * = loopback addresses only, the usual setup with the proxy on the same server. */
+    const char *const *trusted_proxies;
+    u32 trusted_proxy_count;
+    /** The forwarded header; NULL = "X-Forwarded-For". */
+    const char *forwarded_header;
+    de_backend_mono_clock_fn clock; /**< NULL = de_time_now_ns() */
+    void *clock_user;
+} de_backend_ratelimit_desc;
+
+/** The built-in generic defaults (any game; no game-specific values). */
+DE_API void de_backend_ratelimit_builtin_defaults(de_backend_rate_config *out);
+
+/** The stable name of a class ("api", "auth", "upload", "search", "reports", "lobby", "saves"),
+ * or "" for a bad value. */
+DE_API const char *de_backend_route_class_name(de_backend_route_class c);
+
+/**
+ * Adds rate limits to `srv` (DE_ERR_ALREADY_EXISTS when the server has them). Can be added before
+ * or after de_backend_auth_create(). Destroy it before the server.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (a bad rule, ceiling below a default, bad proxy
+ *         address or entry count), DE_ERR_ALREADY_EXISTS or DE_ERR_OUT_OF_MEMORY.
+ */
+DE_API de_result de_backend_ratelimit_create(de_backend_server *srv,
+                                             const de_backend_ratelimit_desc *desc,
+                                             de_backend_ratelimit **out);
+DE_API void de_backend_ratelimit_destroy(de_backend_ratelimit *rl);
+
+/**
+ * Sets a tenant's own rules (DBE-R35.AC2), or with `cfg` NULL returns it to the deployment
+ * defaults. A 0 field keeps the default. Takes effect on the next request: the tenant's
+ * buckets keep their tokens, capped at the new burst. DE_ERR_INVALID_ARGUMENT when a rule is out
+ * of range or above the ceiling (nothing changes then).
+ */
+DE_API de_result de_backend_ratelimit_set_tenant(de_backend_ratelimit *rl, const char *tenant,
+                                                 const de_backend_rate_config *cfg);
+
+/**
+ * Sets a tenant's rules from its config text (JSON), so limits change without a rebuild:
+ *     {"auth": {"ip": {"per_minute": 20, "burst": 5}, "tenant": {"per_minute": 600}},
+ *      "search": {"account": {"burst": 10}}}
+ * Keys are class names, then "ip", "account" or "tenant", then "per_minute" and "burst". A field
+ * left out keeps the default. Unknown keys are refused. `{}` returns the tenant to the defaults.
+ * @return DE_OK, DE_ERR_PARSE (not JSON, unknown key, not an integer) or DE_ERR_INVALID_ARGUMENT
+ *         (out of range or above the ceiling). Nothing changes on failure.
+ */
+DE_API de_result de_backend_ratelimit_set_tenant_json(de_backend_ratelimit *rl, const char *tenant,
+                                                      de_str json);
+
+/** The rules that apply to `tenant` (NULL = outside the tenant scope): its own, else the
+ * defaults. */
+DE_API de_result de_backend_ratelimit_effective(const de_backend_ratelimit *rl, const char *tenant,
+                                                de_backend_rate_config *out);
+
+/** Counters since create. */
+typedef struct de_backend_ratelimit_stats {
+    u64 allowed;
+    u64 limited[DE_BACKEND_RATE_SCOPE_COUNT_]; /**< refusals by the bucket that refused */
+    u64 auth_failures_charged;
+    u64 evictions;
+    u32 entries; /**< IP and account buckets in memory now */
+} de_backend_ratelimit_stats;
+
+DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
+                                           de_backend_ratelimit_stats *out);
 
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

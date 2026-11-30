@@ -8,6 +8,9 @@
 # Authentication (DENG-939, DBE-R2): auth.c verifies Apple, Steam and device credentials, keeps
 # accounts and linked credentials, and issues access and refresh tokens; crypto.c holds SHA-256,
 # HMAC, base64url and RS256 verification. Device keys use Monocypher (de_tp_monocypher).
+#
+# Rate limits (DENG-940, DBE-R35): ratelimit.c keeps token buckets per IP, account and tenant
+# for each route class and refuses with 429 before the auth hook or the body run.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher ws2_32)
@@ -28,6 +31,7 @@ de_add_module(
         server.c
         crypto.c
         auth.c
+        ratelimit.c
         sock_${_de_backend_os}.c
     DEPS core platform
     OPTIONAL_OPTION DE_WITH_BACKEND

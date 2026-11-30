@@ -117,9 +117,45 @@ de_result de__bs_listen(const char *addr, u16 port, de__bsock *out, u16 *bound_p
     return DE_OK;
 }
 
-de__bsock de__bs_accept(de__bsock listener) {
+static void peer_bytes(const struct sockaddr_storage *ss, u8 peer[16]) {
+    memset(peer, 0, 16);
+    if (ss->ss_family == AF_INET) {
+        peer[10] = 0xff;
+        peer[11] = 0xff;
+        memcpy(peer + 12, &((const struct sockaddr_in *)ss)->sin_addr, 4);
+    } else if (ss->ss_family == AF_INET6) {
+        memcpy(peer, &((const struct sockaddr_in6 *)ss)->sin6_addr, 16);
+    }
+}
+
+bool de__bs_parse_ip(de_str text, u8 out[16]) {
+    char buf[64];
+    if (!text.ptr || text.len == 0 || text.len >= sizeof buf || memchr(text.ptr, 0, text.len))
+        return false;
+    memcpy(buf, text.ptr, text.len);
+    buf[text.len] = '\0';
+    unsigned char a4[4];
+    if (inet_pton(AF_INET, buf, a4) == 1) {
+        memset(out, 0, 16);
+        out[10] = 0xff;
+        out[11] = 0xff;
+        memcpy(out + 12, a4, 4);
+        return true;
+    }
+    unsigned char a6[16];
+    if (inet_pton(AF_INET6, buf, a6) == 1) {
+        memcpy(out, a6, 16);
+        return true;
+    }
+    return false;
+}
+
+de__bsock de__bs_accept(de__bsock listener, u8 peer[16]) {
     for (;;) {
-        const int fd = accept((int)listener, NULL, NULL);
+        struct sockaddr_storage ss;
+        socklen_t sl = (socklen_t)sizeof ss;
+        memset(&ss, 0, sizeof ss);
+        const int fd = accept((int)listener, (struct sockaddr *)&ss, &sl);
         if (fd < 0) {
             if (errno == EINTR)
                 continue;
@@ -134,6 +170,8 @@ de__bsock de__bs_accept(de__bsock listener) {
         set_nosigpipe(fd);
         const int one = 1;
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof one);
+        if (peer)
+            peer_bytes(&ss, peer);
         return (de__bsock)fd;
     }
 }
