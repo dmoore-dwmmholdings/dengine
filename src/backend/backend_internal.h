@@ -203,6 +203,8 @@ de_result de__backend_server_set_limiter(de_backend_server *srv, de__backend_lim
 /* The TCP peer address of the request's connection (16 bytes, see de__bs_accept). */
 const u8 *de__backend_request_peer(const de_backend_request *req);
 de_backend_route_class de__backend_request_class(const de_backend_request *req);
+/* True when the matched route lets a banned account in (its own export and deletion). */
+bool de__backend_request_allow_banned(const de_backend_request *req);
 /* True when the matched route runs the auth hook (not public, not skip_auth). */
 bool de__backend_request_needs_auth(const de_backend_request *req);
 /* The value of the last header field `name` (case-insensitive), or {NULL, 0}. A proxy that adds a
@@ -333,10 +335,23 @@ typedef de_result (*de__auth_operator_fn)(i64 account_id, bool *is_operator, voi
 /* With `fn` set, admin-scope requests need a valid access token (any tenant) of an operator;
  * without it they all get 403. */
 void de__auth_set_operator_check(de_backend_auth *a, de__auth_operator_fn fn, void *user);
-/* Answers whether `account_id` is banned in `tenant` (DENG-951, DBE-R9.AC4). */
-typedef de_result (*de__auth_ban_fn)(i64 account_id, de_str tenant, bool *banned, void *user);
-/* With `fn` set, tenant-scope requests and sign-ins of a banned account get 403 account_banned. */
+/* A ban in force: `banned` false when there is none or it has expired; `expires_at` is 0 for a
+ * ban without an expiry (DBE-R45). */
+typedef struct de__ban {
+    bool banned;
+    i64 expires_at;
+} de__ban;
+/* Answers whether `account_id` is banned in `tenant` now (DENG-951, DBE-R9.AC4, DBE-R45). */
+typedef de_result (*de__auth_ban_fn)(i64 account_id, de_str tenant, de__ban *out, void *user);
+/* With `fn` set, tenant-scope requests of a tenant-banned account get 403 account_banned
+ * (scope tenant), except on routes with allow_banned. */
 void de__auth_set_ban_check(de_backend_auth *a, de__auth_ban_fn fn, void *user);
+/* Answers whether `account_id` has a deployment ban in force now (DENG-994, DBE-R45). */
+typedef de_result (*de__auth_deployment_ban_fn)(i64 account_id, de__ban *out, void *user);
+/* With `fn` set, tenant- and account-scope requests of a deployment-banned account get 403
+ * account_banned (scope deployment), except on routes with allow_banned. */
+void de__auth_set_deployment_ban_check(de_backend_auth *a, de__auth_deployment_ban_fn fn,
+                                       void *user);
 /* Whether the account has signed in to `tenant` (an account_tenant row). */
 de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
                                      bool *found);

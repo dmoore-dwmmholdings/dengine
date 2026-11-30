@@ -7,6 +7,9 @@
  * DBE-R8.AC2 report_creates_queue_entry       DBE-R9.AC1 takedown_answers_451_at_once
  * DBE-R9.AC2 queue_needs_moderator_of_tenant  DBE-R9.AC3 every_action_is_audited
  * DBE-R9.AC4 tenant_ban_is_scoped             also: route audit, tenant isolation, config.
+ * DBE-R45.AC1 ban_details_name_tenant_scope   DBE-R45.AC2 deployment_ban_closes_every_tenant
+ * DBE-R45.AC3 deployment_ban_needs_operator   DBE-R45.AC4 banned_account_exports_and_deletes
+ * DBE-R45.AC5 ban_stops_at_expiry (DENG-994).
  * DBE-R4.AC1 upload_resumes_after_interrupt   DBE-R4.AC2 limits_reject_before_storage
  * DBE-R4.AC3 validator_gates_upload           DBE-R4 blobs_are_content_addressed (DENG-991). */
 #include <stdio.h>
@@ -687,10 +690,14 @@ TEST(backend_content, tenant_ban_is_scoped) {
     EXPECT_TRUE(banned);
     ASSERT_EQ(de_backend_content_is_banned(e.ct, "beta", e.player_acc, &banned), DE_OK);
     EXPECT_FALSE(banned);
-    /* The old alpha token stops working; a new alpha sign-in is refused. */
+    /* The old alpha token stops working. A new alpha sign-in succeeds and says so, but its token
+     * reaches only the account's own export and deletion (DBE-R45.AC4). */
     EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
     EXPECT_STREQ(code_of(&e.r, code), "account_banned");
-    EXPECT_EQ(sign_in(&e, "alpha", &e.player_dev, NULL, NULL), 403);
+    char banned_tok[512];
+    EXPECT_EQ(sign_in(&e, "alpha", &e.player_dev, banned_tok, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":{\"scope\":\"tenant\"") != NULL);
+    EXPECT_EQ(req(&e, "GET", "items", banned_tok, NULL), 403);
     /* Beta is untouched. */
     EXPECT_EQ(sign_in(&e, "beta", &e.player_dev, beta_tok, NULL), 200);
     ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", beta_tok, NULL, &e.r));
@@ -699,6 +706,187 @@ TEST(backend_content, tenant_ban_is_scoped) {
                    e.player_acc, 0),
               200);
     EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    env_close(&e);
+}
+
+/* ---------- DBE-R45: tenant and deployment bans (DENG-994) ---------- */
+
+static int admin_ban(env *e, const char *method, const char *token, i64 account,
+                     const char *reason, const char *json) {
+    char path[192];
+    if (reason)
+        snprintf(path, sizeof path, "/v1/_admin/bans/%lld?reason=%s", (long long)account, reason);
+    else
+        snprintf(path, sizeof path, "/v1/_admin/bans/%lld", (long long)account);
+    ASSERT_TRUE(at_request(e->srv, method, path, token, json, &e->r));
+    return e->r.status;
+}
+
+static i64 audit_count(env *e, const char *event) {
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e->srv),
+                                    "SELECT count(*) FROM tenancy_audit WHERE event = ?1", &st),
+              DE_OK);
+    ASSERT_EQ(de_backend_stmt_bind_text(st, 1, de_str_from_cstr(event)), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    const i64 n = row ? de_backend_stmt_column_i64(st, 0) : -1;
+    de_backend_stmt_finalize(st);
+    return n;
+}
+
+TEST(backend_content, ban_details_name_tenant_scope) {
+    env e;
+    env_open(&e);
+    char beta_tok[512], code[64];
+    ASSERT_EQ(sign_in(&e, "beta", &e.player_dev, beta_tok, NULL), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"cheating\",\"scope\":\"tenant\"}",
+                   "moderation/accounts/%lld/ban", e.player_acc, 0),
+              200);
+    EXPECT_TRUE(strstr(e.r.body, "\"scope\":\"tenant\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"expires_at\":null") != NULL);
+    /* AC1: tenant A refuses with account_banned, scope tenant; tenant B keeps working. */
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "account_banned");
+    EXPECT_STREQ(at_str(e.r.body, "scope", code, sizeof code), "tenant");
+    EXPECT_TRUE(strstr(e.r.body, "\"expires_at\":null") != NULL);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    /* A tenant ban leaves the deployment-wide account routes open. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
+TEST(backend_content, deployment_ban_closes_every_tenant) {
+    env e;
+    env_open(&e);
+    char beta_tok[512], code[64];
+    ASSERT_EQ(sign_in(&e, "beta", &e.player_dev, beta_tok, NULL), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_operator_db(de_backend_server_db(e.srv), e.owner_acc),
+              DE_OK);
+    EXPECT_EQ(admin_ban(&e, "PUT", e.owner, e.player_acc, NULL, NULL), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "reason_required");
+    EXPECT_EQ(admin_ban(&e, "PUT", e.owner, 999999, "fraud", NULL), 404);
+    EXPECT_EQ(admin_ban(&e, "PUT", e.owner, e.owner_acc, "fraud", NULL), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "operator_account");
+    ASSERT_EQ(admin_ban(&e, "PUT", e.owner, e.player_acc, "fraud", NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "scope", code, sizeof code), "deployment");
+    bool banned = false;
+    ASSERT_EQ(de_backend_tenancy_is_deployment_banned(e.tc, e.player_acc, &banned), DE_OK);
+    EXPECT_TRUE(banned);
+    /* AC2: the ban holds on the next request in every tenant and on the account routes. */
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "account_banned");
+    EXPECT_STREQ(at_str(e.r.body, "scope", code, sizeof code), "deployment");
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    EXPECT_STREQ(at_str(e.r.body, "scope", code, sizeof code), "deployment");
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    /* A new sign-in anywhere reports the deployment ban. */
+    EXPECT_EQ(sign_in(&e, "beta", &e.player_dev, NULL, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":{\"scope\":\"deployment\"") != NULL);
+    /* Other accounts are untouched. */
+    EXPECT_EQ(req(&e, "GET", "items", e.mod, NULL), 200);
+    /* Every change has an audit record. */
+    EXPECT_EQ(audit_count(&e, "deployment_ban"), 1);
+    EXPECT_EQ(admin_ban(&e, "DELETE", e.owner, e.player_acc, "appeal", NULL), 204);
+    EXPECT_EQ(audit_count(&e, "deployment_unban"), 1);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
+TEST(backend_content, deployment_ban_needs_operator) {
+    env e;
+    env_open(&e);
+    char code[64];
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", e.mod_acc, DE_BACKEND_ROLE_ADMIN),
+              DE_OK);
+    /* AC3: a tenant moderator or admin gets 403 on the deployment ban route... */
+    EXPECT_EQ(admin_ban(&e, "PUT", e.mod, e.player_acc, "fraud", NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "operator_required");
+    EXPECT_EQ(admin_ban(&e, "DELETE", e.mod, e.player_acc, "fraud", NULL), 403);
+    /* ...and when it asks the tenant moderation route for a deployment scope. */
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\",\"scope\":\"deployment\"}",
+                   "moderation/accounts/%lld/ban", e.player_acc, 0),
+              403);
+    EXPECT_STREQ(code_of(&e.r, code), "operator_required");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\",\"scope\":\"galaxy\"}",
+                   "moderation/accounts/%lld/ban", e.player_acc, 0),
+              400);
+    bool banned = true;
+    ASSERT_EQ(de_backend_tenancy_is_deployment_banned(e.tc, e.player_acc, &banned), DE_OK);
+    EXPECT_FALSE(banned);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    env_close(&e);
+}
+
+TEST(backend_content, banned_account_exports_and_deletes) {
+    env e;
+    env_open(&e);
+    char tok[512];
+    /* AC4, tenant scope: the banned account exports and deletes its data in that tenant. */
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"cheating\"}", "moderation/accounts/%lld/ban",
+                   e.player_acc, 0),
+              200);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_EQ(req(&e, "GET", "me/export", e.player, NULL), 200);
+    EXPECT_EQ(req(&e, "DELETE", "me", e.player, NULL), 204);
+    /* AC4, deployment scope: a fresh account, banned everywhere, exports and deletes itself. */
+    ASSERT_EQ(de_backend_tenancy_grant_operator_db(de_backend_server_db(e.srv), e.owner_acc),
+              DE_OK);
+    device d;
+    device_make(&d, 44);
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &d, tok, &acc), 200);
+    ASSERT_EQ(admin_ban(&e, "PUT", e.owner, acc, "fraud", NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/items", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/me/export", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/export", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"deployment_ban\":{\"reason\":\"fraud\"") != NULL);
+    ASSERT_TRUE(at_request(e.srv, "DELETE", "/v1/account", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 204);
+    env_close(&e);
+}
+
+TEST(backend_content, ban_stops_at_expiry) {
+    env e;
+    env_open(&e);
+    char body[128], code[64];
+    snprintf(body, sizeof body, "{\"reason\":\"spam\",\"expires_at\":%lld}", (long long)T0);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_expiry");
+    snprintf(body, sizeof body, "{\"reason\":\"spam\",\"expires_at\":%lld}", (long long)T0 + 100);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 200);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_EQ(at_int(e.r.body, "expires_at"), (i64)T0 + 100);
+    /* AC5: at the expiry the tenant ban stops blocking. */
+    g_now = T0 + 100;
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    bool banned = true;
+    ASSERT_EQ(de_backend_content_is_banned(e.ct, "alpha", e.player_acc, &banned), DE_OK);
+    EXPECT_FALSE(banned);
+    /* The same holds for a deployment ban. */
+    ASSERT_EQ(de_backend_tenancy_grant_operator_db(de_backend_server_db(e.srv), e.owner_acc),
+              DE_OK);
+    snprintf(body, sizeof body, "{\"expires_at\":%lld}", (long long)T0 + 50);
+    EXPECT_EQ(admin_ban(&e, "PUT", e.owner, e.player_acc, "spam", body), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_expiry");
+    snprintf(body, sizeof body, "{\"expires_at\":%lld}", (long long)T0 + 200);
+    ASSERT_EQ(admin_ban(&e, "PUT", e.owner, e.player_acc, "spam", body), 200);
+    EXPECT_EQ(at_int(e.r.body, "expires_at"), (i64)T0 + 200);
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 403);
+    EXPECT_EQ(at_int(e.r.body, "expires_at"), (i64)T0 + 200);
+    g_now = T0 + 200;
+    EXPECT_EQ(req(&e, "GET", "items", e.player, NULL), 200);
+    ASSERT_EQ(de_backend_tenancy_is_deployment_banned(e.tc, e.player_acc, &banned), DE_OK);
+    EXPECT_FALSE(banned);
     env_close(&e);
 }
 

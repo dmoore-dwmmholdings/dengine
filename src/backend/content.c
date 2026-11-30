@@ -186,6 +186,8 @@ static const de_backend_migration k_content_migrations[] = {
         "CREATE INDEX content_upload_item ON content_upload(tenant, item_id);"
         "CREATE TABLE content_upload_chunk(tenant TEXT NOT NULL, upload_id INTEGER NOT NULL,"
         " n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(upload_id, n)) STRICT;"},
+    /* DENG-994: a tenant ban may expire (DBE-R45.AC5); NULL = no expiry. */
+    {5, "ALTER TABLE tenant_ban ADD COLUMN expires_at INTEGER;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -1322,9 +1324,9 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
          "resolved_by,resolved_at,created_at",
          "itiiiittttiii"},
         {"bans",
-         "SELECT account_id, reason, banned_by, at FROM tenant_ban WHERE tenant = ?1"
+         "SELECT account_id, reason, banned_by, at, expires_at FROM tenant_ban WHERE tenant = ?1"
          " ORDER BY account_id",
-         "account_id,reason,banned_by,at", "itii"},
+         "account_id,reason,banned_by,at,expires_at", "itiii"},
         {"moderation_audit",
          "SELECT id, at, actor, action, target_kind, target, reason FROM moderation_audit"
          " WHERE tenant = ?1 ORDER BY id",
@@ -1398,8 +1400,8 @@ static de_result account_export(de_backend_db *db, const char *tenant, i64 accou
          " AND account_id = ?2 ORDER BY id",
          "id,item_id,kind,reason,at", "iitti"},
         {"ban",
-         "SELECT reason, at FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2",
-         "reason,at", "ti"},
+         "SELECT reason, at, expires_at FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2",
+         "reason,at,expires_at", "tii"},
     };
     const arg args[] = {AI(account)};
     const de_str t = de_str_from_cstr(tenant);
@@ -1505,18 +1507,31 @@ static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, 
 
 /* ---------- Bans ---------- */
 
-static de_result ban_check(i64 account_id, de_str tenant, bool *banned, void *user) {
+/* A tenant ban in force now: one without an expiry, or whose expiry is still ahead (DBE-R45.AC5).
+ * An expired row stays as the record; it no longer blocks. */
+static de_result ban_check(i64 account_id, de_str tenant, de__ban *out, void *user) {
     de_backend_content *c = user;
-    const arg args[] = {AI(account_id)};
-    return tq(c->db, "SELECT 1 FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2", tenant,
-              args, 1, NULL, banned);
+    const arg args[] = {AI(account_id), AI(now_s(c))};
+    i64 exp = 0;
+    out->banned = false;
+    out->expires_at = 0;
+    DE_TRY(tq(c->db,
+              "SELECT coalesce(expires_at, 0) FROM tenant_ban WHERE tenant = ?1"
+              " AND account_id = ?2 AND (expires_at IS NULL OR expires_at > ?3)",
+              tenant, args, 2, &exp, &out->banned));
+    if (out->banned)
+        out->expires_at = exp;
+    return DE_OK;
 }
 
 de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant, i64 account_id,
                                        bool *out) {
     if (!c || !tenant || !out)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_content_is_banned: NULL argument");
-    return ban_check(account_id, de_str_from_cstr(tenant), out, c);
+    de__ban b = {0};
+    DE_TRY(ban_check(account_id, de_str_from_cstr(tenant), &b, c));
+    *out = b.banned;
+    return DE_OK;
 }
 
 /* ---------- Hooks ---------- */
@@ -3816,19 +3831,51 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
         fail(resp, 409, "own_account", "you cannot ban yourself");
         return;
     }
+    /* "scope": "tenant" (the default) only. A deployment ban is the operator's, through the admin
+     * scope; a tenant moderator or admin asking for one gets 403 (DBE-R45.AC3). "expires_at":
+     * Unix seconds in the future, or absent / null for no expiry (AC5). */
+    const de_backend_json *body = NULL;
+    i64 expires_at = 0;
+    if (ban) {
+        if (de_backend_request_json(req, resp, &body) != DE_OK)
+            return;
+        de_str scope = {NULL, 0};
+        bool has_scope = false;
+        if (!get_str(body, "scope", &scope, &has_scope)) {
+            fail(resp, 400, "invalid_scope", "scope is \"tenant\" or \"deployment\"");
+            return;
+        }
+        if (has_scope && de_str_eq(scope, DE_STR("deployment"))) {
+            fail(resp, 403, "operator_required",
+                 "a deployment ban needs the deployment operator role");
+            return;
+        }
+        if (has_scope && !de_str_eq(scope, DE_STR("tenant"))) {
+            fail(resp, 400, "invalid_scope", "scope is \"tenant\" or \"deployment\"");
+            return;
+        }
+        const de_backend_json *ev = de_backend_json_get(body, "expires_at");
+        if (ev && de_backend_json_type_of(ev) != DE_BACKEND_JSON_NULL &&
+            (!de_backend_json_i64(ev, &expires_at) || expires_at <= now_s(rc.c))) {
+            fail(resp, 400, "invalid_expiry", "expires_at must be a future Unix time in seconds");
+            return;
+        }
+    }
     if (de_backend_db_begin(rc.c->db) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
     bool ok;
     if (ban) {
-        /* A tenant ban: only this tenant's routes and sign-ins refuse it (DBE-R9.AC4). */
-        const arg args[] = {AI(account), AS(reason), AI(rc.caller), AI(now_s(rc.c))};
+        /* A tenant ban: only this tenant's routes refuse it (DBE-R9.AC4, DBE-R45.AC1). */
+        const arg args[] = {AI(account), AS(reason), AI(rc.caller), AI(now_s(rc.c)),
+                            expires_at > 0 ? AI(expires_at) : ANULL};
         ok = tq(rc.c->db,
-                "INSERT INTO tenant_ban(tenant, account_id, reason, banned_by, at)"
-                " VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tenant, account_id) DO UPDATE SET"
-                " reason = excluded.reason, banned_by = excluded.banned_by, at = excluded.at",
-                rc.tenant, args, 4, NULL, NULL) == DE_OK;
+                "INSERT INTO tenant_ban(tenant, account_id, reason, banned_by, at, expires_at)"
+                " VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(tenant, account_id) DO UPDATE SET"
+                " reason = excluded.reason, banned_by = excluded.banned_by, at = excluded.at,"
+                " expires_at = excluded.expires_at",
+                rc.tenant, args, 5, NULL, NULL) == DE_OK;
     } else {
         const arg args[] = {AI(account)};
         ok = tq(rc.c->db, "DELETE FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2",
@@ -3848,6 +3895,15 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
     de_backend_jw_i64(jw, account);
     de_backend_jw_key(jw, DE_STR("banned"));
     de_backend_jw_bool(jw, ban);
+    if (ban) {
+        de_backend_jw_key(jw, DE_STR("scope"));
+        de_backend_jw_cstr(jw, "tenant");
+        de_backend_jw_key(jw, DE_STR("expires_at"));
+        if (expires_at > 0)
+            de_backend_jw_i64(jw, expires_at);
+        else
+            de_backend_jw_null(jw);
+    }
     de_backend_jw_object_end(jw);
 }
 
