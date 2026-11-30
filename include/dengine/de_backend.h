@@ -2158,10 +2158,49 @@ typedef struct de_backend_conformance_hooks_desc {
 DE_API de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *desc,
                                               de_backend_conformance_totals *totals);
 
-/** Runs the plug-in part (DBE-R39): today every check is reported as skipped, because session
- * host plug-ins have no ABI yet (DENG-953). */
-DE_API de_result de_backend_conformance_plugins(de_backend_conformance_report_fn report,
-                                                void *report_user,
+struct de_session_plugin; /* de_session.h */
+
+/** Two snapshots of one game state that differ only in the hidden data of `seat`. */
+typedef struct de_backend_conformance_hidden_pair {
+    const void *a;
+    u32 a_size;
+    const void *b;
+    u32 b_size;
+    u32 seat;
+} de_backend_conformance_hidden_pair;
+
+typedef struct de_backend_conformance_plugins_desc {
+    const struct de_session_plugin *plugin; /**< required: loaded or linked (de_session.h) */
+    u32 seats;                              /**< 0 = the plug-in's min_seats */
+    const void *config;                     /**< passed to create(); NULL = none */
+    u32 config_size;
+    /** States that must look the same to every seat but `seat` (the game knows its hidden data;
+     * the suite cannot). Without pairs, hidden_data_leak is reported as skipped. */
+    const de_backend_conformance_hidden_pair *hidden;
+    u32 hidden_count;
+    u32 games;     /**< games played from different seeds; 0 = 4 */
+    u32 max_steps; /**< actions per game at most; 0 = 200 */
+    u64 seed;      /**< the games' seeds come from this; the same seed gives the same games */
+    de_backend_conformance_report_fn report;
+    void *report_user;
+} de_backend_conformance_plugins_desc;
+
+/**
+ * Runs the plug-in part (DBE-R39.AC2, DENG-953) on a session host game plug-in. It plays `games`
+ * games, each seat playing its bot action (level 0) or its default action, and reports, with the
+ * plug-in name as target:
+ *   determinism        two states from one seed, given the same actions, stay identical
+ *   snapshot_restore   restore(snapshot()) gives the same snapshot and the same views
+ *   view_isolation     a game's views do not change when another session runs beside it, and
+ *                      view() answers the same question the same way
+ *   hidden_data_leak   for each hidden pair, the views of every other seat are equal (DBE-R18.AC2)
+ *   timeouts           the default action of a seat given a turn timer is accepted (DBE-R21)
+ *   rejected_unchanged a rejected action (random bytes) leaves the snapshot unchanged
+ *   seed_in_view       no view contains the session seed (DBE-R19)
+ * The plug-in runs in this process: one that crashes stops the suite (crash isolation is the
+ * process pool's, DENG-1087).
+ */
+DE_API de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_desc *desc,
                                                 de_backend_conformance_totals *totals);
 
 DE_EXTERN_C_END

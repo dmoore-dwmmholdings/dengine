@@ -5,8 +5,9 @@
  * DBE-R39.AC3 api_passes_for_two_tenants also checks that the run takes under 10 minutes.
  * Negative cases: each kind of fault the suite looks for makes it fail (a leaking route, a bad
  * error body, hooks that allow garbage, run too long, use too much memory, leak, or fail).
- * DBE-R39.AC2 (a leaking session plug-in fails) waits for the plug-in ABI (DENG-953); the plug-in
- * part reports skips until then. */
+ * DBE-R39.AC2 plugin_part_passes_count21, leaking_plugin_fails (DENG-953, DENG-1065): the plug-in
+ * part passes the count21 sample game, and fails variants that leak a seat's secret, are not
+ * deterministic, lose state in restore() or change state on a rejected action. */
 #include <stdio.h>
 #include <string.h>
 
@@ -15,6 +16,7 @@
 #include "platform/de_atomic.h"
 
 #include <dengine/de_platform.h>
+#include <dengine/de_session.h>
 
 /* ---------- Report collector ---------- */
 
@@ -562,14 +564,131 @@ TEST(backend_conformance, faulty_hooks_fail) {
     EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "text_filter.bad", NULL));
 }
 
-/* DBE-R39.AC2 waits for the plug-in ABI: every plug-in check is a skip, never a pass. */
-TEST(backend_conformance, plugin_part_reports_skips) {
-    collector *col = new_collector(false);
+/* ---------- DBE-R39.AC2: the plug-in part (count21, tests/unit/session/count21_plugin.c) ---------- */
+
+const de_session_plugin_api *count21_plugin_entry(void);
+
+static de_session_plugin_api g_variant;
+static const de_session_plugin_api *variant_entry(void) {
+    return &g_variant;
+}
+
+/* Leaks: seat k's view also shows seat k+1's secret (in place of the "ended" field). */
+static u32 leaky_view(const void *state, u32 seat, u8 *out, u32 cap) {
+    const de_session_plugin_api *api = count21_plugin_entry();
+    u32 n = api->view(state, seat, out, cap);
+    u8 other[32];
+    if (n != 20 || cap < 20 || api->view(state, (seat + 1u) % 2u, other, sizeof other) != 20)
+        return n;
+    memcpy(out + 16, other + 12, 4);
+    return n;
+}
+
+/* Not deterministic: each create() draws the secrets from a different seed. */
+static void *drifting_create(const de_session_plugin_config *cfg, const u8 *seed) {
+    static u8 drift;
+    u8 s[DE_SESSION_SEED_BYTES];
+    memcpy(s, seed, sizeof s);
+    s[0] = (u8)(s[0] + ++drift);
+    return count21_plugin_entry()->create(cfg, s);
+}
+
+/* Loses the counter in restore(). */
+static void *forgetful_restore(const void *data, u32 size) {
+    u8 b[64];
+    if (size > sizeof b || size < 8)
+        return NULL;
+    memcpy(b, data, size);
+    memset(b + 4, 0, 4);
+    return count21_plugin_entry()->restore(b, size);
+}
+
+/* Plays 1 for the seat to move whenever it rejects an action. */
+static void sloppy_apply(void *state, u32 seat, const void *action, u32 size,
+                         de_session_plugin_result *out) {
+    const de_session_plugin_api *api = count21_plugin_entry();
+    api->apply(state, seat, action, size, out);
+    if (out->status == DE_SESSION_APPLY_ACCEPTED)
+        return;
+    u8 one = 1;
+    for (u32 k = 0; k < 2; ++k) {
+        de_session_plugin_result r = {0};
+        api->apply(state, k, &one, 1, &r);
+        if (r.status == DE_SESSION_APPLY_ACCEPTED)
+            break;
+    }
+}
+
+/* Two count21 snapshots (2 seats) that differ only in seat 1's secret. */
+static u8 g_pair_a[24], g_pair_b[24];
+static de_backend_conformance_hidden_pair count21_pair(void) {
+    const de_session_plugin_api *api = count21_plugin_entry();
+    de_session_plugin_config cfg = {.seats = 2};
+    u8 seed[DE_SESSION_SEED_BYTES] = {3};
+    void *st = api->create(&cfg, seed);
+    u32 n = api->snapshot(st, g_pair_a, sizeof g_pair_a);
+    api->destroy(st);
+    memcpy(g_pair_b, g_pair_a, sizeof g_pair_b);
+    g_pair_b[16 + 4] = (u8)(g_pair_b[16 + 4] ^ 0x40u); /* seat 1's secret */
+    return (de_backend_conformance_hidden_pair){g_pair_a, n, g_pair_b, n, 1};
+}
+
+/* Runs the plug-in part on `api`; returns the totals and leaves the checks in `col`. */
+static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api *api,
+                                                     collector *col) {
     de_backend_conformance_totals t = {0};
-    ASSERT_EQ(de_backend_conformance_plugins(collect, col, &t), DE_OK);
-    EXPECT_EQ(t.passed, 0u);
+    g_variant = *api;
+    de_session_plugin *p = NULL;
+    ASSERT_EQ(de_session_plugin_from_entry(variant_entry, NULL, &p), DE_OK);
+    de_backend_conformance_hidden_pair pair = count21_pair();
+    de_backend_conformance_plugins_desc d = {.plugin = p,
+                                             .seats = 2,
+                                             .hidden = &pair,
+                                             .hidden_count = 1,
+                                             .seed = 953,
+                                             .report = collect,
+                                             .report_user = col};
+    EXPECT_EQ(de_backend_conformance_plugins(&d, &t), DE_OK);
+    de_session_plugin_unload(p);
+    return t;
+}
+
+TEST(backend_conformance, plugin_part_passes_count21) {
+    collector *col = new_collector(true);
+    de_backend_conformance_totals t = run_plugin_part(count21_plugin_entry(), col);
     EXPECT_EQ(t.failed, 0u);
-    EXPECT_EQ(t.skipped, 5u);
-    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "hidden_data_leak", NULL));
+    EXPECT_EQ(t.skipped, 0u);
+    EXPECT_EQ(t.passed, 7u);
+    static const char *const names[] = {"determinism",      "snapshot_restore", "view_isolation",
+                                        "hidden_data_leak", "timeouts",         "rejected_unchanged",
+                                        "seed_in_view"};
+    for (u32 i = 0; i < sizeof names / sizeof names[0]; ++i)
+        EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, names[i], "count21"));
+    /* bad arguments */
+    EXPECT_EQ(de_backend_conformance_plugins(NULL, &t), DE_ERR_INVALID_ARGUMENT);
+    de_backend_conformance_plugins_desc none = {0};
+    EXPECT_EQ(de_backend_conformance_plugins(&none, &t), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
     EXPECT_STREQ(de_backend_conformance_status_name(DE_BACKEND_CONFORMANCE_FAIL), "fail");
+}
+
+static bool variant_fails(de_session_plugin_api api, const char *check) {
+    collector *col = new_collector(false);
+    de_backend_conformance_totals t = run_plugin_part(&api, col);
+    return t.failed > 0 && has(col, DE_BACKEND_CONFORMANCE_FAIL, check, "count21");
+}
+
+TEST(backend_conformance, leaking_plugin_fails) {
+    de_session_plugin_api api = *count21_plugin_entry();
+    api.view = leaky_view;
+    EXPECT_TRUE(variant_fails(api, "hidden_data_leak"));
+    api = *count21_plugin_entry();
+    api.create = drifting_create;
+    EXPECT_TRUE(variant_fails(api, "determinism"));
+    api = *count21_plugin_entry();
+    api.restore = forgetful_restore;
+    EXPECT_TRUE(variant_fails(api, "snapshot_restore"));
+    api = *count21_plugin_entry();
+    api.apply = sloppy_apply;
+    EXPECT_TRUE(variant_fails(api, "rejected_unchanged"));
 }

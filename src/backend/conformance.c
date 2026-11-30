@@ -6,13 +6,15 @@
  * pagination, Idempotency-Key and rate limits, and cross-tenant isolation for one account signed
  * in to two tenants. The hook part calls a content type's hooks directly with valid, invalid,
  * malformed and limit-sized inputs, under a metering allocator and a clock. The plug-in part
- * reports skips until session host plug-ins have an ABI (DENG-953).
+ * plays a session host game plug-in (de_session.h) through its ABI: determinism, snapshot and
+ * restore, isolation between sessions, hidden-data leaks, timeouts and rejections (DENG-953).
  *
  * The suite never writes a token into a report.
  */
 #include "backend_internal.h"
 
 #include <dengine/de_platform.h>
+#include <dengine/de_session.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1600,16 +1602,405 @@ de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *
     return DE_OK;
 }
 
-de_result de_backend_conformance_plugins(de_backend_conformance_report_fn report,
-                                         void *report_user,
+/* ---------- plug-in part (DBE-R39.AC2, DENG-953) ---------- */
+
+#define PC_SLOTS     4u
+#define PC_BYTES_MAX (16u * 1024u * 1024u) /* the largest view or snapshot the suite reads */
+#define PC_FAIL      0xffffffffu
+
+/* One check's verdict: the first failure is reported, or a pass. */
+typedef struct pc_check {
+    const char *name;
+    bool failed, ran;
+    char detail[DETAIL_CAP];
+} pc_check;
+
+enum { PC_DETERMINISM, PC_SNAPSHOT, PC_ISOLATION, PC_HIDDEN, PC_TIMEOUTS, PC_REJECTED, PC_SEED,
+       PC_COUNT };
+
+typedef struct pc {
+    suite s;
+    const de_backend_conformance_plugins_desc *d;
+    const de_session_plugin_api *api;
+    const de_allocator *alloc;
+    de_session_plugin_config cfg;
+    u32 games, max_steps;
+    u64 rng;
+    u8 *buf[PC_SLOTS];
+    u32 cap[PC_SLOTS];
+    u8 act[DE_SESSION_ACTION_MAX];
+    pc_check c[PC_COUNT];
+} pc;
+
+static void pc_fail(pc *p, u32 check, const char *fmt, ...) DE_PRINTF_FMT(3, 4);
+
+static void pc_fail(pc *p, u32 check, const char *fmt, ...) {
+    pc_check *c = &p->c[check];
+    c->ran = true;
+    if (c->failed)
+        return;
+    c->failed = true;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(c->detail, sizeof c->detail, fmt, ap);
+    va_end(ap);
+}
+
+static u64 pc_next(u64 *x) {
+    u64 z = (*x += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static void pc_seed(const pc *p, u32 game, u8 out[DE_SESSION_SEED_BYTES]) {
+    u64 x = p->d->seed ^ ((u64)game * 0x2545f4914f6cdd1dull);
+    for (u32 i = 0; i < DE_SESSION_SEED_BYTES; i += 8) {
+        u64 v = pc_next(&x);
+        for (u32 k = 0; k < 8; ++k)
+            out[i + k] = (u8)(v >> (8 * k));
+    }
+}
+
+static bool pc_fit(pc *p, u32 slot, u32 need) {
+    if (need <= p->cap[slot])
+        return true;
+    u8 *b = (u8 *)DE_ALLOC(p->alloc, need, 1, DE_MEM_NET);
+    if (!b)
+        return false;
+    if (p->buf[slot])
+        DE_FREE(p->alloc, p->buf[slot], p->cap[slot]);
+    p->buf[slot] = b;
+    p->cap[slot] = need;
+    return true;
+}
+
+/* view() or snapshot() (seat == PC_FAIL) into buffer `slot`; PC_FAIL when it does not fit. */
+static u32 pc_bytes(pc *p, const void *st, u32 seat, u32 slot) {
+    for (u32 attempt = 0; attempt < 2; ++attempt) {
+        u32 n = seat == PC_FAIL ? p->api->snapshot(st, p->buf[slot], p->cap[slot])
+                                : p->api->view(st, seat, p->buf[slot], p->cap[slot]);
+        if (n <= p->cap[slot])
+            return n;
+        if (n > PC_BYTES_MAX || !pc_fit(p, slot, n))
+            return PC_FAIL;
+    }
+    return PC_FAIL;
+}
+
+static bool pc_same(pc *p, const void *a, const void *b, u32 seat) {
+    u32 na = pc_bytes(p, a, seat, 0), nb = pc_bytes(p, b, seat, 1);
+    return na != PC_FAIL && na == nb && memcmp(p->buf[0], p->buf[1], na) == 0;
+}
+
+static void *pc_copy(pc *p, const void *st) {
+    u32 n = pc_bytes(p, st, PC_FAIL, 2);
+    return n == PC_FAIL ? NULL : p->api->restore(p->buf[2], n);
+}
+
+static void pc_result_init(de_session_plugin_result *r) {
+    memset(r, 0, sizeof *r);
+    r->timer_seat = DE_SESSION_NO_SEAT;
+}
+
+/*
+ * Plays one step on `st`: the first seat with legal moves (or seat `step % seats` without
+ * legal_moves) plays its bot action, or its default action. Returns false when no seat has an
+ * accepted action (the game is stuck or over). The action played is left in p->act.
+ */
+static bool pc_play(pc *p, void *st, u32 step, u32 *seat_out, u32 *n_out,
+                    de_session_plugin_result *res) {
+    const de_session_plugin_api *api = p->api;
+    u32 seats = p->cfg.seats;
+    for (u32 k = 0; k < seats; ++k) {
+        u32 seat = (step + k) % seats;
+        if (api->legal_moves && api->legal_moves(st, seat, p->act, 0) == 0)
+            continue;
+        for (u32 way = 0; way < 2; ++way) {
+            if (way == 0 && !api->bot_action)
+                continue;
+            u32 cap = (u32)sizeof p->act;
+            u32 n = way == 0 ? api->bot_action(st, seat, 0, p->act, cap)
+                             : api->default_action(st, seat, p->act, cap);
+            if (n > cap)
+                continue;
+            pc_result_init(res);
+            api->apply(st, seat, p->act, n, res);
+            if (res->status == DE_SESSION_APPLY_ACCEPTED) {
+                *seat_out = seat;
+                *n_out = n;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The views of every seat, folded into `h` (view_isolation compares these). */
+static bool pc_hash_views(pc *p, const void *st, de__sha256_ctx *h) {
+    for (u32 seat = 0; seat < p->cfg.seats; ++seat) {
+        u32 n = pc_bytes(p, st, seat, 0);
+        if (n == PC_FAIL)
+            return false;
+        de__sha256_update(h, &n, sizeof n);
+        de__sha256_update(h, p->buf[0], n);
+    }
+    return true;
+}
+
+static void pc_tick(pc *p, void *st) {
+    if (!p->api->tick)
+        return;
+    de_session_plugin_result r;
+    pc_result_init(&r);
+    p->api->tick(st, 16, &r);
+}
+
+/* Checks on one state after a step: restore, timers, rejections and the seed in views. */
+static void pc_probe(pc *p, void *st, const u8 *seed, const de_session_plugin_result *res,
+                     u32 game, u32 step) {
+    const de_session_plugin_api *api = p->api;
+    /* snapshot_restore: the copy has the same snapshot and the same views */
+    void *copy = pc_copy(p, st);
+    p->c[PC_SNAPSHOT].ran = true;
+    if (!copy) {
+        pc_fail(p, PC_SNAPSHOT, "game %u step %u: restore(snapshot()) failed", game, step);
+    } else {
+        u32 na = pc_bytes(p, st, PC_FAIL, 0), nb = pc_bytes(p, copy, PC_FAIL, 1);
+        if (na == PC_FAIL || na != nb || memcmp(p->buf[0], p->buf[1], na) != 0)
+            pc_fail(p, PC_SNAPSHOT, "game %u step %u: the restored snapshot differs", game, step);
+        for (u32 seat = 0; seat < p->cfg.seats; ++seat)
+            if (!pc_same(p, st, copy, seat))
+                pc_fail(p, PC_SNAPSHOT, "game %u step %u: seat %u sees another view after restore",
+                        game, step, seat);
+        api->destroy(copy);
+    }
+    /* seed_in_view: no view carries the session seed */
+    p->c[PC_SEED].ran = true;
+    for (u32 seat = 0; seat < p->cfg.seats; ++seat) {
+        u32 n = pc_bytes(p, st, seat, 0);
+        for (u32 i = 0; n != PC_FAIL && i + DE_SESSION_SEED_BYTES <= n; ++i)
+            if (memcmp(p->buf[0] + i, seed, DE_SESSION_SEED_BYTES) == 0) {
+                pc_fail(p, PC_SEED, "game %u step %u: seat %u's view contains the seed", game,
+                        step, seat);
+                break;
+            }
+    }
+    /* timeouts: the default action of a seat given a timer is accepted */
+    if (res && res->timer_seat < p->cfg.seats && res->timer_ms) {
+        p->c[PC_TIMEOUTS].ran = true;
+        copy = pc_copy(p, st);
+        if (copy) {
+            u32 n = api->default_action(copy, res->timer_seat, p->act, (u32)sizeof p->act);
+            de_session_plugin_result r;
+            pc_result_init(&r);
+            if (n <= sizeof p->act)
+                api->apply(copy, res->timer_seat, p->act, n, &r);
+            if (n > sizeof p->act || r.status != DE_SESSION_APPLY_ACCEPTED)
+                pc_fail(p, PC_TIMEOUTS,
+                        "game %u step %u: the default action of timed seat %u is not accepted",
+                        game, step, res->timer_seat);
+            api->destroy(copy);
+        }
+    } else if (res && res->timer_seat != DE_SESSION_NO_SEAT && res->timer_seat >= p->cfg.seats) {
+        pc_fail(p, PC_TIMEOUTS, "game %u step %u: timer for seat %u of %u", game, step,
+                res->timer_seat, p->cfg.seats);
+    }
+    /* rejected_unchanged: a rejected action leaves the state as it was */
+    copy = pc_copy(p, st);
+    if (copy) {
+        u32 n = (u32)(pc_next(&p->rng) % 9u);
+        for (u32 i = 0; i < n; ++i)
+            p->act[i] = (u8)pc_next(&p->rng);
+        u32 seat = (u32)(pc_next(&p->rng) % p->cfg.seats);
+        u32 before = pc_bytes(p, copy, PC_FAIL, 3);
+        de_session_plugin_result r;
+        pc_result_init(&r);
+        api->apply(copy, seat, p->act, n, &r);
+        if (r.status != DE_SESSION_APPLY_ACCEPTED) {
+            p->c[PC_REJECTED].ran = true;
+            u32 after = pc_bytes(p, copy, PC_FAIL, 0);
+            if (before == PC_FAIL || after != before || memcmp(p->buf[0], p->buf[3], after) != 0)
+                pc_fail(p, PC_REJECTED, "game %u step %u: a rejected action changed the state",
+                        game, step);
+        }
+        api->destroy(copy);
+    }
+}
+
+/* determinism, snapshot_restore, timeouts, rejected_unchanged, seed_in_view: two states from the
+ * same seed, played in lockstep, must stay identical. */
+static void pc_lockstep(pc *p, u32 game) {
+    u8 seed[DE_SESSION_SEED_BYTES];
+    pc_seed(p, game, seed);
+    void *a = p->api->create(&p->cfg, seed);
+    void *b = p->api->create(&p->cfg, seed);
+    p->c[PC_DETERMINISM].ran = true;
+    if (!a || !b) {
+        pc_fail(p, PC_DETERMINISM, "game %u: create() failed", game);
+    } else {
+        pc_probe(p, a, seed, NULL, game, 0);
+        for (u32 step = 0; step < p->max_steps; ++step) {
+            u32 na = pc_bytes(p, a, PC_FAIL, 0), nb = pc_bytes(p, b, PC_FAIL, 1);
+            if (na == PC_FAIL || na != nb || memcmp(p->buf[0], p->buf[1], na) != 0) {
+                pc_fail(p, PC_DETERMINISM, "game %u step %u: the same seed and actions give "
+                        "another state", game, step);
+                break;
+            }
+            u32 seat, n;
+            de_session_plugin_result ra, rb;
+            if (!pc_play(p, a, step, &seat, &n, &ra))
+                break;
+            pc_result_init(&rb);
+            p->api->apply(b, seat, p->act, n, &rb);
+            if (rb.status != ra.status || rb.ended != ra.ended || rb.timer_seat != ra.timer_seat ||
+                rb.timer_ms != ra.timer_ms) {
+                pc_fail(p, PC_DETERMINISM, "game %u step %u: the same action gives another "
+                        "result", game, step);
+                break;
+            }
+            pc_tick(p, a);
+            pc_tick(p, b);
+            pc_probe(p, a, seed, &ra, game, step + 1);
+            if (ra.ended)
+                break;
+        }
+    }
+    if (a)
+        p->api->destroy(a);
+    if (b)
+        p->api->destroy(b);
+}
+
+/* Plays game `game` to the end (or max_steps); with `other`, a second game plays interleaved. */
+static bool pc_run(pc *p, u32 game, bool other, u8 out[32]) {
+    u8 seed[DE_SESSION_SEED_BYTES], seed2[DE_SESSION_SEED_BYTES];
+    pc_seed(p, game, seed);
+    pc_seed(p, game + 0x10000u, seed2);
+    void *st = p->api->create(&p->cfg, seed);
+    void *st2 = other ? p->api->create(&p->cfg, seed2) : NULL;
+    bool ok = st && (!other || st2);
+    bool live2 = other;
+    de__sha256_ctx h;
+    de__sha256_init(&h);
+    for (u32 step = 0; ok && step < p->max_steps; ++step) {
+        ok = pc_hash_views(p, st, &h);
+        u32 seat, n;
+        de_session_plugin_result r;
+        if (live2) {
+            /* the other session moves first and is asked for every view, twice */
+            for (u32 s2 = 0; s2 < p->cfg.seats; ++s2)
+                if (!pc_same(p, st2, st2, s2))
+                    pc_fail(p, PC_ISOLATION, "view() of seat %u answered twice differently", s2);
+            if (!pc_play(p, st2, step, &seat, &n, &r) || r.ended)
+                live2 = false;
+            pc_tick(p, st2);
+        }
+        if (!ok || !pc_play(p, st, step, &seat, &n, &r))
+            break;
+        pc_tick(p, st);
+        if (r.ended) {
+            ok = pc_hash_views(p, st, &h);
+            break;
+        }
+    }
+    de__sha256_final(&h, out);
+    if (st)
+        p->api->destroy(st);
+    if (st2)
+        p->api->destroy(st2);
+    return ok;
+}
+
+/* view_isolation: a session's views do not depend on another session in the same process. */
+static void pc_isolation(pc *p, u32 game) {
+    u8 solo[32], mixed[32];
+    p->c[PC_ISOLATION].ran = true;
+    if (!pc_run(p, game, false, solo) || !pc_run(p, game, true, mixed))
+        pc_fail(p, PC_ISOLATION, "game %u: create() or view() failed", game);
+    else if (memcmp(solo, mixed, sizeof solo) != 0)
+        pc_fail(p, PC_ISOLATION, "game %u: its views change when another session runs beside it",
+                game);
+}
+
+/* hidden_data_leak: states that differ only in one seat's hidden data look the same to others. */
+static void pc_hidden(pc *p) {
+    for (u32 i = 0; i < p->d->hidden_count; ++i) {
+        const de_backend_conformance_hidden_pair *hp = &p->d->hidden[i];
+        p->c[PC_HIDDEN].ran = true;
+        void *a = hp->a ? p->api->restore(hp->a, hp->a_size) : NULL;
+        void *b = hp->b ? p->api->restore(hp->b, hp->b_size) : NULL;
+        if (!a || !b) {
+            pc_fail(p, PC_HIDDEN, "hidden pair %u: a snapshot does not restore", i);
+        } else {
+            for (u32 seat = 0; seat < p->cfg.seats; ++seat)
+                if (seat != hp->seat && !pc_same(p, a, b, seat)) {
+                    pc_fail(p, PC_HIDDEN, "hidden pair %u: seat %u's view changes with seat %u's "
+                            "hidden data", i, seat, hp->seat);
+                    break;
+                }
+        }
+        if (a)
+            p->api->destroy(a);
+        if (b)
+            p->api->destroy(b);
+    }
+}
+
+de_result de_backend_conformance_plugins(const de_backend_conformance_plugins_desc *desc,
                                          de_backend_conformance_totals *totals) {
-    if (!totals)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_conformance_plugins: NULL totals");
-    suite s = {"plugin", report, report_user, totals};
-    static const char *const checks[] = {"determinism", "snapshot_restore", "view_isolation",
-                                         "hidden_data_leak", "timeouts"};
-    for (u32 i = 0; i < COUNT_OF(checks); ++i)
-        emit(&s, DE_BACKEND_CONFORMANCE_SKIP, checks[i], "",
-             "needs the session host plug-in ABI (DENG-953)");
+    if (!desc || !totals)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_conformance_plugins: NULL argument");
+    const de_session_plugin_api *api = de_session_plugin_get_api(desc->plugin);
+    if (!api)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_conformance_plugins: NULL plugin");
+    u32 seats = desc->seats ? desc->seats : api->min_seats;
+    if (seats < api->min_seats || seats > api->max_seats)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "%u seats; the plug-in takes %u to %u", seats,
+                       api->min_seats, api->max_seats);
+    pc *p = DE_NEW(de_heap_allocator(), pc, DE_MEM_NET);
+    if (!p)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "plug-in conformance");
+    memset(p, 0, sizeof *p);
+    p->s = (suite){"plugin", desc->report, desc->report_user, totals};
+    p->d = desc;
+    p->api = api;
+    p->alloc = de_heap_allocator();
+    p->cfg = (de_session_plugin_config){.seats = seats, .data = desc->config,
+                                        .size = desc->config ? desc->config_size : 0};
+    p->games = desc->games ? desc->games : 4u;
+    p->max_steps = desc->max_steps ? desc->max_steps : 200u;
+    p->rng = desc->seed ^ 0x5bd1e995u;
+    static const char *const names[PC_COUNT] = {"determinism",      "snapshot_restore",
+                                                "view_isolation",   "hidden_data_leak",
+                                                "timeouts",         "rejected_unchanged",
+                                                "seed_in_view"};
+    for (u32 i = 0; i < PC_COUNT; ++i)
+        p->c[i].name = names[i];
+    for (u32 g = 0; g < p->games; ++g) {
+        pc_lockstep(p, g);
+        pc_isolation(p, g);
+    }
+    pc_hidden(p);
+    for (u32 i = 0; i < PC_COUNT; ++i) {
+        pc_check *c = &p->c[i];
+        if (c->failed)
+            emit(&p->s, DE_BACKEND_CONFORMANCE_FAIL, c->name, api->name, "%s", c->detail);
+        else if (c->ran)
+            emit(&p->s, DE_BACKEND_CONFORMANCE_PASS, c->name, api->name, NULL);
+        else if (i == PC_HIDDEN)
+            emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name,
+                 "no hidden-data pairs given (de_backend_conformance_plugins_desc.hidden)");
+        else if (i == PC_TIMEOUTS)
+            emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name,
+                 "the plug-in set no turn timer in %u games", p->games);
+        else
+            emit(&p->s, DE_BACKEND_CONFORMANCE_SKIP, c->name, api->name,
+                 "no step reached this check");
+    }
+    for (u32 i = 0; i < PC_SLOTS; ++i)
+        if (p->buf[i])
+            DE_FREE(p->alloc, p->buf[i], p->cap[i]);
+    DE_FREE(p->alloc, p, sizeof *p);
     return DE_OK;
 }

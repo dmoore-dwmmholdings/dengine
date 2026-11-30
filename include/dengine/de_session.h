@@ -24,10 +24,12 @@
  *     JOIN    u8 type=1, u8 ticket_len (1..DE_SESSION_TICKET_MAX), ticket bytes
  *     ACTION  u8 type=2, u32 client_seq, action bytes (at most DE_SESSION_ACTION_MAX)
  *   host -> client
- *     WELCOME u8 type=0x81, u8 protocol, u16 seat, u16 seats, u32 session_id
+ *     WELCOME u8 type=0x81, u8 protocol, u16 seat, u16 seats, u32 session_id,
+ *             u8 commitment[32] (de_session_seed_commitment of the seed, DBE-R19)
  *     VIEW    u8 type=0x82, u32 state_version, view bytes (exactly what view() returned)
  *     REJECT  u8 type=0x83, u32 client_seq, u32 reason (de_session_reject), u32 game_reason
- *     END     u8 type=0x84, u32 reason (de_session_end_reason), u16 seats, i32 score[seats]
+ *     END     u8 type=0x84, u32 reason (de_session_end_reason), u16 seats, i32 score[seats],
+ *             u8 seed[32] (the revealed seed: its commitment equals WELCOME's)
  * A connection's first message must be a valid JOIN. Anything else (no ticket, a used, expired or
  * unknown ticket, a malformed message) disconnects it before any state is sent (DBE-R16.AC1).
  *
@@ -35,9 +37,12 @@
  * on that thread. Nothing here allocates per message except view buffers that grow to the largest
  * view seen.
  *
- * Deferred to DENG-953: the seed commitment and reveal, the input log and replay, turn timers with
- * default_action, bot hand-over and crash isolation in a sandboxed worker. The ABI already carries
- * their functions, so plug-ins built against v1.0 keep working.
+ * Host services (DENG-953): the seed commitment and reveal (DBE-R19), the append-only input log and
+ * replay (DBE-R20), per-seat turn timers with default_action, and bot hand-over after the grace
+ * period (DBE-R21). The view-function guarantee (DBE-R18) holds because the only state-derived
+ * bytes the host sends are view() output; the backend conformance suite checks a plug-in's view
+ * function (de_backend_conformance_plugins). Crash isolation in a sandboxed worker process is the
+ * process pool's job (DENG-1087); the network transport is DENG-1086.
  *
  * This header is not part of dengine.h. */
 #ifndef DE_SESSION_H
@@ -76,8 +81,16 @@ struct de_allocator; /* de_memory.h */
 #define DE_SESSION_TICKET_BYTES 32u
 /** Size of the session seed, in bytes. */
 #define DE_SESSION_SEED_BYTES 32u
-/** Wire protocol version sent in WELCOME. */
-#define DE_SESSION_PROTOCOL_VERSION 1u
+/** Wire protocol version sent in WELCOME. 2 added the seed commitment and reveal (DENG-953). */
+#define DE_SESSION_PROTOCOL_VERSION 2u
+/** Size of a seed commitment and of a state hash (SHA-256), in bytes. */
+#define DE_SESSION_HASH_BYTES 32u
+
+/** The commitment sent to clients before the first action (DBE-R19):
+ * SHA-256("dengine.session.seed.v1" || seed), the tag without its NUL.
+ * A client checks the seed revealed in END with this. */
+DE_API void de_session_seed_commitment(const u8 seed[DE_SESSION_SEED_BYTES],
+                                       u8 out[DE_SESSION_HASH_BYTES]);
 
 /** What the host passes to create(). */
 typedef struct de_session_plugin_config {
@@ -99,7 +112,10 @@ typedef struct de_session_plugin_result {
     u32 ended;    /**< non-zero: the game is over; `scores` holds the result */
     /** Turn timer request (used from DENG-953): seat, or DE_SESSION_NO_SEAT for none. */
     u32 timer_seat;
-    u32 timer_ms; /**< turn timer length; 0 clears it */
+    /** Turn timer length for `timer_seat`; 0 clears that seat's timer. When it expires the host
+     * applies default_action(state, timer_seat) once. An accepted action by a seat clears that
+     * seat's timer before the result is read. */
+    u32 timer_ms;
     i32 scores[DE_SESSION_SEATS_MAX]; /**< per seat, read when `ended` is set */
 } de_session_plugin_result;
 
@@ -239,16 +255,113 @@ typedef enum de_session_reject {
     DE_SESSION_REJECT_ENDED = 3      /**< the session is over */
 } de_session_reject;
 
-/** A finished session, reported once (online: to de_backend). */
+/** A finished session, reported once (online: to de_backend). Pointers are valid during the
+ * callback only. */
 typedef struct de_session_report {
     u32 session_id;
     de_session_end_reason reason;
     u32 seats;
-    const i32 *scores; /**< `seats` entries, valid during the callback */
+    const i32 *scores; /**< `seats` entries */
     u32 actions;       /**< actions accepted */
+    const u8 *seed;            /**< DE_SESSION_SEED_BYTES: revealed at the end (DBE-R19) */
+    const u8 *commitment;      /**< DE_SESSION_HASH_BYTES: what WELCOME carried */
+    const u8 *final_state_hash;/**< DE_SESSION_HASH_BYTES: SHA-256 of the final snapshot() */
 } de_session_report;
 
 typedef void (*de_session_report_fn)(void *user, const de_session_report *report);
+
+/* ---------- Input log (DBE-R20) ----------
+ *
+ * The host writes one append-only log per session through a de_session_log_fn. A log is a list of
+ * records, each `u32 size` then `size` body bytes (little-endian). The body's first byte is the
+ * record kind:
+ *   HEADER 1: u8 log_version=1, u32 session_id, u16 seats, u8 commitment[32], i64 start_unix_ms,
+ *             u8 n + plug-in name, u8 n + plug-in version, u8 n + content version,
+ *             u32 n + config bytes                                   (always the first record)
+ *   ACTION 2: u8 source (de_session_action_source), u16 seat, u32 state_version (before),
+ *             u64 session_ms, i64 unix_ms, action bytes               (every accepted action)
+ *   TICK   3: u32 dt_ms, u64 session_ms                              (every tick() call)
+ *   END    4: u32 reason, u8 seed[32], u8 final_state_hash[32], u16 seats, i32 score[seats]
+ * The seed is in the log only in END. With the seed, the records reproduce the session through the
+ * plug-in (de_session_replay). A log cut short by a crash stays readable up to its last whole
+ * record. */
+
+/** Who chose a logged action. */
+typedef enum de_session_action_source {
+    DE_SESSION_SOURCE_PLAYER = 0, /**< the seat's client */
+    DE_SESSION_SOURCE_TIMER = 1,  /**< default_action after the seat's turn timer expired */
+    DE_SESSION_SOURCE_BOT = 2     /**< bot_action (or default_action) for a handed-over seat */
+} de_session_action_source;
+
+/** Largest log record body, in bytes (a header with a large config is the biggest). */
+#define DE_SESSION_LOG_RECORD_MAX (16u * 1024u * 1024u)
+
+/**
+ * Appends one whole record (size prefix included) to the log of `session_id`. Records of one
+ * session arrive in order; HEADER first, END last. A failure ends the session as aborted, because
+ * the host does not run a session it cannot record (the END record is then not retried).
+ */
+typedef de_result (*de_session_log_fn)(void *user, u32 session_id, const void *record, u32 size);
+
+/** A log sink that writes each session to its own file (online and LAN hosts). */
+typedef struct de_session_log_files de_session_log_files;
+
+typedef struct de_session_log_files_desc {
+    const struct de_allocator *allocator; /**< NULL = de_heap_allocator() */
+    /** Directory for the logs (must exist). Required. */
+    const char *dir;
+    /** File name prefix, unique per host run (for example the start time): files are
+     * `<dir>/<prefix>-<session_id>.delog`. NULL = "session". */
+    const char *prefix;
+} de_session_log_files_desc;
+
+/**
+ * Creates the file sink and returns its callback for de_session_host_desc. A file is created when
+ * its HEADER arrives (never over an existing file: that fails the session), flushed after every
+ * record so a host crash keeps every accepted action (DBE-R20.AC2), and closed at END.
+ */
+DE_API de_result de_session_log_files_create(const de_session_log_files_desc *desc,
+                                             de_session_log_files **out, de_session_log_fn *out_fn,
+                                             void **out_user);
+/** Closes every open file and frees the sink. Destroy the host first. NULL is ignored. */
+DE_API void de_session_log_files_destroy(de_session_log_files *f);
+
+/** What de_session_replay() found. */
+typedef struct de_session_replay_result {
+    u32 session_id;
+    u32 seats;
+    u32 actions;  /**< ACTION records applied */
+    u32 ticks;    /**< TICK records applied */
+    u8 commitment[DE_SESSION_HASH_BYTES];
+    /** SHA-256 of snapshot() after the last record applied. */
+    u8 final_state_hash[DE_SESSION_HASH_BYTES];
+    bool ended;      /**< an END record was found (and its state hash matched) */
+    bool truncated;  /**< the log ended inside a record (a crash); the partial record is ignored */
+    de_session_end_reason reason; /**< from END */
+} de_session_replay_result;
+
+/**
+ * Replays a session log through `plugin`: checks that the seed hashes to the logged commitment,
+ * calls create() with the logged config, then applies every ACTION and TICK in order.
+ *
+ * @param seed  DE_SESSION_SEED_BYTES, or NULL to use the seed revealed in the END record.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL arguments, or no seed and no END record),
+ *         DE_ERR_PARSE (malformed records), DE_ERR_VERSION_MISMATCH (another plug-in or plug-in
+ *         version, or a seed that does not match the commitment), DE_ERR_INTERNAL (the plug-in
+ *         rejected a logged action, or the final state hash differs from END's) or
+ *         DE_ERR_OUT_OF_MEMORY.
+ */
+DE_API de_result de_session_replay(const de_session_plugin *plugin, const void *log, size_t size,
+                                   const u8 *seed, de_session_replay_result *out);
+
+/** What happens to a seat that stays disconnected past the grace period (tenant config). */
+typedef enum de_session_grace_policy {
+    DE_SESSION_GRACE_END = 0, /**< the session ends as abandoned */
+    DE_SESSION_GRACE_BOT = 1  /**< a bot plays the seat until its client reconnects */
+} de_session_grace_policy;
+
+/** Wall clock for log timestamps: Unix time in milliseconds. */
+typedef i64 (*de_session_clock_fn)(void *user);
 
 /** de_session_host_create() settings; `(de_session_host_desc){0}` is valid. */
 typedef struct de_session_host_desc {
@@ -268,6 +381,16 @@ typedef struct de_session_host_desc {
     u32 grace_ms;
     /** Lifetime of host-issued tickets in ms. 0 = 60000. */
     u32 ticket_ttl_ms;
+    /** Input log sink (DBE-R20). NULL = no log (tests and dev mode only). */
+    de_session_log_fn log;
+    void *log_user;
+    /** After the grace period: end the session (default) or hand the seat to a bot (DBE-R21). */
+    de_session_grace_policy grace_policy;
+    /** Difficulty passed to bot_action(). */
+    u32 bot_level;
+    /** Log timestamps. NULL = the system clock. */
+    de_session_clock_fn clock;
+    void *clock_user;
 } de_session_host_desc;
 
 DE_API de_result de_session_host_create(const de_session_host_desc *desc, de_session_host **out);
@@ -282,14 +405,17 @@ typedef struct de_session_desc {
     u32 config_size;
     /** Test hook: a fixed seed instead of the OS CSPRNG. NULL in production. */
     const u8 *seed;
+    /** Content item version recorded in the log header (at most 255 bytes). NULL = "". */
+    const char *content_version;
 } de_session_desc;
 
 /**
- * Starts a session: draws the seed from the OS CSPRNG and calls the plug-in's create().
+ * Starts a session: draws the seed from the OS CSPRNG, calls the plug-in's create() and writes
+ * the log HEADER with the seed commitment.
  *
  * @return DE_OK with `*out_id` (never 0), DE_ERR_INVALID_ARGUMENT (seat count out of range),
- *         DE_ERR_BUSY (max_sessions reached), DE_ERR_INTERNAL (create() failed) or
- *         DE_ERR_OUT_OF_MEMORY.
+ *         DE_ERR_BUSY (max_sessions reached), DE_ERR_INTERNAL (create() failed), the log
+ *         sink's error, or DE_ERR_OUT_OF_MEMORY.
  */
 DE_API de_result de_session_create(de_session_host *h, const de_session_desc *desc,
                                    u32 *out_id);
@@ -313,9 +439,14 @@ DE_API void de_session_host_on_message(de_session_host *h, u64 conn, const void 
 DE_API void de_session_host_on_disconnect(de_session_host *h, u64 conn);
 
 /**
- * Advances host time by `dt_ms`: runs plug-in tick() for tick-based games, expires host-issued
- * tickets and ends sessions whose disconnected seat outlived the grace period. A headless host
- * calls it once per loop iteration.
+ * Advances host time by `dt_ms`. In order, per session: a disconnected seat that outlived the grace
+ * period ends the session or goes to a bot (grace_policy); expired turn timers apply
+ * default_action once each; bot seats act; tick() runs for tick-based games. Host-issued tickets
+ * expire. A headless host calls it once per loop iteration.
+ *
+ * A bot seat acts when legal_moves() reports moves for it, or, for a plug-in without
+ * legal_moves(), when it has a turn timer. It plays bot_action(), or default_action() when the
+ * plug-in has no bot. A session whose joined seats are all bots ends as abandoned.
  */
 DE_API void de_session_host_update(de_session_host *h, u32 dt_ms);
 
@@ -325,11 +456,17 @@ typedef struct de_session_info {
     u32 connected;     /**< seats with a joined connection */
     u32 actions;       /**< actions accepted so far */
     u32 state_version; /**< increases with each accepted action or state-changing tick */
+    u32 bots;          /**< seats a bot plays */
+    u32 timers;        /**< seats with a running turn timer */
+    u64 time_ms;       /**< session time: the sum of update() steps since it started */
 } de_session_info;
 
 /** DE_ERR_NOT_FOUND when no such session runs (an ended session is freed at once). */
 DE_API de_result de_session_get_info(const de_session_host *h, u32 session_id,
                                      de_session_info *out);
+/** SHA-256 of the session's current snapshot(), as replay computes it. */
+DE_API de_result de_session_get_state_hash(const de_session_host *h, u32 session_id,
+                                           u8 out[DE_SESSION_HASH_BYTES]);
 /** Sessions running now. */
 DE_API u32 de_session_host_count(const de_session_host *h);
 
