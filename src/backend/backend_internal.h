@@ -120,6 +120,12 @@ de_result de__bs_startup(void);
 void de__bs_cleanup(void);
 /* Parses a numeric IPv4/IPv6 address; `*loopback` tells whether it is a loopback address. */
 de_result de__bs_check_address(const char *addr, bool *loopback);
+/* The client's built-in transport (client.c): one blocking HTTP exchange with a numeric address.
+ * Connects, sends the pieces then `body`, and reads until the peer closes. Returns 0 (a reply was
+ * read), 1 (could not connect), 2 (send or read failed or timed out) or 3 (more than `cap`
+ * bytes): the de_backend_transport_status values. */
+int de__bc_exchange(const char *host, u16 port, const de_str *pieces, u32 piece_count,
+                    de_str body, u32 timeout_ms, char *out, size_t cap, size_t *out_len);
 de_result de__bs_listen(const char *addr, u16 port, de__bsock *out, u16 *bound_port);
 /* A non-blocking accepted socket, or DE__BSOCK_INVALID when none is pending. `peer` (may be
  * NULL) gets the client address as 16 bytes: IPv6, or IPv4 mapped to ::ffff:a.b.c.d. */

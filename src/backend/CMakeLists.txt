@@ -19,12 +19,18 @@
 # Play services (DENG-952, DBE-R13, R14, R15): lobby.c keeps lobbies, invites, join codes,
 # matchmaking and join tickets; leaderboard.c keeps periodic boards; saves.c keeps cloud save slots
 # with compare-and-set versions. play_common.h holds their shared query helpers.
+#
+# Client library (DENG-954, DBE-R22..R26): game_config.c reads the game.toml [backend] block and
+# writes the tenant config, dev.c runs the whole backend in one loopback process with the "dev"
+# sign-in provider, and client.c is the game-side C API (include/dengine/de_backend_client.h).
+# game.toml is read through core's tomlc17 entry point (core/de_toml_internal.h), so the module
+# links de_tp_tomlc17.
 if(WIN32)
     set(_de_backend_os win32)
-    set(_de_backend_libs de_tp_sqlite de_tp_monocypher ws2_32)
+    set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32)
 else()
     set(_de_backend_os posix)
-    set(_de_backend_libs de_tp_sqlite de_tp_monocypher)
+    set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17)
 endif()
 
 de_add_module(
@@ -47,8 +53,12 @@ de_add_module(
         leaderboard.c
         saves.c
         admin_cli.c
+        game_config.c
+        dev.c
+        client.c
         sock_${_de_backend_os}.c
-    DEPS core platform
+    DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND
     LIBS ${_de_backend_libs}
 )
+

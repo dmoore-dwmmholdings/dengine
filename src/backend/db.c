@@ -322,6 +322,12 @@ const de_backend_migration de__backend_core_migrations[] = {
         " id TEXT PRIMARY KEY NOT NULL,"
         " created_at INTEGER NOT NULL"
         ") STRICT;"},
+    /* Idempotency-Key replays of tenant POSTs (DENG-954, DBE-R22.AC3). */
+    {2, "CREATE TABLE de_idempotency("
+        " tenant TEXT NOT NULL, account_id INTEGER NOT NULL, key TEXT NOT NULL,"
+        " method_path TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL,"
+        " created_at INTEGER NOT NULL, PRIMARY KEY(tenant, account_id, key)) STRICT;"
+        "CREATE INDEX de_idempotency_age ON de_idempotency(created_at);"},
 };
 const u32 de__backend_core_migration_count =
     (u32)(sizeof de__backend_core_migrations / sizeof de__backend_core_migrations[0]);

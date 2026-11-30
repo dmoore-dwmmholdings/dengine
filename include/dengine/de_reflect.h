@@ -79,6 +79,12 @@ typedef enum de_field_flags {
     DE_FIELD_EDITOR_HIDDEN = 1u << 3,
     DE_FIELD_READONLY = 1u << 4,
     DE_FIELD_ASSET_REF = 1u << 5,
+    /** Backend content metadata (DBE-R24): the field is a text-search filter of browse. Not part
+     * of the schema hash. */
+    DE_FIELD_SEARCHABLE = 1u << 6,
+    /** Backend content metadata (DBE-R24): the field is an exact-match filter of browse. Not part
+     * of the schema hash. */
+    DE_FIELD_FILTER = 1u << 7,
     DE_FIELD_DEFAULT = DE_FIELD_SERIALIZE | DE_FIELD_SNAPSHOT
 } de_field_flags;
 

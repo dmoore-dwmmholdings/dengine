@@ -324,10 +324,12 @@ static u32 provider_bit(de_str s) {
         return DE_BACKEND_AUTH_STEAM;
     if (de_str_eq(s, DE_STR("device")))
         return DE_BACKEND_AUTH_DEVICE;
+    if (de_str_eq(s, DE_STR("dev")))
+        return DE_BACKEND_AUTH_DEV;
     return 0;
 }
 
-static void validate_auth(const de_backend_json *a, de_backend_config_errors *errs) {
+static void validate_auth(const de_backend_json *a, bool dev_env, de_backend_config_errors *errs) {
     if (!is_object(a)) {
         de_backend_config_error(errs, "auth", "must be an object");
         return;
@@ -354,7 +356,12 @@ static void validate_auth(const de_backend_json *a, de_backend_config_errors *er
             const u32 bit =
                 is_type(e, DE_BACKEND_JSON_STRING) ? provider_bit(de_backend_json_string(e)) : 0;
             if (!bit)
-                de_backend_config_error(errs, path, "must be \"apple\", \"steam\" or \"device\"");
+                de_backend_config_error(errs, path,
+                                        "must be \"apple\", \"steam\", \"device\" or \"dev\"");
+            else if (bit == DE_BACKEND_AUTH_DEV && !dev_env)
+                /* DBE-R26.AC3: the dev provider never reaches a production tenant. */
+                de_backend_config_error(errs, path,
+                                        "\"dev\" needs environment \"dev\" (dev mode only)");
             else if (bits & bit)
                 de_backend_config_error(errs, path, "is listed twice");
             bits |= bit;
@@ -432,9 +439,18 @@ static void validate(de_backend_tenancy *tc, const de_backend_json *root, const 
     const de_backend_json *mb = de_backend_json_get(root, "max_body_bytes");
     if (mb && !is_int(mb, 1, MAX_BODY_LIMIT, NULL))
         de_backend_config_error(errs, "max_body_bytes", "must be an integer of 1 to 67108864");
+    const de_backend_json *env = de_backend_json_get(root, "environment");
+    bool dev_env = false;
+    if (env) {
+        const de_str e = is_type(env, DE_BACKEND_JSON_STRING) ? de_backend_json_string(env)
+                                                              : (de_str){NULL, 0};
+        dev_env = de_str_eq(e, DE_STR("dev"));
+        if (!dev_env && !de_str_eq(e, DE_STR("production")))
+            de_backend_config_error(errs, "environment", "must be \"production\" or \"dev\"");
+    }
     const de_backend_json *auth = de_backend_json_get(root, "auth");
     if (auth)
-        validate_auth(auth, errs);
+        validate_auth(auth, dev_env, errs);
     const de_backend_json *rl = de_backend_json_get(root, "rate_limits");
     if (rl) {
         if (!tc->rl) {
@@ -460,7 +476,8 @@ static void validate(de_backend_tenancy *tc, const de_backend_json *root, const 
         const de_str k = de_backend_json_key_at(root, i);
         if (de_str_eq(k, DE_STR("id")) || de_str_eq(k, DE_STR("version")) ||
             de_str_eq(k, DE_STR("max_body_bytes")) || de_str_eq(k, DE_STR("auth")) ||
-            de_str_eq(k, DE_STR("rate_limits")))
+            de_str_eq(k, DE_STR("rate_limits")) ||
+            de_str_eq(k, DE_STR("environment")))
             continue;
         const section *s = find_section(tc, k);
         char kb[40];
@@ -849,7 +866,8 @@ de_result de_backend_tenancy_add_section(de_backend_tenancy *tc,
     const de_str k = de_str_from_cstr(d->key);
     if (de_str_eq(k, DE_STR("id")) || de_str_eq(k, DE_STR("version")) ||
         de_str_eq(k, DE_STR("max_body_bytes")) || de_str_eq(k, DE_STR("auth")) ||
-        de_str_eq(k, DE_STR("rate_limits")))
+        de_str_eq(k, DE_STR("rate_limits")) ||
+            de_str_eq(k, DE_STR("environment")))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenancy_add_section: '%s' is built in",
                        d->key);
     if (find_section(tc, k))

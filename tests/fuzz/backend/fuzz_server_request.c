@@ -8,7 +8,10 @@
  *   setup 0: the real auth module (Apple, Steam and device sign-in, refresh, logout, credentials)
  *            with rate limits and the health route; tenant "cards" takes every provider. Tenancy
  *            (DENG-949) adds the admin and role routes and tenant "racer" from a config. Content
- *            (DENG-951) adds the item, version, rating, report and moderation routes.
+ *            (DENG-951) adds the item, version, rating, report and moderation routes. DENG-954
+ *            adds the dev sign-in provider, tenant "play" (environment "dev", a "hooks" section),
+ *            type "deck" with reflected metadata (content-types, meta.* filters) and the
+ *            Idempotency-Key replay.
  *   setup 1: an auth hook that accepts "Bearer ok" (and "Bearer admin" for admin routes), rate
  *            limits, and echo handlers that read path parameters, the query, headers and a JSON
  *            body and write them back.
@@ -25,6 +28,7 @@
 #include "de_fuzz.h"
 
 #include "backend/backend_internal.h"
+#include <dengine/de_reflect.h>
 #include "fuzz_test_key.h"
 
 #include <stdio.h>
@@ -276,6 +280,29 @@ static void check_output(de_str out) {
 
 /* ---------- target ---------- */
 
+/* Metadata of type "deck" (DENG-954): a searchable string, a ranged filter and a bool. */
+typedef struct FuzzDeck {
+    char name[24];
+    i32 cards;
+    bool ranked;
+} FuzzDeck;
+
+static const de_type_registry *deck_registry(void) {
+    static de_type_registry *reg; /* lives for the process */
+    if (!reg) {
+        static const de_field_info k_fields[] = {
+            DE_FIELD(FuzzDeck, name, DE_FK_STRING, DE_FIELD_SERIALIZE | DE_FIELD_SEARCHABLE),
+            DE_FIELD_EX(FuzzDeck, cards, DE_FK_I32, DE_FIELD_SERIALIZE | DE_FIELD_FILTER,
+                        {1, 60, 0, 0, 0, 0}),
+            DE_FIELD(FuzzDeck, ranked, DE_FK_BOOL, DE_FIELD_SERIALIZE),
+        };
+        check(de_type_registry_create(NULL, &reg) == DE_OK, "registry");
+        de_type_desc d = DE_TYPE_DESC(FuzzDeck, 1, k_fields);
+        check(de_type_register(reg, &d).id != 0, "deck type");
+    }
+    return reg;
+}
+
 static de_backend_server *make_server(bool echo, de_backend_auth **auth,
                                       de_backend_ratelimit **rl, de_backend_tenancy **tc,
                                       de_backend_content **ct) {
@@ -319,6 +346,7 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
         ad.steam_web_api_key = FUZZ_STEAM_TEST_KEY;
         ad.steam_api_base = "https://steam.test";
         ad.apple_jwks_url = "https://apple.test/auth/keys";
+        ad.allow_dev_provider = true;
         check(de_backend_auth_create(srv, &ad, auth) == DE_OK, "auth create");
         static const char *const k_aud[] = {"com.example.game"};
         de_backend_auth_tenant_desc td = {0};
@@ -356,6 +384,18 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
         level.id = "level";
         level.max_version_bytes = 256;
         check(de_backend_content_register_type(*ct, &level) == DE_OK, "content type");
+        de_backend_content_type_desc deck = {0};
+        deck.id = "deck";
+        deck.registry = deck_registry();
+        deck.schema_type = "FuzzDeck";
+        check(de_backend_content_register_type(*ct, &deck) == DE_OK, "content type deck");
+        check(de_backend_tenancy_apply(
+                  *tc,
+                  DE_STR("{\"id\":\"play\",\"version\":1,\"environment\":\"dev\","
+                         "\"auth\":{\"providers\":[\"dev\",\"device\"]},"
+                         "\"hooks\":{\"timeout_ms\":50,\"publish_default\":\"review\"}}"),
+                  false, NULL) == DE_OK,
+              "tenancy apply dev");
     }
     /* Every route is authenticated (or public GET, or sign-in), scoped and limited. */
     check(de_backend_server_audit_routes(srv, NULL, NULL) == 0, "route audit");

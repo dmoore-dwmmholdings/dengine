@@ -922,6 +922,36 @@ de_str de_backend_request_query(const de_backend_request *req, const char *name)
     return (de_str){NULL, 0};
 }
 
+bool de_backend_request_query_at(const de_backend_request *req, u32 index, de_str *name,
+                                 de_str *value) {
+    if (!req || !name || !value)
+        return false;
+    de_backend_request *r = (de_backend_request *)req;
+    const de_str q = req->head.query;
+    size_t i = 0;
+    u32 at = 0;
+    while (i < q.len) {
+        size_t j = i;
+        while (j < q.len && q.ptr[j] != '&')
+            j++;
+        const de_str pair = {q.ptr + i, j - i};
+        if (pair.len && at++ == index) {
+            const char *eq = memchr(pair.ptr, '=', pair.len);
+            const de_str k = {pair.ptr, eq ? (size_t)(eq - pair.ptr) : pair.len};
+            const de_str v = eq ? (de_str){eq + 1, pair.len - k.len - 1} : (de_str){pair.ptr, 0};
+            *name = decode_into_arena(r, k, true);
+            *value = decode_into_arena(r, v, true);
+            if (!name->ptr)
+                *name = (de_str){"", 0};
+            if (!value->ptr)
+                *value = (de_str){"", 0};
+            return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
 de_str de_backend_request_header(const de_backend_request *req, const char *name) {
     if (!req || !name)
         return (de_str){NULL, 0};
@@ -1145,6 +1175,146 @@ static void early_error(de_backend_server *srv, conn *c, u64 now, u16 status, co
     finish_response(srv, c, now);
 }
 
+/* ---------- Idempotency-Key (DENG-954, DBE-R22.AC3) ----------
+ * A tenant POST from a signed-in account with an Idempotency-Key header runs once: the answer
+ * (any status below 500) is kept for 24 hours and a retry with the same key gets it again with
+ * Idempotent-Replayed: true. The same key on another route is 422 idempotency_key_reused. */
+
+#define IDEMPOTENCY_KEY_MAX 64u
+#define IDEMPOTENCY_TTL_S   86400
+
+typedef struct idem {
+    bool active;
+    i64 account_id;
+    de_str tenant, key;
+    char method_path[600];
+} idem;
+
+static bool idem_key_ok(de_str k) {
+    if (k.len < 1 || k.len > IDEMPOTENCY_KEY_MAX)
+        return false;
+    for (size_t i = 0; i < k.len; ++i) {
+        if ((unsigned char)k.ptr[i] < 0x21 || (unsigned char)k.ptr[i] > 0x7e)
+            return false;
+    }
+    return true;
+}
+
+/* False when the request was answered here (a replay or a refusal). */
+static bool idem_begin(de_backend_server *srv, de_backend_request *req, de_backend_response *resp,
+                       idem *im) {
+    im->active = false;
+    if (!srv->db || req->rt->scope != DE_BACKEND_SCOPE_TENANT ||
+        req->rt->method != DE_BACKEND_POST)
+        return true;
+    const de_str key = de_backend_request_header(req, "Idempotency-Key");
+    if (!key.ptr)
+        return true;
+    if (!idem_key_ok(key)) {
+        de_backend_respond_error(resp, 400, "invalid_idempotency_key",
+                                 "Idempotency-Key must be 1..64 visible ASCII characters",
+                                 (de_str){NULL, 0});
+        return false;
+    }
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p))
+        return true; /* only a signed-in account's POSTs are kept */
+    const de_str path = de_backend_request_path(req);
+    if (path.len + 6 > sizeof im->method_path)
+        return true;
+    snprintf(im->method_path, sizeof im->method_path, "POST %.*s", (int)path.len, path.ptr);
+    im->account_id = p.account_id;
+    im->tenant = de_backend_request_tenant(req);
+    im->key = key;
+    de_backend_stmt *st = NULL;
+    if (de_backend_db_prepare(srv->db,
+                              "SELECT method_path, status, body FROM de_idempotency"
+                              " WHERE tenant = ?1 AND account_id = ?2 AND key = ?3"
+                              " AND created_at > ?4",
+                              &st) != DE_OK) {
+        de_error_clear();
+        return true;
+    }
+    bool row = false;
+    de_result r = de_backend_stmt_bind_text(st, 1, im->tenant);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, im->account_id);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 3, key);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 4, (i64)time(NULL) - IDEMPOTENCY_TTL_S);
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    bool answered = false;
+    if (r == DE_OK && row) {
+        answered = true;
+        if (!de_str_eq(de_backend_stmt_column_text(st, 0), de_str_from_cstr(im->method_path))) {
+            de_backend_respond_error(resp, 422, "idempotency_key_reused",
+                                     "this Idempotency-Key was used for another request",
+                                     (de_str){NULL, 0});
+        } else {
+            const u16 status = (u16)de_backend_stmt_column_i64(st, 1);
+            const de_str body = de_backend_stmt_column_text(st, 2);
+            if (body.len)
+                de_backend_respond_json(resp, status, body);
+            else
+                de_backend_respond_empty(resp, status);
+            (void)de_backend_response_header(resp, "Idempotent-Replayed", "true");
+        }
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK)
+        de_error_clear();
+    im->active = !answered && r == DE_OK;
+    return !answered;
+}
+
+/* Keeps the handler's answer for later retries with the same key. */
+static void idem_end(de_backend_server *srv, de_backend_response *resp, const idem *im) {
+    if (!im->active || !resp->written || resp->status >= 500 || resp->jw.w.failed ||
+        (resp->using_writer && !resp->jw.w.done))
+        return;
+    const de_str body = (resp->no_body || resp->status == 204) ? (de_str){"", 0}
+                                                                 : de_strbuf_view(&resp->jw.w.buf);
+    const i64 now = (i64)time(NULL);
+    de_backend_stmt *st = NULL;
+    if (de_backend_db_prepare(srv->db,
+                              "INSERT OR REPLACE INTO de_idempotency(tenant, account_id, key,"
+                              " method_path, status, body, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                              &st) != DE_OK) {
+        de_error_clear();
+        return;
+    }
+    bool row = false;
+    de_result r = de_backend_stmt_bind_text(st, 1, im->tenant);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, im->account_id);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 3, im->key);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 4, de_str_from_cstr(im->method_path));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 5, resp->status);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 6, body);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 7, now);
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    de_backend_stmt_finalize(st);
+    /* Old keys go as new ones arrive. */
+    if (r == DE_OK && de_backend_db_prepare(srv->db,
+                                            "DELETE FROM de_idempotency WHERE created_at <= ?1",
+                                            &st) == DE_OK) {
+        if (de_backend_stmt_bind_i64(st, 1, now - IDEMPOTENCY_TTL_S) == DE_OK)
+            r = de_backend_stmt_step(st, &row);
+        de_backend_stmt_finalize(st);
+    }
+    if (r != DE_OK)
+        de_error_clear();
+    de_error_clear();
+}
+
 static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     de_backend_request *req = &c->req;
     de_backend_response *resp = &c->resp;
@@ -1179,9 +1349,13 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     }
     if (run && srv->limiter)
         run = srv->limiter(req, resp, DE__LIMIT_AFTER_AUTH, srv->limiter_user);
+    idem im = {0};
+    if (run)
+        run = idem_begin(srv, req, resp, &im);
     if (run) {
         resp->written = false;
         req->rt->handler(req, resp, req->rt->user);
+        idem_end(srv, resp, &im);
     }
     finish_response(srv, c, now);
 }

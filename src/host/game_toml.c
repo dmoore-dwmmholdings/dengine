@@ -539,6 +539,8 @@ de_result de__game_config_parse(const char *text, size_t len, const char *source
             section = gt_physics;
         else if (gt_key_is(top, i, "cvars"))
             is_cvars = true;
+        else if (gt_key_is(top, i, "backend")) /* DENG-954: de_backend_game_config_parse */
+            continue;
         if (section == NULL && !is_cvars) {
             gt_unknown(&p, v, path);
             continue;

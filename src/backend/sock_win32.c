@@ -250,3 +250,66 @@ de_result de__bs_connect(const char *addr, u16 port, de__bsock *out) {
     *out = (de__bsock)s;
     return DE_OK;
 }
+
+/* ---------- The client's blocking exchange (DENG-954) ---------- */
+
+static bool bc_send_all(SOCKET s, const char *p, size_t n) {
+    while (n) {
+        const int chunk = n > 0x40000000u ? 0x40000000 : (int)n;
+        const int w = send(s, p, chunk, 0);
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+int de__bc_exchange(const char *host, u16 port, const de_str *pieces, u32 piece_count,
+                    de_str body, u32 timeout_ms, char *out, size_t cap, size_t *out_len) {
+    bs_addr a;
+    *out_len = 0;
+    if (!parse_addr(host, port, &a, NULL))
+        return 1;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        return 1;
+    const SOCKET s = socket(a.af, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        (void)WSACleanup();
+        return 1;
+    }
+    const DWORD tv = timeout_ms;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof tv);
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof tv);
+    if (connect(s, (const struct sockaddr *)&a.ss, a.len) != 0) {
+        (void)closesocket(s);
+        (void)WSACleanup();
+        return 1;
+    }
+    int st = 0;
+    for (u32 i = 0; i < piece_count && st == 0; ++i)
+        if (pieces[i].len && !bc_send_all(s, pieces[i].ptr, pieces[i].len))
+            st = 2;
+    if (st == 0 && body.len && !bc_send_all(s, body.ptr, body.len))
+        st = 2;
+    while (st == 0) {
+        if (*out_len == cap) {
+            char probe;
+            const int g = recv(s, &probe, 1, 0);
+            st = g == 0 ? 0 : (g > 0 ? 3 : 2);
+            break;
+        }
+        const size_t room = cap - *out_len;
+        const int g = recv(s, out + *out_len, room > 0x40000000u ? 0x40000000 : (int)room, 0);
+        if (g < 0)
+            st = 2;
+        else if (g == 0)
+            break;
+        else
+            *out_len += (size_t)g;
+    }
+    (void)closesocket(s);
+    (void)WSACleanup();
+    return st;
+}

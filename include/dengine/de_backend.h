@@ -106,6 +106,8 @@ DE_API void de_backend_jw_i64(de_backend_jw *jw, i64 v);
 DE_API void de_backend_jw_f64(de_backend_jw *jw, f64 v);
 DE_API void de_backend_jw_bool(de_backend_jw *jw, bool v);
 DE_API void de_backend_jw_null(de_backend_jw *jw);
+/** Writes a parsed value as is (DBE-R24 content metadata). NULL writes null. */
+DE_API void de_backend_jw_value(de_backend_jw *jw, const de_backend_json *v);
 /**
  * The finished text: one complete value. DE_ERR_INVALID_ARGUMENT when the writer failed or the
  * value is not complete yet, DE_ERR_OUT_OF_MEMORY when growing failed. The view stays valid until
@@ -439,6 +441,9 @@ DE_API void *de_backend_request_tenant_user(const de_backend_request *req);
 DE_API de_str de_backend_request_param(const de_backend_request *req, const char *name);
 /** The first query parameter `name`, percent-decoded (`+` is a space); {NULL, 0} when absent. */
 DE_API de_str de_backend_request_query(const de_backend_request *req, const char *name);
+/** The `index`th query parameter (0-based), percent-decoded. False past the last one. */
+DE_API bool de_backend_request_query_at(const de_backend_request *req, u32 index, de_str *name,
+                                        de_str *value);
 /** A header value (case-insensitive name); {NULL, 0} when absent. */
 DE_API de_str de_backend_request_header(const de_backend_request *req, const char *name);
 DE_API de_str de_backend_request_body(const de_backend_request *req);
@@ -519,7 +524,8 @@ typedef struct de_backend_auth de_backend_auth;
 typedef enum de_backend_auth_provider {
     DE_BACKEND_AUTH_APPLE = 1u << 0,
     DE_BACKEND_AUTH_STEAM = 1u << 1,
-    DE_BACKEND_AUTH_DEVICE = 1u << 2
+    DE_BACKEND_AUTH_DEVICE = 1u << 2,
+    DE_BACKEND_AUTH_DEV = 1u << 3 /**< dev mode only: sign in by user name (DBE-R26) */
 } de_backend_auth_provider;
 
 #define DE_BACKEND_DEVICE_SIGN_PREFIX "de_backend-device-v1:"
@@ -559,6 +565,9 @@ typedef struct de_backend_auth_desc {
     u32 apple_keys_ttl_s;          /**< refetch the JWKS after this; 0 = 86400 */
     const char *steam_web_api_key; /**< the publisher key; NULL = Steam is unavailable */
     const char *steam_api_base;    /**< NULL = "https://partner.steam-api.com" */
+    /** Registers POST auth/dev and lets tenants enable DE_BACKEND_AUTH_DEV. Set only by dev mode
+     * (de_backend_dev_create); a tenant config must also say environment "dev" (DBE-R26.AC3). */
+    bool allow_dev_provider;
 } de_backend_auth_desc;
 
 /**
@@ -742,11 +751,13 @@ DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
  * with a list of errors and changes nothing.
  *
  * Config (JSON; unknown keys are errors):
- *   {"id": "cards", "version": 1, "max_body_bytes": 1048576,
+ *   {"id": "cards", "version": 1, "max_body_bytes": 1048576, "environment": "production",
  *    "auth": {"providers": ["apple", "steam", "device"], "apple_audiences": ["com.x.cards"],
  *             "steam_app_id": 480, "steam_identity": "cards"},
  *    "rate_limits": {...as de_backend_ratelimit_set_tenant_json...},
  *    ...one key per section that a module adds with de_backend_tenancy_add_section}
+ * "environment" is "production" (the default) or "dev". The "dev" sign-in provider is refused
+ * unless the environment is "dev" and the deployment runs in dev mode (DBE-R26.AC3).
  *
  * Roles (DBE-R12): every account signed in to a tenant is a "player" there; "creator",
  * "moderator" and "admin" are granted per account per tenant, and "admin" holds every tenant role.
@@ -940,8 +951,28 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
  * whether review text is acceptable (text filter) and who may rate (eligibility).
  *
  * Hooks run in-process on the poll thread for now; running them in a tenant's sandboxed worker
- * with CPU, memory and time limits is DBE-R12.AC1 (a DENG-922 follow-up). A hook that returns
- * DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as accepted.
+ * (no sockets, no files outside a scratch directory) is DBE-R12.AC1 (a DENG-922 follow-up). A hook
+ * that returns DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as
+ * accepted.
+ *
+ * Hook limits (DBE-R25): each call gets the time and memory limits of the tenant's "hooks" config
+ * section (defaults 1000 ms and 64 MiB). ctx->alloc refuses allocations past the memory limit; a
+ * hook that hits it is refused with 503 hook_memory_limit. A call that takes longer than the time
+ * limit is refused with 503 hook_timeout and its result is ignored (the in-process host measures the
+ * call; preemption comes with the DBE-R12 sandbox). With no publish hook, the tenant's
+ * "publish_default" (allow, review or deny) applies.
+ *
+ * Metadata (DBE-R24): a type registered with a reflection registry and `schema_type` has a
+ * metadata schema derived from the reflected struct: every DE_FIELD_SERIALIZE field of kind bool,
+ * integer, enum, flags (integer), f32/f64 (number) or char[N] (string, at most N - 1 bytes), with
+ * the field's attrs min/max as the range. Items carry "metadata" (an object of those fields, each
+ * optional). The server checks it before the validator hook runs and answers 422
+ * invalid_metadata {"field","expected"} for an unknown field or a wrong type. Fields flagged
+ * DE_FIELD_SEARCHABLE (substring match on text) or DE_FIELD_FILTER (exact match) are browse
+ * filters: `GET items?type=<t>&meta.<field>=<value>` (at most 4), with no route code per field.
+ * Schemas are versioned by the reflected type's version: adding a field is compatible; removing
+ * or retyping one needs `migrate_metadata`, which rewrites every stored item's metadata, else
+ * register_type fails with DE_ERR_VERSION_MISMATCH.
  *
  * Versions (DBE-R5): every POST of a version adds version N+1 with its SHA-256, size and
  * changelog; a stored version's bytes never change. The bytes travel as base64url in JSON until
@@ -958,12 +989,16 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
  *
  * Routes (tenant scope, all need a token; ids are per deployment but every query is scoped to the
  * request's tenant, so another tenant's id is 404):
- *   POST  items                         {"type","title","description"?,"tags"?:[...]}  201 item
- *   GET   items[?type=&sort=new|top&limit=&before=]  public items only (browse; search is DBE-R7)
+ *   POST  items                         {"type","title","description"?,"tags"?:[...],
+ *                                       "metadata"?:{...}}  201 item
+ *   GET   items[?type=&sort=new|top&limit=&before=&meta.<field>=]  public items only (browse)
+ *   GET   content-types/{type}          {"type","version","schema":<JSON Schema>,"filters":[...],
+ *                                       "limits":{...}}
  *   GET   items/mine                    the caller's items in every state
  *   GET   items/{id}[?share=<code>]     the item (owner: also "share_code" and "latest")
- *   PATCH items/{id}                    owner: {"title"?,"description"?,"tags"?}
- *   POST  items/{id}/versions           owner: {"changelog","data":<base64url>}  201 {"version",
+ *   PATCH items/{id}                    owner: {"title"?,"description"?,"tags"?,"metadata"?}
+ *   POST  items/{id}/versions           owner: {"changelog","data":<base64url>,"metadata"?}
+ *                                       201 {"version",
  *                                       "hash","size"}; 422 invalid_content {"reasons"}
  *   GET   items/{id}/versions           [{"version","hash","size","changelog","created_at"}]
  *   GET   items/{id}/versions/{n|latest}[?share=]  the version with "data"; 451 taken_down,
@@ -991,6 +1026,11 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
  *                                    "review": ["public"], "max_version_bytes": 1048576,
  *                                    "rating": "any"|"hook"|"off"}}}
  * A type left out keeps the defaults of its registration.
+ *
+ * Tenant config section "hooks" (DBE-R25, DBE-R23):
+ *   "hooks": {"timeout_ms": 1..60000, "memory_bytes": 65536..1073741824,
+ *             "publish_default": "allow"|"review"|"deny", "module": "<name>",
+ *             "session_plugin": "<name>"}
  */
 
 typedef struct de_backend_content de_backend_content;
@@ -1026,6 +1066,12 @@ typedef struct de_backend_content_ctx {
     de_str changelog;
     de_backend_listing target; /**< publish hook: the state asked for */
     de_str text;               /**< text filter hook: the review text */
+    /** Validator and publish hooks: the item's metadata as JSON (checked against the schema). */
+    de_str metadata;
+    /** Allocations for the hook's own use, refused past memory_bytes (DBE-R25). */
+    const struct de_allocator *alloc;
+    u32 timeout_ms;   /**< the time limit of this call */
+    u64 memory_bytes; /**< the memory limit of this call */
 } de_backend_content_ctx;
 
 /** Collects a hook's reasons (at most 16, each cut to 200 bytes). */
@@ -1037,6 +1083,16 @@ typedef de_backend_hook_result (*de_backend_content_hook_fn)(const de_backend_co
                                                              void *user);
 
 #define DE_BACKEND_CONTENT_VERSION_MAX 4194304u /**< ceiling of max_version_bytes (4 MiB) */
+#define DE_BACKEND_CONTENT_META_FIELDS_MAX 32u    /**< metadata fields of one type */
+
+struct de_type_registry;
+
+/**
+ * Rewrites one item's metadata from schema version `from_version` to the registered one
+ * (DBE-R24). Write one JSON object to `out`. A result other than DE_OK fails the registration.
+ */
+typedef de_result (*de_backend_content_migrate_fn)(u32 from_version, de_str old_metadata,
+                                                   de_backend_jw *out, void *user);
 
 typedef struct de_backend_content_type_desc {
     const char *id;     /**< `^[a-z][a-z0-9_.-]{0,31}$`, for example "pf.game" */
@@ -1054,6 +1110,12 @@ typedef struct de_backend_content_type_desc {
     u32 review_states;
     /** True: rating eligibility comes from the rate_eligible hook by default. */
     bool rating_hook;
+    /** Metadata schema (DBE-R24): the registry that holds `schema_type`, the reflected struct
+     * whose fields the metadata has. Both NULL: the type has no metadata. */
+    const struct de_type_registry *registry;
+    const char *schema_type;
+    /** Needed when the schema changes other than by added fields. */
+    de_backend_content_migrate_fn migrate_metadata;
 } de_backend_content_type_desc;
 
 typedef struct de_backend_content_desc {
@@ -1061,6 +1123,9 @@ typedef struct de_backend_content_desc {
     de_backend_tenancy *tenancy; /**< required: moderator roles, config, export and purge */
     de_backend_clock_fn clock;   /**< NULL = time() */
     void *clock_user;
+    /** Times hook calls (DBE-R25), in nanoseconds. NULL = de_time_now_ns(). */
+    de_backend_mono_clock_fn hook_clock;
+    void *hook_clock_user;
 } de_backend_content_desc;
 
 /**
@@ -1073,9 +1138,22 @@ DE_API de_result de_backend_content_create(de_backend_server *srv,
                                            de_backend_content **out);
 DE_API void de_backend_content_destroy(de_backend_content *c);
 
-/** Registers a content type. DE_ERR_ALREADY_EXISTS for the same id and tenant twice. */
+/**
+ * Registers a content type. DE_ERR_ALREADY_EXISTS for the same id and tenant twice;
+ * DE_ERR_NOT_FOUND when `schema_type` is not in `registry`; DE_ERR_UNSUPPORTED for a serialized
+ * field of a kind metadata cannot hold; DE_ERR_VERSION_MISMATCH for an incompatible schema change
+ * without `migrate_metadata` (or without a higher type version).
+ */
 DE_API de_result de_backend_content_register_type(de_backend_content *c,
                                                   const de_backend_content_type_desc *desc);
+
+/**
+ * Writes the metadata schema of `type` as seen by `tenant` (DBE-R24): {"type","version",
+ * "schema":<JSON Schema 2020-12 object>,"filters":[{"field","match":"search"|"exact"}]}.
+ * DE_ERR_NOT_FOUND when the tenant has no such type.
+ */
+DE_API de_result de_backend_content_write_schema(const de_backend_content *c, const char *tenant,
+                                                 const char *type, de_backend_jw *jw);
 
 /**
  * Pins a version for `holder` (1..64 bytes, for example "session:42"), so it is not collected
@@ -1261,6 +1339,82 @@ typedef struct de_backend_saves_desc {
 DE_API de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves_desc *desc,
                                          de_backend_saves **out);
 DE_API void de_backend_saves_destroy(de_backend_saves *s);
+
+/* ---------- game.toml [backend] (DENG-954, Disegno DBE-R23) ---------- */
+
+/*
+ * A game declares its backend in game.toml:
+ *   [backend]
+ *   tenant = "cards"                 # required; ^[a-z][a-z0-9_-]{1,31}$
+ *   environment = "production"       # or "dev"
+ *   providers = ["apple", "device"]  # required; "apple", "steam", "device", "dev"
+ *   apple_audiences = ["com.x.cards"]
+ *   steam_app_id = 480
+ *   max_body_bytes = 1048576
+ *   [backend.hooks]                  # timeout_ms 1..60000, memory_bytes 65536..1073741824,
+ *   publish_default = "review"       # publish_default allow|review|deny, module, session_plugin
+ *   [backend.dev]
+ *   port = 8787                      # dev mode port, 1024..65535
+ * An unknown key or an out-of-range value fails with DE_ERR_PARSE and the message
+ * "<file>:<line>: backend.<key>: <why>" (DBE-R23.AC1).
+ */
+#define DE_BACKEND_GAME_AUDIENCES_MAX 16u
+
+typedef struct de_backend_game_config {
+    char tenant[33];
+    bool dev; /**< environment = "dev" */
+    u32 providers; /**< de_backend_auth_provider bits */
+    char apple_audiences[DE_BACKEND_GAME_AUDIENCES_MAX][256];
+    u32 apple_audience_count;
+    u32 steam_app_id;   /**< 0 = none */
+    u32 max_body_bytes; /**< 0 = the deployment default */
+    bool has_hooks;     /**< a [backend.hooks] table was given */
+    u32 hook_timeout_ms;   /**< 0 = the default (1000) */
+    u32 hook_memory_bytes; /**< 0 = the default (64 MiB) */
+    char publish_default[8]; /**< "" = the default ("allow") */
+    char hook_module[65];
+    char session_plugin[65];
+    u16 dev_port; /**< 0 = an ephemeral port */
+} de_backend_game_config;
+
+/** Parses the [backend] table of a game.toml text. `source` names the file in errors (NULL =
+ * "game.toml"). DE_ERR_NOT_FOUND when there is no [backend] table. */
+DE_API de_result de_backend_game_config_parse(const char *text, size_t len, const char *source,
+                                              de_backend_game_config *out);
+/** Writes the tenant config (de_backend_tenancy_apply input) for `cfg` to `jw`. */
+DE_API de_result de_backend_game_config_write_tenant(const de_backend_game_config *cfg,
+                                                     de_backend_jw *jw);
+/** Reads back a tenant config that de_backend_game_config_write_tenant wrote (DBE-R23.AC2). */
+DE_API de_result de_backend_game_config_from_tenant(de_str json, de_backend_game_config *out);
+
+/* ---------- Dev mode (DENG-954, Disegno DBE-R26) ---------- */
+
+/*
+ * One process runs the whole backend for local development: server, rate limits, auth with the
+ * "dev" sign-in provider (POST /v1/{tenant}/auth/dev {"user":"alice"}), tenancy and content.
+ * It binds loopback only; any other address is DE_ERR_INVALID_ARGUMENT (DBE-R26.AC2). The tenant
+ * config comes from the game's [backend] block with environment forced to "dev".
+ */
+typedef struct de_backend_dev de_backend_dev;
+
+typedef struct de_backend_dev_desc {
+    const struct de_allocator *allocator; /**< NULL = de_heap_allocator() */
+    const de_backend_game_config *game;   /**< required: the game's [backend] block */
+    const char *bind_address; /**< NULL = "127.0.0.1"; only 127.0.0.1, ::1 or "localhost" */
+    u16 port;                 /**< 0 = game->dev_port, then an ephemeral port */
+    const char *db_path;      /**< NULL = in-memory (fresh each run) */
+    /** Content types to register (their `tenant` may be NULL). */
+    const de_backend_content_type_desc *types;
+    u32 type_count;
+} de_backend_dev_desc;
+
+/** Creates and starts listening (de_backend_server_port gives the port). The caller runs
+ * de_backend_server_poll on the dev server in its loop. */
+DE_API de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev **out);
+DE_API void de_backend_dev_destroy(de_backend_dev *dev);
+DE_API de_backend_server *de_backend_dev_server(de_backend_dev *dev);
+DE_API de_backend_content *de_backend_dev_content(de_backend_dev *dev);
+DE_API de_backend_tenancy *de_backend_dev_tenancy(de_backend_dev *dev);
 
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

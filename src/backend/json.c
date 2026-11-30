@@ -175,6 +175,13 @@ void de_backend_jw_bool(de_backend_jw *jw, bool v) {
 void de_backend_jw_null(de_backend_jw *jw) {
     de_json_writer_null(core_w(jw));
 }
+void de_backend_jw_value(de_backend_jw *jw, const de_backend_json *v) {
+    if (!v) {
+        de_json_writer_null(core_w(jw));
+        return;
+    }
+    de_json_writer_value(core_w(jw), de__bjson(v));
+}
 
 de_result de_backend_jw_create(const de_allocator *allocator, de_backend_jw **out) {
     if (!out)
