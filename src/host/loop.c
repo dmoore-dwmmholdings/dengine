@@ -19,6 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS /* strtoull is fine; MSVC wants the _s forms otherwise */
 #include "host/host_internal.h"
 #include "host/timing.h"
+#include "host/window_log.h" /* DENG-1000 */
 
 #include <dengine/de_debug.h>
 #include <dengine/de_anim.h>
@@ -250,6 +251,12 @@ void de__loop_app_event(de__host *h, const de_app_event *ev) {
             de_asset_flush_unused(h->engine->assets);
 #endif
         loop_lifecycle(h, DE__LIFECYCLE_LOW_MEMORY);
+        break;
+    case DE_EV_WINDOW_RESIZED: /* DENG-1000: confirm the screen fill in device logs */
+        de__window_log_metrics(h->log, ev->window, "resize");
+        break;
+    case DE_EV_WINDOW_SAFE_AREA:
+        de__window_log_metrics(h->log, ev->window, "safe area");
         break;
     default:
         break;
