@@ -149,6 +149,15 @@ static struct {
 };
 
 static DE_THREAD_LOCAL de__log_tl_state de__log_tl;
+
+/* The fork-child hook of de__log_set_forward(): set once after fork, before other threads. */
+static de__log_forward_fn de__log_forward;
+static void *de__log_forward_user;
+
+void de__log_set_forward(de__log_forward_fn fn, void *user) {
+    de__log_forward_user = user;
+    de__log_forward = fn;
+}
 /* Per thread, so counting costs no shared cache line on the hot path. */
 static DE_THREAD_LOCAL u64 de__log_tl_formatted;
 
@@ -696,6 +705,13 @@ void de_log_(de_log_level lvl, de_log_category cat, const char *file, u32 line, 
     /* Synchronous stderr when logging is not initialized, when no buffer could be allocated,
      * and for a fatal message that does not fit even after a flush. A full buffer otherwise
      * drops the message (counted and reported by the drain). */
+    if (de__log_forward != NULL) {
+        const de_log_record rec = {lvl, cat, ts, de_thread_current_id(), file, line, {msg, len}};
+        de__log_forward(&rec, de__log_forward_user);
+        if (lvl == DE_LOG_FATAL)
+            de_panic_(file, line, NULL, "%s", msg);
+        return;
+    }
     bool sync = true;
     if (de_atomic_load_u32(&g.running, DE_ATOMIC_ACQUIRE)) {
         u32 gen = de_atomic_load_u32(&g.gen, DE_ATOMIC_RELAXED);

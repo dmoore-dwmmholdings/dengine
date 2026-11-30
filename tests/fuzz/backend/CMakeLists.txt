@@ -7,7 +7,8 @@
 # (backup config, key and encrypted backup stream). DENG-942 (DBE-R16.AC1) adds session_messages
 # (client messages into the session host, with the count21 sample plug-in). DENG-953 (DBE-R19,
 # DBE-R20) adds session_log (input logs into de_session_replay, with count21). DENG-1089 (DBE-R16)
-# adds session_service_config (the `de-session-host` config file parser). DENG-1088 (DBE-R16) adds
+# adds session_service_config (the `de-session-host` config file parser). DENG-1103 (DBE-R17) adds
+# session_worker_log (the LOG frame a worker process sends to the pool). DENG-1088 (DBE-R16) adds
 # session_lan_parse (the DNS-SD TXT record, the LAN advert, the ticket request and the browse list;
 # DENG-1112 adds the ticket connection messages of host authentication). Each target runs its seed corpus under CTest (label `fuzz`); see cmake/DeTesting.cmake
 # for real fuzzing with libFuzzer. Skipped with the module (DE_WITH_BACKEND=OFF).
@@ -22,7 +23,8 @@ if(TARGET de_backend)
     if(TARGET fuzz_ratelimit_parse)
         target_include_directories(fuzz_ratelimit_parse PRIVATE "${DE_ROOT_DIR}/src")
     endif()
-    foreach(t http_head json server_request backup_parse session_service_config)
+    foreach(t http_head json server_request backup_parse session_service_config
+                session_worker_log)
         de_add_fuzz_target(NAME ${t} SOURCES fuzz_${t}.c LIBS de_backend de_core de_platform
                            CORPUS corpus/${t})
         if(TARGET fuzz_${t})

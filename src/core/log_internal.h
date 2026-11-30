@@ -49,6 +49,19 @@ bool de__log_console_detect(void);
 /** The file name part of a path (after the last '/' or '\\'). NULL gives "?". */
 const char *de__log_basename(const char *path);
 
+/**
+ * A forward hook for a forked child process (DENG-1103, session_worker.c). After fork() the log
+ * thread, its buffers and its locks of the parent are not usable. With a hook set, de_log_ hands
+ * each record that passes the level check to `fn` at once, on the calling thread, and does not
+ * touch the buffers, the drain lock, the sinks or the console: `fn` decides what to do with the
+ * record (it may call de__log_write_console() as a fallback). The record and its message are
+ * valid only during the call. `fn` NULL removes the hook. Call it once, right after fork(), before
+ * any other thread exists; it is not thread-safe against de_log_. A DE_FATAL record goes to `fn`
+ * and then panics without flushing.
+ */
+typedef void (*de__log_forward_fn)(const de_log_record *rec, void *user);
+void de__log_set_forward(de__log_forward_fn fn, void *user);
+
 /** Counters for tests. Monotonic over the process lifetime. */
 typedef struct de__log_counters {
     u64 formatted; /**< messages the CALLING THREAD formatted in de_log_ (both paths) */

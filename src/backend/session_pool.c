@@ -75,6 +75,8 @@ struct sp_tenant {
     u32 results;
     u32 crashes;
     u32 restarts;
+    u32 log_records; /* worker process log records forwarded to the log */
+    u32 log_dropped; /* ... dropped by a rate limit or as malformed */
     /* host settings, kept for restarts */
     u32 max_seats;
     u32 grace_ms;
@@ -333,6 +335,26 @@ static void worker_report(void *user, const de_session_report *rep) {
         }
     }
     /* a session the pool did not create */
+}
+
+/* A log record from a worker process (DENG-1103): into the log with the tenant and the worker
+ * index, at the child's level (a fatal one only as an error: it must not end this process). */
+static void worker_log(void *user, const de__sw_log *rec) {
+    sp_worker *w = (sp_worker *)user;
+    sp_tenant *t = w->tenant;
+    de_session_pool *p = w->pool;
+    if (rec->dropped) {
+        const u32 room = 0xffffffffu - t->log_dropped;
+        t->log_dropped = rec->dropped > room ? 0xffffffffu : t->log_dropped + rec->dropped;
+        DE_WARN(p->log_cat, "tenant %s worker %u: %u log records dropped", t->name, w->index,
+                rec->dropped);
+    }
+    if (!rec->message_len)
+        return;
+    ++t->log_records;
+    const de_log_level lvl = rec->level == DE_LOG_FATAL ? DE_LOG_ERROR : rec->level;
+    DE_LOG(lvl, p->log_cat, "tenant %s worker %u: [%s] %s", t->name, w->index, rec->category,
+           rec->message);
 }
 
 /* ---------- worker calls: in-process host or worker process ---------- */
@@ -769,6 +791,7 @@ static de_result start_worker(de_session_pool *p, sp_tenant *t, u32 k) {
                         .content_version = t->content_version},
             .log_dir = p->log_dir,
             .log_prefix = prefix,
+            .forward_log = true,
             .forward_clock = p->desc.clock != NULL,
             .timeout_ms = p->desc.worker_timeout_ms,
             /* a log file per session, plus stdio and the socket */
@@ -777,6 +800,7 @@ static de_result start_worker(de_session_pool *p, sp_tenant *t, u32 k) {
         const de__sw_events ev = {.send = worker_send,
                                   .disconnect = worker_disconnect,
                                   .report = worker_report,
+                                  .log = worker_log,
                                   .user = w};
         return de__sw_start(&sd, &ev, &w->proc);
     }
@@ -985,6 +1009,8 @@ de_result de_session_pool_get_stats(const de_session_pool *p, const char *tenant
     out->results = t->results;
     out->crashes = t->crashes;
     out->restarts = t->restarts;
+    out->log_records = t->log_records;
+    out->log_dropped = t->log_dropped;
     out->idlest = 0xffffffffu;
     for (u32 k = 0; k < t->worker_count; ++k) {
         const u32 n = w_count(t, k);
