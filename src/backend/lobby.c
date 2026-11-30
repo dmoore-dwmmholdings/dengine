@@ -9,10 +9,23 @@
  * most 30 minutes after it was made; starting the lobby ends it (DBE-R13.AC3).
  *
  * Join tickets are 32 random bytes in base64url. Only their SHA-256 is stored; a ticket is good
- * for 60 seconds and once (DBE §8). */
+ * for 60 seconds and once (DBE §8).
+ *
+ * Connect tokens (DENG-1097): with a connect key, each join ticket comes with a de_net connect
+ * token for the caller's account and the tenant (de_backend_tenant_token_user) and the session
+ * host's public address. Tokens are made per response and never stored or logged; the key is
+ * copied at create and wiped at destroy. */
 #include "play_common.h"
 
+#include <monocypher.h>
 #include <stdio.h>
+
+#if DE_HAS_NET
+#include <dengine/de_net.h>
+_Static_assert(DE_BACKEND_CONNECT_KEY_BYTES == DE_NET_SERVER_KEY_BYTES, "connect key size");
+#endif
+
+#define CONNECT_TOKEN_BYTES 128u /* DE_NET_CONNECT_TOKEN_BYTES */
 
 #define QUEUE_FIELDS_MAX 8u
 #define FIELD_MAX        32u
@@ -51,6 +64,10 @@ struct de_backend_lobbies {
     void *assign_host_user;
     de_backend_clock_fn clock;
     void *clock_user;
+    bool connect;                                 /* connect tokens are issued */
+    u8 connect_key[DE_BACKEND_CONNECT_KEY_BYTES]; /* a secret: never logged */
+    char session_address[DE_BACKEND_SESSION_ADDRESS_MAX + 1];
+    i64 connect_ttl_s;
 };
 
 static const de_backend_migration k_lobby_migrations[] = {
@@ -1214,6 +1231,46 @@ static void ticket_hash(de_str ticket, char hex[65]) {
     play_hex32(h, hex);
 }
 
+/* The domain-separated tenant hash; never 0 (0 means a direct connect). */
+u64 de_backend_tenant_token_user(const char *tenant) {
+    if (!tenant)
+        return 0;
+    static const char k_domain[] = "dengine.session.tenant.v1";
+    const size_t n = strlen(tenant);
+    u8 buf[sizeof k_domain + PLAY_TENANT_MAX + 1];
+    if (n > PLAY_TENANT_MAX)
+        return 0;
+    memcpy(buf, k_domain, sizeof k_domain); /* includes the NUL separator */
+    memcpy(buf + sizeof k_domain, tenant, n);
+    u8 h[32];
+    de__sha256(buf, sizeof k_domain + n, h);
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v = (v << 8) | h[i];
+    return v ? v : 1u;
+}
+
+/* A connect token for `account` of `tenant` in base64url (DENG-1097). Never logged. */
+static de_result make_connect_token(const de_backend_lobbies *l, de_str tenant, i64 account,
+                                    i64 now, char *out, size_t *out_len) {
+#if DE_HAS_NET
+    char tc[PLAY_TENANT_MAX + 1];
+    if (account <= 0 || !play_cstr(tenant, tc, sizeof tc))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "connect token: bad account or tenant");
+    u8 raw[DE_NET_CONNECT_TOKEN_BYTES];
+    const de_result r =
+        de_net_connect_token_generate(l->connect_key, (u64)account, (u64)(now + l->connect_ttl_s),
+                                      de_backend_tenant_token_user(tc), raw);
+    if (r == DE_OK)
+        *out_len = de__b64url_encode(raw, sizeof raw, out);
+    crypto_wipe(raw, sizeof raw);
+    return r;
+#else
+    (void)l, (void)tenant, (void)account, (void)now, (void)out, (void)out_len;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "connect token: built without the net module");
+#endif
+}
+
 static void h_ticket(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     lobby lb;
@@ -1239,12 +1296,21 @@ static void h_ticket(de_backend_request *req, de_backend_response *resp, void *u
     const size_t len = de__b64url_encode(raw, sizeof raw, ticket);
     ticket_hash((de_str){ticket, len}, hex);
     const i64 now = now_s(rc.l);
+    char token[CONNECT_TOKEN_BYTES * 2u];
+    size_t token_len = 0;
+    if (rc.l->connect && make_connect_token(rc.l, rc.tenant, rc.caller, now, token,
+                                            &token_len) != DE_OK) {
+        de_error_clear();
+        play_fail(resp, 500, "internal_error", "no connect token");
+        return;
+    }
     const arg args[] = {AC(hex), AI(lb.id), AI(rc.caller), AI(seat),
                         AI(now + DE_BACKEND_JOIN_TICKET_TTL)};
     if (tq(rc.l->db,
            "INSERT INTO join_ticket(tenant, hash, lobby_id, account_id, seat, expires_at)"
            " VALUES(?1,?2,?3,?4,?5,?6)",
            rc.tenant, args, 5, NULL, NULL) != DE_OK) {
+        crypto_wipe(token, sizeof token);
         play_fail_db(rc.l->db, resp, false);
         return;
     }
@@ -1260,7 +1326,16 @@ static void h_ticket(de_backend_request *req, de_backend_response *resp, void *u
     de_backend_jw_i64(jw, lb.session_host);
     de_backend_jw_key(jw, DE_STR("seat"));
     de_backend_jw_i64(jw, seat);
+    if (rc.l->connect) {
+        de_backend_jw_key(jw, DE_STR("connect_token"));
+        de_backend_jw_string(jw, (de_str){token, token_len});
+        de_backend_jw_key(jw, DE_STR("connect_expires_in"));
+        de_backend_jw_i64(jw, rc.l->connect_ttl_s);
+        de_backend_jw_key(jw, DE_STR("session_address"));
+        de_backend_jw_string(jw, de_str_from_cstr(rc.l->session_address));
+    }
     de_backend_jw_object_end(jw);
+    crypto_wipe(token, sizeof token);
 }
 
 /* ---------- Matchmaking ---------- */
@@ -1501,10 +1576,45 @@ de_result de_backend_lobbies_close(de_backend_lobbies *l, const char *tenant, i6
 
 /* ---------- Lifetime ---------- */
 
+/* The connect token settings (DENG-1097). Never prints the key. */
+static de_result connect_desc_check(const de_backend_lobbies_desc *d) {
+#if DE_HAS_NET
+    u8 any = 0;
+    for (u32 i = 0; i < DE_BACKEND_CONNECT_KEY_BYTES; ++i)
+        any |= d->connect_key[i];
+    if (!any)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_lobbies_create: all-zero connect key");
+    if (d->connect_token_ttl_s > DE_BACKEND_CONNECT_TOKEN_TTL_MAX)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_lobbies_create: connect_token_ttl_s over %u",
+                       DE_BACKEND_CONNECT_TOKEN_TTL_MAX);
+    const char *a = d->session_address;
+    const size_t n = a ? strlen(a) : 0;
+    bool ok = n > 0 && n <= DE_BACKEND_SESSION_ADDRESS_MAX && strchr(a, ':') != NULL;
+    for (size_t i = 0; ok && i < n; ++i) {
+        const char c = a[i];
+        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '.' || c == ':' || c == '[' || c == ']' || c == '%' || c == '-';
+    }
+    if (!ok)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_lobbies_create: connect_key needs a session_address "
+                       "host:port");
+    return DE_OK;
+#else
+    (void)d;
+    return DE_FAIL(DE_ERR_UNSUPPORTED,
+                   "de_backend_lobbies_create: connect tokens need the net module");
+#endif
+}
+
 de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lobbies_desc *desc,
                                     de_backend_lobbies **out) {
     if (!srv || !desc || !desc->auth || !desc->tenancy || !out)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_lobbies_create: NULL argument");
+    if (desc->connect_key) {
+        DE_TRY(connect_desc_check(desc));
+    }
     const de_allocator *alloc = de__backend_server_alloc(srv);
     const u32 tag = de__backend_tag();
     de_backend_lobbies *l =
@@ -1521,6 +1631,13 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
     l->assign_host_user = desc->assign_host_user;
     l->clock = desc->clock;
     l->clock_user = desc->clock_user;
+    if (desc->connect_key) {
+        l->connect = true;
+        memcpy(l->connect_key, desc->connect_key, sizeof l->connect_key);
+        memcpy(l->session_address, desc->session_address, strlen(desc->session_address) + 1);
+        l->connect_ttl_s = desc->connect_token_ttl_s ? (i64)desc->connect_token_ttl_s
+                                                     : DE_BACKEND_CONNECT_TOKEN_TTL;
+    }
     de_result r = de_backend_db_migrate(
         l->db, "lobbies", k_lobby_migrations,
         (u32)(sizeof k_lobby_migrations / sizeof k_lobby_migrations[0]));
@@ -1560,6 +1677,7 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
     if (r == DE_OK)
         r = play_add_routes(srv, routes, (u32)(sizeof routes / sizeof routes[0]), l);
     if (r != DE_OK) {
+        crypto_wipe(l, sizeof *l);
         DE_FREE(alloc, l, sizeof *l);
         return r;
     }
@@ -1570,5 +1688,7 @@ de_result de_backend_lobbies_create(de_backend_server *srv, const de_backend_lob
 void de_backend_lobbies_destroy(de_backend_lobbies *l) {
     if (!l)
         return;
-    DE_FREE(l->alloc, l, sizeof *l);
+    const de_allocator *alloc = l->alloc;
+    crypto_wipe(l, sizeof *l); /* the connect key */
+    DE_FREE(alloc, l, sizeof *l);
 }

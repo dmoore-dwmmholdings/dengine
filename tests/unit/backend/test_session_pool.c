@@ -5,7 +5,10 @@
  * (tests/conformance/backend/crashing_plugin.c). Workers are child processes (the POSIX default)
  * unless a test asks for in-process workers.
  *
- * DBE-R16.AC1 bad_or_used_ticket_is_disconnected_silently
+ * DBE-R16.AC1 bad_or_used_ticket_is_disconnected_silently,
+ *             udp_join_refuses_foreign_forged_or_missing_tokens (DENG-1097)
+ * DENG-1097 udp_lobby_assign_then_join_with_connect_token: a lobby assign, then a UDP join on
+ *           127.0.0.1 with the connect token from the ticket route
  * DBE-R17.AC3 crashing_worker_aborts_only_its_sessions_and_restarts (DENG-1099)
  * also: backend ticket admits to the lobby seat, finished game feeds the leaderboard and closes
  * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports,
@@ -13,10 +16,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <monocypher.h>
 
+#include <dengine/de_platform.h>
 #include <dengine/de_session.h>
+#include <dengine/de_session_net.h>
 #include <dengine/de_session_pool.h>
 
 #include "auth_test_support.h"
@@ -32,6 +38,14 @@ const de_session_plugin_api *crashing_plugin_entry(void);
 /* The game and the worker isolation of the next env_open(). */
 static de_session_plugin_entry_fn g_entry = count21_plugin_entry;
 static de_session_pool_isolation g_isolation = DE_SESSION_POOL_ISOLATION_DEFAULT;
+/* The next env_open() serves game clients over UDP on 127.0.0.1 with connect tokens, and the
+ * clocks run on real time (the transport checks token expiry against the real clock). */
+static bool g_udp;
+
+/* Test-only server key for connect tokens. Never a real key. */
+static const u8 k_test_only_connect_key[32] = {
+    0x54, 0x45, 0x53, 0x54, 0x2d, 0x4f, 0x4e, 0x4c, 0x59, 0x2d, 0x4b, 0x45, 0x59, 0x01, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13};
 
 static i64 g_now;
 
@@ -92,6 +106,12 @@ static i64 fallback(const char *tenant, i64 lobby_id, const i64 *accounts, u32 c
 
 /* ---------- environment ---------- */
 
+/* The UDP transport's route: the pool picks the tenant from the connect token. `user` points at
+ * env.pool, which is made after the transport. */
+static bool route_to_pool(void *user, const de_session_udp_peer *peer, de_session_endpoint *out) {
+    return de_session_pool_route(*(de_session_pool **)user, peer, out);
+}
+
 typedef struct device {
     u8 sk[64];
     u8 pk[32];
@@ -105,6 +125,8 @@ typedef struct env {
     de_backend_lobbies *lob;
     de_backend_leaderboards *lb;
     de_session_loopback *loop;
+    de_session_udp *udp;
+    char address[32];
     de_session_plugin *plugin;
     de_session_pool *pool;
     bt_resp r;
@@ -154,9 +176,19 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     memset(e, 0, sizeof *e);
     memset(&g_seen, 0, sizeof g_seen);
     g_fallback_calls = 0;
-    g_now = T0;
+    g_now = g_udp ? (i64)time(NULL) : T0;
     de_session_transport tr = {0};
-    ASSERT_EQ(de_session_loopback_create(NULL, &e->loop, &tr), DE_OK);
+    if (g_udp) {
+        de_session_udp_desc ud = {0};
+        memcpy(ud.server_key, k_test_only_connect_key, sizeof ud.server_key);
+        ud.require_connect_token = true;
+        ud.route = route_to_pool;
+        ud.route_user = &e->pool;
+        ASSERT_EQ(de_session_udp_create(&ud, &e->udp, &tr), DE_OK);
+        snprintf(e->address, sizeof e->address, "127.0.0.1:%u", (unsigned)de_session_udp_port(e->udp));
+    } else {
+        ASSERT_EQ(de_session_loopback_create(NULL, &e->loop, &tr), DE_OK);
+    }
     de_session_pool_desc pd = {0};
     pd.transport = tr;
     pd.on_result = on_result;
@@ -192,6 +224,10 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     ld.assign_host = de_session_pool_assign_host;
     ld.assign_host_user = e->pool;
     ld.clock = fake_clock;
+    if (g_udp) {
+        ld.connect_key = k_test_only_connect_key;
+        ld.session_address = e->address;
+    }
     ASSERT_EQ(de_backend_lobbies_create(e->srv, &ld, &e->lob), DE_OK);
     de_backend_leaderboards_desc bd = {0};
     bd.tenancy = e->tc;
@@ -213,7 +249,8 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     ASSERT_EQ(de_session_pool_add_tenant(e->pool, &tdsc), DE_OK);
     de_session_endpoint ep;
     ASSERT_EQ(de_session_pool_endpoint(e->pool, "alpha", &ep), DE_OK);
-    de_session_loopback_bind_endpoint(e->loop, &ep);
+    if (e->loop)
+        de_session_loopback_bind_endpoint(e->loop, &ep);
 
     for (u32 i = 0; i < PLAYERS; ++i) {
         u8 seed[32];
@@ -225,7 +262,10 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
 
 static void env_close(env *e) {
     de_session_pool_destroy(e->pool);
-    de_session_loopback_destroy(e->loop);
+    if (e->udp)
+        de_session_udp_destroy(e->udp);
+    if (e->loop)
+        de_session_loopback_destroy(e->loop);
     de_session_plugin_unload(e->plugin);
     de_backend_leaderboards_destroy(e->lb);
     de_backend_lobbies_destroy(e->lob);
@@ -592,4 +632,204 @@ TEST(session_pool, crashing_worker_aborts_only_its_sessions_and_restarts) {
     EXPECT_FALSE(g_seen.crashed);
     env_close(&e);
 }
+#endif
+
+/* ---------- UDP: lobby assign, then a UDP join with a connect token (DENG-1097) ---------- */
+
+#if DE_HAS_NET
+
+#include <dengine/de_net.h>
+
+#define UDP_WAIT_MS 5000u
+
+typedef struct udp_player {
+    de_session_udp_client *c;
+    char ticket[64];
+    u8 token[DE_SESSION_UDP_TOKEN_BYTES];
+} udp_player;
+
+static void udp_step(env *e, udp_player *p, u32 n) {
+    for (u32 i = 0; i < n; ++i)
+        if (p[i].c)
+            de_session_udp_client_poll(p[i].c);
+    de_session_udp_poll(e->udp);
+    de_session_pool_update(e->pool, 1);
+    for (u32 i = 0; i < n; ++i)
+        if (p[i].c)
+            de_session_udp_client_poll(p[i].c);
+    de_sleep_ns(200000ull);
+}
+
+/* Player `who` asks for a ticket of lobby `id`; returns the connect token and the address. */
+static void udp_ticket(env *e, int who, i64 id, udp_player *p) {
+    ASSERT_EQ(reqf(e, who, "POST", "lobbies/%lld/ticket", id), 201);
+    at_str(e->r.body, "ticket", p->ticket, sizeof p->ticket);
+    char tok64[256], addr[80];
+    ASSERT_TRUE(at_str(e->r.body, "connect_token", tok64, sizeof tok64) != NULL);
+    ASSERT_TRUE(at_str(e->r.body, "session_address", addr, sizeof addr) != NULL);
+    EXPECT_STREQ(addr, e->address);
+    EXPECT_EQ(at_int(e->r.body, "connect_expires_in"), (i64)DE_BACKEND_CONNECT_TOKEN_TTL);
+    size_t n = 0;
+    ASSERT_TRUE(de__b64url_decode(de_str_from_cstr(tok64), p->token, sizeof p->token, &n));
+    EXPECT_EQ(n, (size_t)DE_SESSION_UDP_TOKEN_BYTES);
+    crypto_wipe(tok64, sizeof tok64);
+}
+
+static de_session_udp_client_state udp_connect(env *e, udp_player *p, u32 n, u32 i) {
+    de_session_udp_client_desc d = {.server_address = e->address};
+    memcpy(d.connect_token, p[i].token, sizeof d.connect_token);
+    ASSERT_EQ(de_session_udp_client_create(&d, &p[i].c), DE_OK);
+    const u64 end = de_time_now_ns() + (u64)UDP_WAIT_MS * 1000000ull;
+    while (de_session_udp_client_get_state(p[i].c) == DE_SESSION_UDP_CLIENT_CONNECTING &&
+           de_time_now_ns() < end)
+        udp_step(e, p, n);
+    return de_session_udp_client_get_state(p[i].c);
+}
+
+static void udp_join(udp_player *p, const char *ticket) {
+    u8 m[2 + 64];
+    const u32 len = (u32)strlen(ticket);
+    m[0] = 1;
+    m[1] = (u8)len;
+    memcpy(m + 2, ticket, len);
+    ASSERT_EQ(de_session_udp_client_send(p->c, m, 2 + len), DE_OK);
+}
+
+/* Waits for the next message of player `i` after a WELCOME (0x81, whose seat goes to `seat`);
+ * returns its type (0 = none before the deadline or the close). */
+static u8 udp_wait(env *e, udp_player *p, u32 n, u32 i, u32 *seat) {
+    u8 buf[256];
+    const u64 end = de_time_now_ns() + (u64)UDP_WAIT_MS * 1000000ull;
+    for (;;) {
+        const u32 len = de_session_udp_client_recv(p[i].c, buf, sizeof buf);
+        if (len) {
+            if (buf[0] == 0x81 && seat)
+                *seat = (u32)buf[2] | ((u32)buf[3] << 8);
+            if (buf[0] == 0x81)
+                continue;
+            return buf[0];
+        }
+        if (de_time_now_ns() >= end ||
+            de_session_udp_client_get_state(p[i].c) == DE_SESSION_UDP_CLIENT_CLOSED)
+            return 0;
+        udp_step(e, p, n);
+    }
+}
+
+/* Waits until player `i` is closed; true when it is, false at the deadline. */
+static bool udp_wait_closed(env *e, udp_player *p, u32 n, u32 i) {
+    const u64 end = de_time_now_ns() + (u64)UDP_WAIT_MS * 1000000ull;
+    while (de_session_udp_client_get_state(p[i].c) != DE_SESSION_UDP_CLIENT_CLOSED &&
+           de_time_now_ns() < end)
+        udp_step(e, p, n);
+    return de_session_udp_client_get_state(p[i].c) == DE_SESSION_UDP_CLIENT_CLOSED;
+}
+
+static void udp_close(udp_player *p, u32 n) {
+    for (u32 i = 0; i < n; ++i)
+        if (p[i].c)
+            de_session_udp_client_destroy(p[i].c);
+    crypto_wipe(p, sizeof *p * n);
+}
+
+TEST(session_pool, udp_lobby_assign_then_join_with_connect_token) {
+    g_udp = true;
+    env e;
+    env_open(&e, 1, 0, 0);
+    const i64 id = started_lobby(&e);
+    udp_player p[2] = {0};
+    udp_ticket(&e, 0, id, &p[0]);
+    udp_ticket(&e, 1, id, &p[1]);
+    ASSERT_EQ(udp_connect(&e, p, 2, 0), DE_SESSION_UDP_CLIENT_CONNECTED);
+    ASSERT_EQ(udp_connect(&e, p, 2, 1), DE_SESSION_UDP_CLIENT_CONNECTED);
+    udp_join(&p[1], p[1].ticket);
+    udp_join(&p[0], p[0].ticket);
+    u32 seat0 = 99, seat1 = 99;
+    EXPECT_EQ(udp_wait(&e, p, 2, 0, &seat0), 0x82);
+    EXPECT_EQ(udp_wait(&e, p, 2, 1, &seat1), 0x82);
+    EXPECT_EQ(seat0, 0u);
+    EXPECT_EQ(seat1, 1u);
+    de_session_pool_stats st;
+    ASSERT_EQ(de_session_pool_get_stats(e.pool, "alpha", &st), DE_OK);
+    EXPECT_EQ(st.sessions, 1u);
+    EXPECT_EQ(st.connections, 2u);
+    udp_close(p, 2);
+    env_close(&e);
+    g_udp = false;
+}
+
+/* DBE-R16.AC1: a token bound to another player, a token for a tenant without a pool, a changed
+ * token and no token are all disconnected before any session byte. */
+TEST(session_pool, udp_join_refuses_foreign_forged_or_missing_tokens) {
+    g_udp = true;
+    env e;
+    env_open(&e, 1, 0, 0);
+    const i64 id = started_lobby(&e);
+    udp_player p[5] = {0};
+    udp_ticket(&e, 0, id, &p[0]);
+    udp_ticket(&e, 1, id, &p[1]);
+    /* Player 1's token with player 0's ticket: the seat binding kicks it, the ticket is spent. */
+    ASSERT_EQ(udp_connect(&e, p, 5, 1), DE_SESSION_UDP_CLIENT_CONNECTED);
+    udp_join(&p[1], p[0].ticket);
+    EXPECT_TRUE(udp_wait_closed(&e, p, 5, 1));
+    EXPECT_EQ(de_session_udp_client_recv(p[1].c, (u8[8]){0}, 8), 0u);
+    /* A valid token for a tenant this pool does not serve. */
+    ASSERT_EQ(de_net_connect_token_generate(k_test_only_connect_key, (u64)e.acc[0],
+                                            (u64)(g_now + 60), de_backend_tenant_token_user("beta"),
+                                            p[2].token),
+              DE_OK);
+    EXPECT_NE(udp_connect(&e, p, 5, 2), DE_SESSION_UDP_CLIENT_CONNECTED);
+    /* Player 0's token with one byte changed. */
+    memcpy(p[3].token, p[0].token, sizeof p[3].token);
+    p[3].token[20] ^= 1;
+    EXPECT_NE(udp_connect(&e, p, 5, 3), DE_SESSION_UDP_CLIENT_CONNECTED);
+    /* No token at all. */
+    EXPECT_NE(udp_connect(&e, p, 5, 4), DE_SESSION_UDP_CLIENT_CONNECTED);
+    de_session_pool_stats st;
+    ASSERT_EQ(de_session_pool_get_stats(e.pool, "alpha", &st), DE_OK);
+    EXPECT_EQ(st.connections, 0u);
+    /* Player 0 still gets in with a fresh ticket and its own token. */
+    udp_ticket(&e, 0, id, &p[0]);
+    ASSERT_EQ(udp_connect(&e, p, 5, 0), DE_SESSION_UDP_CLIENT_CONNECTED);
+    udp_join(&p[0], p[0].ticket);
+    EXPECT_EQ(udp_wait(&e, p, 5, 0, NULL), 0x82);
+    udp_close(p, 5);
+    env_close(&e);
+    g_udp = false;
+}
+
+TEST(session_pool, connect_token_settings_are_checked_and_off_by_default) {
+    env e;
+    env_open(&e, 1, 0, 0);
+    /* Without a connect key the ticket response has no connect fields. */
+    const i64 id = started_lobby(&e);
+    ASSERT_EQ(reqf(&e, 0, "POST", "lobbies/%lld/ticket", id), 201);
+    EXPECT_TRUE(strstr(e.r.body, "connect_token") == NULL);
+    EXPECT_TRUE(strstr(e.r.body, "session_address") == NULL);
+    static const u8 zero[32] = {0};
+    const char *bad_addr[] = {NULL, "", "127.0.0.1", "host name:1", "a\"b:1"};
+    de_backend_lobbies *l = NULL;
+    de_backend_lobbies_desc ld = {0};
+    ld.auth = e.auth;
+    ld.tenancy = e.tc;
+    ld.connect_key = zero;
+    ld.session_address = "127.0.0.1:7777";
+    EXPECT_EQ(de_backend_lobbies_create(e.srv, &ld, &l), DE_ERR_INVALID_ARGUMENT);
+    ld.connect_key = k_test_only_connect_key;
+    ld.connect_token_ttl_s = DE_BACKEND_CONNECT_TOKEN_TTL_MAX + 1;
+    EXPECT_EQ(de_backend_lobbies_create(e.srv, &ld, &l), DE_ERR_INVALID_ARGUMENT);
+    ld.connect_token_ttl_s = 0;
+    for (u32 i = 0; i < sizeof bad_addr / sizeof bad_addr[0]; ++i) {
+        ld.session_address = bad_addr[i];
+        EXPECT_EQ(de_backend_lobbies_create(e.srv, &ld, &l), DE_ERR_INVALID_ARGUMENT);
+    }
+    EXPECT_TRUE(l == NULL);
+    de_error_clear();
+    /* The tenant value is stable, never 0, and differs per tenant. */
+    EXPECT_EQ(de_backend_tenant_token_user("alpha"), de_backend_tenant_token_user("alpha"));
+    EXPECT_NE(de_backend_tenant_token_user("alpha"), de_backend_tenant_token_user("beta"));
+    EXPECT_NE(de_backend_tenant_token_user(""), 0ull);
+    env_close(&e);
+}
+
 #endif
