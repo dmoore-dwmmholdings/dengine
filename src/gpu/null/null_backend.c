@@ -118,7 +118,18 @@ static de_result null_device_create(de_gpu_device *d, const de_gpu_device_desc *
 
 static void null_log_free(de_gpu_device *d);
 
+/* DENG-1001: 1 when the last destroyed null device still had unsaved cache changes (the save
+ * came after the pipelines were destroyed, or never). */
+static de_atomic_u32 g_last_destroy_dirty;
+
+u32 de__gpu_null_last_destroy_dirty(void) {
+    return de_atomic_load_u32(&g_last_destroy_dirty, DE_ATOMIC_RELAXED);
+}
+
 static void null_device_destroy(de_gpu_device *d) {
+    de_atomic_store_u32(&g_last_destroy_dirty,
+                        de_atomic_load_u32(&nd(d)->cache_dirty, DE_ATOMIC_ACQUIRE) ? 1u : 0u,
+                        DE_ATOMIC_RELEASE);
     null_log_free(d);
     de_mutex_destroy(&nd(d)->log_lock);
 }

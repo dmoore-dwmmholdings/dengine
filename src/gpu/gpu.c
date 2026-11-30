@@ -478,6 +478,11 @@ void de_gpu_device_destroy(de_gpu_device *d) {
     if (!d)
         return;
     d->vt->wait_idle(d);
+    /* DENG-1001: write the persistent pipeline cache while the pipelines (and, on Metal, the
+     * device state the binary archive serializes against) are still alive. The backend's
+     * device_destroy runs after every object below is gone; a save there crashed
+     * de__mtl_archive_save on the iOS 26.5 simulator. A clean cache writes nothing. */
+    (void)de__gpu_pipeline_cache_save(d, false);
     de__gpu_crash_release(d); /* DENG-328: the breadcrumb rings are not leaks */
     /* Swapchains first: their images are textures they destroy themselves. */
     for (u32 k = 0; k < DE__GPU_KIND_COUNT; ++k) {
