@@ -7,6 +7,9 @@
  * client with de_session_udp_client_create_from_ticket() (DENG-1105). The connection with the
  * connect token then goes to the session host.
  *
+ * Host authentication (DENG-1112): CPace over the ticket connection, keyed by the join code the
+ * host shows, seals the reply (the header has the protocol and the threat model).
+ *
  * The advert and request codecs work without the net module; the host and the join need it. */
 #include <dengine/de_memory.h>
 #include <dengine/de_session_lan.h>
@@ -24,14 +27,21 @@
 #endif
 
 #define LAN_REQUEST 0x40u
+#define LAN_CONFIRM 0x42u
 #define LAN_REPLY 0xC0u
 #define LAN_REFUSED 0xC1u
-#define LAN_REQUEST_VERSION 1u
+#define LAN_CHALLENGE 0xC2u
+#define LAN_SEALED 0xC3u
+#define LAN_REQUEST_VERSION 1u      /* unauthenticated (opt-out) */
+#define LAN_REQUEST_VERSION_AUTH 2u /* with the CPace share */
+#define LAN_KEY 32u
+#define LAN_NONCE 24u
+#define LAN_TAG 16u
 /* token_user of the connect tokens a LAN host makes: "LANHOST1". The route sends a connection
  * with it to the session host; the token itself is authenticated by the host's random key. */
 #define LAN_TOKEN_USER 0x4C414E484F535431ull
 #define LAN_PENDING_MAX 16u
-#define LAN_REPLY_MAX 1024u
+#define LAN_REPLY_MAX (1u + DE__SESSION_LAN_BODY_MAX)
 
 /* ---------- Shared helpers ---------- */
 
@@ -166,28 +176,49 @@ de_result de_session_lan_advert_decode(const u8 *txt, u32 len, de_session_lan_ad
 
 /* ---------- Ticket request ---------- */
 
-de_result de_session_lan_request_encode(const char *address, const char *player_name, u8 *out,
-                                        u32 cap, u32 *out_len) {
-    if (!address || !out || !out_len)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: NULL argument");
+static de_result request_write(const char *address, const char *player_name, const u8 *sid,
+                               const u8 *share, u8 *out, u32 cap, u32 *out_len) {
     const size_t al = strlen(address);
     const size_t nl = player_name ? strlen(player_name) : 0;
     if (!address_parse(address, al, NULL))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: bad address");
     if (nl > DE_SESSION_LAN_PLAYER_NAME_MAX || !name_bytes_ok(player_name, nl))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: bad player name");
-    const size_t total = 4u + al + nl;
+    const size_t auth = share ? DE_SESSION_LAN_SID_BYTES + DE_SESSION_LAN_SHARE_BYTES : 0u;
+    const size_t total = 4u + auth + al + nl;
     if (total > cap)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "lan request: buffer too small");
     out[0] = LAN_REQUEST;
-    out[1] = LAN_REQUEST_VERSION;
-    out[2] = (u8)al;
-    memcpy(out + 3, address, al);
-    out[3 + al] = (u8)nl;
+    out[1] = share ? LAN_REQUEST_VERSION_AUTH : LAN_REQUEST_VERSION;
+    u8 *p = out + 2;
+    if (share) {
+        memcpy(p, sid, DE_SESSION_LAN_SID_BYTES);
+        memcpy(p + DE_SESSION_LAN_SID_BYTES, share, DE_SESSION_LAN_SHARE_BYTES);
+        p += auth;
+    }
+    p[0] = (u8)al;
+    memcpy(p + 1, address, al);
+    p[1 + al] = (u8)nl;
     if (nl)
-        memcpy(out + 4 + al, player_name, nl);
+        memcpy(p + 2 + al, player_name, nl);
     *out_len = (u32)total;
     return DE_OK;
+}
+
+de_result de_session_lan_request_encode(const char *address, const char *player_name, u8 *out,
+                                        u32 cap, u32 *out_len) {
+    if (!address || !out || !out_len)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: NULL argument");
+    return request_write(address, player_name, NULL, NULL, out, cap, out_len);
+}
+
+de_result de_session_lan_request_encode_auth(const char *address, const char *player_name,
+                                             const u8 sid[DE_SESSION_LAN_SID_BYTES],
+                                             const u8 share[DE_SESSION_LAN_SHARE_BYTES], u8 *out,
+                                             u32 cap, u32 *out_len) {
+    if (!address || !sid || !share || !out || !out_len)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: NULL argument");
+    return request_write(address, player_name, sid, share, out, cap, out_len);
 }
 
 de_result de_session_lan_request_decode(const void *msg, u32 size, de_session_lan_request *out) {
@@ -195,21 +226,76 @@ de_result de_session_lan_request_decode(const void *msg, u32 size, de_session_la
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: NULL argument");
     memset(out, 0, sizeof *out);
     const u8 *m = (const u8 *)msg;
-    if (size < 4 || m[0] != LAN_REQUEST || m[1] != LAN_REQUEST_VERSION)
+    if (size < 4 || m[0] != LAN_REQUEST ||
+        (m[1] != LAN_REQUEST_VERSION && m[1] != LAN_REQUEST_VERSION_AUTH))
         return DE_FAIL(DE_ERR_PARSE, "lan request: wrong type or version");
-    const u32 al = m[2];
-    if (al == 0 || al >= DE_MDNS_ADDRESS_MAX || size < 4u + al)
+    const u32 auth = m[1] == LAN_REQUEST_VERSION_AUTH
+                         ? DE_SESSION_LAN_SID_BYTES + DE_SESSION_LAN_SHARE_BYTES
+                         : 0u;
+    if (size < 4u + auth)
+        return DE_FAIL(DE_ERR_PARSE, "lan request: too short");
+    const u8 *p = m + 2 + auth;
+    const u32 rest = size - 2u - auth; /* address_len .. end, at least 2 */
+    const u32 al = p[0];
+    if (al == 0 || al >= DE_MDNS_ADDRESS_MAX || rest < 2u + al)
         return DE_FAIL(DE_ERR_PARSE, "lan request: bad address length");
-    const u32 nl = m[3 + al];
-    if (nl > DE_SESSION_LAN_PLAYER_NAME_MAX || size != 4u + al + nl)
+    const u32 nl = p[1 + al];
+    if (nl > DE_SESSION_LAN_PLAYER_NAME_MAX || rest != 2u + al + nl)
         return DE_FAIL(DE_ERR_PARSE, "lan request: bad length");
-    if (!address_parse((const char *)m + 3, al, NULL))
+    if (!address_parse((const char *)p + 1, al, NULL))
         return DE_FAIL(DE_ERR_PARSE, "lan request: bad address");
-    if (!name_bytes_ok((const char *)m + 4 + al, nl))
+    if (!name_bytes_ok((const char *)p + 2 + al, nl))
         return DE_FAIL(DE_ERR_PARSE, "lan request: bad player name");
-    memcpy(out->address, m + 3, al);
-    memcpy(out->player_name, m + 4 + al, nl);
+    memcpy(out->address, p + 1, al);
+    memcpy(out->player_name, p + 2 + al, nl);
+    out->version = m[1];
+    if (auth) {
+        memcpy(out->sid, m + 2, DE_SESSION_LAN_SID_BYTES);
+        memcpy(out->share, m + 2 + DE_SESSION_LAN_SID_BYTES, DE_SESSION_LAN_SHARE_BYTES);
+    }
     return DE_OK;
+}
+
+/* ---------- Ticket connection messages (DENG-1112) ---------- */
+
+bool de__session_lan_msg_parse(const void *msg, u32 size, de__session_lan_msg *out) {
+    if (!out)
+        return false;
+    memset(out, 0, sizeof *out);
+    const u8 *m = (const u8 *)msg;
+    if (!m || size == 0)
+        return false;
+    out->type = m[0];
+    switch (m[0]) {
+    case LAN_REPLY: /* the clear JSON reply (unauthenticated join) */
+        if (size < 2 || size > 1u + DE__SESSION_LAN_BODY_MAX)
+            return false;
+        out->body = m + 1;
+        out->body_len = size - 1u;
+        return true;
+    case LAN_REFUSED:
+        if (size != 5)
+            return false;
+        out->refusal = (u32)m[1] | (u32)m[2] << 8 | (u32)m[3] << 16 | (u32)m[4] << 24;
+        return true;
+    case LAN_CHALLENGE:
+    case LAN_CONFIRM:
+        if (size != 1u + LAN_KEY)
+            return false;
+        out->key = m + 1;
+        return true;
+    case LAN_SEALED:
+        if (size < 1u + LAN_NONCE + LAN_TAG + 1u ||
+            size > 1u + LAN_NONCE + LAN_TAG + DE__SESSION_LAN_BODY_MAX)
+            return false;
+        out->nonce = m + 1;
+        out->tag = m + 1 + LAN_NONCE;
+        out->body = m + 1 + LAN_NONCE + LAN_TAG;
+        out->body_len = size - (1u + LAN_NONCE + LAN_TAG);
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* ---------- Browser ---------- */
@@ -337,7 +423,95 @@ u32 de_session_lan_browser_generation(const de_session_lan_browser *b) {
 
 #if DE_HAS_NET
 
+/* ---------- CPace with the join code (DENG-1112) ---------- */
+
+/* Domain separation for every hash of the LAN PAKE. */
+static const char k_lan_dsi[] = "DEngine LAN CPace X25519 BLAKE2b v1";
+
+static bool code_valid(const char *code) {
+    if (!code)
+        return false;
+    for (u32 i = 0; i < DE_SESSION_LAN_CODE_DIGITS; ++i)
+        if (code[i] < '0' || code[i] > '9')
+            return false;
+    return code[DE_SESSION_LAN_CODE_DIGITS] == '\0';
+}
+
+static void absorb(crypto_blake2b_ctx *c, const void *p, size_t n) {
+    const u8 len[2] = {(u8)n, (u8)(n >> 8)};
+    crypto_blake2b_update(c, len, sizeof len);
+    crypto_blake2b_update(c, (const u8 *)p, n);
+}
+
+/* The CPace generator: the code, the session id and the channel (dialed address, player name)
+ * hashed and mapped onto Curve25519 with Elligator2. */
+static void lan_generator(u8 g[32], const char *code, const de_session_lan_request *r) {
+    crypto_blake2b_ctx c;
+    u8 h[32];
+    crypto_blake2b_init(&c, sizeof h);
+    absorb(&c, k_lan_dsi, sizeof k_lan_dsi - 1u);
+    absorb(&c, "gen", 3);
+    absorb(&c, code, DE_SESSION_LAN_CODE_DIGITS);
+    absorb(&c, r->sid, sizeof r->sid);
+    absorb(&c, r->address, strlen(r->address));
+    absorb(&c, r->player_name, strlen(r->player_name));
+    crypto_blake2b_final(&c, h);
+    crypto_elligator_map(g, h);
+    crypto_wipe(h, sizeof h);
+    crypto_wipe(&c, sizeof c);
+}
+
+static bool all_zero(const u8 k[32]) {
+    static const u8 zero[32];
+    return crypto_verify32(k, zero) == 0;
+}
+
+/* A random scalar and its share y*g. False when the OS has no randomness. */
+static bool lan_share(u8 y[32], u8 share[32], const u8 g[32]) {
+    if (de__backend_random(y, 32) != DE_OK) {
+        de_error_clear();
+        return false;
+    }
+    crypto_x25519(share, y, g);
+    return !all_zero(share);
+}
+
+/* From the X25519 result K, the whole request and the host share: the client's confirm mac and
+ * the key that seals the reply. False (nothing derived) when K is all zero (a low-order share). */
+static bool lan_keys(const u8 y[32], const u8 other[32], const u8 *request, u32 request_len,
+                     const u8 host_share[32], u8 confirm[LAN_KEY], u8 reply_key[LAN_KEY]) {
+    u8 k[32], isk[64];
+    crypto_x25519(k, y, other);
+    const bool ok = !all_zero(k);
+    if (ok) {
+        crypto_blake2b_ctx c;
+        crypto_blake2b_init(&c, sizeof isk);
+        absorb(&c, k_lan_dsi, sizeof k_lan_dsi - 1u);
+        absorb(&c, "isk", 3);
+        absorb(&c, k, sizeof k);
+        absorb(&c, request, request_len);
+        absorb(&c, host_share, 32);
+        crypto_blake2b_final(&c, isk);
+        crypto_wipe(&c, sizeof c);
+        crypto_blake2b_keyed(confirm, LAN_KEY, isk, sizeof isk, (const u8 *)"client confirm", 14);
+        crypto_blake2b_keyed(reply_key, LAN_KEY, isk, sizeof isk, (const u8 *)"host reply", 10);
+    }
+    crypto_wipe(k, sizeof k);
+    crypto_wipe(isk, sizeof isk);
+    return ok;
+}
+
 /* ---------- Host ---------- */
+
+/* An open ticket connection. Once CHALLENGE is sent it holds the expected confirm mac and the
+ * reply key; both are wiped when the connection ends. */
+typedef struct lan_pending {
+    u64 conn;
+    bool challenged;
+    de_session_lan_request req;
+    u8 confirm[LAN_KEY];
+    u8 reply_key[LAN_KEY];
+} lan_pending;
 
 struct de_session_lan_host {
     const de_allocator *alloc;
@@ -357,7 +531,10 @@ struct de_session_lan_host {
     void *choose_seat_user;
     u32 next_seat;
     u32 tickets;
-    u64 pending[LAN_PENDING_MAX]; /* open ticket connections */
+    bool allow_unauthenticated;
+    u32 max_failed, failed;
+    char code[DE_SESSION_LAN_CODE_DIGITS + 1];
+    lan_pending pending[LAN_PENDING_MAX];
 };
 
 static de_result lan_advertise(de_session_lan_host *lan) {
@@ -374,26 +551,41 @@ static de_result lan_advertise(de_session_lan_host *lan) {
     return lan->mdns.advertise(lan->mdns.user, &svc, &lan->advert_id);
 }
 
-static u64 *pending_find(de_session_lan_host *lan, u64 conn) {
+/* A uniform code: rejection sampling below the largest multiple of 10^6 under 2^32. */
+static bool lan_make_code(de_session_lan_host *lan) {
+    u32 v = 0;
+    do {
+        if (de__backend_random(&v, sizeof v) != DE_OK)
+            return false;
+    } while (v >= 4294000000u);
+    v %= 1000000u;
+    for (u32 i = DE_SESSION_LAN_CODE_DIGITS; i-- > 0; v /= 10u)
+        lan->code[i] = (char)('0' + v % 10u);
+    lan->code[DE_SESSION_LAN_CODE_DIGITS] = '\0';
+    crypto_wipe(&v, sizeof v);
+    return true;
+}
+
+static lan_pending *pending_find(de_session_lan_host *lan, u64 conn) {
     for (u32 i = 0; i < LAN_PENDING_MAX; ++i)
-        if (lan->pending[i] == conn)
+        if (lan->pending[i].conn == conn)
             return &lan->pending[i];
     return NULL;
 }
 
 static de_result ticket_on_connect(void *user, u64 conn) {
     de_session_lan_host *lan = (de_session_lan_host *)user;
-    u64 *slot = pending_find(lan, 0);
+    lan_pending *slot = pending_find(lan, 0);
     if (!slot)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "lan host: too many ticket requests");
-    *slot = conn;
+    slot->conn = conn;
     return DE_OK;
 }
 
 static void ticket_on_disconnect(void *user, u64 conn) {
-    u64 *slot = pending_find((de_session_lan_host *)user, conn);
+    lan_pending *slot = pending_find((de_session_lan_host *)user, conn);
     if (slot)
-        *slot = 0;
+        crypto_wipe(slot, sizeof *slot);
 }
 
 static void ticket_close(de_session_lan_host *lan, u64 conn) {
@@ -414,35 +606,22 @@ static bool default_seat(de_session_lan_host *lan, u32 *out) {
     return true;
 }
 
-static void ticket_on_message(void *user, u64 conn, const void *data, u32 size) {
-    de_session_lan_host *lan = (de_session_lan_host *)user;
-    if (!pending_find(lan, conn))
-        return;
-    de_session_lan_request req;
-    u16 port = 0;
-    if (de_session_lan_request_decode(data, size, &req) != DE_OK ||
-        !address_parse(req.address, strlen(req.address), &port) || port != lan->port) {
-        de_error_clear();
-        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_BAD_REQUEST);
-        return;
-    }
-    if (!lan->host) {
-        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_NOT_OPEN);
-        return;
-    }
+/* Picks the seat and writes the ticket reply JSON into `json`. Returns its length, or 0 after
+ * refusing the connection (FULL or INTERNAL). */
+static u32 ticket_make(de_session_lan_host *lan, u64 conn, const de_session_lan_request *req,
+                       char json[DE__SESSION_LAN_BODY_MAX + 1]) {
     u32 seat = 0;
     const bool got = lan->choose_seat
-                         ? lan->choose_seat(lan->choose_seat_user, req.player_name, &seat)
+                         ? lan->choose_seat(lan->choose_seat_user, req->player_name, &seat)
                          : default_seat(lan, &seat);
     if (!got || seat >= DE_SESSION_SEATS_MAX) {
         ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_FULL);
-        return;
+        return 0;
     }
     u8 raw_ticket[DE_SESSION_TICKET_BYTES];
     u8 raw_token[DE_NET_CONNECT_TOKEN_BYTES];
     char ticket[DE_SESSION_TICKET_TEXT_BYTES + 1];
     char token[176];
-    char reply[LAN_REPLY_MAX];
     u64 client_id = 0;
     bool ok = de_session_issue_ticket(lan->host, lan->session_id, seat, raw_ticket) == DE_OK &&
               de__backend_random(&client_id, sizeof client_id) == DE_OK;
@@ -454,25 +633,127 @@ static void ticket_on_message(void *user, u64 conn, const void *data, u32 size) 
     if (ok) {
         ticket[de__b64url_encode(raw_ticket, sizeof raw_ticket, ticket)] = '\0';
         token[de__b64url_encode(raw_token, sizeof raw_token, token)] = '\0';
-        reply[0] = (char)LAN_REPLY;
-        n = snprintf(reply + 1, sizeof reply - 1,
+        n = snprintf(json, DE__SESSION_LAN_BODY_MAX + 1,
                      "{\"ticket\":\"%s\",\"expires_in\":%lu,\"seat\":%lu,\"connect_token\":\"%s\","
                      "\"connect_expires_in\":%lu,\"session_address\":\"%s\"}",
                      ticket, (unsigned long)lan->ticket_ttl_s, (unsigned long)seat, token,
-                     (unsigned long)lan->token_ttl_s, req.address);
-    }
-    if (n > 0 && (size_t)n < sizeof reply - 1) {
-        (void)lan->transport.send(lan->transport.user, conn, reply, (u32)n + 1u);
-        ++lan->tickets;
-        ticket_close(lan, conn);
-    } else {
-        de_error_clear();
-        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_INTERNAL);
+                     (unsigned long)lan->token_ttl_s, req->address);
     }
     crypto_wipe(raw_ticket, sizeof raw_ticket);
     crypto_wipe(raw_token, sizeof raw_token);
     crypto_wipe(ticket, sizeof ticket);
     crypto_wipe(token, sizeof token);
+    if (n <= 0 || (u32)n > DE__SESSION_LAN_BODY_MAX) {
+        de_error_clear();
+        crypto_wipe(json, DE__SESSION_LAN_BODY_MAX + 1);
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_INTERNAL);
+        return 0;
+    }
+    return (u32)n;
+}
+
+/* TICKET_REQUEST version 2: answer with CHALLENGE and keep the keys for CONFIRM. */
+static void ticket_challenge(de_session_lan_host *lan, lan_pending *p, const void *data,
+                             u32 size) {
+    u8 g[32], y[32], msg[1 + 32];
+    msg[0] = LAN_CHALLENGE;
+    lan_generator(g, lan->code, &p->req);
+    const bool ok = lan_share(y, msg + 1, g) &&
+                    lan_keys(y, p->req.share, (const u8 *)data, size, msg + 1, p->confirm,
+                             p->reply_key);
+    crypto_wipe(g, sizeof g);
+    crypto_wipe(y, sizeof y);
+    if (!ok) { /* a low-order client share, or no randomness */
+        ticket_refuse(lan, p->conn, DE_SESSION_LAN_REFUSED_BAD_REQUEST);
+        return;
+    }
+    p->challenged = true;
+    (void)lan->transport.send(lan->transport.user, p->conn, msg, sizeof msg);
+}
+
+/* CONFIRM: a constant-time check of the mac, then the reply sealed with the reply key. */
+static void ticket_confirm(de_session_lan_host *lan, lan_pending *p, const de__session_lan_msg *m) {
+    const u64 conn = p->conn;
+    if (lan->failed >= lan->max_failed) { /* another connection used the last attempt */
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_LOCKED);
+        return;
+    }
+    if (crypto_verify32(m->key, p->confirm) != 0) {
+        ++lan->failed;
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_BAD_CODE);
+        return;
+    }
+    u8 key[LAN_KEY];
+    memcpy(key, p->reply_key, sizeof key);
+    const de_session_lan_request req = p->req;
+    char json[DE__SESSION_LAN_BODY_MAX + 1];
+    const u32 n = ticket_make(lan, conn, &req, json);
+    if (n) {
+        u8 out[1u + LAN_NONCE + LAN_TAG + DE__SESSION_LAN_BODY_MAX];
+        out[0] = LAN_SEALED;
+        if (de__backend_random(out + 1, LAN_NONCE) == DE_OK) {
+            crypto_aead_lock(out + 1 + LAN_NONCE + LAN_TAG, out + 1 + LAN_NONCE, key, out + 1,
+                             out, 1, (const u8 *)json, n);
+            (void)lan->transport.send(lan->transport.user, conn, out,
+                                      1u + LAN_NONCE + LAN_TAG + n);
+            ++lan->tickets;
+            ticket_close(lan, conn);
+        } else {
+            de_error_clear();
+            ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_INTERNAL);
+        }
+        crypto_wipe(out, sizeof out);
+    }
+    crypto_wipe(json, sizeof json);
+    crypto_wipe(key, sizeof key);
+}
+
+static void ticket_on_message(void *user, u64 conn, const void *data, u32 size) {
+    de_session_lan_host *lan = (de_session_lan_host *)user;
+    lan_pending *p = pending_find(lan, conn);
+    if (!p || conn == 0)
+        return;
+    if (p->challenged) {
+        de__session_lan_msg m;
+        if (!de__session_lan_msg_parse(data, size, &m) || m.type != LAN_CONFIRM)
+            ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_BAD_REQUEST);
+        else
+            ticket_confirm(lan, p, &m);
+        return;
+    }
+    u16 port = 0;
+    if (de_session_lan_request_decode(data, size, &p->req) != DE_OK ||
+        !address_parse(p->req.address, strlen(p->req.address), &port) || port != lan->port) {
+        de_error_clear();
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_BAD_REQUEST);
+        return;
+    }
+    const bool auth = p->req.version == LAN_REQUEST_VERSION_AUTH;
+    if (!auth && !lan->allow_unauthenticated) {
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_AUTH_REQUIRED);
+        return;
+    }
+    if (!lan->host) {
+        ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_NOT_OPEN);
+        return;
+    }
+    if (auth) {
+        if (lan->failed >= lan->max_failed)
+            ticket_refuse(lan, conn, DE_SESSION_LAN_REFUSED_LOCKED);
+        else
+            ticket_challenge(lan, p, data, size);
+        return;
+    }
+    /* The unauthenticated opt-out: the reply JSON in clear inside the connection. */
+    const de_session_lan_request req = p->req;
+    char reply[LAN_REPLY_MAX + 1];
+    const u32 n = ticket_make(lan, conn, &req, reply + 1);
+    if (n) {
+        reply[0] = (char)LAN_REPLY;
+        (void)lan->transport.send(lan->transport.user, conn, reply, n + 1u);
+        ++lan->tickets;
+        ticket_close(lan, conn);
+    }
     crypto_wipe(reply, sizeof reply);
 }
 
@@ -522,7 +803,13 @@ de_result de_session_lan_host_create(const de_session_lan_host_desc *desc,
     lan->choose_seat = d.choose_seat;
     lan->choose_seat_user = d.choose_seat_user;
     lan->next_seat = d.first_remote_seat;
-    de_result r = de_net_server_key_generate(lan->server_key);
+    lan->allow_unauthenticated = d.allow_unauthenticated;
+    lan->max_failed = d.max_failed_attempts ? d.max_failed_attempts
+                                            : DE_SESSION_LAN_AUTH_ATTEMPTS_DEFAULT;
+    de_result r = lan_make_code(lan) ? DE_OK
+                                     : DE_FAIL(DE_ERR_INTERNAL, "lan host: no randomness");
+    if (r == DE_OK)
+        r = de_net_server_key_generate(lan->server_key);
     if (r == DE_OK) {
         de_session_udp_desc ud = {
             .allocator = a,
@@ -590,6 +877,31 @@ u32 de_session_lan_host_tickets_issued(const de_session_lan_host *lan) {
     return lan ? lan->tickets : 0;
 }
 
+bool de_session_lan_host_code(const de_session_lan_host *lan,
+                              char out[DE_SESSION_LAN_CODE_DIGITS + 1]) {
+    if (!lan || !out)
+        return false;
+    memcpy(out, lan->code, DE_SESSION_LAN_CODE_DIGITS + 1);
+    return true;
+}
+
+de_result de_session_lan_host_new_code(de_session_lan_host *lan) {
+    if (!lan)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan host: NULL");
+    crypto_wipe(lan->code, sizeof lan->code);
+    if (!lan_make_code(lan)) {
+        de_error_clear();
+        lan->failed = lan->max_failed; /* no code: stay locked */
+        return DE_FAIL(DE_ERR_INTERNAL, "lan host: no randomness for a join code");
+    }
+    lan->failed = 0;
+    return DE_OK;
+}
+
+u32 de_session_lan_host_failed_attempts(const de_session_lan_host *lan) {
+    return lan ? lan->failed : 0;
+}
+
 /* ---------- Join ---------- */
 
 struct de_session_lan_join {
@@ -599,32 +911,73 @@ struct de_session_lan_join {
     de_session_lan_join_state state;
     de_session_lan_refusal refusal;
     bool sent;
+    bool auth;          /* authenticate the host with the code (the default) */
+    bool confirmed;     /* CONFIRM sent; only SEALED_REPLY may follow */
+    bool authenticated; /* the host sealed the reply with the code's key */
     u32 request_len;
     u8 request[DE_SESSION_LAN_REQUEST_MAX];
+    u8 secret[32];         /* the CPace scalar until CHALLENGE */
+    u8 reply_key[LAN_KEY]; /* from CHALLENGE until the reply */
     u64 protocol_id;
     bool disable_encryption;
     u32 connect_timeout_ms, idle_timeout_ms, keepalive_ms;
     char reply[DE_SESSION_UDP_TICKET_RESPONSE_MAX + 1];
 };
 
+/* The authenticated request: a random sid, the generator from the code, a random scalar and its
+ * share. The code is read here only; nothing derived from it but the scalar's share is kept. */
+static de_result join_request_auth(de_session_lan_join *j, const de_session_lan_join_desc *d) {
+    de_session_lan_request r = {0};
+    const size_t al = strlen(d->host_address);
+    const size_t nl = d->player_name ? strlen(d->player_name) : 0;
+    if (al >= sizeof r.address || nl >= sizeof r.player_name)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan join: bad address or player name");
+    memcpy(r.address, d->host_address, al);
+    if (nl)
+        memcpy(r.player_name, d->player_name, nl);
+    if (de__backend_random(r.sid, sizeof r.sid) != DE_OK)
+        return DE_FAIL(DE_ERR_INTERNAL, "lan join: no randomness");
+    u8 g[32], share[32];
+    lan_generator(g, d->code, &r);
+    const bool ok = lan_share(j->secret, share, g);
+    crypto_wipe(g, sizeof g);
+    de_result res = ok ? DE_OK : DE_FAIL(DE_ERR_INTERNAL, "lan join: no randomness");
+    if (res == DE_OK)
+        res = de_session_lan_request_encode_auth(d->host_address, d->player_name, r.sid, share,
+                                                 j->request, sizeof j->request, &j->request_len);
+    crypto_wipe(&r, sizeof r);
+    return res;
+}
+
 de_result de_session_lan_join_create(const de_session_lan_join_desc *desc,
                                      de_session_lan_join **out) {
     if (!out || !desc || !desc->host_address)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan join: NULL argument");
     *out = NULL;
+    if (!desc->skip_host_auth && !code_valid(desc->code))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan join: the join code must be %u digits",
+                       (unsigned)DE_SESSION_LAN_CODE_DIGITS);
     const de_allocator *a = desc->allocator ? desc->allocator : de_heap_allocator();
     de_session_lan_join *j = DE_NEW(a, de_session_lan_join, DE_MEM_NET);
     if (!j)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "lan join");
     memset(j, 0, sizeof *j);
     j->alloc = a;
+    j->auth = !desc->skip_host_auth;
     j->protocol_id = desc->protocol_id;
     j->disable_encryption = desc->disable_encryption;
     j->connect_timeout_ms = desc->connect_timeout_ms;
     j->idle_timeout_ms = desc->idle_timeout_ms;
     j->keepalive_ms = desc->keepalive_ms;
-    de_result r = de_session_lan_request_encode(desc->host_address, desc->player_name, j->request,
-                                                sizeof j->request, &j->request_len);
+    de_result r = j->auth ? DE_OK
+                          : de_session_lan_request_encode(desc->host_address, desc->player_name,
+                                                          j->request, sizeof j->request,
+                                                          &j->request_len);
+    /* Check the address before the PAKE: a bad one is the caller's error, not ours. */
+    if (r == DE_OK && j->auth)
+        r = address_parse(desc->host_address, strlen(desc->host_address), NULL)
+                ? join_request_auth(j, desc)
+                : DE_FAIL(DE_ERR_INVALID_ARGUMENT, "lan request: bad address");
     if (r == DE_OK) {
         const de_session_udp_client_desc cd = {
             .allocator = a,
@@ -638,6 +991,7 @@ de_result de_session_lan_join_create(const de_session_lan_join_desc *desc,
         r = de_session_udp_client_create(&cd, &j->ticket_conn);
     }
     if (r != DE_OK) {
+        crypto_wipe(j, sizeof *j);
         DE_FREE(a, j, sizeof *j);
         return r;
     }
@@ -659,8 +1013,29 @@ static de_session_lan_join_state join_end(de_session_lan_join *j, de_session_lan
     de_session_udp_client_destroy(j->ticket_conn);
     j->ticket_conn = NULL;
     crypto_wipe(j->reply, sizeof j->reply);
+    crypto_wipe(j->secret, sizeof j->secret);
+    crypto_wipe(j->reply_key, sizeof j->reply_key);
+    crypto_wipe(j->request, sizeof j->request);
     j->state = s;
     return s;
+}
+
+/* CHALLENGE: derive the keys, forget the scalar, send CONFIRM. */
+static de_session_lan_join_state join_confirm(de_session_lan_join *j, const u8 host_share[32]) {
+    u8 msg[1 + LAN_KEY];
+    msg[0] = LAN_CONFIRM;
+    const bool ok = lan_keys(j->secret, host_share, j->request, j->request_len, host_share,
+                             msg + 1, j->reply_key);
+    crypto_wipe(j->secret, sizeof j->secret);
+    if (!ok || de_session_udp_client_send(j->ticket_conn, msg, sizeof msg) != DE_OK) {
+        crypto_wipe(msg, sizeof msg);
+        de_error_clear();
+        return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
+    }
+    crypto_wipe(msg, sizeof msg);
+    j->confirmed = true;
+    de_session_udp_client_poll(j->ticket_conn);
+    return DE_SESSION_LAN_JOIN_PENDING;
 }
 
 de_session_lan_join_state de_session_lan_join_poll(de_session_lan_join *j) {
@@ -686,19 +1061,37 @@ de_session_lan_join_state de_session_lan_join_poll(de_session_lan_join *j) {
             return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
         return DE_SESSION_LAN_JOIN_PENDING;
     }
-    const u8 kind = (u8)j->reply[0];
-    if (kind == LAN_REFUSED && n == 5) {
-        const u8 *m = (const u8 *)j->reply + 1;
-        j->refusal = (de_session_lan_refusal)((u32)m[0] | (u32)m[1] << 8 | (u32)m[2] << 16 |
-                                              (u32)m[3] << 24);
+    de__session_lan_msg m;
+    if (!j->sent || !de__session_lan_msg_parse(j->reply, n, &m))
+        return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
+    if (m.type == LAN_REFUSED) { /* not authenticated: it can only make the join fail */
+        j->refusal = (de_session_lan_refusal)m.refusal;
         return join_end(j, DE_SESSION_LAN_JOIN_REFUSED);
     }
-    if (kind != LAN_REPLY || n < 2)
-        return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
+    char *json = NULL; /* wiped by create_from_ticket */
+    u32 json_len = 0;
+    char plain[DE__SESSION_LAN_BODY_MAX];
+    if (j->auth) {
+        if (m.type == LAN_CHALLENGE && !j->confirmed)
+            return join_confirm(j, m.key);
+        /* Anything but the sealed reply after CONFIRM (a clear TICKET_REPLY included: a
+         * downgrade) fails, and so does a reply sealed with another key. */
+        if (m.type != LAN_SEALED || !j->confirmed ||
+            crypto_aead_unlock((u8 *)plain, m.tag, j->reply_key, m.nonce, (const u8 *)j->reply,
+                               1, m.body, m.body_len) != 0)
+            return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
+        json = plain;
+        json_len = m.body_len;
+    } else {
+        if (m.type != LAN_REPLY)
+            return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
+        json = j->reply + (m.body - (const u8 *)j->reply);
+        json_len = m.body_len;
+    }
     const de_session_udp_ticket_desc td = {
         .allocator = j->alloc,
-        .response = j->reply + 1,
-        .response_len = n - 1u,
+        .response = json,
+        .response_len = json_len,
         .wipe_response = true,
         .protocol_id = j->protocol_id,
         .disable_encryption = j->disable_encryption,
@@ -707,11 +1100,17 @@ de_session_lan_join_state de_session_lan_join_poll(de_session_lan_join *j) {
         .keepalive_ms = j->keepalive_ms,
     };
     const de_result r = de_session_udp_client_create_from_ticket(&td, &j->client);
+    crypto_wipe(plain, sizeof plain);
     if (r != DE_OK) {
         de_error_clear();
         return join_end(j, DE_SESSION_LAN_JOIN_FAILED);
     }
+    j->authenticated = j->auth;
     return join_end(j, DE_SESSION_LAN_JOIN_READY);
+}
+
+bool de_session_lan_join_authenticated(const de_session_lan_join *j) {
+    return j && j->state == DE_SESSION_LAN_JOIN_READY && j->authenticated;
 }
 
 #else /* !DE_HAS_NET */
@@ -760,6 +1159,23 @@ void de_session_lan_join_destroy(de_session_lan_join *j) { (void)j; }
 de_session_lan_join_state de_session_lan_join_poll(de_session_lan_join *j) {
     (void)j;
     return DE_SESSION_LAN_JOIN_FAILED;
+}
+bool de_session_lan_host_code(const de_session_lan_host *lan,
+                              char out[DE_SESSION_LAN_CODE_DIGITS + 1]) {
+    (void)lan, (void)out;
+    return false;
+}
+de_result de_session_lan_host_new_code(de_session_lan_host *lan) {
+    (void)lan;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "lan host: built without the net module");
+}
+u32 de_session_lan_host_failed_attempts(const de_session_lan_host *lan) {
+    (void)lan;
+    return 0;
+}
+bool de_session_lan_join_authenticated(const de_session_lan_join *j) {
+    (void)j;
+    return false;
 }
 
 #endif /* DE_HAS_NET */

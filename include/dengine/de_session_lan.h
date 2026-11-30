@@ -21,17 +21,45 @@
  * an X25519 exchange), are never logged, and are wiped from every buffer once used. The LAN host's
  * server key is random per host and never leaves it.
  *
- * Trust. A direct connection encrypts but does not authenticate the host: on a hostile network
- * another device could answer the browse and hand out its own tickets. That is the normal LAN
- * game trade-off; online play authenticates through de_backend instead.
+ * Host authentication (DENG-1112). The ticket connection alone encrypts but does not prove who
+ * answers: on a hostile network another device could answer the browse (or relay the
+ * connection) and hand out its own tickets. So by default the join is bound to a short join code:
+ * the host shows a 6-digit code (de_session_lan_host_code), the player types it on the joining
+ * device (de_session_lan_join_desc.code), and both run CPace, a balanced PAKE, over the ticket
+ * connection. Only a device that knows the code ends with the same key, so a device in the middle
+ * learns nothing it can test offline and gets one guess per attempt; the host locks after
+ * `max_failed_attempts` wrong codes (de_session_lan_host_new_code() unlocks it with a new code).
+ * The ticket reply is sealed with that key, so it proves the host to the joiner and hides the
+ * ticket and the connect token from the middle. The connect token's connection key (DENG-378)
+ * then authenticates the session connection itself, even through a relay.
+ * A host made with `allow_unauthenticated` also accepts the old unauthenticated request, and a
+ * join with `skip_host_auth` sends it: both are explicit opt-outs that give up this protection.
+ * Still not covered: the refusal messages are not authenticated (a device in the middle can make
+ * a join fail, never succeed against the wrong host), and someone who can see the host's screen
+ * knows the code.
  *
  * Ticket protocol (on a connection without a connect token; integers little-endian):
- *   client -> host  TICKET_REQUEST u8 type=0x40, u8 version=1, u8 address_len (1..71),
- *                   address (the `ip:port` the client dialed), u8 name_len (0..32), name (UTF-8)
- *   host -> client  TICKET_REPLY   u8 type=0xC0, then the JSON object of DENG-1097's ticket reply:
- *                   "ticket" (the 32-byte host ticket as 43 base64url characters), "expires_in",
- *                   "seat", "connect_token", "connect_expires_in", "session_address"
- *                   TICKET_REFUSED u8 type=0xC1, u32 reason (de_session_lan_refusal)
+ *   client -> host  TICKET_REQUEST u8 type=0x40, u8 version=2, sid (16 random bytes), share (32,
+ *                   the client's CPace share), u8 address_len (1..71), address (the `ip:port` the
+ *                   client dialed), u8 name_len (0..32), name (UTF-8)
+ *   host -> client  CHALLENGE      u8 type=0xC2, share (32, the host's CPace share)
+ *   client -> host  CONFIRM        u8 type=0x42, mac (32): proves the client knows the code
+ *   host -> client  SEALED_REPLY   u8 type=0xC3, nonce (24), tag (16), XChaCha20-Poly1305
+ *                   ciphertext (1..1024) of the ticket reply JSON below
+ *                   TICKET_REFUSED u8 type=0xC1, u32 reason (de_session_lan_refusal); the host
+ *                   answers a wrong CONFIRM with BAD_CODE and every request while locked with
+ *                   LOCKED
+ * The reply JSON is DENG-1097's ticket reply: "ticket" (the 32-byte host ticket as 43 base64url
+ * characters), "expires_in", "seat", "connect_token", "connect_expires_in", "session_address".
+ * CPace (draft-irtf-cfrg-cpace, X25519 with Elligator2, BLAKE2b in place of SHA-512; Monocypher):
+ *   g = elligator_map(BLAKE2b-256(DSI "gen" | code | sid | address | name)), every field
+ *       length-prefixed; each side: random scalar y, share Y = X25519(y, g)
+ *   K = X25519(y, other share), refused when all zero (a low-order share)
+ *   ISK = BLAKE2b-512(DSI "isk" | K | the whole TICKET_REQUEST | the host share)
+ *   CONFIRM mac = BLAKE2b-256 keyed with ISK of "client confirm"; the reply key = the same of
+ *   "host reply". The host compares the mac in constant time.
+ * Unauthenticated (opt-out) form: TICKET_REQUEST version=1 without sid and share, answered by
+ *   TICKET_REPLY u8 type=0xC0 and the JSON in clear (inside the encrypted connection).
  * The host then closes the ticket connection. A connection with a LAN connect token goes to the
  * session host, where the first message must be JOIN as usual.
  *
@@ -65,8 +93,17 @@ struct de_allocator; /* de_memory.h */
 #define DE_SESSION_LAN_PLAYER_NAME_MAX 32u
 /** Most hosts a browser lists. */
 #define DE_SESSION_LAN_HOSTS_MAX 32u
-/** Largest ticket request message. */
-#define DE_SESSION_LAN_REQUEST_MAX (4u + DE_MDNS_ADDRESS_MAX + DE_SESSION_LAN_PLAYER_NAME_MAX)
+/** Digits in a join code (DENG-1112). */
+#define DE_SESSION_LAN_CODE_DIGITS 6u
+/** Wrong join codes a LAN host takes before it locks, when the desc says 0. */
+#define DE_SESSION_LAN_AUTH_ATTEMPTS_DEFAULT 5u
+/** Bytes of the session id and of a CPace share in an authenticated ticket request. */
+#define DE_SESSION_LAN_SID_BYTES 16u
+#define DE_SESSION_LAN_SHARE_BYTES 32u
+/** Largest ticket request message (either version). */
+#define DE_SESSION_LAN_REQUEST_MAX                                                                 \
+    (4u + DE_SESSION_LAN_SID_BYTES + DE_SESSION_LAN_SHARE_BYTES + DE_MDNS_ADDRESS_MAX +           \
+     DE_SESSION_LAN_PLAYER_NAME_MAX)
 
 /* ---------- Advert ---------- */
 
@@ -104,13 +141,20 @@ typedef enum de_session_lan_refusal {
     DE_SESSION_LAN_REFUSED_FULL = 1,     /**< no seat for this player */
     DE_SESSION_LAN_REFUSED_BAD_REQUEST,  /**< malformed request or an address of another port */
     DE_SESSION_LAN_REFUSED_NOT_OPEN,     /**< no session is bound to the LAN host */
-    DE_SESSION_LAN_REFUSED_INTERNAL      /**< the host could not make a ticket */
+    DE_SESSION_LAN_REFUSED_INTERNAL,     /**< the host could not make a ticket */
+    DE_SESSION_LAN_REFUSED_AUTH_REQUIRED, /**< an unauthenticated request to a host that needs the
+                                               code (DENG-1112) */
+    DE_SESSION_LAN_REFUSED_BAD_CODE,     /**< the join code was wrong; it counts as a failure */
+    DE_SESSION_LAN_REFUSED_LOCKED        /**< too many wrong codes: the host needs a new code */
 } de_session_lan_refusal;
 
 /** A parsed ticket request. `address` and `player_name` are NUL-terminated. */
 typedef struct de_session_lan_request {
     char address[DE_MDNS_ADDRESS_MAX];
     char player_name[DE_SESSION_LAN_PLAYER_NAME_MAX + 1];
+    u32 version;                          /**< 1 = unauthenticated, 2 = with the CPace share */
+    u8 sid[DE_SESSION_LAN_SID_BYTES];     /**< version 2 only, else zero */
+    u8 share[DE_SESSION_LAN_SHARE_BYTES]; /**< version 2 only, else zero */
 } de_session_lan_request;
 
 /**
@@ -121,8 +165,17 @@ typedef struct de_session_lan_request {
  */
 DE_API de_result de_session_lan_request_encode(const char *address, const char *player_name,
                                                u8 *out, u32 cap, u32 *out_len);
-/** Parses a TICKET_REQUEST. @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL argument);
- *  DE_ERR_PARSE (wrong type or version, bad lengths, bad address, a control byte in the name). */
+/**
+ * Writes an authenticated (version 2) TICKET_REQUEST with the session id and the client's CPace
+ * share. de_session_lan_join_create() does this itself; the function is for tests and tools.
+ * @return as de_session_lan_request_encode(), and DE_ERR_INVALID_ARGUMENT for a NULL sid or share.
+ */
+DE_API de_result de_session_lan_request_encode_auth(const char *address, const char *player_name,
+                                                    const u8 sid[DE_SESSION_LAN_SID_BYTES],
+                                                    const u8 share[DE_SESSION_LAN_SHARE_BYTES],
+                                                    u8 *out, u32 cap, u32 *out_len);
+/** Parses a TICKET_REQUEST of either version. @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL
+ *  argument); DE_ERR_PARSE (wrong type or version, bad lengths, bad address, a control byte in the name). */
 DE_API de_result de_session_lan_request_decode(const void *msg, u32 size,
                                                de_session_lan_request *out);
 
@@ -163,6 +216,12 @@ typedef struct de_session_lan_host_desc {
     de_session_lan_seat_fn choose_seat;
     void *choose_seat_user;
     u32 first_remote_seat; /**< for the default seat choice; seat 0 is often the host's player */
+    /** Opt-out (DENG-1112): also accept unauthenticated ticket requests (a join with
+     * skip_host_auth). Default false: every joiner must prove the join code. */
+    bool allow_unauthenticated;
+    /** Wrong join codes before the host locks (LOCKED) until de_session_lan_host_new_code().
+     * 0 = DE_SESSION_LAN_AUTH_ATTEMPTS_DEFAULT. */
+    u32 max_failed_attempts;
 } de_session_lan_host_desc;
 
 /**
@@ -193,6 +252,21 @@ DE_API void de_session_lan_host_poll(de_session_lan_host *lan);
 DE_API u16 de_session_lan_host_port(const de_session_lan_host *lan);
 /** Tickets issued so far. */
 DE_API u32 de_session_lan_host_tickets_issued(const de_session_lan_host *lan);
+/**
+ * Copies the join code to show on the host's screen: DE_SESSION_LAN_CODE_DIGITS ASCII digits and a
+ * NUL. It is random per host (and per de_session_lan_host_new_code()), never advertised and never
+ * logged. The caller wipes its copy when it no longer shows it.
+ * @return false for NULL arguments (then `out` is unchanged).
+ */
+DE_API bool de_session_lan_host_code(const de_session_lan_host *lan,
+                                     char out[DE_SESSION_LAN_CODE_DIGITS + 1]);
+/** Makes a new join code (wiping the old one) and resets the failed-attempt count, which unlocks
+ * a locked host. Call it only on the host player's request: a game that calls it by itself would
+ * give a guesser unlimited attempts. @return DE_OK, DE_ERR_INVALID_ARGUMENT, DE_ERR_INTERNAL (no
+ * OS randomness; the host stays locked). */
+DE_API de_result de_session_lan_host_new_code(de_session_lan_host *lan);
+/** Wrong join codes since the code was made. The host is locked once it reaches the limit. */
+DE_API u32 de_session_lan_host_failed_attempts(const de_session_lan_host *lan);
 
 /* ---------- Joining side: browse ---------- */
 
@@ -247,21 +321,33 @@ typedef struct de_session_lan_join_desc {
     u64 protocol_id;         /**< 0 = DE_SESSION_UDP_PROTOCOL_ID */
     bool disable_encryption; /**< Dev and Debug builds only */
     u32 connect_timeout_ms, idle_timeout_ms, keepalive_ms; /**< 0 = the cvars */
+    /** The join code the host shows (DE_SESSION_LAN_CODE_DIGITS digits, DENG-1112). Required
+     * unless skip_host_auth. Read only inside de_session_lan_join_create(); the join keeps no
+     * copy, and the caller wipes its own. */
+    const char *code;
+    /** Opt-out: send the unauthenticated request and trust whoever answers (a device on the LAN
+     * can impersonate the host). Default false. */
+    bool skip_host_auth;
 } de_session_lan_join_desc;
 
-/** Opens the ticket connection. @return DE_OK; DE_ERR_INVALID_ARGUMENT; the errors of
+/** Opens the ticket connection. @return DE_OK; DE_ERR_INVALID_ARGUMENT (also a missing or
+ *  malformed code without skip_host_auth); DE_ERR_INTERNAL (no OS randomness); the errors of
  *  de_session_udp_client_create(); DE_ERR_UNSUPPORTED (no net module). */
 DE_API de_result de_session_lan_join_create(const de_session_lan_join_desc *desc,
                                             de_session_lan_join **out);
 /** Wipes what it holds and frees it (and a session client nobody took). NULL is ignored. */
 DE_API void de_session_lan_join_destroy(de_session_lan_join *j);
 /** Runs the ticket exchange. On the reply it calls de_session_udp_client_create_from_ticket(),
- * wiping the reply, and moves to READY. */
+ * wiping the reply, and moves to READY. With the code: a reply the host did not seal with the
+ * code's key (a host that does not know the code, or a downgrade to the clear reply) is FAILED;
+ * a wrong code is REFUSED with BAD_CODE. */
 DE_API de_session_lan_join_state de_session_lan_join_poll(de_session_lan_join *j);
 DE_API de_session_lan_refusal de_session_lan_join_refusal(const de_session_lan_join *j);
 /** In READY: hands over the session client (it sends JOIN once connected; poll it and read
  * WELCOME, VIEW, REJECT and END). The caller destroys it. NULL in any other state or once taken. */
 DE_API de_session_udp_client *de_session_lan_join_take_client(de_session_lan_join *j);
+/** True once the host proved the join code (READY without skip_host_auth). */
+DE_API bool de_session_lan_join_authenticated(const de_session_lan_join *j);
 
 DE_EXTERN_C_END
 #endif
