@@ -28,6 +28,11 @@
  *                                            "layered" model on the null device, the block gets
  *                                            the flag, the count and the tilt; set_params keeps
  *                                            the layer textures; set_tilt; get; clear; errors
+ *   runtime_texture_from_pixels              (DENG-1004) de_texture_create_from_pixels: input
+ *                                            checks; R8 and RGBA8; pending until the copy is
+ *                                            done; a sub-rectangle update swaps in a new texture
+ *                                            while the block keeps the old one; as a layered
+ *                                            mask_tex; destroy, stale handles, no leak
  *
  * Null backend, the real asset system (DMSH, DMAT, DTEX blobs from loader_test_util.h), the real
  * ECS loop with r.pipelined = 0: a frame is the asset update, PostUpdate, Extract and the kick,
@@ -1020,4 +1025,167 @@ TEST_F(materials, material_layered_runtime, mfx) {
     EXPECT_EQ(b.model, (u32)DE__GS_MATERIAL_MODEL_STANDARD);
     EXPECT_FALSE(de_material_get_layered(f->r, m, &got));
     EXPECT_NE(de_material_set_layered(NULL, m, &l), DE_OK);
+}
+
+/* ==============================================================================================
+ * runtime_texture_from_pixels (DENG-1004)
+ * ============================================================================================== */
+
+static u32 rt_live_textures(mfx *f) {
+    return de__gpu_live_count(f->d, DE__GPU_TEXTURE);
+}
+
+TEST_F(materials, runtime_texture_from_pixels, mfx) {
+    start(f, "rtex", (start_opts){.materials = 1});
+    de_render_uploader *u = de__renderer_uploader(f->r);
+    ASSERT_TRUE(u != NULL);
+    const u32 textures0 = rt_live_textures(f);
+
+    /* Input checks: an error code, nothing made, *out = {0}. */
+    u8 px[8 * 8 * 4];
+    for (u32 i = 0; i < sizeof px; ++i)
+        px[i] = (u8)i;
+    de_texture t = {77u};
+    const de_texture_pixels p43 = {.data = px, .width = 4, .height = 3, .row_pitch = 8};
+    const de_texture_pixels_desc r8 = {.format = DE_FMT_R8_UNORM, .name = "rt r8"};
+    EXPECT_EQ(de_texture_create_from_pixels(NULL, &r8, &p43, &t), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(t.id, 0u);
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, NULL, &p43, &t), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &r8, NULL, &t), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &r8, &p43, NULL), DE_ERR_INVALID_ARGUMENT);
+    const de_texture_pixels_desc bgra = {.format = DE_FMT_BGRA8_UNORM};
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &bgra, &p43, &t), DE_ERR_INVALID_ARGUMENT);
+    const de_texture_pixels no_data = {.data = NULL, .width = 4, .height = 3};
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &r8, &no_data, &t), DE_ERR_INVALID_ARGUMENT);
+    const de_texture_pixels empty = {.data = px, .width = 0, .height = 3};
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &r8, &empty, &t), DE_ERR_INVALID_ARGUMENT);
+    const de_texture_pixels wide = {
+        .data = px, .width = DE_TEXTURE_PIXELS_MAX_SIZE + 1u, .height = 1};
+    EXPECT_EQ(de_texture_create_from_pixels(f->r, &r8, &wide, &t), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM},
+                  &(de_texture_pixels){.data = px, .width = 4, .height = 3, .row_pitch = 15}, &t),
+              DE_ERR_INVALID_ARGUMENT);
+    /* Larger than the staging ring: refused before anything is allocated. */
+    EXPECT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM},
+                  &(de_texture_pixels){.data = px, .width = 16384, .height = 16384}, &t),
+              DE_ERR_UNSUPPORTED);
+    EXPECT_EQ(t.id, 0u);
+    EXPECT_EQ(rt_live_textures(f), textures0);
+
+    /* R8 with a padded source pitch: pending (copy held), invisible, the shadow is tight rows. */
+    de__uploader_test_hold_fence(u, 0);
+    ASSERT_EQ(de_texture_create_from_pixels(f->r, &r8, &p43, &t), DE_OK);
+    ASSERT_TRUE(DE_HANDLE_VALID(t));
+    EXPECT_TRUE(t.id < (1u << 20));
+    EXPECT_TRUE(de_texture_pixels_pending(f->r, t));
+    u32 w = 9, h = 9;
+    EXPECT_FALSE(de_render_texture_size(f->r, t, &w, &h));
+    EXPECT_EQ(w, 0u);
+    u32 pitch = 0;
+    const u8 *sh = de__runtime_texture_shadow(u, t.id, &pitch);
+    ASSERT_TRUE(sh != NULL);
+    EXPECT_EQ(pitch, 256u);
+    EXPECT_EQ(sh[0], 0u);
+    EXPECT_EQ(sh[3], 3u);
+    EXPECT_EQ(sh[256 + 0], 8u); /* row 1 starts at source byte 8 */
+    EXPECT_EQ(sh[512 + 3], 19u);
+    frame(f);
+    EXPECT_TRUE(de_texture_pixels_pending(f->r, t));
+    de__uploader_test_hold_fence(u, UINT64_MAX);
+    frame(f);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, t));
+    ASSERT_TRUE(de_render_texture_size(f->r, t, &w, &h));
+    EXPECT_EQ(w, 4u);
+    EXPECT_EQ(h, 3u);
+    const de_render_texture *rec = de_render_texture_get(f->s, t);
+    ASSERT_TRUE(rec != NULL);
+    EXPECT_EQ(rec->format, (u32)DE_FMT_R8_UNORM);
+    EXPECT_TRUE(DE_HANDLE_VALID(de_render_texture_gpu(f->r, t)));
+    EXPECT_EQ(rt_live_textures(f), textures0 + 1u);
+
+    /* RGBA8 linear mask, bound as the layered material's mask_tex. */
+    de_texture mask = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM},
+                  &(de_texture_pixels){.data = px, .width = 8, .height = 8}, &mask),
+              DE_OK);
+    EXPECT_NE(mask.id, t.id);
+    frame(f);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, mask));
+    const de_render_texture *m1 = de_render_texture_get(f->s, mask);
+    ASSERT_TRUE(m1 != NULL);
+    EXPECT_EQ(m1->flags & DE_COOKED_TEXTURE_SRGB, 0u);
+    const u32 old_index = m1->bindless;
+    const de_material m = f->mats[0];
+    de_layered_material l = de_layered_material_default();
+    l.layer_count = 2;
+    l.mask_tex = mask;
+    ASSERT_EQ(de_material_set_layered(f->r, m, &l), DE_OK);
+    frame(f);
+    de__material_params b;
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_EQ(de__material_params_texture(&b, DE_COOKED_TEX_LAYER_MASK), old_index);
+
+    /* A sub-rectangle update with frames in flight: the copy is held, the block and lookups keep
+     * the old texture; then the new one swaps in and the block names it. */
+    de__uploader_test_hold_fence(u, 0);
+    const u8 red[2 * 2 * 4] = {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+    const de_texture_pixels sub = {.data = red, .width = 2, .height = 2};
+    EXPECT_EQ(de_texture_update_pixels(f->r, mask, 7, 6, &sub), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_update_pixels(f->r, mask, 6, 6, NULL), DE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(de_texture_update_pixels(f->r, mask, 6, 6, &sub), DE_OK);
+    sh = de__runtime_texture_shadow(u, mask.id, &pitch);
+    ASSERT_TRUE(sh != NULL);
+    EXPECT_EQ(sh[6u * pitch + 6u * 4u], 255u);
+    EXPECT_EQ(sh[7u * pitch + 7u * 4u + 1u], 0u);
+    EXPECT_EQ(sh[6u * pitch + 5u * 4u], (u8)(6u * 32u + 5u * 4u)); /* outside: unchanged */
+    EXPECT_EQ(sh[0], 0u);
+    /* A second update before the first is visible replaces it (both rectangles land). */
+    ASSERT_EQ(de_texture_update_pixels(f->r, mask, 0, 0, &sub), DE_OK);
+    for (u32 i = 0; i < 3; ++i) {
+        frame(f);
+        EXPECT_TRUE(de_texture_pixels_pending(f->r, mask));
+        EXPECT_TRUE(de_render_texture_get(f->s, mask) == m1);
+        ASSERT_TRUE(block_of(f, m, &b));
+        EXPECT_EQ(de__material_params_texture(&b, DE_COOKED_TEX_LAYER_MASK), old_index);
+    }
+    de__uploader_test_hold_fence(u, UINT64_MAX);
+    frame(f);
+    frame(f);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, mask));
+    const de_render_texture *m2 = de_render_texture_get(f->s, mask);
+    ASSERT_TRUE(m2 != NULL);
+    EXPECT_NE(m2->bindless, old_index);
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_EQ(de__material_params_texture(&b, DE_COOKED_TEX_LAYER_MASK), m2->bindless);
+
+    /* Destroy: stale at once; the block loses the index; the GPU textures go after the frames. */
+    de_texture_destroy(f->r, mask);
+    EXPECT_TRUE(de_render_texture_get(f->s, mask) == NULL);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, mask));
+    EXPECT_EQ(de_texture_update_pixels(f->r, mask, 0, 0, &sub), DE_ERR_INVALID_ARGUMENT);
+    de_texture_destroy(f->r, mask); /* stale: ignored */
+    de_texture_destroy(f->r, (de_texture){0});
+    de_texture_destroy(NULL, t);
+    EXPECT_EQ(de_texture_update_pixels(f->r, (de_texture){(3u << 20) | 5u}, 0, 0, &sub),
+              DE_ERR_INVALID_ARGUMENT); /* an asset handle */
+    de_texture again = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM},
+                  &(de_texture_pixels){.data = px, .width = 2, .height = 2}, &again),
+              DE_OK);
+    EXPECT_NE(again.id, mask.id); /* a reused slot gets a new generation */
+    EXPECT_TRUE(de_render_texture_get(f->s, mask) == NULL);
+    frame(f);
+    ASSERT_TRUE(block_of(f, m, &b));
+    EXPECT_EQ(de__material_params_texture(&b, DE_COOKED_TEX_LAYER_MASK), 0u);
+    de_texture_destroy(f->r, again);
+    de_texture_destroy(f->r, t);
+    for (u32 i = 0; i < 6; ++i)
+        frame(f);
+    EXPECT_EQ(rt_live_textures(f), textures0);
+    /* One left live: the renderer's teardown frees it (the tracking allocator checks). */
+    ASSERT_EQ(de_texture_create_from_pixels(f->r, &r8, &p43, &t), DE_OK);
 }

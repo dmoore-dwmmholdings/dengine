@@ -287,6 +287,7 @@ void de_render_uploader_destroy(de_render_uploader *u) {
     /* Type callbacks retain this user pointer through asset shutdown. A renderer can go
      * first, but its frame fence cannot remain in an uploader retained by those callbacks. */
     de__render_uploader_set_frame_fence(u, (de_gpu_fence){0});
+    de__runtime_textures_free_all(u); /* DENG-1004: lookups through the asset system find none */
     de__uploader_retire_all(u);
     if (u->assets != NULL) {
         u->destroy_requested = true;
@@ -310,6 +311,11 @@ static void *object_of(de_asset_system *s, u32 handle, const char *type) {
 }
 
 const de_render_texture *de_render_texture_get(de_asset_system *s, de_texture t) {
+    if (de__runtime_texture_is(t.id)) { /* DENG-1004: the uploader of the "texture" type owns it */
+        const de_asset_type_desc *d =
+            s != NULL ? de__asset_type_get(s, de__asset_type_find(s, "texture")) : NULL;
+        return d != NULL ? de__runtime_texture_get((de_render_uploader *)d->user, t.id) : NULL;
+    }
     return (const de_render_texture *)object_of(s, t.id, "texture");
 }
 const de_render_mesh *de_render_mesh_get(de_asset_system *s, de_mesh m) {

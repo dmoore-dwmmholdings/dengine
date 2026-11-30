@@ -445,6 +445,7 @@ void de_render_uploader_flush(de_render_uploader *u) {
     if (u == NULL)
         return;
     (void)de__render_uploader_retire_poll(u); /* DENG-422: unloads whose frames completed */
+    de__runtime_textures_poll(u);             /* DENG-1004: copies that completed */
     de_mutex_lock(&u->lock);
     observe_fence(u);
     ring_retire(u);
