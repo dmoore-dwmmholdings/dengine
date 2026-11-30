@@ -75,9 +75,14 @@ TEST(ime_log, long_text_is_cut_on_a_code_point_boundary) {
     ime_tracker t = {0};
     ime_event ev[IME_STEP_MAX];
     char big[200];
-    big[0] = '\0';
-    for (int i = 0; i < 30; ++i)
-        strcat(big, KA); /* 90 bytes */
+    size_t used = 0;
+    for (int i = 0; i < 30; ++i) {
+        size_t n = strlen(KA);
+        ASSERT_TRUE(used + n < sizeof big);
+        memcpy(big + used, KA, n); /* 90 bytes in all */
+        used += n;
+    }
+    big[used] = '\0';
     ASSERT_EQ(ime_tracker_step(&t, big, 30, 0, NULL, 0, ev), 1u);
     EXPECT_EQ(ev[0].bytes, 90u);
     EXPECT_EQ(ev[0].codepoints, 30u);
