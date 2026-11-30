@@ -130,7 +130,8 @@ TEST(backend_server, health_and_request_id) {
     bt_resp *r = malloc(sizeof *r);
     ASSERT_TRUE(bt_roundtrip(srv, "GET /v1/_health HTTP/1.1\r\nHost: x\r\n\r\n", r));
     EXPECT_EQ(r->status, 200);
-    EXPECT_STREQ(r->body, "{\"status\":\"ok\"}");
+    /* DBE-R46 (DENG-995) added the uptime in seconds. */
+    EXPECT_TRUE(strncmp(r->body, "{\"status\":\"ok\",\"uptime_s\":", 26) == 0);
     char v[64];
     ASSERT_TRUE(bt_header(r, "X-Request-Id", v, sizeof v) != NULL);
     EXPECT_EQ(strlen(v), (size_t)20);

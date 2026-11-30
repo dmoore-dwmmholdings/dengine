@@ -143,6 +143,7 @@ struct de_backend_server {
     u32 conn_count;
     de__bpoll *pollset;
     u64 id_counter;
+    u64 started_ns; /* for the health route's uptime (DBE-R46) */
 };
 
 /* ---------- Small helpers ---------- */
@@ -227,10 +228,31 @@ static u32 limit_or(u32 v, u32 d) {
 
 static de_result add_route_internal(de_backend_server *srv, const de_backend_route_desc *d);
 
+/* GET /v1/_health, the route the reverse proxy and the service checks poll (DBE-R46). It reads
+ * the database header, so a service that accepts connections but cannot reach its storage is
+ * reported down (503 unavailable) and taken out of rotation. Holds no secrets. */
 static void health_handler(de_backend_request *req, de_backend_response *resp, void *user) {
-    (void)req;
     (void)user;
-    de_backend_respond_json(resp, 200, DE_STR("{\"status\":\"ok\"}"));
+    de_backend_server *srv = de_backend_request_server(req);
+    de_backend_stmt *st = NULL;
+    bool row = false;
+    de_result r = de_backend_db_prepare(srv->db, "SELECT version FROM de_schema LIMIT 1", &st);
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK) {
+        de_error_clear();
+        de_backend_respond_error(resp, 503, "unavailable", "the database cannot be read",
+                                 (de_str){NULL, 0});
+        return;
+    }
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("status"));
+    de_backend_jw_cstr(w, "ok");
+    de_backend_jw_key(w, DE_STR("uptime_s"));
+    de_backend_jw_i64(w, (i64)((de_time_now_ns() - srv->started_ns) / 1000000000ull));
+    de_backend_jw_object_end(w);
 }
 
 static void api_spec_handler(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -276,6 +298,7 @@ de_result de_backend_server_create(const de_backend_server_desc *desc, de_backen
     srv->auth_user = d.auth_user;
     srv->log_cat = de_log_register_category("backend", DE_LOG_INFO);
     srv->id_counter = mix64((u64)(uintptr_t)srv ^ de_time_now_ns());
+    srv->started_ns = de_time_now_ns();
 
     de_backend_limits L = d.limits;
     L.max_header_bytes = limit_or(L.max_header_bytes, 16384);

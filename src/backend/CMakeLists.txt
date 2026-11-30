@@ -40,9 +40,13 @@
 # Backups (DENG-992, DBE-R38): backup.c takes encrypted online backups of the database (blobs and
 # audit log included), keeps them per the retention policy, and restores a whole backup or one
 # tenant for staging; `de-backend-admin backup` is its CLI.
+#
+# Service hosting (DENG-995, DBE-R46): service.c runs a process as a Windows service with
+# restart-on-failure recovery (or under systemd on Linux), and server.c's /v1/_health reports
+# whether the database can be read. tools/backend_service is the reference host and runbook.
 if(WIN32)
     set(_de_backend_os win32)
-    set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32)
+    set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32 advapi32)
 else()
     set(_de_backend_os posix)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17)
@@ -78,6 +82,7 @@ de_add_module(
         secrets.c
         conformance.c
         backup.c
+        service.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND
