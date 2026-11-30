@@ -1,5 +1,6 @@
 /* Scene/prefab TOML import belongs to the tools; runtime consumes DSCN only. */
 #include "cook/importers/scene/scene_import.h"
+#include "cook/importers/navmesh/nav_tiles_import.h"
 #include "asset/scene/scene_format.h"
 #include "asset/asset_internal.h"
 #include "core/de_array.h"
@@ -566,6 +567,9 @@ static de_result scene_import_kind(de_asset_import_ctx *ctx, bool prefab) {
         r = de_asset_import_write(ctx, data.data, data.size);
     for (u32 i = 0; r == DE_OK && i < m.refs.count; ++i)
         r = de_asset_import_add_dependency(ctx, (de_asset_id){refs[i]});
+    /* DENG-876: the scene's baked nav tiles ship as `navmesh` sub-assets. */
+    if (r == DE_OK && !prefab)
+        r = de__nav_tiles_import_scene(ctx);
 
 done:
     de_mem_writer_free(&data);
@@ -574,6 +578,11 @@ done:
     /* The scratch arrays (entities, candidates, components, names, output) go with the import. */
     return r;
 }
+
+/* The `scene` importer's version: DE__SCENE_IMPORTER_VER (the DSCN bytes, shared with `prefab`)
+ * plus 1 since DENG-876 added the nav tiles sub-assets and their extra sources, so cached scenes
+ * from before are cooked again. */
+#define DE__SCENE_COOK_VER (DE__SCENE_IMPORTER_VER + 1u)
 
 static de_result scene_import(de_asset_import_ctx *ctx) {
     return scene_import_kind(ctx, false);
@@ -584,7 +593,7 @@ static de_result prefab_import(de_asset_import_ctx *ctx) {
 
 de_asset_type_desc de_scene_import_type_desc(void) {
     return (de_asset_type_desc){
-        .name = "scene", .importer_version = DE__SCENE_IMPORTER_VER, .import = scene_import};
+        .name = "scene", .importer_version = DE__SCENE_COOK_VER, .import = scene_import};
 }
 de_asset_type_desc de_prefab_import_type_desc(void) {
     return (de_asset_type_desc){

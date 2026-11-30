@@ -15,6 +15,10 @@ if(TARGET test_nav)
         "${DE_ROOT_DIR}/tests/unit")
     target_compile_definitions(test_nav PRIVATE
         "DE_NAV_TEST_DATA_DIR=\"${DE_ROOT_DIR}/tests/data/nav\"")
+    # DENG-876: nav_scene_tiles_cook writes its project here.
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_nav_tmp")
+    target_compile_definitions(test_nav PRIVATE
+        "DE_NAV_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/test_nav_tmp\"")
     target_link_libraries(test_nav PRIVATE
         "$<TARGET_NAME_IF_EXISTS:de_physics>" "$<TARGET_NAME_IF_EXISTS:de_cooker>")
 endif()

@@ -135,7 +135,17 @@ de_result fz_scene_cook(const u8 *src, size_t size, bool prefab, fz_scene_reg re
     ctx.source_size = size;
     de_result r = de__cooker_run_import(&ctx);
     if (r == DE_OK) {
-        if (ctx.sub_count != 0 || ctx.extra_count != 0)
+        /* The only extra sources a scene may declare are its nav tiles files, read (and found
+         * missing) by the DENG-876 nav step; the fuzz file system has none, so no sub-asset. */
+        bool bad_extra = false;
+        for (u32 i = 0; i < ctx.extra_count; ++i) {
+            const char *e = ctx.extra[i];
+            const size_t n = strlen(e);
+            static const char tiles[] = "nav.tiles";
+            if (n < sizeof tiles - 1u || strcmp(e + n - (sizeof tiles - 1u), tiles) != 0)
+                bad_extra = true;
+        }
+        if (ctx.sub_count != 0 || bad_extra)
             fz_scene_fail("scene_toml", "the scene importer declared a sub-asset or a source");
         out->size = ctx.out_size;
         out->data = (u8 *)malloc(ctx.out_size != 0 ? (size_t)ctx.out_size : 1u);
