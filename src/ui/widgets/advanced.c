@@ -45,6 +45,11 @@ static void reflect(de_ui *ui) {
     static const de_field_info tabs[] = {F(DeUiTabs, active, DE_FK_U32)};
     static const de_field_info tip[] = {F(DeUiTooltip, loc_id, DE_FK_NAME),
                                         F(DeUiTooltip, delay, DE_FK_F32)};
+    static const de_field_info color[] = {
+        F(DeUiColorPicker, rgba, DE_FK_U32),          F(DeUiColorPicker, hue, DE_FK_F32),
+        F(DeUiColorPicker, saturation, DE_FK_F32),    F(DeUiColorPicker, value, DE_FK_F32),
+        A(DeUiColorPicker, swatches, "u32", 16),      F(DeUiColorPicker, swatch_count, DE_FK_U32),
+        F(DeUiColorPicker, alpha, DE_FK_BOOL),        F(DeUiColorPicker, eyedropper, DE_FK_BOOL)};
     static const de_field_info focus[] = {
         F(DeUiFocusable, tab_index, DE_FK_I32), F(DeUiFocusable, up, DE_FK_ENTITY),
         F(DeUiFocusable, down, DE_FK_ENTITY), F(DeUiFocusable, left, DE_FK_ENTITY),
@@ -57,6 +62,9 @@ static void reflect(de_ui *ui) {
     REG(list, DeUiList, list, true);
     REG(tabs, DeUiTabs, tabs, true);
     REG(tooltip, DeUiTooltip, tip, true);
+    REG(color_picker, DeUiColorPicker, color, true);
+    RUN(color_state, de_ui_color_state);
+    RUN(color_part, de_ui_color_part);
     RUN(editor, de_ui_editor);
     RUN(popup, de_ui_popup_state);
     RUN(scroll_state, de_ui_scroll_state);
@@ -120,7 +128,8 @@ static void collect(const de_query_chunk *c, void *user) {
     /* Query slices share one archetype. Plain layout nodes need no widget
      * reconciliation; retain runtime owners for refresh and detach cleanup. */
     const de_component relevant[] = {a->input,   a->dropdown, a->scroll, a->list,         a->tabs,
-                                     a->tooltip, a->editor,   a->popup,  a->tooltip_state};
+                                     a->tooltip, a->editor,   a->popup,  a->tooltip_state,
+                                     a->color_picker};
     bool found = false;
     for (u32 i = 0; i < sizeof relevant / sizeof relevant[0]; ++i)
         if (relevant[i].id && de_entity_has(a->ui->world, c->entities[0], relevant[i])) {
@@ -154,12 +163,15 @@ static void prepare(de_system_ctx *ctx) {
             de_ui__tabs_prepare(ui, e);
         if (de_entity_has(ui->world, e, a->tooltip))
             de_ui__tooltip_prepare(ui, e, dt);
+        if (de_entity_has(ui->world, e, a->color_picker))
+            de_ui__color_prepare(ui, e);
     }
     const de_ui_event *event;
     while ((event = de_event_next(ui->world, &a->events))) {
         de_ui_event copy = *event;
         de_ui__dropdown_event(ui, &copy);
         de_ui__tabs_event(ui, &copy);
+        de_ui__color_event(ui, &copy);
     }
     /* Structural reconciliation may move editor components; refresh borrowed display views last. */
     for (u32 i = 0; i < a->count; ++i)
@@ -193,6 +205,8 @@ static void draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em, void
         de_ui__input_draw(ui, e, r, em);
     if (de_entity_has(ui->world, e, a->scroll))
         de_ui__scroll_draw(ui, e, r, em);
+    if (a->color_part.id && de_entity_has(ui->world, e, a->color_part))
+        de_ui__color_draw(ui, e, r, em);
 }
 de_result de_ui__advanced_init(de_ui *ui) {
     de_ui_advanced *a = DE_NEW(ui->alloc, de_ui_advanced, DE_MEM_UI);
@@ -290,6 +304,9 @@ void de_ui__advanced_attach(de_ui *ui) {
     t->entries[DE_UI_WIDGET_TABS].submit = de_ui__tabs_submit;
     t->entries[DE_UI_WIDGET_TABS].increment = de_ui__tabs_increment;
     t->entries[DE_UI_WIDGET_TABS].decrement = de_ui__tabs_decrement;
+    t->entries[DE_UI_WIDGET_COLOR_PICKER].increment = de_ui__color_increment;
+    t->entries[DE_UI_WIDGET_COLOR_PICKER].decrement = de_ui__color_decrement;
+    t->pointer_drag = de_ui__color_drag;
     t->scroll_into_view = de_ui__scroll_into_view;
     t->refresh_text = de_ui__input_refresh;
     de_query_term term = {ui->ids.node, DE_READ};

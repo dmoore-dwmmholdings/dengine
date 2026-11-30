@@ -211,14 +211,15 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
                                                 {"JUSTIFY", DE_ALIGN_JUSTIFY}};
     static const de_enum_value events[] = {
         {"CLICK", DE_UI_EV_CLICK}, {"CHANGED", DE_UI_EV_CHANGED}, {"SUBMIT", DE_UI_EV_SUBMIT},
-        {"FOCUS", DE_UI_EV_FOCUS}, {"BLUR", DE_UI_EV_BLUR},       {"HOVER", DE_UI_EV_HOVER}, {"BIND_ITEM", DE_UI_EV_BIND_ITEM}};
+        {"FOCUS", DE_UI_EV_FOCUS}, {"BLUR", DE_UI_EV_BLUR},       {"HOVER", DE_UI_EV_HOVER}, {"BIND_ITEM", DE_UI_EV_BIND_ITEM},
+        {"EYEDROPPER", DE_UI_EV_EYEDROPPER}};
     DE_TRY(enumeration(r, "de_ui_unit", units, 4));
     DE_TRY(enumeration(r, "de_ui_display", displays, 3));
     DE_TRY(enumeration(r, "de_ui_dir", dirs, 4));
     DE_TRY(enumeration(r, "de_ui_align", aligns, 7));
     DE_TRY(enumeration(r, "de_ui_popup_placement", placements, 5));
     DE_TRY(enumeration(r, "de_text_align", text_aligns, 4));
-    DE_TRY(enumeration(r, "de_ui_event_kind", events, 7));
+    DE_TRY(enumeration(r, "de_ui_event_kind", events, 8));
     de_type_id id;
     de_type_desc length = DESC(de_ui_len, len_fields, NULL),
                  style = DESC(de_text_style, text_style_fields, NULL);

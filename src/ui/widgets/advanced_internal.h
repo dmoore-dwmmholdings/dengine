@@ -39,10 +39,22 @@ typedef struct de_ui_tooltip_state {
     de_entity popup, anchor;
     f32 elapsed;
 } de_ui_tooltip_state;
+typedef struct de_ui_color_state {
+    de_entity area, hue_strip, row, preview, hex, alpha, dropper, swatches;
+    u32 rgba, drag_rgba, swatch_count;
+    f32 hue, saturation, value;
+    de_ui_hsv drag_hsv;
+    bool hue_set, dragging, sampling;
+} de_ui_color_state;
+typedef struct de_ui_color_part {
+    de_entity owner;
+    u32 kind, index;
+} de_ui_color_part;
 typedef struct de_ui_advanced {
     de_ui *ui;
     de_component input, editor, dropdown, popup, scroll, scroll_state, list, list_state;
     de_component tabs, tab_state, tooltip, tooltip_state, item, header;
+    de_component color_picker, color_state, color_part;
     de_entity active_input;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
@@ -102,6 +114,12 @@ void de_ui__tabs_event(de_ui *ui, const de_ui_event *event);
 void de_ui__tabs_submit(de_ui *ui, de_entity e);
 void de_ui__tabs_increment(de_ui *ui, de_entity e);
 void de_ui__tabs_decrement(de_ui *ui, de_entity e);
+void de_ui__color_prepare(de_ui *ui, de_entity e);
+void de_ui__color_event(de_ui *ui, const de_ui_event *event);
+void de_ui__color_increment(de_ui *ui, de_entity e);
+void de_ui__color_decrement(de_ui *ui, de_entity e);
+bool de_ui__color_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {
