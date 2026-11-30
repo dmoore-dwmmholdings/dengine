@@ -14,7 +14,8 @@
  *           worker_log_flood_is_bounded_and_counted: log records of worker processes
  * also: backend ticket admits to the lobby seat, finished game feeds the leaderboard and closes
  * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports,
- * in-process workers. */
+ * in-process workers. DENG-1094 (DBE-R48.AC1, AC6): the result carries the lobby's content, and
+ * on_result stores the match history (lobby_content_with_a_plain_board_and_no_content_fall_back). */
 #include <stdio.h>
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -91,12 +92,15 @@ typedef struct seen {
     i32 scores[4];
     u32 submitted;
     bool crashed;
+    i64 content_item;
+    i64 content_version;
+    i64 match_id; /* the match history row (DENG-1094) */
 } seen;
 
 static seen g_seen;
 
 static void on_result(void *user, const de_session_pool_result *r) {
-    (void)user;
+    de_backend_matches *const *matches = (de_backend_matches *const *)user;
     ++g_seen.count;
     snprintf(g_seen.tenant, sizeof g_seen.tenant, "%s", r->tenant);
     g_seen.lobby_id = r->lobby_id;
@@ -109,6 +113,25 @@ static void on_result(void *user, const de_session_pool_result *r) {
     }
     g_seen.submitted = r->scores_submitted;
     g_seen.crashed = r->worker_crashed;
+    g_seen.content_item = r->content_item;
+    g_seen.content_version = r->content_version;
+    g_seen.match_id = 0;
+    /* Match history, as the session service wires it (DENG-1094, DBE-R48.AC1). */
+    if (matches && *matches) {
+        const de_backend_match_record rec = {.lobby_id = r->lobby_id,
+                                             .reason = (u32)r->report->reason,
+                                             .seats = r->report->seats,
+                                             .accounts = r->accounts,
+                                             .scores = r->report->scores,
+                                             .actions = r->report->actions,
+                                             .seed = r->report->seed,
+                                             .commitment = r->report->commitment,
+                                             .final_state_hash = r->report->final_state_hash,
+                                             .content_item = r->content_item,
+                                             .content_version = r->content_version,
+                                             .worker_crashed = r->worker_crashed};
+        EXPECT_EQ(de_backend_matches_record(*matches, r->tenant, &rec, &g_seen.match_id), DE_OK);
+    }
 }
 
 static u32 g_fallback_calls;
@@ -139,6 +162,7 @@ typedef struct env {
     de_backend_tenancy *tc;
     de_backend_lobbies *lob;
     de_backend_leaderboards *lb;
+    de_backend_matches *matches;
     de_session_loopback *loop;
     de_session_udp *udp;
     char address[32];
@@ -237,6 +261,7 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     de_session_pool_desc pd = {0};
     pd.transport = tr;
     pd.on_result = on_result;
+    pd.on_result_user = &e->matches; /* made after the server */
     pd.assign_host = fallback;
     pd.join_timeout_ms = join_timeout_ms;
     pd.isolation = g_isolation;
@@ -290,6 +315,10 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     bd.tenancy = e->tc;
     bd.clock = fake_clock;
     ASSERT_EQ(de_backend_leaderboards_create(e->srv, &bd, &e->lb), DE_OK);
+    de_backend_matches_desc md = {0};
+    md.tenancy = e->tc;
+    md.clock = fake_clock;
+    ASSERT_EQ(de_backend_matches_create(e->srv, &md, &e->matches), DE_OK);
     ASSERT_EQ(de_backend_tenancy_load(e->tc), DE_OK);
     ASSERT_EQ(de_backend_server_listen(e->srv), DE_OK);
     ASSERT_EQ(apply_config(e, k_alpha_cfg), DE_OK);
@@ -328,6 +357,7 @@ static void env_close(env *e) {
     if (e->loop)
         de_session_loopback_destroy(e->loop);
     de_session_plugin_unload(e->plugin);
+    de_backend_matches_destroy(e->matches);
     de_backend_leaderboards_destroy(e->lb);
     de_backend_lobbies_destroy(e->lob);
     de_backend_tenancy_destroy(e->tc);
@@ -1215,11 +1245,23 @@ TEST(session_pool, lobby_content_with_a_plain_board_and_no_content_fall_back) {
     const i64 a = content_lobby(&e, 22, 220);
     play_lobby(&e, a, &w, &sid);
     EXPECT_EQ(g_seen.submitted, 2u);
+    /* The result and the match history carry the lobby's content (DENG-1094, DBE-R48.AC6). */
+    EXPECT_EQ(g_seen.content_item, 22);
+    EXPECT_EQ(g_seen.content_version, 220);
+    EXPECT_TRUE(g_seen.match_id > 0);
     const i64 b = content_lobby(&e, 0, 0);
     play_lobby(&e, b, &w, &sid);
     EXPECT_EQ(g_seen.submitted, 2u);
+    EXPECT_EQ(g_seen.content_item, 0);
+    EXPECT_EQ(g_seen.content_version, 0);
     EXPECT_EQ(g_content_calls, 1u);
     EXPECT_EQ(req(&e, 2, "GET", "leaderboards/wins", NULL), 200);
+    ASSERT_EQ(req(&e, 1, "GET", "me/matches", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"content_item\":22,\"content_version\":220") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"content_item\":null,\"content_version\":null") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"reason\":\"finished\"") != NULL);
+    EXPECT_EQ(req(&e, 2, "GET", "me/matches", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"matches\":[]") != NULL);
     env_close(&e);
 }
 #endif

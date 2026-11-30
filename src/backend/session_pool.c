@@ -53,6 +53,7 @@ typedef struct sp_match {
     u32 session_id;
     u32 seats;
     i64 content_item; /* the lobby's content item, 0 = none (DENG-1095) */
+    i64 content_version; /* its version, 0 when content_item is 0 (DENG-1094) */
     bool joined;
     u32 age_ms;
     i64 accounts[DE_SESSION_SEATS_MAX];
@@ -333,7 +334,9 @@ static void finish_match(sp_tenant *t, u32 at, const de_session_report *rep, boo
                                     .accounts = m.accounts,
                                     .report = rep,
                                     .scores_submitted = submitted,
-                                    .worker_crashed = crashed};
+                                    .worker_crashed = crashed,
+                                    .content_item = m.content_item,
+                                    .content_version = m.content_version};
         p->desc.on_result(p->desc.on_result_user, &r);
     }
 }
@@ -976,6 +979,7 @@ i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *
     m->session_id = sid;
     m->seats = count;
     m->content_item = item;
+    m->content_version = item ? content->version : 0;
     memcpy(m->accounts, accounts, sizeof(i64) * count);
     DE_INFO(p->log_cat, "lobby %lld (tenant %s): session %u on worker %u", (long long)lobby_id,
             t->name, sid, best);

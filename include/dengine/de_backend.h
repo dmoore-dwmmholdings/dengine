@@ -1938,6 +1938,72 @@ DE_API de_result de_backend_saves_create(de_backend_server *srv, const de_backen
                                          de_backend_saves **out);
 DE_API void de_backend_saves_destroy(de_backend_saves *s);
 
+/* ---------- Match history (DENG-1094, Disegno DBE-R48) ---------- */
+
+/*
+ * Match history. The session host records each finished match (de_backend_matches_record(), from
+ * de_session_pool's on_result in the default wiring): lobby, end time and reason, every seat with
+ * its account and score, the action count, seed, commitment, final state hash, and the lobby's
+ * content item and version (DENG-1095). Seats without an account (bots) are kept out; a match
+ * with no account seat is not stored.
+ *
+ * Retention (DBE-R48.AC4): each record removes the tenant's matches older than keep_days, and
+ * keeps at most max_per_account matches per seated account (the oldest seat rows go first; a
+ * match left with no seat goes too).
+ *
+ * Route (tenant scope, class api, needs a token; only matches the caller has a seat in):
+ *   GET me/matches[?limit=&cursor=]
+ *       {"matches":[{"match_id","lobby_id","ended_at","reason":"finished"|"abandoned"|"aborted",
+ *         "content_item"|null,"content_version"|null,"seat","score"|null,"actions",
+ *         "seed"|null,"commitment"|null,"final_state_hash"|null (64 hex),"worker_crashed",
+ *         "seats":[{"seat","account_id","score"|null}]}],"next_cursor"}   newest first
+ *
+ * Tenant config section "match_history": {"keep_days": 365 (1..3650),
+ * "max_per_account": 1000 (1..10000)}
+ *
+ * Tenant data "matches": the tenant export has every match and seat; a player's export has their
+ * matches with their own seat; account purge removes the account's seats; a merge moves them.
+ */
+
+typedef struct de_backend_matches de_backend_matches;
+
+typedef struct de_backend_matches_desc {
+    de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    de_backend_clock_fn clock;   /**< NULL = time() */
+    void *clock_user;
+} de_backend_matches_desc;
+
+/** One finished match. `accounts` and `scores` have `seats` entries; an account <= 0 is a seat
+ * without a player. `scores`, `seed`, `commitment` and `final_state_hash` (32 bytes each) may be
+ * NULL. `content_item` 0 = no content (`content_version` is then ignored). */
+typedef struct de_backend_match_record {
+    i64 lobby_id;
+    u32 reason; /**< de_session_end_reason: 1 finished, 2 abandoned, 3 aborted */
+    u32 seats;
+    const i64 *accounts;
+    const i32 *scores;
+    u32 actions;
+    const u8 *seed;
+    const u8 *commitment;
+    const u8 *final_state_hash;
+    i64 content_item;
+    i64 content_version;
+    bool worker_crashed;
+} de_backend_match_record;
+
+DE_API de_result de_backend_matches_create(de_backend_server *srv,
+                                           const de_backend_matches_desc *desc,
+                                           de_backend_matches **out);
+DE_API void de_backend_matches_destroy(de_backend_matches *m);
+
+/**
+ * Stores one finished match of `tenant` and applies the tenant's retention. `out_id` (may be NULL)
+ * gets the new match_id, or 0 when the match had no account seat. Runs in a SAVEPOINT, so it may
+ * be called inside or outside a transaction (trusted callers only).
+ */
+DE_API de_result de_backend_matches_record(de_backend_matches *m, const char *tenant,
+                                           const de_backend_match_record *rec, i64 *out_id);
+
 /* ---------- Profiles (DENG-950, Disegno DBE-R3) ---------- */
 
 /*
