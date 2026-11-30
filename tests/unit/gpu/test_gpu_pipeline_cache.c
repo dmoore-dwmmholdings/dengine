@@ -70,3 +70,18 @@ TEST_F(gpu, pipeline_cache_save_background, cache_fx) {
     EXPECT_EQ(de__gpu_pipeline_cache_save(f->d, false), DE__GPU_CACHE_CLEAN);
     EXPECT_EQ(save_count(f->d), 3u);
 }
+
+/* DENG-1001: de_gpu_device_destroy saves the cache before it destroys the pipelines, so the
+ * backend's device_destroy finds nothing dirty (Metal serialized the archive after the objects
+ * were gone and crashed on the iOS 26.5 simulator). */
+TEST(gpu, pipeline_cache_saved_before_teardown) {
+    de_gpu_device *d = NULL;
+    ASSERT_EQ(de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_NULL}, &d), DE_OK);
+    EXPECT_TRUE(DE_HANDLE_VALID(make_pipeline(d)));
+    de_gpu_device_destroy(d);
+    EXPECT_EQ(de__gpu_null_last_destroy_dirty(), 0u);
+    /* A device with no pipelines is clean too. */
+    ASSERT_EQ(de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_NULL}, &d), DE_OK);
+    de_gpu_device_destroy(d);
+    EXPECT_EQ(de__gpu_null_last_destroy_dirty(), 0u);
+}

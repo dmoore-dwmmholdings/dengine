@@ -424,6 +424,9 @@ bool de__gpu_null_placement(de_gpu_device *d, de__gpu_kind kind, u32 id, de__gpu
  * marks it dirty; de__gpu_pipeline_cache_save "writes" it (counts, no file) only when dirty.
  * Returns the writes so far; 0 for a device of another backend. */
 u32 de__gpu_null_cache_writes(de_gpu_device *d);
+/** DENG-1001: whether the last null device destroyed still had unsaved cache changes when its
+ * backend device_destroy ran (1 = the cache was not saved before teardown). */
+u32 de__gpu_null_last_destroy_dirty(void);
 
 /*
  * Null backend command log (DENG-172; DENG-173 extends it: add ops at the end, append-only). With
