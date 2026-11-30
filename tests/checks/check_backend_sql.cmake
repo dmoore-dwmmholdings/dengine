@@ -8,7 +8,8 @@
 # tq() or tstmt() is not a string literal (the wrappers' own `sql` parameter, the migration steps,
 # the pragma block, content.c's literal ITEM_SELECT and ITEM_COLUMNS prefixes and its static
 # table_dump literals (t->sql) are allowed), or when a snprintf or de_strbuf_appendf format holds
-# an SQL keyword (SQL put together from parts).
+# an SQL keyword (SQL put together from parts). backup.c (DENG-992) copies tables named by a backup's
+# own schema: its ident_sql() fills literal templates with names that pass ident_ok().
 if(NOT DE_SCAN_DIR)
     message(FATAL_ERROR "check_backend_sql: DE_SCAN_DIR is not set")
 endif()

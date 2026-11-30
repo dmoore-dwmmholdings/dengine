@@ -8,11 +8,17 @@
  * --token-file or $DE_BACKEND_ADMIN_TOKEN; it is never printed. Every change needs
  * `--reason <text>`, which the service writes to its audit log; `audit` and `audit-verify` read
  * that log (DENG-957, DBE-R36, DBE-R37).
+ *
+ *   de-backend-admin backup run|tick|status|prune|restore|restore-tenant|verify ...
+ *
+ * runs on the backend host itself, without the service (DENG-992, DBE-R38): the backup key
+ * comes from --key-file or $DE_BACKEND_BACKUP_KEY and is never printed.
  */
 #define _CRT_SECURE_NO_WARNINGS /* fopen, getenv */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "dengine/de_backend.h"
 
@@ -114,6 +120,15 @@ int main(int argc, char **argv) {
         const char *t = getenv("DE_BACKEND_ADMIN_TOKEN");
         if (t && strlen(t) < sizeof token)
             memcpy(token, t, strlen(t) + 1);
+    }
+    if (i < argc && strcmp(argv[i], "backup") == 0) {
+        memset(token, 0, sizeof token);
+        de_backend_admin_io bio = {NULL, read_file, free_file, write_file, out, err, NULL, NULL};
+        const int brc = de_backend_backup_cli(argc - i, (const char *const *)(argv + i), &bio,
+                                              getenv("DE_BACKEND_BACKUP_KEY"), (i64)time(NULL));
+        fflush(stdout);
+        fflush(stderr);
+        return brc;
     }
     if (!server || !server[0]) {
         fputs("error: set --server host:port or DE_BACKEND_ADMIN_ADDR\n", stderr);

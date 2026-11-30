@@ -419,4 +419,15 @@ bool de__cursor_parse(de_str s, u32 key_count, i64 *keys);
 extern const de_backend_migration de__backend_core_migrations[];
 extern const u32 de__backend_core_migration_count;
 
+/* Backups (backup.c, DENG-992). The encrypted stream is driven by callbacks so the fuzz target
+ * can run it from memory. read returns the bytes read (0 = end); write returns false on error. */
+typedef size_t (*de__backup_read_fn)(void *user, u8 *buf, size_t cap);
+typedef bool (*de__backup_write_fn)(void *user, const u8 *buf, size_t len);
+de_result de__backup_encrypt(const u8 key[32], const u8 nonce[24], de__backup_read_fn rd,
+                             void *rd_user, de__backup_write_fn wr, void *wr_user);
+de_result de__backup_decrypt(const u8 key[32], de__backup_read_fn rd, void *rd_user,
+                             de__backup_write_fn wr, void *wr_user, u64 *plain_bytes);
+/* Retention: whether a backup taken at `t` survives a prune at `now`. */
+bool de__backup_keep(i64 t, i64 now, u32 keep_all_hours, u32 retention_days, bool first_of_day);
+
 #endif /* DE_BACKEND_INTERNAL_H */
