@@ -15,6 +15,10 @@
 # Content (DENG-951, DBE-R5, R6, R8, R9): content.c keeps immutable item versions, listing
 # states with publish and validation hooks, ratings, reports, the moderation queue, takedowns,
 # tenant bans and the moderation audit log.
+#
+# Play services (DENG-952, DBE-R13, R14, R15): lobby.c keeps lobbies, invites, join codes,
+# matchmaking and join tickets; leaderboard.c keeps periodic boards; saves.c keeps cloud save slots
+# with compare-and-set versions. play_common.h holds their shared query helpers.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher ws2_32)
@@ -38,6 +42,10 @@ de_add_module(
         ratelimit.c
         tenancy.c
         content.c
+        play_common.h
+        lobby.c
+        leaderboard.c
+        saves.c
         admin_cli.c
         sock_${_de_backend_os}.c
     DEPS core platform

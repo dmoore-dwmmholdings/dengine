@@ -1092,5 +1092,175 @@ DE_API de_result de_backend_content_collect(de_backend_content *c, u32 *removed)
 DE_API de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant,
                                               i64 account_id, bool *out);
 
+/* ---------- Lobbies, matchmaking, leaderboards and cloud saves (DENG-952) ---------- */
+
+/*
+ * Lobbies (DBE-R13). A lobby has a host, a seat range inside the tenant's min_seats..max_seats, an
+ * optional content item and version, and opaque settings (a JSON object of at most 4096 bytes that
+ * de_backend stores and returns but never reads). Players join by invite, by a 6-character join
+ * code, or through the matchmaking queue. A lobby never holds more players than its max_seats,
+ * and its max_seats is never above the tenant's (DBE-R13.AC1). A join code expires when the lobby
+ * starts or join_code_ttl_s (at most 30 minutes) after it was made (DBE-R13.AC3).
+ *
+ * Matchmaking: the tenant declares the queue key fields. Entries with the same key (every field
+ * equal, integers and [A-Za-z0-9_.-] strings) form one lobby when there are enough of them: the
+ * value of size_field when declared, else min_seats. The oldest entry becomes the host. Entries
+ * with a different key never meet (DBE-R13.AC2).
+ *
+ * Start: the host starts the lobby; de_backend picks the session host (the assign_host hook, or
+ * the lobby host), pins the content version (holder "lobby:<id>") and closes the join code. Each
+ * seated player then asks for a join ticket: 32 random bytes, valid for 60 seconds and once only
+ * (DBE §8, DBE-R29.AC2). The session host checks it with de_backend_lobbies_redeem_ticket().
+ *
+ * Routes (tenant scope, class lobby, all need a token):
+ *   POST   lobbies                {"min_seats"?,"max_seats"?,"content"?:{"item","version"},
+ *                                 "settings"?:{...}}  201 lobby; 422 too_many_seats
+ *   GET    lobbies/mine           the open and started lobbies the caller sits in
+ *   GET    lobbies/{id}           seated players and invitees; 404 for anyone else
+ *   PATCH  lobbies/{id}           host, open lobby: {"max_seats"?,"settings"?,"content"?}
+ *   POST   lobbies/{id}/invites   seated player: {"account_id"}  201
+ *   POST   lobbies/{id}/join      invitee  200 lobby; 409 lobby_full, 409 lobby_not_open
+ *   POST   lobbies/join           {"code"}  200 lobby; 404 join_code_unknown,
+ *                                 410 join_code_expired, 409 lobby_full
+ *   POST   lobbies/{id}/leave     204; the host passes to the next seat, an empty lobby closes
+ *   POST   lobbies/{id}/start     host  200 lobby; 409 not_enough_players
+ *   POST   lobbies/{id}/ticket    seated player, started lobby  201 {"ticket","expires_in",
+ *                                 "session_host","seat"}
+ *   POST   matchmaking/queue      {"key":{...}}  202 {"status":"queued"} or
+ *                                 200 {"status":"matched","lobby_id"}
+ *   GET    matchmaking/queue      {"status":"queued"|"matched"|"none","lobby_id"?}
+ *   DELETE matchmaking/queue      204
+ *
+ * Tenant config section "lobbies" (defaults shown; max_seats at most 64):
+ *   "lobbies": {"min_seats": 2, "max_seats": 8, "queue_fields": ["mode"], "size_field": "size",
+ *               "join_code_ttl_s": 1800}
+ */
+
+typedef struct de_backend_lobbies de_backend_lobbies;
+
+#define DE_BACKEND_LOBBY_SEATS_MAX  64u
+#define DE_BACKEND_JOIN_TICKET_TTL  60
+#define DE_BACKEND_JOIN_CODE_TTL    1800
+
+/** Picks the session host from the seated `accounts` (seat order). A value that is not one of
+ * them means the lobby host. */
+typedef i64 (*de_backend_assign_host_fn)(const char *tenant, i64 lobby_id, const i64 *accounts,
+                                         u32 count, void *user);
+
+typedef struct de_backend_lobbies_desc {
+    de_backend_auth *auth;       /**< required */
+    de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    de_backend_content *content; /**< NULL = content versions are not pinned at start */
+    de_backend_assign_host_fn assign_host; /**< NULL = the lobby host */
+    void *assign_host_user;
+    de_backend_clock_fn clock; /**< NULL = time() */
+    void *clock_user;
+} de_backend_lobbies_desc;
+
+/** A redeemed join ticket. */
+typedef struct de_backend_join_ticket {
+    i64 lobby_id;
+    i64 account_id;
+    i64 seat;
+} de_backend_join_ticket;
+
+/** Adds lobbies and matchmaking to `srv`. Create it before de_backend_tenancy_load(). */
+DE_API de_result de_backend_lobbies_create(de_backend_server *srv,
+                                           const de_backend_lobbies_desc *desc,
+                                           de_backend_lobbies **out);
+DE_API void de_backend_lobbies_destroy(de_backend_lobbies *l);
+
+/**
+ * For the session host: checks a join ticket and uses it up. DE_ERR_NOT_FOUND when the ticket is
+ * unknown, was used before or is older than 60 seconds.
+ */
+DE_API de_result de_backend_lobbies_redeem_ticket(de_backend_lobbies *l, const char *tenant,
+                                                  const char *ticket,
+                                                  de_backend_join_ticket *out);
+/** Closes a lobby (the session ended) and unpins its content version. */
+DE_API de_result de_backend_lobbies_close(de_backend_lobbies *l, const char *tenant,
+                                          i64 lobby_id);
+
+/*
+ * Leaderboards (DBE-R14). A tenant declares its boards: sort order, reset period (none, daily,
+ * weekly or monthly, at reset_weekday 1..7 (ISO, Monday = 1) and reset_hour, UTC), whether the
+ * board is per content item, and whether a player keeps the best or the latest score. Each period
+ * is stored apart, so a past period stays readable after a reset (DBE-R14.AC2).
+ *
+ * Scores come only from trusted code: de_backend_leaderboards_submit() is for the session host
+ * process and server hooks. A client POST of a score is refused with 403 (DBE-R14.AC1).
+ *
+ * Routes (tenant scope, all need a token):
+ *   GET  leaderboards/{id}[?range=top|around|friends&limit=&cursor=&period=current|previous|<start>
+ *        &content=<item>&accounts=<id>,<id>,...]
+ *        {"board","period_start","period_end","entries":[{"rank","account_id","score","at"}],
+ *         "next_cursor"}; "around" centres on the caller; "friends" lists the caller and
+ *         `accounts` (up to 100) with their board ranks
+ *   POST leaderboards/{id}/scores   always 403 score_forbidden
+ *
+ * Tenant config section "leaderboards":
+ *   "leaderboards": {"boards": {"<id>": {"order": "desc"|"asc", "reset": "none"|"daily"|"weekly"|
+ *                    "monthly", "reset_weekday": 1, "reset_hour": 0, "per_content": false,
+ *                    "keep": "best"|"latest"}}}
+ */
+
+typedef struct de_backend_leaderboards de_backend_leaderboards;
+
+typedef struct de_backend_leaderboards_desc {
+    de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    de_backend_clock_fn clock;   /**< NULL = time() */
+    void *clock_user;
+} de_backend_leaderboards_desc;
+
+DE_API de_result de_backend_leaderboards_create(de_backend_server *srv,
+                                                const de_backend_leaderboards_desc *desc,
+                                                de_backend_leaderboards **out);
+DE_API void de_backend_leaderboards_destroy(de_backend_leaderboards *lb);
+
+/**
+ * Records `score` for `account_id` on `board` in the current period (trusted callers only).
+ * `content_item` is 0 for a board that is not per content item. DE_ERR_NOT_FOUND when the tenant
+ * has no such board.
+ */
+DE_API de_result de_backend_leaderboards_submit(de_backend_leaderboards *lb, const char *tenant,
+                                                const char *board, i64 content_item,
+                                                i64 account_id, i64 score);
+/** The start of the period that holds `at` (0 for a board that never resets). */
+DE_API de_result de_backend_leaderboards_period(de_backend_leaderboards *lb, const char *tenant,
+                                                const char *board, i64 at, i64 *start,
+                                                i64 *end);
+
+/*
+ * Cloud saves (DBE-R15). Each account has named slots per tenant (^[a-z0-9][a-z0-9_.-]{0,63}$).
+ * A save is an opaque blob with a schema id, a version counter and a SHA-256. A write names the
+ * version it replaces (0 for a new slot); a mismatch is 409 version_conflict with both versions
+ * and the current save, and the stored save stays (DBE-R15.AC1). A save over the tenant's
+ * max_bytes is 413 save_too_large (DBE-R15.AC2).
+ *
+ * Routes (tenant scope, class saves, all need a token; the caller's own slots only):
+ *   GET    saves                 {"slots":[{"slot","schema","version","size","hash","updated_at"}]}
+ *   GET    saves/{slot}          the slot with "data" (base64url); 404 save_not_found
+ *   PUT    saves/{slot}          {"schema","base_version","data"}  200 slot; 409 version_conflict
+ *                                details {"base_version","current_version","current":{...}};
+ *                                413 save_too_large; 422 too_many_slots
+ *   DELETE saves/{slot}?version=n  204; 409 version_conflict
+ *
+ * Tenant config section "saves": {"max_bytes": 1048576 (at most 4194304), "max_slots": 16}
+ */
+
+typedef struct de_backend_saves de_backend_saves;
+
+#define DE_BACKEND_SAVE_BYTES_MAX 4194304u
+
+typedef struct de_backend_saves_desc {
+    de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    de_backend_clock_fn clock;   /**< NULL = time() */
+    void *clock_user;
+} de_backend_saves_desc;
+
+DE_API de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves_desc *desc,
+                                         de_backend_saves **out);
+DE_API void de_backend_saves_destroy(de_backend_saves *s);
+
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */
