@@ -10,6 +10,8 @@
  * DENG-1097 udp_lobby_assign_then_join_with_connect_token: a lobby assign, then a UDP join on
  *           127.0.0.1 with the connect token from the ticket route
  * DBE-R17.AC3 crashing_worker_aborts_only_its_sessions_and_restarts (DENG-1099)
+ * DENG-1103 worker_log_records_reach_the_parent_sinks, oversized_worker_log_record_is_truncated,
+ *           worker_log_flood_is_bounded_and_counted: log records of worker processes
  * also: backend ticket admits to the lobby seat, finished game feeds the leaderboard and closes
  * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports,
  * in-process workers. */
@@ -34,6 +36,7 @@
 
 const de_session_plugin_api *count21_plugin_entry(void);
 const de_session_plugin_api *crashing_plugin_entry(void);
+const de_session_plugin_api *logging_plugin_entry(void);
 
 /* The game and the worker isolation of the next env_open(). */
 static de_session_plugin_entry_fn g_entry = count21_plugin_entry;
@@ -639,6 +642,120 @@ TEST(session_pool, crashing_worker_aborts_only_its_sessions_and_restarts) {
     EXPECT_EQ(g_seen.lobby_id, 1002);
     EXPECT_FALSE(g_seen.crashed);
     env_close(&e);
+}
+
+/* ---------- log records of worker processes (DENG-1103) ---------- */
+
+#define LOG_HELLO 0xF1u
+#define LOG_BIG   0xF2u
+#define LOG_FLOOD 0xF3u
+
+typedef struct log_cap {
+    u32 hello, big, flood, drop_notes;
+    char hello_line[256];
+    size_t big_len; /* the message after "[general] " */
+    bool big_ends_cut;
+} log_cap;
+
+static void cap_sink(const de_log_record *rec, void *user) {
+    log_cap *c = (log_cap *)user;
+    char line[DE_LOG_MESSAGE_MAX + 1];
+    const size_t n = rec->message.len < DE_LOG_MESSAGE_MAX ? rec->message.len : DE_LOG_MESSAGE_MAX;
+    memcpy(line, rec->message.ptr, n);
+    line[n] = '\0';
+    if (strstr(line, "hello from the worker child")) {
+        ++c->hello;
+        snprintf(c->hello_line, sizeof c->hello_line, "%s", line);
+    } else if (strstr(line, "[general] big:")) {
+        ++c->big;
+        c->big_len = strlen(strstr(line, "[general] ") + 10);
+        c->big_ends_cut = n >= 3 && memcmp(line + n - 3, "...", 3) == 0;
+    } else if (strstr(line, "[general] flood ")) {
+        ++c->flood;
+    } else if (strstr(line, "log records dropped")) {
+        ++c->drop_notes;
+    }
+}
+
+/* A pool with a logging worker and a started game: two joined clients. */
+static void log_game(env *e, log_cap *cap, u64 *c0, u32 *worker) {
+    memset(cap, 0, sizeof *cap);
+    ASSERT_EQ(de_log_init(&(de_log_desc){.no_console_sink = true}), DE_OK);
+    de_log_add_sink(cap_sink, cap);
+    g_entry = logging_plugin_entry;
+    env_open(e, 1, 1, 0);
+    g_entry = count21_plugin_entry;
+    const i64 id = started_lobby(e);
+    *worker = 99;
+    ASSERT_EQ(de_session_pool_find(e->pool, "alpha", id, worker, NULL), DE_OK);
+    char t0[64], t1[64];
+    ticket_of(e, 0, id, t0);
+    ticket_of(e, 1, id, t1);
+    *c0 = join(e, t0);
+    const u64 c1 = join(e, t1);
+    EXPECT_EQ(drain(e, *c0, NULL), 0x82);
+    EXPECT_EQ(drain(e, c1, NULL), 0x82);
+}
+
+/* DENG-1103: a DE_LOG line of the child process reaches the parent's sinks, tagged with the
+ * tenant and the worker index. The log thread of the parent runs, as it does in a real service. */
+TEST(session_pool, worker_log_records_reach_the_parent_sinks) {
+    env e;
+    log_cap cap;
+    u64 c0 = 0;
+    u32 worker = 99;
+    log_game(&e, &cap, &c0, &worker);
+    act(&e, c0, 0, LOG_HELLO);
+    de_log_flush();
+    EXPECT_EQ(cap.hello, 1u);
+    char want[64];
+    snprintf(want, sizeof want, "tenant alpha worker %u: [general] ", (unsigned)worker);
+    EXPECT_TRUE(strstr(cap.hello_line, want) != NULL);
+    de_session_pool_stats st;
+    ASSERT_EQ(de_session_pool_get_stats(e.pool, "alpha", &st), DE_OK);
+    EXPECT_TRUE(st.log_records >= 1u);
+    EXPECT_EQ(st.log_dropped, 0u);
+    env_close(&e);
+    de_log_shutdown();
+}
+
+/* DENG-1103: a record over 512 bytes arrives cut, with "..." at the end. */
+TEST(session_pool, oversized_worker_log_record_is_truncated) {
+    env e;
+    log_cap cap;
+    u64 c0 = 0;
+    u32 worker = 99;
+    log_game(&e, &cap, &c0, &worker);
+    act(&e, c0, 0, LOG_BIG);
+    de_log_flush();
+    EXPECT_EQ(cap.big, 1u);
+    EXPECT_EQ(cap.big_len, 512u);
+    EXPECT_TRUE(cap.big_ends_cut);
+    env_close(&e);
+    de_log_shutdown();
+}
+
+/* DENG-1103: 5000 records in a tight loop: only a bounded number cross, the rest are counted, and
+ * the supervisor is not held up. */
+TEST(session_pool, worker_log_flood_is_bounded_and_counted) {
+    env e;
+    log_cap cap;
+    u64 c0 = 0;
+    u32 worker = 99;
+    log_game(&e, &cap, &c0, &worker);
+    const i64 t0 = (i64)time(NULL);
+    act(&e, c0, 0, LOG_FLOOD);
+    EXPECT_TRUE((i64)time(NULL) - t0 < 5);
+    de_log_flush();
+    EXPECT_TRUE(cap.flood >= 1u);
+    EXPECT_TRUE(cap.flood < 500u);
+    EXPECT_TRUE(cap.drop_notes >= 1u);
+    de_session_pool_stats st;
+    ASSERT_EQ(de_session_pool_get_stats(e.pool, "alpha", &st), DE_OK);
+    EXPECT_TRUE(st.log_dropped >= 4500u);
+    EXPECT_TRUE(st.log_records + st.log_dropped >= 5000u);
+    env_close(&e);
+    de_log_shutdown();
 }
 #endif
 

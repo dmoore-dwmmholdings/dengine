@@ -14,13 +14,16 @@
 # test_session_pool.c covers online mode (DENG-1087, DBE-R16): the session pool behind lobbies,
 # join tickets and leaderboards, playing tests/unit/session/count21_plugin.c linked in, and the
 # worker processes with tests/conformance/backend/crashing_plugin.c (DENG-1099, DBE-R17.AC3).
+# test_session_worker.c (DENG-1103) covers the worker LOG frame parser; the pool tests with
+# logging_plugin.c cover log records from worker processes reaching the parent log sinks.
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
                 test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c
-                test_secrets.c test_session_pool.c
+                test_secrets.c test_session_pool.c test_session_worker.c
+                logging_plugin.c
                 "${DE_ROOT_DIR}/tests/unit/session/count21_plugin.c"
                 "${DE_ROOT_DIR}/tests/conformance/backend/crashing_plugin.c"
                 backend_test_client.c backend_test_client.h

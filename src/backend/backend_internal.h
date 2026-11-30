@@ -531,10 +531,26 @@ de_result de__secret_keychain_read(const char *keychain_path, const char *name, 
 
 typedef struct de__sw de__sw;
 
+/* A log record of the worker process (DENG-1103). `message_len` 0 is a drop report only. */
+typedef struct de__sw_log {
+    de_log_level level;
+    u32 message_len;
+    u32 dropped; /* records dropped (by the child, or here) since the last call */
+    char category[32];
+    char message[513]; /* control bytes replaced by '?', at most 512 bytes */
+} de__sw_log;
+
+/* Parses and checks one LOG frame payload; false for a malformed one. Also the entry point of the
+ * session_worker fuzz target. */
+bool de__sw_log_parse(const void *data, u32 size, de__sw_log *out);
+
 typedef struct de__sw_events {
     de_result (*send)(void *user, u64 conn, const void *data, u32 size);
     void (*disconnect)(void *user, u64 conn);
     void (*report)(void *user, const de_session_report *report);
+    /* Optional. A worker log record, or the count of dropped ones (rate limit). Runs at once, in
+     * the order of the child's events. Needs de__sw_desc.forward_log. */
+    void (*log)(void *user, const de__sw_log *rec);
     void *user;
 } de__sw_events;
 
@@ -548,6 +564,7 @@ typedef struct de__sw_desc {
     de_session_desc session;
     const char *log_dir; /* NULL = no input logs */
     const char *log_prefix;
+    bool forward_log;    /* the child sends its DE_LOG records as LOG events (de__sw_events.log) */
     bool forward_clock;  /* log timestamps from each call's `now` instead of the system clock */
     u32 timeout_ms;      /* 0 = 10000 */
     u32 max_files;       /* the child's open-file cap */
@@ -562,6 +579,7 @@ de_result de__sw_disconnect(de__sw *w, u64 conn, i64 now);
 de_result de__sw_close(de__sw *w, u32 session_id, i64 now);
 de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now);
 bool de__sw_alive(const de__sw *w);
+u32 de__sw_log_rejected(const de__sw *w); /* malformed LOG frames received */
 int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 */
 int de__sw_exit_code(const de__sw *w); /* its exit code, or -1 */
 void de__sw_stop(de__sw *w);           /* asks the child to quit, waits, frees */

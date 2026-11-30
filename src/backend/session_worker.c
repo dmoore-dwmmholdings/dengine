@@ -18,7 +18,17 @@
  *
  * fork() copies the supervisor: the plug-in, the tenant config and the session template are
  * already in the child. The child uses only async-signal-safe-in-practice paths of its own host
- * (no de_log, no locks taken by other supervisor threads), and leaves with _exit().
+ * (no locks taken by other supervisor threads), and leaves with _exit().
+ *
+ * Log records (DENG-1103): the child's DE_LOG output does not go to its stderr.
+ * de__log_set_forward() makes each record a LOG frame to the supervisor, which writes it to its own log (and so to the
+ * pool's sinks) tagged with the worker index. A record is cut to SW_LOG_MSG_MAX bytes. The child
+ * lets through at most a burst of SW_LOG_CHILD_BURST records and then one per
+ * SW_LOG_CHILD_REFILL_MS; the others are dropped and counted, and the count goes to the supervisor
+ * before the next reply. The supervisor limits what it takes from a worker in the same way (twice
+ * the child's rate, so a well-behaved child is never cut), parses every LOG frame strictly
+ * (de__sw_log_parse) and drops what is malformed. A log record adds no data: it is what the
+ * logger already holds. When the socket is gone the child writes records to its stderr again.
  * POSIX only; on Windows de__sw_start() returns DE_ERR_UNSUPPORTED. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -28,9 +38,54 @@
 
 #include "backend_internal.h"
 
+#include "core/log_internal.h"
+
 #include <dengine/de_session.h>
 
 #include <string.h>
+
+/* The LOG frame (DENG-1103): this head, then `cat_len` category bytes, then `msg_len` message
+ * bytes, and nothing else. A frame with msg_len 0 only reports `dropped` records. */
+#define SW_LOG_MSG_MAX 512u
+#define SW_LOG_CAT_MAX 31u
+#define SW_LOG_CHILD_BURST 32u
+#define SW_LOG_CHILD_REFILL_MS 10u
+#define SW_LOG_PARENT_BURST 64u
+#define SW_LOG_PARENT_REFILL_MS 5u
+
+typedef struct sw_log_wire {
+    u8 level; /* de_log_level */
+    u8 cat_len;
+    u16 msg_len;
+    u32 dropped; /* records the child dropped since its last report */
+} sw_log_wire;
+
+/* Parses one LOG frame payload. False for anything malformed: a short or long frame, a level
+ * above DE_LOG_FATAL, a category over SW_LOG_CAT_MAX, a message over SW_LOG_MSG_MAX, a frame with
+ * neither a message nor a drop count. Control bytes in the text become '?' (a child cannot forge
+ * a log line). */
+bool de__sw_log_parse(const void *data, u32 size, de__sw_log *out) {
+    sw_log_wire h;
+    if (!data || !out || size < sizeof h)
+        return false;
+    memcpy(&h, data, sizeof h);
+    if ((u32)h.level > (u32)DE_LOG_FATAL || h.cat_len > SW_LOG_CAT_MAX ||
+        h.msg_len > SW_LOG_MSG_MAX || size != sizeof h + h.cat_len + h.msg_len ||
+        (h.msg_len == 0 && h.dropped == 0))
+        return false;
+    const u8 *p = (const u8 *)data + sizeof h;
+    for (u32 i = 0; i < h.cat_len; ++i)
+        out->category[i] = p[i] < 0x20u || p[i] == 0x7fu ? '?' : (char)p[i];
+    out->category[h.cat_len] = '\0';
+    p += h.cat_len;
+    for (u32 i = 0; i < h.msg_len; ++i)
+        out->message[i] = p[i] < 0x20u || p[i] == 0x7fu ? '?' : (char)p[i];
+    out->message[h.msg_len] = '\0';
+    out->message_len = h.msg_len;
+    out->level = (de_log_level)h.level;
+    out->dropped = h.dropped;
+    return true;
+}
 
 #if !defined(_WIN32)
 #include <errno.h>
@@ -58,8 +113,17 @@ enum {
     SW_EV_SEND = 0x81,
     SW_EV_DISCONNECT,
     SW_EV_REPORT,
-    SW_EV_REPLY
+    SW_EV_REPLY,
+    SW_EV_LOG
 };
+
+/* A token bucket on a monotonic millisecond clock: `burst` at the start, one more every
+ * `refill_ms`. */
+typedef struct sw_bucket {
+    i64 last;
+    u32 tokens;
+    bool started;
+} sw_bucket;
 
 #define SW_PAYLOAD_MAX (16u << 20)
 #define SW_TIMEOUT_DEFAULT_MS 10000u
@@ -87,6 +151,9 @@ typedef struct sw_report_wire {
 
 struct de__sw {
     const de_allocator *alloc;
+    sw_bucket log_bucket;
+    u32 log_lost;     /* log records dropped here, not yet reported to ev.log */
+    u32 log_rejected; /* malformed LOG frames */
     de__sw_events ev;
     u32 timeout_ms;
     pid_t pid;
@@ -138,6 +205,28 @@ static i64 mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool bucket_take(sw_bucket *b, i64 now, u32 burst, u32 refill_ms) {
+    if (!b->started) {
+        b->started = true;
+        b->tokens = burst;
+        b->last = now;
+    }
+    const i64 add = (now - b->last) / (i64)refill_ms;
+    if (add > 0) {
+        const bool full = add >= (i64)burst || b->tokens + (u32)add > burst;
+        b->tokens = full ? burst : b->tokens + (u32)add;
+        b->last += add * (i64)refill_ms;
+    }
+    if (!b->tokens)
+        return false;
+    --b->tokens;
+    return true;
+}
+
+static void sat_add(u32 *v, u32 n) {
+    *v = n > 0xffffffffu - *v ? 0xffffffffu : *v + n;
 }
 
 /* Waits until `fd` is ready for `events` or `deadline` (mono_ms) passes. deadline < 0 waits
@@ -211,7 +300,64 @@ static bool write_frame(int fd, u32 type, i64 now, const void *a, u32 a_size, co
 typedef struct sw_child {
     int fd;
     i64 now;
+    sw_bucket log_bucket;
+    u32 log_dropped; /* dropped since the last report to the supervisor */
+    bool log_gone;   /* a LOG frame could not be written: records go to stderr */
+    bool in_log;
 } sw_child;
+
+/* Writes one LOG frame. False when the socket is gone. */
+static bool child_log_frame(sw_child *c, de_log_level lvl, const char *cat, size_t cat_len,
+                            const char *msg, size_t msg_len, u32 dropped) {
+    u8 buf[sizeof(sw_log_wire) + SW_LOG_CAT_MAX + SW_LOG_MSG_MAX];
+    sw_log_wire h = {.level = (u8)lvl,
+                     .cat_len = (u8)cat_len,
+                     .msg_len = (u16)msg_len,
+                     .dropped = dropped};
+    memcpy(buf, &h, sizeof h);
+    memcpy(buf + sizeof h, cat, cat_len);
+    memcpy(buf + sizeof h + cat_len, msg, msg_len);
+    return write_frame(c->fd, SW_EV_LOG, c->now, buf, (u32)(sizeof h + cat_len + msg_len), NULL, 0,
+                       -1);
+}
+
+/* The forward hook of the child's logger (de__log_set_forward). */
+static void child_log(const de_log_record *rec, void *user) {
+    sw_child *c = (sw_child *)user;
+    if (c->in_log || c->log_gone) {
+        de__log_write_console(rec); /* the socket is gone (or a nested record): stderr */
+        return;
+    }
+    if (!bucket_take(&c->log_bucket, mono_ms(), SW_LOG_CHILD_BURST, SW_LOG_CHILD_REFILL_MS)) {
+        sat_add(&c->log_dropped, 1);
+        return;
+    }
+    c->in_log = true;
+    const char *cat = de_log_category_name(rec->category);
+    size_t cat_len = cat ? strlen(cat) : 0;
+    if (cat_len > SW_LOG_CAT_MAX)
+        cat_len = SW_LOG_CAT_MAX;
+    char msg[SW_LOG_MSG_MAX];
+    size_t n = rec->message.len;
+    if (n > SW_LOG_MSG_MAX) {
+        n = SW_LOG_MSG_MAX; /* cut, and say so */
+        memcpy(msg, rec->message.ptr, n - 3u);
+        memcpy(msg + n - 3u, "...", 3);
+    } else if (n) {
+        memcpy(msg, rec->message.ptr, n);
+    }
+    if (n == 0) { /* nothing to forward (an empty frame would read as a drop report) */
+        c->in_log = false;
+        return;
+    }
+    if (child_log_frame(c, rec->level, cat ? cat : "", cat_len, msg, n, c->log_dropped))
+        c->log_dropped = 0;
+    else {
+        c->log_gone = true;
+        de__log_write_console(rec);
+    }
+    c->in_log = false;
+}
 
 static void child_out(sw_child *c, u32 type, const void *a, u32 a_size, const void *b,
                       u32 b_size) {
@@ -267,6 +413,12 @@ static i64 child_clock(void *user) {
 }
 
 static void child_reply(sw_child *c, de_result r, u32 value) {
+    if (c->log_dropped && !c->log_gone) { /* the supervisor learns of the drops before the reply */
+        if (child_log_frame(c, DE_LOG_WARN, "", 0, "", 0, c->log_dropped))
+            c->log_dropped = 0;
+        else
+            c->log_gone = true;
+    }
     u8 msg[8 + 256];
     const i32 rc = (i32)r;
     memcpy(msg, &rc, 4);
@@ -310,6 +462,8 @@ static void sandbox_child(int keep_fd, u32 max_files) {
 static void child_main(const de__sw_desc *d, int fd) {
     sandbox_child(fd, d->max_files);
     sw_child c = {.fd = fd, .now = 0};
+    if (d->forward_log)
+        de__log_set_forward(child_log, &c);
     const de_allocator *a = d->alloc;
     de_session_log_files *logs = NULL;
     de_session_log_fn log_fn = NULL;
@@ -486,6 +640,34 @@ static void on_event(de__sw *w, u32 type, const u8 *p, u32 size) {
         w->ev.disconnect(w->ev.user, conn);
     } else if (type == SW_EV_REPORT && size >= sizeof(sw_report_wire)) {
         (void)pend_push(w, SW_EV_REPORT, p, size);
+    } else if (type == SW_EV_LOG && w->ev.log) {
+        de__sw_log l;
+        if (!de__sw_log_parse(p, size, &l)) {
+            ++w->log_rejected;
+            sat_add(&w->log_lost, 1);
+            return;
+        }
+        /* The child's own drop count always counts; its record only if the supervisor's rate
+         * limit allows it. */
+        sat_add(&w->log_lost, l.dropped);
+        if (l.message_len == 0)
+            return;
+        if (!bucket_take(&w->log_bucket, mono_ms(), SW_LOG_PARENT_BURST, SW_LOG_PARENT_REFILL_MS)) {
+            sat_add(&w->log_lost, 1);
+            return;
+        }
+        l.dropped = w->log_lost;
+        w->log_lost = 0;
+        w->ev.log(w->ev.user, &l);
+    }
+}
+
+/* Reports drops that no record carried. */
+static void flush_log_lost(de__sw *w) {
+    if (w->log_lost && w->ev.log) {
+        de__sw_log l = {.level = DE_LOG_WARN, .dropped = w->log_lost};
+        w->log_lost = 0;
+        w->ev.log(w->ev.user, &l);
     }
 }
 
@@ -586,6 +768,7 @@ static de_result sw_call(de__sw *w, u32 type, i64 now, const void *a, u32 a_size
         sw_kill(w);
         result = DE_FAIL(DE_ERR_IO, "worker process died or did not answer");
     }
+    flush_log_lost(w);
     run_pending(w);
     return result;
 }
@@ -686,6 +869,10 @@ bool de__sw_alive(const de__sw *w) {
     return w && !w->dead;
 }
 
+u32 de__sw_log_rejected(const de__sw *w) {
+    return w ? w->log_rejected : 0u;
+}
+
 int de__sw_signal(const de__sw *w) {
     return w && w->dead && WIFSIGNALED(w->status) ? WTERMSIG(w->status) : 0;
 }
@@ -784,6 +971,10 @@ de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now) {
 bool de__sw_alive(const de__sw *w) {
     (void)w;
     return false;
+}
+u32 de__sw_log_rejected(const de__sw *w) {
+    (void)w;
+    return 0;
 }
 int de__sw_signal(const de__sw *w) {
     (void)w;

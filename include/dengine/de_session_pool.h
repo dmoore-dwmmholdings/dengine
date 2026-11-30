@@ -159,6 +159,8 @@ typedef struct de_session_pool_stats {
     u32 results;      /**< sessions reported since the tenant was added */
     u32 crashes;      /**< workers that died or hung since the tenant was added */
     u32 restarts;     /**< workers restarted after a crash */
+    u32 log_records;  /**< log records of worker processes forwarded to the log (DENG-1103) */
+    u32 log_dropped;  /**< worker process log records dropped: rate limit or malformed frame */
 } de_session_pool_stats;
 
 /**
