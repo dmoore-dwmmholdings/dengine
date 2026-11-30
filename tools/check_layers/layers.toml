@@ -193,7 +193,7 @@ paths = ["src/services/*"]    # steam, crash, mods, save, bind
 name = "backend"
 band = "host"
 paths = ["src/backend"]       # the de_backend service core (DENG-938, DBE-R1)
-headers = ["de_backend.h", "de_backend_client.h"]
+headers = ["de_backend.h", "de_backend_client.h", "de_session.h"]
 
 # ---------------------------------------------------------------- groups
 # Members of a group may include each other in both directions and count as one node for

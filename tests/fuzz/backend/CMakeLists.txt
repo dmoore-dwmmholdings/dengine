@@ -4,7 +4,8 @@
 # parsers. DENG-941 (DBE-R34.AC1) adds http_head (request head parser and percent decoder), json
 # (JSON parser and writer round trip) and server_request (whole requests through routing, auth,
 # rate limits and handlers over an in-process connection). DENG-992 (DBE-R38) adds backup_parse
-# (backup config, key and encrypted backup stream). Each target runs its seed corpus under CTest (label `fuzz`); see cmake/DeTesting.cmake
+# (backup config, key and encrypted backup stream). DENG-942 (DBE-R16.AC1) adds session_messages
+# (client messages into the session host, with the count21 sample plug-in). Each target runs its seed corpus under CTest (label `fuzz`); see cmake/DeTesting.cmake
 # for real fuzzing with libFuzzer. Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_fuzz_target(NAME auth_parse SOURCES fuzz_auth_parse.c LIBS de_backend de_core de_platform
@@ -24,4 +25,8 @@ if(TARGET de_backend)
             target_include_directories(fuzz_${t} PRIVATE "${DE_ROOT_DIR}/src")
         endif()
     endforeach()
+    de_add_fuzz_target(NAME session_messages
+                       SOURCES fuzz_session_messages.c
+                               "${DE_ROOT_DIR}/tests/unit/session/count21_plugin.c"
+                       LIBS de_backend de_core de_platform CORPUS corpus/session_messages)
 endif()
