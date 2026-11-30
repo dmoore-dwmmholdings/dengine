@@ -166,3 +166,8 @@ if(TARGET de_ui)
   target_include_directories(test_ui_node_graph_bench PRIVATE "${DE_ROOT_DIR}/src")
  endif()
 endif()
+
+# DENG-1002: the IME event tracker and log ring of examples/ime_test (pure C, no engine libraries).
+if(EXISTS "${DE_ROOT_DIR}/examples/ime_test/ime_log.c")
+ de_add_test(NAME ui_ime_log SOURCES test_ime_log.c "${DE_ROOT_DIR}/examples/ime_test/ime_log.c" LABELS unit ui)
+endif()

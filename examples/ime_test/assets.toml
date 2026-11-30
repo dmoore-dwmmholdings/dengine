@@ -1,0 +1,9 @@
+# examples/ime_test: the font of the test surface (ASCII glyphs only: IME text is logged as code
+# points). The font is a copy of tests/data/fonts/latin/NotoSans.ttf, as in examples/flappy: the
+# iOS cook only reads files below the manifest's directory.
+[project]
+asset_root = "."
+version = 1
+
+[assets]
+"ime_test/font" = {type="font", source="fonts/NotoSans.ttf", mode="msdf", charset="ascii", em_px=48, px_range=6, page_size=1024}
