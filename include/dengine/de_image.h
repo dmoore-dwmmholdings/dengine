@@ -1,4 +1,5 @@
-/* de_image.h — runtime decode of user PNG and JPEG images (DENG-936, PFL-R87, PFL-R9).
+/* de_image.h — runtime decode of user PNG and JPEG images (DENG-936, PFL-R87, PFL-R9) and PNG
+ * encode (DENG-989).
  * SPEC.md §11.6, §12.1.
  *
  * Cooked textures (de_texture.h) come from the cooker. This header is for images that arrive at
@@ -170,6 +171,58 @@ typedef struct de_image_texture_desc {
  */
 DE_API de_result de_image_texture_create(de_gpu_device *gpu, const de_image *img,
                                          const de_image_texture_desc *desc, de_gpu_texture *out);
+
+/* ---- PNG encode (DENG-989) ------------------------------------------------------------------ */
+
+/** The pixel layout given to the PNG encoder. */
+typedef enum de_image_pixels {
+    DE_IMAGE_PIXELS_RGBA8 = 1, /**< 4 bytes per texel: R, G, B, A (straight alpha) */
+    DE_IMAGE_PIXELS_RGB8  = 2  /**< 3 bytes per texel: R, G, B */
+} de_image_pixels;
+
+/** Largest raw pixel data (height * row bytes) the encoder accepts: 1 GiB. */
+#define DE_IMAGE_ENCODE_MAX_BYTES (1ull << 30)
+
+/** PNG encode parameters. `(de_image_encode_desc){0}`: tight rows, heap allocator. */
+typedef struct de_image_encode_desc {
+    /** Bytes from the start of one row to the next. 0 = tight (width * bytes per texel). Must be
+     * at least the tight size. */
+    u64 row_pitch;
+    /** For the encoded bytes (de_image_encode_png only); NULL = de_heap_allocator(). */
+    const de_allocator *allocator;
+} de_image_encode_desc;
+
+/** An encoded PNG in memory. Free it with de_image_png_free. */
+typedef struct de_image_png {
+    u8 *data;                      /**< `size` bytes */
+    u64 size;
+    const de_allocator *allocator; /**< owns `data` */
+} de_image_png;
+
+/**
+ * Encodes `width * height` texels in layout `fmt` (rows top to bottom) as an 8-bit PNG, RGBA or
+ * RGB colour type. The colour is stored as given (the encoder does no colour conversion and
+ * writes no gamma or ICC chunk). `*out` is zeroed first and stays zeroed on failure; `pixels`
+ * is not kept. `desc` NULL = defaults. Any thread; no global state is changed.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL `pixels` or `out`, zero or oversized size, bad
+ *         `fmt`, `row_pitch` below the tight row size); DE_ERR_UNSUPPORTED (raw data over
+ *         DE_IMAGE_ENCODE_MAX_BYTES); DE_ERR_OUT_OF_MEMORY.
+ */
+DE_API de_result de_image_encode_png(const void *pixels, u32 width, u32 height, de_image_pixels fmt,
+                                     const de_image_encode_desc *desc, de_image_png *out);
+
+/**
+ * Like de_image_encode_png, written to the file at virtual path `vpath` (de_file_write_all_atomic:
+ * the file appears whole or not at all). `desc->allocator` is used for the scratch buffer.
+ * @return as de_image_encode_png (NULL `vpath` is DE_ERR_INVALID_ARGUMENT), and the file-system
+ *         errors (DE_ERR_IO, ...).
+ */
+DE_API de_result de_image_encode_png_file(const char *vpath, const void *pixels, u32 width,
+                                          u32 height, de_image_pixels fmt,
+                                          const de_image_encode_desc *desc);
+
+/** Frees the bytes of `png` and zeroes it. NULL and a zeroed value are ignored. */
+DE_API void de_image_png_free(de_image_png *png);
 
 DE_EXTERN_C_END
 #endif /* DE_IMAGE_H */
