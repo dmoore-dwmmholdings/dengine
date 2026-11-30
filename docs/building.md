@@ -346,6 +346,10 @@ signing provisions them for that team, with the entitlements (DENG-890,
 [`ios/signing.md`](ios/signing.md)). Simulator runs: `tools/ios/sim_run.sh`; device installs:
 `tools/ios/device_install.sh`; TestFlight: [`ios/testflight.md`](ios/testflight.md).
 
+**Game native code.** `de_ios_native()` adds a game's own Objective-C, Swift or C sources,
+frameworks, Info.plist keys and URL schemes to its app, and `de_native.h` lets game code call
+that code (DENG-988, [`ios/native-modules.md`](ios/native-modules.md)).
+
 #### iOS packaging (DENG-889)
 
 `de_add_game()` passes its `IOS_BUNDLE` arguments to `de_ios_bundle()`; other platforms ignore

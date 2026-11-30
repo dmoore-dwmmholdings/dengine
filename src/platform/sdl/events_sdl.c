@@ -2,6 +2,7 @@
  * input layer (SPEC §6, §17; DENG-245). */
 #include "platform/sdl/sdl_internal.h"
 
+#include "platform/native_internal.h"
 #include "platform/notify_internal.h"
 
 #include <string.h>
@@ -62,9 +63,15 @@ static bool de__translate(de__platform_sdl_state *st, const SDL_Event *ev, de_ap
         return true;
 
     case SDL_EVENT_DROP_FILE: {
+        const char *src = ev->drop.data ? ev->drop.data : "";
+#if defined(SDL_PLATFORM_IOS)
+        /* DENG-988: on iOS a drop is an opened URL (SDL's openURL and scene URL handlers). A game
+         * native module may take it (de_native.h); then the game does not see it. */
+        if (de__native_dispatch_open_url(src))
+            return false;
+#endif
         out->kind = DE_EV_DROP_FILE;
         out->window = de__platform_sdl_window_from_id(st, ev->drop.windowID);
-        const char *src = ev->drop.data ? ev->drop.data : "";
         size_t n = strlen(src) + 1;
         char *copy = (char *)de_arena_push(st->paths, n, 1);
         if (!copy) {

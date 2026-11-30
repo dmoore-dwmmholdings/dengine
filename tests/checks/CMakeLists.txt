@@ -40,6 +40,16 @@ add_test(NAME ios_resource_dirs
 set_tests_properties(ios_resource_dirs PROPERTIES LABELS check TIMEOUT 180
     SKIP_REGULAR_EXPRESSION "ios_resource_dirs: SKIPPED")
 
+# DENG-988: tools/ios/merge_plist.py (every host with Python), then de_ios_native() in a tiny
+# simulator app: Info.plist fragments, URL schemes, frameworks, ARC. Builds only, launches nothing.
+add_test(NAME ios_native_modules
+    COMMAND "${CMAKE_COMMAND}" "-DDE_ROOT_DIR=${DE_ROOT_DIR}"
+        "-DDE_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ios-native-modules"
+        "-DDE_GENERATOR_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_native.cmake")
+set_tests_properties(ios_native_modules PROPERTIES LABELS check TIMEOUT 180
+    SKIP_REGULAR_EXPRESSION "ios_native_modules: SKIPPED")
+
 # DENG-918: tools/ios/provision.sh's xcodebuild arguments (Xcode 27 needs -scheme with
 # -derivedDataPath). A dry run plus `xcodebuild -showBuildSettings`: no Apple account, device,
 # signing or network. macOS with Xcode only (skipped elsewhere).

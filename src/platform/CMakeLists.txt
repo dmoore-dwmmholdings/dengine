@@ -198,6 +198,25 @@ if(TARGET de_platform)
     endif()
 endif()
 
+# ---- Game native modules (DENG-988) ----
+# native_common.c (the registry and the dispatch) on every platform, headless included. The
+# backend is native_uikit.m (UIApplication notifications to the modules) on iOS and iPadOS, and
+# native_stub.c (no events) everywhere else. Games add their own native sources with
+# de_ios_native() (cmake/DeIos.cmake); opened URLs reach the modules from sdl/events_sdl.c.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE native_internal.h native_common.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE native_uikit.m)
+        set_source_files_properties(native_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_native_frameworks "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
+                                  "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_native_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_native_frameworks})
+    else()
+        target_sources(de_platform PRIVATE native_stub.c)
+    endif()
+endif()
+
 # ---- File watching (DENG-248) ----
 # watch_common.c (pending table, debounce, delivery) plus one backend per OS. Only Debug and
 # Dev builds watch; the sources compile to stubs (DE_ERR_UNSUPPORTED) in Release and Shipping.
