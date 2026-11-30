@@ -289,6 +289,9 @@ target_include_directories(de_cook_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
 target_link_libraries(de_cook_world PUBLIC de_cook_check
     PRIVATE de_cooker de_tp_meshoptimizer de_asset de_reflect de_core de_platform de_tp_tomlc17
     de_build_flags)
+# DENG-875: `--registry` checks the dump against this engine's own types (ECS built-ins, and the
+# render components where the render module exists; world_cells.c tests DE_HAS_RENDER).
+target_link_libraries(de_cook_world PRIVATE de_ecs "$<TARGET_NAME_IF_EXISTS:de_render>")
 set_source_files_properties(world_proxy.c TARGET_DIRECTORY de_cook_world
     PROPERTIES COMPILE_OPTIONS "${DE_DETERMINISTIC_FLAGS}")
 set_target_properties(de_cook_world PROPERTIES FOLDER "dengine/tools")

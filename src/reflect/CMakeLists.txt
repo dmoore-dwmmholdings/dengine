@@ -28,6 +28,9 @@ target_sources(de_reflect PRIVATE ser_binary_format.h ser_binary.c)
 # DENG-624: inspector hints beside the registry (de_field_hints_set / _get).
 target_sources(de_reflect PRIVATE hints.c)
 
+# DENG-875: the registry dump (de_type_registry_dump / _load_dump), docs/formats/registry_dump.md.
+target_sources(de_reflect PRIVATE registry_dump.c)
+
 # DENG-586: embed the reviewed Python runtime as separate short C literals (C11's 4095 limit).
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/debugger_lldb.py")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/debugger_lldb.py" _de_debugger_python)

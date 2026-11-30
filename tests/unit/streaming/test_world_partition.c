@@ -1350,3 +1350,132 @@ TEST_F(streaming, world_partition_packed, wp_fx) {
     de_asset_pack_unmount(f->s, "wpk:/out/small.dpak");
     EXPECT_EQ(de_asset_bundle_count(f->s), n_manifest);
 }
+
+/* ---- DENG-875: cross-cell references by type (--registry) --------------------------------------
+ * A registry dump of the fixture's registry (ECS built-ins, TXSlot, TXLink, TXNote) makes the
+ * cook match DE_FK_ENTITY fields by type: an integer scene ID is a reference too, nested ones
+ * are found, and a string field that holds a scene ID is not touched. A scene that names a
+ * field or component the dump does not know fails the cook as stale. */
+typedef struct TXNote {
+    char label[24];
+} TXNote;
+
+static const de_field_info k_xnote_fields[] = {
+    DE_FIELD(TXNote, label, DE_FK_STRING, DE_FIELD_DEFAULT),
+};
+
+#if defined(DE_STREAMING_HAS_WORLD_COOK)
+/* Writes wptmp:/xt/<name>/ (manifest and `scene`) and cooks it with --registry `reg` (a native
+ * path). The exit code; the output is in g_xref_out. */
+static int typed_cook(const char *name, const char *scene, const char *reg) {
+    char dir[64], path[96], native[512];
+    (void)snprintf(dir, sizeof dir, "wptmp:/xt/%s/assets/scenes", name);
+    if (de_dir_create(dir) != DE_OK)
+        return -1;
+    static const char manifest[] =
+        "[project]\nasset_root = \"assets\"\n"
+        "[assets]\n\"levels/xt\" = { type = \"scene\", source = \"scenes/xt.scene.toml\" }\n"
+        "[worlds.xt]\nscenes = [\"levels/xt\"]\n[worlds.xt.proxy]\nenabled = false\n";
+    (void)snprintf(path, sizeof path, "wptmp:/xt/%s/assets.toml", name);
+    if (de_file_write_all_atomic(path, manifest, sizeof manifest - 1) != DE_OK)
+        return -1;
+    (void)snprintf(path, sizeof path, "wptmp:/xt/%s/assets/scenes/xt.scene.toml", name);
+    if (de_file_write_all_atomic(path, scene, strlen(scene)) != DE_OK)
+        return -1;
+    (void)snprintf(native, sizeof native, "%s/xt/%s/assets.toml", TMP, name);
+    const char *argv[] = {native, "--world", "xt", "--registry", reg};
+    de_cook_io io = {xref_cook_sink, NULL};
+    g_xref_len = 0;
+    g_xref_out[0] = '\0';
+    return de_cook_world_main(5, argv, &io);
+}
+#endif
+
+TEST_F(streaming, world_cook_xref_by_type, wp_fx) {
+#if !DE_HAS_COOKER || !defined(DE_STREAMING_HAS_WORLD_COOK)
+    SKIP(NO_COOKER_MSG);
+#else
+    /* A world on the fixture's registry, for the ECS built-in types (as the game's host has). */
+    de_world *w = NULL;
+    ASSERT_EQ(de_world_create(&(de_world_desc){.allocator = &f->a_world, .types = f->reg}, &w),
+              DE_OK);
+    ASSERT_TRUE(DE_HANDLE_VALID(de_builtin_components(w).transform));
+    ASSERT_TRUE(
+        DE_HANDLE_VALID(de_type_register(f->reg, &DE_TYPE_DESC(TXSlot, 1, k_xslot_fields))));
+    ASSERT_TRUE(
+        DE_HANDLE_VALID(de_type_register(f->reg, &DE_TYPE_DESC(TXLink, 1, k_xlink_fields))));
+    ASSERT_TRUE(
+        DE_HANDLE_VALID(de_type_register(f->reg, &DE_TYPE_DESC(TXNote, 1, k_xnote_fields))));
+    mount_once("wptmp", TMP, DE_MOUNT_WRITABLE);
+    ASSERT_EQ(de_dir_create("wptmp:/xt"), DE_OK);
+    de_mem_writer mw;
+    de_mem_writer_init(&mw, NULL);
+    de_writer wr = de_writer_from_mem(&mw);
+    ASSERT_EQ(de_type_registry_dump(f->reg, &wr), DE_OK);
+    ASSERT_EQ(de_file_write_all_atomic("wptmp:/xt/registry.toml", mw.data, mw.size), DE_OK);
+    de_mem_writer_free(&mw);
+    de_world_destroy(w);
+    const char *reg = TMP "/xt/registry.toml";
+
+    /* A (0x300, cell (0, 0)) references B (0x301 = 769, cell (1, 0)) as an integer, through a
+     * nested slot and a peer; its TXNote.label holds B's ID as text, which is not a reference. */
+    static const char scene[] =
+        "[entity.0x0000000000000300.DeTransform]\nposition = [100.0, 100.0, 0.0]\n"
+        "[entity.0x0000000000000300.TXLink]\ntarget = 769\ntag = 1\n"
+        "peers = [0, \"0x301\"]\nslots = [{ who = 0 }, { who = 769 }]\n"
+        "[entity.0x0000000000000300.TXNote]\nlabel = \"0x0000000000000301\"\n"
+        "[entity.0x0000000000000301.DeTransform]\nposition = [400.0, 100.0, 0.0]\n"
+        "[entity.0x0000000000000301.TXLink]\ntarget = \"0x300\"\ntag = 2\n";
+    const int rc = typed_cook("ok", scene, reg);
+    if (rc != DE_COOK_EXIT_OK)
+        printf("%s", g_xref_out);
+    ASSERT_EQ(rc, DE_COOK_EXIT_OK);
+    EXPECT_TRUE(strstr(g_xref_out, "TXLink.target of entity 0x0000000000000300 in cell (0, 0) "
+                                   "references entity 0x0000000000000301 in cell (1, 0)") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "TXLink.peers[1] of entity 0x0000000000000300") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "TXLink.slots[1].who of entity 0x0000000000000300") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "TXLink.target of entity 0x0000000000000301") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "TXNote") == NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "4 cross-cell references") != NULL);
+    void *data = NULL;
+    u64 size = 0;
+    ASSERT_EQ(de_file_read_all("wptmp:/xt/ok/assets/worlds/xt/cell_0_0.scene.toml",
+                               de_heap_allocator(), &data, &size),
+              DE_OK);
+    const char *cell = (const char *)data;
+    EXPECT_TRUE(strstr(cell, "target = 0\n") != NULL);                   /* integer, nulled */
+    EXPECT_TRUE(strstr(cell, "label = \"0x0000000000000301\"") != NULL); /* not an entity */
+    EXPECT_TRUE(strstr(cell, "769") == NULL);
+    EXPECT_TRUE(strstr(cell, "0x301") == NULL);
+    DE_FREE(de_heap_allocator(), data, size + 1);
+    ASSERT_EQ(de_file_read_all("wptmp:/xt/ok/assets/worlds/xt/xref_0_0.xref", de_heap_allocator(),
+                               &data, &size),
+              DE_OK);
+    de__xref_view xv;
+    ASSERT_TRUE(de__xref_parse(data, size, &xv));
+    EXPECT_EQ(xv.ref_count, 3u);
+    DE_FREE(de_heap_allocator(), data, size + 1);
+
+    /* Stale dumps: a field the type does not have, a component the dump does not know. */
+    static const char extra_field[] =
+        "[entity.0x0000000000000300.DeTransform]\nposition = [100.0, 100.0, 0.0]\n"
+        "[entity.0x0000000000000300.TXLink]\ntarget = 769\nowner = 769\n";
+    EXPECT_EQ(typed_cook("field", extra_field, reg), DE_COOK_EXIT_ERRORS);
+    EXPECT_TRUE(strstr(g_xref_out, "owner") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "stale") != NULL);
+    static const char extra_comp[] =
+        "[entity.0x0000000000000300.DeTransform]\nposition = [100.0, 100.0, 0.0]\n"
+        "[entity.0x0000000000000300.TXNew]\nwho = 769\n";
+    EXPECT_EQ(typed_cook("comp", extra_comp, reg), DE_COOK_EXIT_ERRORS);
+    EXPECT_TRUE(strstr(g_xref_out, "TXNew") != NULL);
+    EXPECT_TRUE(strstr(g_xref_out, "stale") != NULL);
+
+    /* A dump that is not there, or that another engine version wrote. */
+    EXPECT_EQ(typed_cook("none", scene, TMP "/xt/missing.toml"), DE_COOK_EXIT_USAGE);
+    static const char old[] = "format = \"dengine-registry\"\nformat_version = 999\n"
+                              "registry_hash = \"0x0\"\n";
+    ASSERT_EQ(de_file_write_all_atomic("wptmp:/xt/old.toml", old, sizeof old - 1), DE_OK);
+    EXPECT_EQ(typed_cook("old", scene, TMP "/xt/old.toml"), DE_COOK_EXIT_ERRORS);
+    EXPECT_TRUE(strstr(g_xref_out, "regenerate") != NULL);
+#endif
+}
