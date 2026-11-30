@@ -567,4 +567,8 @@ enum { DE_BACKEND_CRASH_PASS = 0, DE_BACKEND_CRASH_FAIL = 1, DE_BACKEND_CRASH_SK
 int de_backend_conformance_crash_isolation(const de_backend_conformance_plugins_desc *d, u32 seats,
                                            char *detail, size_t cap);
 
+/* The HTTP server of a session host service (session_service.c, DENG-1089), for tests. */
+struct de_session_service;
+de_backend_server *de__session_service_server(struct de_session_service *s);
+
 #endif /* DE_BACKEND_INTERNAL_H */

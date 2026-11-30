@@ -69,6 +69,11 @@
 # encrypted UDP connection layer and reliable-ordered channel (include/dengine/de_session_net.h),
 # for LAN and online clients. It needs the net module (OPTIONAL_DEPS net, `#if DE_HAS_NET`);
 # without it the create functions return DE_ERR_UNSUPPORTED.
+#
+# Session host service (DENG-1089, DBE-R16): session_service.c reads the `de-session-host` config
+# file and composes the backend (auth, tenancy, lobbies, leaderboards), the plug-ins, the pool and
+# one UDP socket into one headless process (include/dengine/de_session_service.h), run by
+# service.c's loop. It adds only GET /v1/_session_health. tools/session_host is the executable.
 set(_de_backend_secret_defs "")
 if(WIN32)
     set(_de_backend_os win32)
@@ -130,6 +135,7 @@ de_add_module(
         session_log.c
         session_loopback.c
         session_pool.c
+        session_service.c
         session_worker.c
         session_udp.c
         sock_${_de_backend_os}.c

@@ -1,0 +1,10 @@
+database = "d.db"
+signing_key_file = "s.key"
+connect_key_file = "c.key"
+public_address = "127.0.0.1:7777"
+log_dir = "logs"
+[[tenant]]
+id = "alpha"
+plugin = "p.so"
+pool_size = 2
+grace_policy = "bot"
