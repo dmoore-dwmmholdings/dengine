@@ -149,3 +149,9 @@ if(TARGET test_window AND APPLE AND NOT DE_HEADLESS)
     set_source_files_properties(window_cocoa.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(test_window PRIVATE "$<LINK_LIBRARY:FRAMEWORK,AppKit>")
 endif()
+
+# DENG-1111: the address choice and format of the DNS-SD backends (no system API, no multicast).
+de_add_test(NAME mdns_address SOURCES test_mdns_address.c LIBS de_platform de_net)
+if(TARGET test_mdns_address)
+    target_include_directories(test_mdns_address PRIVATE "${DE_ROOT_DIR}/src")
+endif()

@@ -144,6 +144,16 @@ TEST(session_lan, request_codec) {
     ASSERT_EQ(de_session_lan_request_encode("[fe80::1]:9", NULL, m, sizeof m, &n), DE_OK);
     ASSERT_EQ(de_session_lan_request_decode(m, n, &r), DE_OK);
     EXPECT_STREQ(r.player_name, "");
+    /* DENG-1111: a link-local IPv6 address with a numeric scope id. */
+    ASSERT_EQ(de_session_lan_request_encode("[fe80::1%4]:7777", "Ana", m, sizeof m, &n), DE_OK);
+    ASSERT_EQ(de_session_lan_request_decode(m, n, &r), DE_OK);
+    EXPECT_STREQ(r.address, "[fe80::1%4]:7777");
+    const char *scoped_bad[] = {"[fe80::1%]:9", "[fe80::1%en0]:9", "[%4]:9", "[fe80::1%4%5]:9",
+                                "[fe80::1%4x]:9", "[fe80::1%99999999999]:9", "fe80::1%4:9",
+                                "1.2.3.4%4:9", "[1.2.3.4%4]:9"};
+    for (u32 i = 0; i < sizeof scoped_bad / sizeof scoped_bad[0]; ++i)
+        EXPECT_EQ(de_session_lan_request_encode(scoped_bad[i], "x", m, sizeof m, &n),
+                  DE_ERR_INVALID_ARGUMENT);
 
     const char *bad[] = {"",           "127.0.0.1",   "127.0.0.1:0", "127.0.0.1:65536",
                          "host:80",    "[::1]",       "[::1:80",     "::1:80",

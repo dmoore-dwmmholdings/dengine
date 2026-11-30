@@ -4,8 +4,10 @@
  * kDNSServiceFlagsShareConnection). poll() reads that connection's socket with a zero timeout and
  * runs DNSServiceProcessResult, so every dns_sd callback, and so every de_mdns event, runs on the
  * polling thread. A browse result is resolved (DNSServiceResolve: host name, port, TXT record) and
- * then the host name is looked up (DNSServiceGetAddrInfo, IPv4) before FOUND is delivered. Both
- * lookups stop after the first answer. */
+ * then the host name is looked up (DNSServiceGetAddrInfo, IPv4 and IPv6) before FOUND is
+ * delivered. Both lookups stop after the answer. An IPv4 answer is delivered at once. IPv6 answers
+ * are kept for DE__MDNS_V6_WAIT_MS, so an IPv4 address that follows wins; then the best one is
+ * delivered (global or ULA before link-local, DENG-1111, de__mdns_pick_address). */
 #include "platform/mdns_internal.h"
 
 #include <arpa/inet.h>
@@ -15,10 +17,13 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/select.h>
+#include <time.h>
 
 #define DE__MDNS_ADVERTS 8
 #define DE__MDNS_BROWSES 8
 #define DE__MDNS_INSTANCES 64
+#define DE__MDNS_V6_CANDS 6
+#define DE__MDNS_V6_WAIT_MS 300
 
 typedef struct de__mdns_advert {
     u64 id;
@@ -42,6 +47,9 @@ typedef struct de__mdns_instance {
     DNSServiceRef resolve, addr;
     u16 port; /* host order */
     u16 txt_len;
+    u8 v6_count;
+    u64 v6_due_ms; /* when the IPv6 candidates are delivered */
+    de__mdns_ip v6[DE__MDNS_V6_CANDS];
     u8 txt[DE_MDNS_TXT_MAX];
 } de__mdns_instance;
 
@@ -75,26 +83,75 @@ static void de__mdns_free_instance(de__mdns_instance *in) {
     memset(in, 0, sizeof *in);
 }
 
-static void DNSSD_API de__mdns_on_addr(DNSServiceRef ref, DNSServiceFlags flags, uint32_t ifindex,
-                                       DNSServiceErrorType err, const char *host,
-                                       const struct sockaddr *sa, uint32_t ttl, void *ctx) {
-    (void)ref, (void)flags, (void)ifindex, (void)host, (void)ttl;
-    de__mdns_instance *in = ctx;
-    if (err != kDNSServiceErr_NoError || sa == NULL || sa->sa_family != AF_INET)
-        return;
-    const struct sockaddr_in *v4 = (const struct sockaddr_in *)(const void *)sa;
-    const u8 *b = (const u8 *)&v4->sin_addr;
+static u64 de__mdns_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000u + (u64)ts.tv_nsec / 1000000u;
+}
+
+/* Stops the address lookup and delivers FOUND with `ip`. */
+static void de__mdns_deliver(de__mdns_instance *in, const de__mdns_ip *ip) {
     char address[DE_MDNS_ADDRESS_MAX];
-    snprintf(address, sizeof address, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], in->port);
     if (in->addr != NULL)
         DNSServiceRefDeallocate(in->addr);
     in->addr = NULL;
+    in->v6_count = 0;
+    if (!de__mdns_format_address(ip, in->port, address, sizeof address))
+        return;
     de__mdns_browse *br = de__mdns_find_browse(in->sys, in->browse_id);
     if (br == NULL)
         return;
     in->found = true;
     de_mdns_event ev = {DE_MDNS_FOUND, in->name, address, in->txt, in->txt_len};
     br->fn(br->fn_user, &ev);
+}
+
+static void DNSSD_API de__mdns_on_addr(DNSServiceRef ref, DNSServiceFlags flags, uint32_t ifindex,
+                                       DNSServiceErrorType err, const char *host,
+                                       const struct sockaddr *sa, uint32_t ttl, void *ctx) {
+    (void)ref, (void)flags, (void)host, (void)ttl;
+    de__mdns_instance *in = ctx;
+    if (err != kDNSServiceErr_NoError || sa == NULL || in->found)
+        return;
+    de__mdns_ip ip;
+    memset(&ip, 0, sizeof ip);
+    if (sa->sa_family == AF_INET) {
+        ip.family = 4;
+        memcpy(ip.addr, &((const struct sockaddr_in *)(const void *)sa)->sin_addr, 4);
+        if (de__mdns_ip_rank(&ip) == 0)
+            return;
+        de__mdns_deliver(in, &ip);
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)(const void *)sa;
+        ip.family = 6;
+        memcpy(ip.addr, &v6->sin6_addr, 16);
+        ip.scope = v6->sin6_scope_id != 0 ? (u32)v6->sin6_scope_id : (u32)ifindex;
+        if (ip.addr[0] == 0xfe && (ip.addr[1] & 0xc0) == 0x80) {
+            ip.addr[2] = 0; /* the BSD stack may keep the interface index in the address */
+            ip.addr[3] = 0;
+        } else {
+            ip.scope = 0;
+        }
+        if (de__mdns_ip_rank(&ip) == 0 || in->v6_count >= DE__MDNS_V6_CANDS)
+            return;
+        if (in->v6_count == 0)
+            in->v6_due_ms = de__mdns_now_ms() + DE__MDNS_V6_WAIT_MS;
+        in->v6[in->v6_count++] = ip;
+    }
+}
+
+/* Delivers the IPv6 candidates whose wait is over. */
+static void de__mdns_flush_v6(de__mdns_sys *s) {
+    u64 now = de__mdns_now_ms();
+    for (u32 i = 0; i < DE__MDNS_INSTANCES; i++) {
+        de__mdns_instance *in = &s->inst[i];
+        de__mdns_ip best;
+        if (in->browse_id == 0 || in->v6_count == 0 || in->found || now < in->v6_due_ms)
+            continue;
+        if (de__mdns_pick_address(in->v6, in->v6_count, &best))
+            de__mdns_deliver(in, &best);
+        in->v6_count = 0;
+    }
 }
 
 static void DNSSD_API de__mdns_on_resolve(DNSServiceRef ref, DNSServiceFlags flags,
@@ -113,8 +170,8 @@ static void DNSSD_API de__mdns_on_resolve(DNSServiceRef ref, DNSServiceFlags fla
         memcpy(in->txt, txt, txt_len);
     in->addr = in->sys->conn;
     if (DNSServiceGetAddrInfo(&in->addr, kDNSServiceFlagsShareConnection, ifindex,
-                              kDNSServiceProtocol_IPv4, host, de__mdns_on_addr,
-                              in) != kDNSServiceErr_NoError)
+                              kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6, host,
+                              de__mdns_on_addr, in) != kDNSServiceErr_NoError)
         in->addr = NULL;
     /* The resolve has done its job; it is released with the instance (not from inside its own
      * callback). */
@@ -266,10 +323,11 @@ static void de__mdns_poll(void *user) {
         FD_SET(fd, &set);
         struct timeval tv = {0, 0};
         if (select(fd + 1, &set, NULL, NULL, &tv) <= 0)
-            return;
+            break;
         if (DNSServiceProcessResult(s->conn) != kDNSServiceErr_NoError)
-            return;
+            break;
     }
+    de__mdns_flush_v6(s);
 }
 
 static void de__mdns_destroy(void *user) {

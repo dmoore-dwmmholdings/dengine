@@ -129,6 +129,15 @@ Run each pass twice: once with the Mac as host and once with the Windows PC as h
    code: the host needs a new code (a restart of the probe, or `de_session_lan_host_new_code()` in
    a game).
 
+10. Optional, an IPv6-only LAN (DENG-1111). Use a network or a test router with no IPv4 (or turn
+    off IPv4 on both devices: macOS System Settings, Network, Details, TCP/IP, "Configure IPv4: Off";
+    Windows adapter properties, untick "Internet Protocol Version 4"). Run steps 1, 2 and 4 again.
+    Expect `FOUND ... address=[<IPv6>]:<port>` instead of an IPv4 address. A global or ULA address
+    (`[2001:db8::5]:<port>`) is used if the host has one. Otherwise expect a link-local address with
+    the interface number: `[fe80::1%4]:<port>`. Step 4 must still print `JOINED seat=1
+    authenticated=1`. On a dual-stack LAN the address stays IPv4 (step 2 above). Record the
+    address that `FOUND` printed.
+
 ## Recording the result
 
 Comment on DENG-1088 with, for each direction (Mac host and Windows host): the OS versions, pass
