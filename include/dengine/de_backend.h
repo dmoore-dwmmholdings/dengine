@@ -294,7 +294,8 @@ typedef struct de_backend_route_desc {
     de_backend_method method;
     de_backend_scope scope;
     /** Segments after the scope prefix, `{name}` for a parameter: "profiles/{id}". A public
-     * route's first segment starts with `_` (and is not `_admin`). */
+     * route's first segment starts with `_` (and is not `_admin`). An account-scope route may use
+     * "" for `/v1/account` itself. */
     const char *pattern;
     u32 max_body_bytes; /**< 0 = the tenant's limit, else limits.max_body_bytes */
     de_backend_handler_fn handler;
@@ -793,6 +794,19 @@ typedef struct de_backend_ratelimit_stats {
 DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
                                            de_backend_ratelimit_stats *out);
 
+/* ---------- Secret files (DENG-956, Disegno DBE-R31) ---------- */
+
+/**
+ * Reads a secret (a signing key, an admin token) from a file that only the service account can
+ * read. Refuses (DE_ERR_INVALID_ARGUMENT) a symbolic link, a file that is not regular, a file
+ * not owned by the effective user, or one with any group or other permission bits (use mode
+ * 600), so the service will not start on a leaky deployment. Writes at most `cap` bytes to `out`
+ * and the length to `*len`, without trailing newlines. Errors name the path, never the content.
+ * On Windows there is no ACL check yet, so this fails with DE_ERR_UNSUPPORTED: use the OS
+ * secret store there.
+ */
+DE_API de_result de_backend_secret_file_read(const char *path, u8 *out, u32 cap, u32 *len);
+
 /* ---------- Multi-tenancy (DENG-949, Disegno DBE-R10, DBE-R11, DBE-R12, DBE-R41) ---------- */
 
 /*
@@ -833,6 +847,20 @@ DE_API void de_backend_ratelimit_get_stats(const de_backend_ratelimit *rl,
  *   PUT|DELETE /v1/{tenant}/roles/{account_id}/{role}   tenant admin only; 204
  * A role grant answers 404 account_not_found for an account that has not signed in to this
  * tenant, whatever it holds elsewhere (DBE-R10.AC3).
+ *
+ * Player data rights (DENG-956, DBE-R43, DBE-R44; any signed-in account, about itself only):
+ *   GET    /v1/{tenant}/me/export     {"tenant","account_id","exported_at","roles","data":{...}}:
+ *                                     only this account's records in this tenant
+ *   DELETE /v1/{tenant}/me            204; deletes this account's records in this tenant and its
+ *                                     sessions there. A later sign-in gets a fresh, empty profile.
+ *   GET    /v1/account/export         {"exported_at","account","credentials","operator",
+ *                                     "tenants":{id:{"roles","data"}}}: every tenant's records,
+ *                                     no secrets or token bodies
+ *   DELETE /v1/account                204; deletes the account everywhere and revokes every token
+ *                                     at once. The same credential then creates a new, empty
+ *                                     account. 409 operator_account for an operator.
+ * Each request and each completion writes an audit record. Modules give the per-account parts
+ * through account_export_fn and account_purge_fn in de_backend_tenant_data_desc.
  *
  * Tenant data stays inside its tenant (DBE-R10, DBE-R41): handlers read and write it only through
  * de_backend_request_prepare(), which binds the request's tenant as ?1, and blobs live under
@@ -895,7 +923,9 @@ typedef struct de_backend_tenant_section_desc {
 DE_API de_result de_backend_tenancy_add_section(de_backend_tenancy *tc,
                                                 const de_backend_tenant_section_desc *desc);
 
-/** Tenant data that a module keeps (DBE-R41): exported, then purged when a tenant is removed. */
+/** Tenant data that a module keeps (DBE-R41): exported, then purged when a tenant is removed.
+ * Every source also exports and deletes one account's records in one tenant, for the player's
+ * own export and deletion (DBE-R43, DBE-R44); all four functions are required. */
 typedef struct de_backend_tenant_data_desc {
     const char *name; /**< the key under "data" in an export */
     /** Writes exactly one JSON value with the tenant's data. */
@@ -903,6 +933,15 @@ typedef struct de_backend_tenant_data_desc {
     /** Deletes the tenant's data; runs inside the removal's transaction. */
     de_result (*purge_fn)(de_backend_db *db, const char *tenant, void *user);
     void *user;
+    /** Writes exactly one JSON value with every record of `account_id` in `tenant`, and nothing
+     * of other accounts or tenants. No token or secret values. */
+    de_result (*account_export_fn)(de_backend_db *db, const char *tenant, i64 account_id,
+                                   de_backend_jw *jw, void *user);
+    /** Deletes the personal data of `account_id` in `tenant`; runs inside the deletion's
+     * transaction. `whole_account` is true when the deployment account goes too (DBE-R44), so
+     * records kept only to hold the account to tenant rules (bans) may go as well. */
+    de_result (*account_purge_fn)(de_backend_db *db, const char *tenant, i64 account_id,
+                                  bool whole_account, void *user);
 } de_backend_tenant_data_desc;
 
 DE_API de_result de_backend_tenancy_add_data(de_backend_tenancy *tc,
@@ -1075,8 +1114,12 @@ DE_API de_result de_backend_admin_http_send(void *user, const char *method, cons
  * Tenant config section "content" (de_backend_tenancy):
  *   "content": {"types": {"<type>": {"states": ["private","link_shared","public"],
  *                                    "review": ["public"], "max_version_bytes": 1048576,
- *                                    "rating": "any"|"hook"|"off"}}}
- * A type left out keeps the defaults of its registration.
+ *                                    "rating": "any"|"hook"|"off"}},
+ *               "deleted_user_content": "remove"|"keep"}
+ * A type left out keeps the defaults of its registration. "deleted_user_content" (DBE-R43,
+ * DBE-R44) says what happens to a deleted account's link-shared and public items: "remove" (the
+ * default) deletes them; "keep" leaves them with no owner. Private items, ratings, pins and
+ * notices are always deleted, and the account's reports lose their reporter.
  *
  * Tenant config section "hooks" (DBE-R25, DBE-R23):
  *   "hooks": {"timeout_ms": 1..60000, "memory_bytes": 65536..1073741824,

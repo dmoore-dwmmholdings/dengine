@@ -161,6 +161,9 @@ static const de_backend_migration k_content_migrations[] = {
         "CREATE TABLE content_hook_config(tenant TEXT PRIMARY KEY, timeout_ms INTEGER,"
         " memory_bytes INTEGER, publish_default INTEGER, module TEXT,"
         " session_plugin TEXT) STRICT;"},
+    /* DENG-956: what a player's deletion does to their published items (DBE-R43). */
+    {3, "CREATE TABLE content_privacy_config(tenant TEXT PRIMARY KEY,"
+        " keep_published INTEGER NOT NULL) STRICT;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -481,6 +484,20 @@ static bool rating_from(const de_backend_json *v, rating_mode *out) {
     return true;
 }
 
+/* "deleted_user_content": what a player's deletion does to their shared items (DBE-R43). */
+static bool keep_from(const de_backend_json *v, bool *keep) {
+    if (!v || de_backend_json_type_of(v) != DE_BACKEND_JSON_STRING)
+        return false;
+    const de_str s = de_backend_json_string(v);
+    if (de_str_eq(s, DE_STR("remove")))
+        *keep = false;
+    else if (de_str_eq(s, DE_STR("keep")))
+        *keep = true;
+    else
+        return false;
+    return true;
+}
+
 static void cfg_error(de_backend_config_errors *errs, de_str type, const char *field,
                       const char *msg) {
     char path[96];
@@ -503,8 +520,14 @@ static void section_validate(const char *tenant, const de_backend_json *value,
         return;
     }
     for (u32 i = 0; i < de_backend_json_count(value); ++i) {
-        if (!de_str_eq(de_backend_json_key_at(value, i), DE_STR("types")))
-            cfg_error(errs, none, NULL, "unknown key (only \"types\")");
+        const de_str key = de_backend_json_key_at(value, i);
+        bool keep = false;
+        if (de_str_eq(key, DE_STR("deleted_user_content"))) {
+            if (!keep_from(de_backend_json_at(value, i), &keep))
+                cfg_error(errs, none, "deleted_user_content", "must be \"remove\" or \"keep\"");
+        } else if (!de_str_eq(key, DE_STR("types"))) {
+            cfg_error(errs, none, NULL, "unknown key (only \"types\" and \"deleted_user_content\")");
+        }
     }
     const de_backend_json *types = de_backend_json_get(value, "types");
     if (!types)
@@ -557,6 +580,15 @@ static de_result section_apply(const char *tenant, const de_backend_json *value,
     de_backend_content *c = user;
     const de_str t = de_str_from_cstr(tenant);
     DE_TRY(tq(c->db, "DELETE FROM content_type_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(c->db, "DELETE FROM content_privacy_config WHERE tenant = ?1", t, NULL, 0, NULL,
+              NULL));
+    bool keep = false;
+    if (value && keep_from(de_backend_json_get(value, "deleted_user_content"), &keep)) {
+        const arg k[] = {AI(keep ? 1 : 0)};
+        DE_TRY(tq(c->db,
+                  "INSERT INTO content_privacy_config(tenant, keep_published) VALUES(?1,?2)", t,
+                  k, 1, NULL, NULL));
+    }
     const de_backend_json *types = value ? de_backend_json_get(value, "types") : NULL;
     for (u32 i = 0; types && i < de_backend_json_count(types); ++i) {
         const de_backend_json *tv = de_backend_json_at(types, i);
@@ -583,6 +615,9 @@ static void section_remove(const char *tenant, void *user) {
     de_backend_content *c = user;
     if (tq(c->db, "DELETE FROM content_type_config WHERE tenant = ?1", de_str_from_cstr(tenant),
            NULL, 0, NULL, NULL) != DE_OK)
+        de_error_clear();
+    if (tq(c->db, "DELETE FROM content_privacy_config WHERE tenant = ?1",
+           de_str_from_cstr(tenant), NULL, 0, NULL, NULL) != DE_OK)
         de_error_clear();
 }
 
@@ -1137,10 +1172,11 @@ typedef struct table_dump {
     const char *types; /* one per column: i integer, t text, b blob (base64url), f real */
 } table_dump;
 
+/* `args` bind at ?2... (the account, for a player's own export). */
 static de_result dump_table(de_backend_content *c, de_backend_db *db, de_str tenant,
-                            de_backend_jw *jw, const table_dump *t) {
+                            const arg *args, u32 nargs, de_backend_jw *jw, const table_dump *t) {
     de_backend_stmt *st = NULL;
-    DE_TRY(tstmt(db, t->sql, tenant, NULL, 0, &st));
+    DE_TRY(tstmt(db, t->sql, tenant, args, nargs, &st));
     de_backend_jw_key(jw, de_str_from_cstr(t->key));
     de_backend_jw_array_begin(jw);
     de_result r = DE_OK;
@@ -1235,7 +1271,7 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
     const de_str t = de_str_from_cstr(tenant);
     de_backend_jw_object_begin(jw);
     for (u32 i = 0; i < sizeof tables / sizeof tables[0]; ++i)
-        DE_TRY(dump_table(c, db, t, jw, &tables[i]));
+        DE_TRY(dump_table(c, db, t, NULL, 0, jw, &tables[i]));
     de_backend_jw_object_end(jw);
     return DE_OK;
 }
@@ -1252,7 +1288,108 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     DE_TRY(tq(db, "DELETE FROM content_version WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_hook_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(
+        tq(db, "DELETE FROM content_privacy_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     return tq(db, "DELETE FROM content_type_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
+}
+
+/* ---------- One player's data: export and deletion (DBE-R43, DBE-R44) ---------- */
+
+static de_result account_export(de_backend_db *db, const char *tenant, i64 account,
+                                de_backend_jw *jw, void *user) {
+    de_backend_content *c = user;
+    static const table_dump tables[] = {
+        {"items",
+         "SELECT id, type, title, description, tags, state, latest, listed_version, created_at,"
+         " updated_at, metadata FROM content_item WHERE tenant = ?1 AND owner = ?2 ORDER BY id",
+         "id,type,title,description,tags,state,latest,listed_version,created_at,updated_at,"
+         "metadata",
+         "ittttiiiiit"},
+        {"versions",
+         "SELECT v.item_id, v.version, v.hash, v.size, v.changelog, v.published, v.created_at,"
+         " v.data FROM content_version v JOIN content_item i ON i.id = v.item_id"
+         " WHERE v.tenant = ?1 AND i.tenant = ?1 AND i.owner = ?2 ORDER BY v.item_id, v.version",
+         "item_id,version,hash,size,changelog,published,created_at,data", "iititiib"},
+        {"ratings",
+         "SELECT item_id, stars, review, at FROM content_rating WHERE tenant = ?1"
+         " AND account_id = ?2 ORDER BY item_id",
+         "item_id,stars,review,at", "iiti"},
+        {"reports",
+         "SELECT id, item_id, version, reason, note, status, created_at FROM moderation_queue"
+         " WHERE tenant = ?1 AND reporter = ?2 ORDER BY id",
+         "id,item_id,version,reason,note,status,created_at", "iiittti"},
+        {"notices",
+         "SELECT id, item_id, kind, reason, at FROM content_notice WHERE tenant = ?1"
+         " AND account_id = ?2 ORDER BY id",
+         "id,item_id,kind,reason,at", "iitti"},
+        {"ban",
+         "SELECT reason, at FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2",
+         "reason,at", "ti"},
+    };
+    const arg args[] = {AI(account)};
+    const de_str t = de_str_from_cstr(tenant);
+    de_backend_jw_object_begin(jw);
+    for (u32 i = 0; i < sizeof tables / sizeof tables[0]; ++i)
+        DE_TRY(dump_table(c, db, t, args, 1, jw, &tables[i]));
+    de_backend_jw_object_end(jw);
+    return DE_OK;
+}
+
+/*
+ * Deletes a player's content in one tenant. Their link-shared and public items stay when the
+ * tenant's "deleted_user_content" is "keep", with owner 0 ("deleted user"); every other item of
+ * theirs goes with its versions, pins, ratings, reports and notices. Their ratings, reviews and
+ * notices go; reports they filed stay for the moderators without the reporter or note. A tenant
+ * ban stays on a per-tenant deletion (deleting is no way out of a ban) and goes with the whole
+ * account. Moderation audit rows (ids only) stay.
+ */
+static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
+                               void *user) {
+    (void)user;
+    const de_str t = de_str_from_cstr(tenant);
+    const arg a[] = {AI(account)};
+    i64 keep = 0;
+    bool found = false;
+    DE_TRY(tq(db, "SELECT keep_published FROM content_privacy_config WHERE tenant = ?1", t, NULL,
+              0, &keep, &found));
+    if (found && keep == 1) {
+        const arg k[] = {AI(account), AI(DE_BACKEND_LISTING_LINK_SHARED),
+                         AI(DE_BACKEND_LISTING_PUBLIC)};
+        DE_TRY(tq(db,
+                  "UPDATE content_item SET owner = 0 WHERE tenant = ?1 AND owner = ?2"
+                  " AND state IN (?3, ?4)",
+                  t, k, 3, NULL, NULL));
+    }
+    DE_TRY(tq(db,
+              "DELETE FROM content_pin WHERE tenant = ?1 AND item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2)",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM content_rating WHERE tenant = ?1 AND (account_id = ?2 OR item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2))",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM moderation_queue WHERE tenant = ?1 AND item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2)",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "UPDATE moderation_queue SET reporter = NULL, note = '' WHERE tenant = ?1"
+              " AND reporter = ?2",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM content_notice WHERE tenant = ?1 AND (account_id = ?2 OR item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2))",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db,
+              "DELETE FROM content_version WHERE tenant = ?1 AND item_id IN"
+              " (SELECT id FROM content_item WHERE tenant = ?1 AND owner = ?2)",
+              t, a, 1, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1 AND owner = ?2", t, a, 1, NULL,
+              NULL));
+    if (whole)
+        DE_TRY(tq(db, "DELETE FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2", t, a, 1,
+                  NULL, NULL));
+    return DE_OK;
 }
 
 /* ---------- Bans ---------- */
@@ -3319,7 +3456,14 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         r = de_backend_tenancy_add_section(c->tc, &hooks);
     }
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc data = {"content", data_export, data_purge, c};
+        const de_backend_tenant_data_desc data = {
+            .name = "content",
+            .export_fn = data_export,
+            .purge_fn = data_purge,
+            .user = c,
+            .account_export_fn = account_export,
+            .account_purge_fn = account_purge,
+        };
         r = de_backend_tenancy_add_data(c->tc, &data);
     }
     const u32 version_body =

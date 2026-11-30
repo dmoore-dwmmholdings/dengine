@@ -1674,6 +1674,16 @@ de_result de__auth_tenant_export(de_backend_db *db, const char *tenant, de_backe
     return r;
 }
 
+/* Keeps the highest family id so it is not handed out again (see sign_in). */
+static de_result raise_family_floor(de_backend_db *db) {
+    return q(db,
+             "INSERT INTO auth_meta(key, value) SELECT 'family_floor', CAST(max(id) AS TEXT)"
+             " FROM auth_family WHERE true HAVING max(id) IS NOT NULL"
+             " ON CONFLICT(key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER),"
+             " CAST(excluded.value AS INTEGER)) AS TEXT)",
+             NULL, 0, NULL, 0, NULL);
+}
+
 de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *user) {
     (void)user;
     const arg args[] = {AC(tenant)};
@@ -1683,13 +1693,125 @@ de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *use
              "DELETE FROM auth_refresh WHERE family_id IN"
              " (SELECT id FROM auth_family WHERE tenant = ?1)",
              args, 1, NULL, 0, NULL));
-    /* Keep the highest family id so it is not handed out again (see sign_in). */
-    DE_TRY(q(db,
-             "INSERT INTO auth_meta(key, value) SELECT 'family_floor', CAST(max(id) AS TEXT)"
-             " FROM auth_family WHERE true HAVING max(id) IS NOT NULL"
-             " ON CONFLICT(key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER),"
-             " CAST(excluded.value AS INTEGER)) AS TEXT)",
-             NULL, 0, NULL, 0, NULL));
+    DE_TRY(raise_family_floor(db));
     DE_TRY(q(db, "DELETE FROM auth_family WHERE tenant = ?1", args, 1, NULL, 0, NULL));
     return q(db, "DELETE FROM account_tenant WHERE tenant = ?1", args, 1, NULL, 0, NULL);
+}
+
+/* ---------- One player's data (DBE-R43, DBE-R44) ---------- */
+
+/* Writes the rows of `sql` as an array of objects; `types` holds i or t per column. */
+static de_result dump_rows(de_backend_db *db, const char *sql, const arg *args, u32 n,
+                           const char *const *cols, const char *types, de_backend_jw *jw) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(db, sql, &st));
+    de_result r = bind_args(st, args, n);
+    de_backend_jw_array_begin(jw);
+    bool row = r == DE_OK;
+    while (r == DE_OK && row) {
+        r = de_backend_stmt_step(st, &row);
+        if (r != DE_OK || !row)
+            break;
+        de_backend_jw_object_begin(jw);
+        for (u32 c = 0; types[c]; ++c) {
+            de_backend_jw_key(jw, de_str_from_cstr(cols[c]));
+            if (de_backend_stmt_column_is_null(st, c))
+                de_backend_jw_null(jw);
+            else if (types[c] == 'i')
+                de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, c));
+            else
+                de_backend_jw_string(jw, de_backend_stmt_column_text(st, c));
+        }
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_array_end(jw);
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+de_result de__auth_account_tenant_export(de_backend_db *db, const char *tenant, i64 account,
+                                         de_backend_jw *jw, void *user) {
+    (void)user;
+    const arg args[] = {AI(account), AC(tenant)};
+    i64 first_seen = 0;
+    bool found = false;
+    DE_TRY(q(db, "SELECT first_seen FROM account_tenant WHERE account_id = ?1 AND tenant = ?2",
+             args, 2, &first_seen, 1, &found));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("first_seen"));
+    if (found)
+        de_backend_jw_i64(jw, first_seen);
+    else
+        de_backend_jw_null(jw);
+    /* Sessions by id and dates only: refresh token hashes are secrets (DBE-R44.AC1). */
+    de_backend_jw_key(jw, DE_STR("sessions"));
+    static const char *const cols[] = {"id", "created_at", "revoked_at"};
+    DE_TRY(dump_rows(db,
+                     "SELECT id, created_at, revoked_at FROM auth_family WHERE account_id = ?1"
+                     " AND tenant = ?2 ORDER BY id",
+                     args, 2, cols, "iii", jw));
+    de_backend_jw_object_end(jw);
+    return DE_OK;
+}
+
+/* Signs the account out of one tenant and drops its link there: its refresh tokens and sessions
+ * go at once, so its tokens there are refused on the next request. The next sign-in starts
+ * fresh (DBE-R43.AC3). */
+de_result de__auth_account_tenant_purge(de_backend_db *db, const char *tenant, i64 account,
+                                        bool whole, void *user) {
+    (void)whole;
+    (void)user;
+    const arg args[] = {AI(account), AC(tenant)};
+    DE_TRY(q(db,
+             "DELETE FROM auth_refresh WHERE family_id IN (SELECT id FROM auth_family"
+             " WHERE account_id = ?1 AND tenant = ?2)",
+             args, 2, NULL, 0, NULL));
+    DE_TRY(raise_family_floor(db));
+    DE_TRY(q(db, "DELETE FROM auth_family WHERE account_id = ?1 AND tenant = ?2", args, 2, NULL,
+             0, NULL));
+    return q(db, "DELETE FROM account_tenant WHERE account_id = ?1 AND tenant = ?2", args, 2,
+             NULL, 0, NULL);
+}
+
+de_result de__auth_account_export(de_backend_db *db, i64 account, de_backend_jw *jw) {
+    const arg args[] = {AI(account)};
+    i64 created = 0;
+    bool found = false;
+    DE_TRY(q(db, "SELECT created_at FROM account WHERE id = ?1", args, 1, &created, 1, &found));
+    de_backend_jw_key(jw, DE_STR("account"));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("id"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("created_at"));
+    de_backend_jw_i64(jw, found ? created : 0);
+    de_backend_jw_object_end(jw);
+    /* Provider and link date only: the subject is the provider's id for the player and stays
+     * out, like every secret (DBE-R44). */
+    de_backend_jw_key(jw, DE_STR("credentials"));
+    static const char *const cols[] = {"provider", "linked_at"};
+    return dump_rows(db,
+                     "SELECT provider, linked_at FROM account_credential WHERE account_id = ?1"
+                     " ORDER BY id",
+                     args, 1, cols, "ti", jw);
+}
+
+/* Deletes the account deployment-wide: every token is refused on its next use, every credential
+ * is unlinked (so it signs in as a new, empty account), and the account row keeps only its id
+ * and dates, marked deleted (DBE-R44.AC2, AC3). Runs inside the caller's transaction. */
+de_result de__auth_account_delete(de_backend_db *db, i64 account, i64 now) {
+    const arg args[] = {AI(account)};
+    DE_TRY(q(db,
+             "DELETE FROM auth_refresh WHERE family_id IN (SELECT id FROM auth_family"
+             " WHERE account_id = ?1)",
+             args, 1, NULL, 0, NULL));
+    DE_TRY(raise_family_floor(db));
+    DE_TRY(q(db, "DELETE FROM auth_family WHERE account_id = ?1", args, 1, NULL, 0, NULL));
+    DE_TRY(q(db, "DELETE FROM account_credential WHERE account_id = ?1", args, 1, NULL, 0, NULL));
+    DE_TRY(q(db, "DELETE FROM account_tenant WHERE account_id = ?1", args, 1, NULL, 0, NULL));
+    const arg del[] = {AI(now), AI(account)};
+    DE_TRY(q(db, "UPDATE account SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL", del, 2,
+             NULL, 0, NULL));
+    const arg ev[] = {AI(now), AI(account), AC("account_deleted")};
+    return q(db, "INSERT INTO auth_audit(at, account_id, event) VALUES(?1,?2,?3)", ev, 3, NULL, 0,
+             NULL);
 }

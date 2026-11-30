@@ -57,6 +57,8 @@ struct de_backend_call {
     bool done;
     bool sign_in;
     bool needs_auth;
+    bool account_scope; /* /v1/account/... instead of /v1/{tenant}/... */
+    bool forget_tokens; /* a 2xx reply signs the client out (account deletion) */
     char method[8];
     char path[URL_MAX];
     char idem[33];
@@ -405,6 +407,11 @@ static void url_of(const de_backend_client *c, const char *path, char *url, size
     snprintf(url, cap, "%s/v1/%s/%s", c->base, c->tenant, path);
 }
 
+/* /v1/account itself for an empty path, else /v1/account/{path}. */
+static void account_url_of(const de_backend_client *c, const char *path, char *url, size_t cap) {
+    snprintf(url, cap, "%s/v1/account%s%s", c->base, path[0] ? "/" : "", path);
+}
+
 static void set_online(de_backend_client *c, bool on) {
     de_mutex_lock(&c->lock);
     c->online = on;
@@ -501,7 +508,10 @@ static void run_call(void *user) {
     de_backend_call *call = user;
     de_backend_client *c = call->c;
     char url[URL_MAX * 2 + 64];
-    url_of(c, call->path, url, sizeof url);
+    if (call->account_scope)
+        account_url_of(c, call->path, url, sizeof url);
+    else
+        url_of(c, call->path, url, sizeof url);
     char auth[TOKEN_MAX + 16];
     bool refreshed = false;
     u32 backoff = c->backoff_ms;
@@ -552,6 +562,8 @@ static void run_call(void *user) {
                 call->result.error = DE_BACKEND_CLIENT_OK;
                 if (call->sign_in && !take_tokens(c, call->result.body))
                     call->result.error = DE_BACKEND_CLIENT_PROTOCOL;
+                if (call->forget_tokens)
+                    de_backend_client_sign_out(c);
                 break;
             }
             fill_error(call, call->result.body);
@@ -613,8 +625,21 @@ static bool path_ok(const char *p) {
     return true;
 }
 
+typedef struct call_opts {
+    bool account_scope;
+    bool forget_tokens;
+} call_opts;
+
+static de_result start_opts(de_backend_client *c, const char *method, const char *path,
+                            de_str body, bool sign_in, call_opts opts, de_backend_call **out);
+
 static de_result start(de_backend_client *c, const char *method, const char *path, de_str body,
                        bool sign_in, de_backend_call **out) {
+    return start_opts(c, method, path, body, sign_in, (call_opts){false, false}, out);
+}
+
+static de_result start_opts(de_backend_client *c, const char *method, const char *path,
+                            de_str body, bool sign_in, call_opts opts, de_backend_call **out) {
     const de_allocator *a = c->alloc;
     de_backend_call *call = DE_NEW(a, de_backend_call, c->tag);
     if (!call)
@@ -626,6 +651,8 @@ static de_result start(de_backend_client *c, const char *method, const char *pat
     call->refs = 2;
     call->sign_in = sign_in;
     call->needs_auth = !sign_in;
+    call->account_scope = opts.account_scope;
+    call->forget_tokens = opts.forget_tokens;
     snprintf(call->method, sizeof call->method, "%s", method);
     snprintf(call->path, sizeof call->path, "%s", path);
     call->reply_cap = c->max_reply;
@@ -696,6 +723,30 @@ de_result de_backend_client_call(de_backend_client *c, const char *method, const
                        "de_backend_client_call: a method (GET, POST, PUT, PATCH, DELETE) and a "
                        "relative path are required");
     return start(c, method, path, body, false, out);
+}
+
+de_result de_backend_account_export(de_backend_client *c, de_backend_data_scope scope,
+                                    de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_export: NULL out");
+    *out = NULL;
+    if (!c || (scope != DE_BACKEND_DATA_TENANT && scope != DE_BACKEND_DATA_ACCOUNT))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_export: bad arguments");
+    const bool account = scope == DE_BACKEND_DATA_ACCOUNT;
+    return start_opts(c, "GET", account ? "export" : "me/export", (de_str){NULL, 0}, false,
+                      (call_opts){account, false}, out);
+}
+
+de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope scope,
+                                    de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_delete: NULL out");
+    *out = NULL;
+    if (!c || (scope != DE_BACKEND_DATA_TENANT && scope != DE_BACKEND_DATA_ACCOUNT))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_delete: bad arguments");
+    const bool account = scope == DE_BACKEND_DATA_ACCOUNT;
+    return start_opts(c, "DELETE", account ? "" : "me", (de_str){NULL, 0}, false,
+                      (call_opts){account, true}, out);
 }
 
 bool de_backend_call_done(const de_backend_call *call) {

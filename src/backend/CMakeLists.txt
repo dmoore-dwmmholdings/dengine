@@ -61,6 +61,7 @@ de_add_module(
         game_config.c
         dev.c
         client.c
+        secrets.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND

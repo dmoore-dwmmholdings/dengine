@@ -245,6 +245,21 @@ static de_result notes_purge(de_backend_db *db, const char *tenant, void *user) 
     return r;
 }
 
+/* Notes belong to the tenant, not to a player: nothing to export or delete per account. */
+static de_result notes_account_export(de_backend_db *db, const char *tenant, i64 account,
+                                      de_backend_jw *jw, void *user) {
+    (void)db, (void)tenant, (void)account, (void)user;
+    de_backend_jw_array_begin(jw);
+    de_backend_jw_array_end(jw);
+    return DE_OK;
+}
+
+static de_result notes_account_purge(de_backend_db *db, const char *tenant, i64 account,
+                                     bool whole, void *user) {
+    (void)db, (void)tenant, (void)account, (void)whole, (void)user;
+    return DE_OK;
+}
+
 /* A module section: "game": {"motd": "..."}. */
 static char g_motd[64];
 static void game_validate(const char *tenant, const de_backend_json *v,
@@ -349,7 +364,13 @@ static void env_build(env *e, const char *db_path) {
                                  "CREATE TABLE IF NOT EXISTS notes(tenant TEXT NOT NULL,"
                                  " account_id INTEGER NOT NULL, text TEXT NOT NULL)"),
               DE_OK);
-    const de_backend_tenant_data_desc notes = {"notes", notes_export, notes_purge, NULL};
+    const de_backend_tenant_data_desc notes = {
+        .name = "notes",
+        .export_fn = notes_export,
+        .purge_fn = notes_purge,
+        .account_export_fn = notes_account_export,
+        .account_purge_fn = notes_account_purge,
+    };
     ASSERT_EQ(de_backend_tenancy_add_data(e->tc, &notes), DE_OK);
     de_backend_route_desc r = {0};
     r.scope = DE_BACKEND_SCOPE_TENANT;

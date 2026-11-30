@@ -112,6 +112,7 @@ struct de_task_system; /* de_task.h */
     X(NOT_HOST, "not_host") \
     X(NOT_OWNER, "not_owner") \
     X(NOT_SEATED, "not_seated") \
+    X(OPERATOR_ACCOUNT, "operator_account") \
     X(OPERATOR_REQUIRED, "operator_required") \
     X(OUT_OF_MEMORY, "out_of_memory") \
     X(OWN_ACCOUNT, "own_account") \
@@ -260,6 +261,27 @@ DE_API de_result de_backend_client_call(de_backend_client *c, const char *method
                                         const char *path, de_str body, de_backend_call **out);
 /** Forgets the tokens and clears the store (no network). */
 DE_API void de_backend_client_sign_out(de_backend_client *c);
+
+/** Which data a player's export or deletion covers (DBE-R43, DBE-R44). */
+typedef enum de_backend_data_scope {
+    DE_BACKEND_DATA_TENANT,  /**< this game only: /v1/{tenant}/me */
+    DE_BACKEND_DATA_ACCOUNT, /**< the whole account, every game: /v1/account */
+} de_backend_data_scope;
+
+/**
+ * Starts an export of the signed-in player's data: GET /v1/{tenant}/me/export or
+ * GET /v1/account/export. The reply is one JSON archive; give the client a `max_reply_bytes`
+ * that fits it. Never blocks.
+ */
+DE_API de_result de_backend_account_export(de_backend_client *c, de_backend_data_scope scope,
+                                           de_backend_call **out);
+/**
+ * Starts a deletion of the signed-in player's data: DELETE /v1/{tenant}/me (this game only; the
+ * account and other games stay) or DELETE /v1/account (the account, its credentials and every
+ * game's data). A 204 reply signs the client out. Never blocks.
+ */
+DE_API de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope scope,
+                                           de_backend_call **out);
 
 typedef struct de_backend_call_result {
     de_backend_client_error error; /**< DE_BACKEND_CLIENT_OK for a 2xx reply */

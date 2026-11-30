@@ -185,10 +185,12 @@ typedef struct table_dump {
     const char *types; /* one per column: i integer, t text, b blob (base64url) */
 } table_dump;
 
-static inline de_result play_dump(const de_allocator *alloc, u32 tag, de_backend_db *db,
-                                  de_str tenant, de_backend_jw *jw, const table_dump *t) {
+/* Dumps one table; `args` bind at ?2... (the account for a player's own export, DBE-R43). */
+static inline de_result play_dump_args(const de_allocator *alloc, u32 tag, de_backend_db *db,
+                                       de_str tenant, const arg *args, u32 n, de_backend_jw *jw,
+                                       const table_dump *t) {
     de_backend_stmt *st = NULL;
-    DE_TRY(tstmt(db, t->sql, tenant, NULL, 0, &st));
+    DE_TRY(tstmt(db, t->sql, tenant, args, n, &st));
     de_backend_jw_key(jw, de_str_from_cstr(t->key));
     de_backend_jw_array_begin(jw);
     de_result r = DE_OK;
@@ -232,6 +234,24 @@ static inline de_result play_dump(const de_allocator *alloc, u32 tag, de_backend
     de_backend_jw_array_end(jw);
     de_backend_stmt_finalize(st);
     return r;
+}
+
+static inline de_result play_dump(const de_allocator *alloc, u32 tag, de_backend_db *db,
+                                  de_str tenant, de_backend_jw *jw, const table_dump *t) {
+    return play_dump_args(alloc, tag, db, tenant, NULL, 0, jw, t);
+}
+
+/* Writes one object with `n` tables of `account` in `tenant` (each SQL binds it at ?2). */
+static inline de_result play_dump_account(const de_allocator *alloc, u32 tag, de_backend_db *db,
+                                          const char *tenant, i64 account, de_backend_jw *jw,
+                                          const table_dump *tables, u32 n) {
+    const arg args[] = {AI(account)};
+    const de_str t = de_str_from_cstr(tenant);
+    de_backend_jw_object_begin(jw);
+    for (u32 i = 0; i < n; ++i)
+        DE_TRY(play_dump_args(alloc, tag, db, t, args, 1, jw, &tables[i]));
+    de_backend_jw_object_end(jw);
+    return DE_OK;
 }
 
 /* Adds tenant-scope routes with `user`. */

@@ -314,6 +314,28 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     return tq(db, "DELETE FROM lb_board WHERE tenant = ?1", t, NULL, 0, NULL, NULL);
 }
 
+/* One player's scores (DBE-R43, DBE-R44). */
+static de_result account_export(de_backend_db *db, const char *tenant, i64 account,
+                                de_backend_jw *jw, void *user) {
+    de_backend_leaderboards *lb = user;
+    static const table_dump tables[] = {
+        {"scores",
+         "SELECT board, content_item, period, score, at FROM lb_score"
+         " WHERE tenant = ?1 AND account_id = ?2 ORDER BY board, content_item, period, at",
+         "board,content_item,period,score,at", "tiiii"},
+    };
+    return play_dump_account(lb->alloc, lb->tag, db, tenant, account, jw, tables, 1);
+}
+
+static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
+                               void *user) {
+    (void)whole;
+    (void)user;
+    const arg args[] = {AI(account)};
+    return tq(db, "DELETE FROM lb_score WHERE tenant = ?1 AND account_id = ?2",
+              de_str_from_cstr(tenant), args, 1, NULL, NULL);
+}
+
 /* ---------- Trusted API ---------- */
 
 de_result de_backend_leaderboards_submit(de_backend_leaderboards *lb, const char *tenant,
@@ -625,7 +647,14 @@ de_result de_backend_leaderboards_create(de_backend_server *srv,
         r = de_backend_tenancy_add_section(lb->tc, &sec);
     }
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc data = {"leaderboards", data_export, data_purge, lb};
+        const de_backend_tenant_data_desc data = {
+            .name = "leaderboards",
+            .export_fn = data_export,
+            .purge_fn = data_purge,
+            .user = lb,
+            .account_export_fn = account_export,
+            .account_purge_fn = account_purge,
+        };
         r = de_backend_tenancy_add_data(lb->tc, &data);
     }
     const play_route routes[] = {

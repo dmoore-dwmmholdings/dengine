@@ -884,7 +884,8 @@ de_result de_backend_tenancy_add_section(de_backend_tenancy *tc,
 
 de_result de_backend_tenancy_add_data(de_backend_tenancy *tc,
                                       const de_backend_tenant_data_desc *d) {
-    if (!tc || !d || !d->name || !valid_key(d->name) || !d->export_fn || !d->purge_fn)
+    if (!tc || !d || !d->name || !valid_key(d->name) || !d->export_fn || !d->purge_fn ||
+        !d->account_export_fn || !d->account_purge_fn)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenancy_add_data: bad data source");
     for (u32 i = 0; i < tc->data_count; ++i) {
         if (strcmp(tc->data[i].name, d->name) == 0)
@@ -1236,6 +1237,226 @@ static void h_delete(de_backend_request *req, de_backend_response *resp, void *u
     de_backend_respond_empty(resp, 204);
 }
 
+/* ---------- A player's own data: export and deletion (DBE-R43, DBE-R44) ---------- */
+
+/* The account's roles in `tenant`, as an array of {role, granted_at}. */
+static de_result write_own_roles(de_backend_tenancy *tc, de_backend_jw *jw, const char *tenant,
+                                 i64 account) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_tenant_prepare(tc->db,
+                                     "SELECT role, granted_at FROM tenant_role"
+                                     " WHERE tenant = ?1 AND account_id = ?2 ORDER BY role",
+                                     de_str_from_cstr(tenant), &st));
+    de_result r = de_backend_stmt_bind_i64(st, 2, account);
+    de_backend_jw_array_begin(jw);
+    for (;;) {
+        bool row = false;
+        if (r == DE_OK)
+            r = de_backend_stmt_step(st, &row);
+        if (r != DE_OK || !row)
+            break;
+        de_backend_jw_object_begin(jw);
+        de_backend_jw_key(jw, DE_STR("role"));
+        de_backend_jw_string(jw, de_backend_stmt_column_text(st, 0));
+        de_backend_jw_key(jw, DE_STR("granted_at"));
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 1));
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_array_end(jw);
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+/* {"roles": [...], "data": {source: ...}} of the account in one tenant, into the open object. */
+static de_result write_own_tenant(de_backend_tenancy *tc, de_backend_jw *jw, const char *tenant,
+                                  i64 account) {
+    de_backend_jw_key(jw, DE_STR("roles"));
+    DE_TRY(write_own_roles(tc, jw, tenant, account));
+    de_backend_jw_key(jw, DE_STR("data"));
+    de_backend_jw_object_begin(jw);
+    for (u32 i = 0; i < tc->data_count; ++i) {
+        de_backend_jw_key(jw, de_str_from_cstr(tc->data[i].name));
+        DE_TRY(tc->data[i].d.account_export_fn(tc->db, tenant, account, jw, tc->data[i].d.user));
+    }
+    de_backend_jw_object_end(jw);
+    return DE_OK;
+}
+
+/* Deletes the account's data in one tenant: every source's purge, its roles there and its
+ * cached Idempotency-Key replies. Runs inside the caller's transaction. */
+static de_result purge_own_tenant(de_backend_tenancy *tc, const char *tenant, i64 account,
+                                  bool whole) {
+    for (u32 i = 0; i < tc->data_count; ++i)
+        DE_TRY(tc->data[i].d.account_purge_fn(tc->db, tenant, account, whole,
+                                              tc->data[i].d.user));
+    const arg args[] = {AC(tenant), AI(account)};
+    DE_TRY(q(tc->db, "DELETE FROM tenant_role WHERE tenant = ?1 AND account_id = ?2", args, 2,
+             NULL, NULL));
+    return q(tc->db, "DELETE FROM de_idempotency WHERE tenant = ?1 AND account_id = ?2", args, 2,
+             NULL, NULL);
+}
+
+static bool own_principal(de_backend_request *req, de_backend_response *resp,
+                          de_backend_principal *p) {
+    if (de_backend_auth_principal(req, p))
+        return true;
+    fail(resp, 401, "unauthenticated", "sign in first");
+    return false;
+}
+
+/* GET /v1/{tenant}/me/export: everything the player has in this tenant (DBE-R43.AC1). */
+static void h_me_export(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    de_backend_principal p;
+    if (!own_principal(req, resp, &p))
+        return;
+    char id[TENANT_ID_MAX + 1];
+    (void)to_cstr(de_backend_request_tenant(req), id, sizeof id);
+    if (audit(tc, p.account_id, id, "account_export", NULL) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("tenant"));
+    de_backend_jw_cstr(jw, id);
+    de_backend_jw_key(jw, DE_STR("account_id"));
+    de_backend_jw_i64(jw, p.account_id);
+    de_backend_jw_key(jw, DE_STR("exported_at"));
+    de_backend_jw_i64(jw, now_s(tc));
+    if (write_own_tenant(tc, jw, id, p.account_id) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    de_backend_jw_object_end(jw);
+}
+
+/* DELETE /v1/{tenant}/me: deletes the player's data in this tenant at once. The deployment
+ * account and other tenants stay; the next sign-in here starts a fresh profile (DBE-R43). The
+ * request is audited before the work, the completion inside it (DBE-R43.AC4). */
+static void h_me_delete(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    de_backend_principal p;
+    if (!own_principal(req, resp, &p))
+        return;
+    char id[TENANT_ID_MAX + 1];
+    (void)to_cstr(de_backend_request_tenant(req), id, sizeof id);
+    if (audit(tc, p.account_id, id, "account_delete_requested", NULL) != DE_OK ||
+        de_backend_db_begin(tc->db) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    if (purge_own_tenant(tc, id, p.account_id, false) != DE_OK ||
+        audit(tc, p.account_id, id, "account_deleted", NULL) != DE_OK ||
+        de_backend_db_commit(tc->db) != DE_OK) {
+        fail_db(tc, resp, true);
+        return;
+    }
+    de_backend_respond_empty(resp, 204);
+}
+
+/* GET /v1/account/export: the account, its linked providers (no secrets) and its data in every
+ * tenant it signed in to or holds a role in (DBE-R44.AC1). */
+static void h_account_export(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    de_backend_principal p;
+    if (!own_principal(req, resp, &p))
+        return;
+    if (audit(tc, p.account_id, NULL, "account_export", NULL) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    bool op = false;
+    de_result r = operator_check(p.account_id, &op, tc);
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("exported_at"));
+    de_backend_jw_i64(jw, now_s(tc));
+    if (r == DE_OK)
+        r = de__auth_account_export(tc->db, p.account_id, jw);
+    de_backend_jw_key(jw, DE_STR("operator"));
+    de_backend_jw_bool(jw, op);
+    de_backend_jw_key(jw, DE_STR("tenants"));
+    de_backend_jw_object_begin(jw);
+    const u32 n = de_backend_server_tenant_count(tc->srv);
+    for (u32 i = 0; r == DE_OK && i < n; ++i) {
+        de_backend_tenant_info info;
+        if (de_backend_server_tenant_info(tc->srv, i, &info) != DE_OK) {
+            de_error_clear();
+            continue;
+        }
+        bool linked = false, role = false;
+        const arg args[] = {AI(p.account_id), AC(info.id)};
+        r = de__auth_account_in_tenant(tc->auth, p.account_id, info.id, &linked);
+        if (r == DE_OK && !linked)
+            r = q(tc->db, "SELECT 1 FROM tenant_role WHERE account_id = ?1 AND tenant = ?2", args,
+                  2, NULL, &role);
+        if (r != DE_OK || (!linked && !role))
+            continue;
+        de_backend_jw_key(jw, de_str_from_cstr(info.id));
+        de_backend_jw_object_begin(jw);
+        r = write_own_tenant(tc, jw, info.id, p.account_id);
+        de_backend_jw_object_end(jw);
+    }
+    de_backend_jw_object_end(jw);
+    de_backend_jw_object_end(jw);
+    if (r != DE_OK)
+        fail_db(tc, resp, false);
+}
+
+/* DELETE /v1/account: deletes the account deployment-wide. Every token is refused on its next
+ * use, every credential is unlinked and the account's data goes in every tenant (DBE-R44). A
+ * deployment operator is refused: another operator removes the grant first, so a deployment
+ * never loses its last operator this way. */
+static void h_account_delete(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    de_backend_principal p;
+    if (!own_principal(req, resp, &p))
+        return;
+    bool op = false;
+    if (operator_check(p.account_id, &op, tc) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    if (op) {
+        fail(resp, 409, "operator_account",
+             "a deployment operator cannot delete its account; remove the operator grant first");
+        return;
+    }
+    if (audit(tc, p.account_id, NULL, "account_delete_requested", NULL) != DE_OK ||
+        de_backend_db_begin(tc->db) != DE_OK) {
+        fail_db(tc, resp, false);
+        return;
+    }
+    de_result r = DE_OK;
+    const u32 n = de_backend_server_tenant_count(tc->srv);
+    for (u32 i = 0; r == DE_OK && i < n; ++i) {
+        de_backend_tenant_info info;
+        if (de_backend_server_tenant_info(tc->srv, i, &info) != DE_OK) {
+            de_error_clear();
+            continue;
+        }
+        r = purge_own_tenant(tc, info.id, p.account_id, true);
+    }
+    const arg one[] = {AI(p.account_id)};
+    /* Rows of tenants no longer registered, and account-scope replies (tenant ""). */
+    if (r == DE_OK)
+        r = q(tc->db, "DELETE FROM tenant_role WHERE account_id = ?1", one, 1, NULL, NULL);
+    if (r == DE_OK)
+        r = q(tc->db, "DELETE FROM de_idempotency WHERE account_id = ?1", one, 1, NULL, NULL);
+    if (r == DE_OK)
+        r = de__auth_account_delete(tc->db, p.account_id, now_s(tc));
+    if (r == DE_OK)
+        r = audit(tc, p.account_id, NULL, "account_deleted", NULL);
+    if (r == DE_OK)
+        r = de_backend_db_commit(tc->db);
+    if (r != DE_OK) {
+        fail_db(tc, resp, true);
+        return;
+    }
+    de_backend_respond_empty(resp, 204);
+}
+
 /* Reads {account_id} and {role}; answers 400 on a bad value. */
 static bool role_params(de_backend_request *req, de_backend_response *resp, i64 *account,
                         de_backend_role *role) {
@@ -1400,8 +1621,13 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         tc->db, "tenancy", k_tenancy_migrations,
         (u32)(sizeof k_tenancy_migrations / sizeof k_tenancy_migrations[0]));
     if (r == DE_OK) {
-        const de_backend_tenant_data_desc auth_data = {"auth", de__auth_tenant_export,
-                                                       de__auth_tenant_purge, NULL};
+        const de_backend_tenant_data_desc auth_data = {
+            .name = "auth",
+            .export_fn = de__auth_tenant_export,
+            .purge_fn = de__auth_tenant_purge,
+            .account_export_fn = de__auth_account_tenant_export,
+            .account_purge_fn = de__auth_account_tenant_purge,
+        };
         r = de_backend_tenancy_add_data(tc, &auth_data);
     }
     const struct {
@@ -1428,6 +1654,10 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         {DE_BACKEND_PUT, DE_BACKEND_SCOPE_TENANT, "roles/{account_id}/{role}", h_tenant_role, 0},
         {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_TENANT, "roles/{account_id}/{role}", h_tenant_role,
          0},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "me/export", h_me_export, 0},
+        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_TENANT, "me", h_me_delete, 0},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_ACCOUNT, "export", h_account_export, 0},
+        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ACCOUNT, "", h_account_delete, 0},
     };
     for (u32 i = 0; r == DE_OK && i < sizeof routes / sizeof routes[0]; ++i) {
         de_backend_route_desc rd = {0};

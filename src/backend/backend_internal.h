@@ -300,6 +300,19 @@ de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char
 de_result de__auth_tenant_export(de_backend_db *db, const char *tenant, de_backend_jw *jw,
                                  void *user);
 de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *user);
+/* One account's auth data in one tenant (the account_export_fn / account_purge_fn pair of the
+ * "auth" data source): its first sign-in and sessions (ids and dates, never token hashes); the
+ * purge signs it out there and drops its tenant link (DBE-R43). */
+de_result de__auth_account_tenant_export(de_backend_db *db, const char *tenant, i64 account,
+                                         de_backend_jw *jw, void *user);
+de_result de__auth_account_tenant_purge(de_backend_db *db, const char *tenant, i64 account,
+                                        bool whole, void *user);
+/* Writes the "account" and "credentials" keys (provider and link date only) into the open
+ * object (DBE-R44.AC1). */
+de_result de__auth_account_export(de_backend_db *db, i64 account, de_backend_jw *jw);
+/* Revokes every token, unlinks every credential and marks the account deleted, inside the
+ * caller's transaction (DBE-R44). */
+de_result de__auth_account_delete(de_backend_db *db, i64 account, i64 now);
 /* Checks a tenant's JSON rate config like de_backend_ratelimit_set_tenant_json, ceiling included,
  * without applying it. */
 de_result de__rl_validate_tenant_json(const de_backend_ratelimit *rl, de_str json,

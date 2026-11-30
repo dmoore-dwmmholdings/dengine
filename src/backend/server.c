@@ -383,7 +383,8 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     const char *name = d->name ? d->name : d->pattern;
     const size_t nlen = strlen(name);
     const size_t tlen = d->tenant ? strlen(d->tenant) : 0;
-    if (plen == 0 || plen > 512 || nlen > 128)
+    /* An empty pattern is the account scope's root, /v1/account (DBE-R44). */
+    if ((plen == 0 && d->scope != DE_BACKEND_SCOPE_ACCOUNT) || plen > 512 || nlen > 128)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: pattern or name length");
 
     route rt;
@@ -414,7 +415,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     /* Split the pattern. */
     de_result r = DE_OK;
     size_t i = 0;
-    while (r == DE_OK && i <= plen) {
+    while (r == DE_OK && plen > 0 && i <= plen) {
         size_t j = i;
         while (j < plen && rt.text[j] != '/')
             j++;
@@ -447,7 +448,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
         }
         i = j + 1;
     }
-    if (r == DE_OK) {
+    if (r == DE_OK && rt.seg_count > 0) {
         const de_str first = rt.segs[0].text;
         const bool underscore = !rt.segs[0].param && first.ptr[0] == '_';
         if (d->scope == DE_BACKEND_SCOPE_PUBLIC &&
@@ -1098,7 +1099,7 @@ static route_outcome route_request(de_backend_server *srv, de_backend_request *r
         if (!req->tn)
             return RO_TENANT_NOT_FOUND;
     }
-    if (n - skip == 0 || n - skip > MAX_SEGMENTS)
+    if ((n - skip == 0 && req->scope != DE_BACKEND_SCOPE_ACCOUNT) || n - skip > MAX_SEGMENTS)
         return RO_NOT_FOUND;
     req->seg_count = n - skip;
     for (u32 k = 0; k < req->seg_count; ++k)
