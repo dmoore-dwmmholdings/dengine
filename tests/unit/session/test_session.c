@@ -526,6 +526,106 @@ TEST(session, idle_sessions_memory_budget) {
     EXPECT_EQ(cnt.live, (size_t)0);
 }
 
+/* ---- DENG-1109: the loopback transport reclaims closed, drained connections ---- */
+
+static de_result null_connect(void *user, u64 conn) {
+    (void)user;
+    (void)conn;
+    return DE_OK;
+}
+static void null_message(void *user, u64 conn, const void *data, u32 size) {
+    (void)user;
+    (void)conn;
+    (void)data;
+    (void)size;
+}
+static void null_disconnect(void *user, u64 conn) {
+    (void)user;
+    (void)conn;
+}
+
+static de_session_loopback *bare_loopback(const de_allocator *alloc, de_session_transport *t) {
+    de_session_loopback *lb = NULL;
+    ASSERT_EQ(de_session_loopback_create(alloc, &lb, t), DE_OK);
+    de_session_endpoint ep = {null_connect, null_message, null_disconnect, NULL};
+    de_session_loopback_bind_endpoint(lb, &ep);
+    return lb;
+}
+
+TEST(session, loopback_stale_id_after_reuse_finds_nothing) {
+    de_session_transport t;
+    de_session_loopback *lb = bare_loopback(NULL, &t);
+    u64 a = 0, b = 0, c = 0;
+    ASSERT_EQ(de_session_loopback_connect(lb, &a), DE_OK);
+    ASSERT_EQ(de_session_loopback_connect(lb, &b), DE_OK);
+    EXPECT_EQ(a, 1u); /* ids still start at 1 and count up */
+    EXPECT_EQ(b, 2u);
+    de_session_loopback_close(lb, a);
+    ASSERT_EQ(de_session_loopback_connect(lb, &c), DE_OK); /* takes a's slot */
+    EXPECT_NE(c, a);
+    EXPECT_TRUE(de_session_loopback_is_open(lb, c));
+    EXPECT_FALSE(de_session_loopback_is_open(lb, a));
+    EXPECT_NE(de_session_loopback_send(lb, a, "x", 1), DE_OK);
+    EXPECT_EQ(de_session_loopback_bytes_sent(lb, a), 0u);
+    de_session_loopback_close(lb, a); /* a stale close must not close c */
+    EXPECT_TRUE(de_session_loopback_is_open(lb, c));
+    EXPECT_TRUE(de_session_loopback_is_open(lb, b));
+    EXPECT_EQ(t.send(t.user, a, "x", 1), DE_ERR_NETWORK);
+    EXPECT_EQ(t.send(t.user, c, "x", 1), DE_OK);
+    t.disconnect(t.user, a); /* nor must a stale disconnect */
+    EXPECT_TRUE(de_session_loopback_is_open(lb, c));
+    de_session_loopback_destroy(lb);
+}
+
+TEST(session, loopback_closed_connection_stays_until_drained) {
+    de_session_transport t;
+    de_session_loopback *lb = bare_loopback(NULL, &t);
+    u64 a = 0, b = 0;
+    u8 buf[8];
+    ASSERT_EQ(de_session_loopback_connect(lb, &a), DE_OK);
+    ASSERT_EQ(t.send(t.user, a, "hi", 2), DE_OK);
+    t.disconnect(t.user, a); /* the host drops it with a message queued */
+    EXPECT_FALSE(de_session_loopback_is_open(lb, a));
+    EXPECT_EQ(de_session_loopback_bytes_sent(lb, a), 2u);
+    ASSERT_EQ(de_session_loopback_connect(lb, &b), DE_OK); /* a's slot is not free yet */
+    EXPECT_NE(b, a);
+    EXPECT_EQ(de_session_loopback_recv(lb, a, buf, sizeof buf), 2u);
+    EXPECT_EQ(de_session_loopback_recv(lb, a, buf, sizeof buf), 0u);
+    u64 c = 0;
+    ASSERT_EQ(de_session_loopback_connect(lb, &c), DE_OK); /* now it is reused */
+    EXPECT_NE(c, a);
+    EXPECT_NE(c, b);
+    EXPECT_EQ((u32)c, (u32)a); /* same slot, new generation */
+    de_session_loopback_destroy(lb);
+}
+
+TEST(session, loopback_table_stays_bounded_across_open_close_cycles) {
+    counting cnt = {0};
+    de_allocator a = {c_alloc, c_realloc, c_free, &cnt};
+    de_session_transport t;
+    de_session_loopback *lb = bare_loopback(&a, &t);
+    u64 keep[4];
+    for (u32 i = 0; i < 4; ++i)
+        ASSERT_EQ(de_session_loopback_connect(lb, &keep[i]), DE_OK);
+    for (u32 i = 0; i < 100000; ++i) {
+        u64 c = 0;
+        ASSERT_EQ(de_session_loopback_connect(lb, &c), DE_OK);
+        if (i % 2u) {
+            de_session_loopback_close(lb, c);
+        } else {
+            u8 m;
+            ASSERT_EQ(t.send(t.user, c, "y", 1), DE_OK);
+            t.disconnect(t.user, c);
+            EXPECT_EQ(de_session_loopback_recv(lb, c, &m, 1), 1u);
+        }
+    }
+    EXPECT_LT(cnt.peak, (size_t)4096); /* a handful of slots, not 100,000 */
+    for (u32 i = 0; i < 4; ++i)
+        EXPECT_TRUE(de_session_loopback_is_open(lb, keep[i]));
+    de_session_loopback_destroy(lb);
+    EXPECT_EQ(cnt.live, (size_t)0);
+}
+
 /* ---- DBE-R17: ABI checks and snapshot/restore ---- */
 
 static de_session_plugin_api g_bad;

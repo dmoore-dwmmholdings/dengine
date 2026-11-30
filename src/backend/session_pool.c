@@ -100,6 +100,8 @@ struct de_session_pool {
     sp_conn *conns;
     u32 conn_count;
     u32 conn_cap;
+    u32 *conn_map;      /* open addressing hash: conns index + 1 by connection id, 0 is empty */
+    u32 conn_map_cap;   /* power of two, at least twice conn_cap */
     de_log_category log_cat;
     bool processes;  /* workers are child processes */
     bool reap_due;   /* a worker process died */
@@ -157,19 +159,88 @@ static sp_tenant *find_tenant(const de_session_pool *p, const char *name) {
     return NULL;
 }
 
+/* Connection ids are opaque to the pool, so lookup is a hash table over the `conns` array
+ * (DENG-1109). The array keeps its order: remove_conn moves the last entry into the hole. */
+static u32 conn_hash(u64 id, u32 mask) {
+    id ^= id >> 33;
+    id *= 0xFF51AFD7ED558CCDull;
+    id ^= id >> 33;
+    return (u32)id & mask;
+}
+
 static sp_conn *find_conn(de_session_pool *p, u64 conn) {
-    for (u32 i = 0; i < p->conn_count; ++i)
-        if (p->conns[i].conn == conn)
-            return &p->conns[i];
+    if (!p->conn_map)
+        return NULL;
+    const u32 mask = p->conn_map_cap - 1u;
+    for (u32 h = conn_hash(conn, mask); p->conn_map[h]; h = (h + 1u) & mask)
+        if (p->conns[p->conn_map[h] - 1u].conn == conn)
+            return &p->conns[p->conn_map[h] - 1u];
     return NULL;
 }
 
-static void remove_conn(de_session_pool *p, u64 conn) {
-    for (u32 i = 0; i < p->conn_count; ++i) {
-        if (p->conns[i].conn == conn) {
-            p->conns[i] = p->conns[--p->conn_count];
-            return;
+static void conn_map_put(de_session_pool *p, u32 index) {
+    const u32 mask = p->conn_map_cap - 1u;
+    u32 h = conn_hash(p->conns[index].conn, mask);
+    while (p->conn_map[h])
+        h = (h + 1u) & mask;
+    p->conn_map[h] = index + 1u;
+}
+
+/* Makes room for one more connection in the array and the table. */
+static bool conn_reserve(de_session_pool *p) {
+    if (!grow(p->alloc, (void **)&p->conns, &p->conn_cap, p->conn_count + 1, sizeof(sp_conn)))
+        return false;
+    if (p->conn_map_cap >= p->conn_cap * 2u)
+        return true;
+    u32 n = p->conn_cap * 2u;
+    u32 *m = (u32 *)DE_ALLOC(p->alloc, sizeof(u32) * n, DE_ALIGNOF(u32), DE_MEM_NET);
+    if (!m)
+        return false;
+    memset(m, 0, sizeof(u32) * n);
+    if (p->conn_map)
+        DE_FREE(p->alloc, p->conn_map, sizeof(u32) * p->conn_map_cap);
+    p->conn_map = m;
+    p->conn_map_cap = n;
+    for (u32 i = 0; i < p->conn_count; ++i)
+        conn_map_put(p, i);
+    return true;
+}
+
+/* Clears the table entry at slot `h` and shifts later probes back, so no tombstones. */
+static void conn_map_erase(de_session_pool *p, u32 h) {
+    const u32 mask = p->conn_map_cap - 1u;
+    u32 hole = h;
+    for (u32 j = (h + 1u) & mask; p->conn_map[j]; j = (j + 1u) & mask) {
+        const u32 home = conn_hash(p->conns[p->conn_map[j] - 1u].conn, mask);
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            p->conn_map[hole] = p->conn_map[j];
+            hole = j;
         }
+    }
+    p->conn_map[hole] = 0;
+}
+
+static void remove_conn(de_session_pool *p, u64 conn) {
+    if (!p->conn_map)
+        return;
+    const u32 mask = p->conn_map_cap - 1u;
+    u32 h = conn_hash(conn, mask);
+    while (p->conn_map[h] && p->conns[p->conn_map[h] - 1u].conn != conn)
+        h = (h + 1u) & mask;
+    if (!p->conn_map[h])
+        return;
+    const u32 index = p->conn_map[h] - 1u;
+    conn_map_erase(p, h);
+    const u32 last = --p->conn_count;
+    if (index != last) {
+        /* The last entry moves into the hole: repoint its table entry. */
+        for (u32 k = conn_hash(p->conns[last].conn, mask);; k = (k + 1u) & mask) {
+            if (p->conn_map[k] == last + 1u) {
+                p->conn_map[k] = index + 1u;
+                break;
+            }
+        }
+        p->conns[index] = p->conns[last];
     }
 }
 
@@ -417,9 +488,10 @@ static de_result ep_connect(void *user, u64 conn) {
     if (find_conn(p, conn))
         return DE_FAIL(DE_ERR_ALREADY_EXISTS, "connection %llu is open",
                        (unsigned long long)conn);
-    if (!grow(p->alloc, (void **)&p->conns, &p->conn_cap, p->conn_count + 1, sizeof(sp_conn)))
+    if (!conn_reserve(p))
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "connection");
-    p->conns[p->conn_count++] = (sp_conn){.conn = conn, .tenant = t};
+    p->conns[p->conn_count] = (sp_conn){.conn = conn, .tenant = t};
+    conn_map_put(p, p->conn_count++);
     return DE_OK;
 }
 
@@ -648,6 +720,8 @@ void de_session_pool_destroy(de_session_pool *p) {
         DE_FREE(a, p->tenants, sizeof(sp_tenant *) * p->tenant_cap);
     if (p->conns)
         DE_FREE(a, p->conns, sizeof(sp_conn) * p->conn_cap);
+    if (p->conn_map)
+        DE_FREE(a, p->conn_map, sizeof(u32) * p->conn_map_cap);
     free_str(a, p->log_dir);
     free_str(a, p->log_prefix);
     DE_FREE(a, p, sizeof *p);
