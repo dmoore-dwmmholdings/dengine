@@ -160,6 +160,25 @@ if(TARGET de_platform)
     endif()
 endif()
 
+# ---- Device haptics (DENG-983) ----
+# haptics_common.c (argument checks, names) on every platform. The backend is haptics_uikit.m
+# (UIFeedbackGenerator) on iOS and iPadOS, and haptics_stub.c (DE_ERR_UNSUPPORTED after the same
+# checks) everywhere else, headless included.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE haptics_internal.h haptics_common.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE haptics_uikit.m)
+        set_source_files_properties(haptics_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_haptics_frameworks "$<LINK_LIBRARY:WEAK_FRAMEWORK,CoreHaptics>"
+                                   "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
+                                   "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_haptics_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_haptics_frameworks})
+    else()
+        target_sources(de_platform PRIVATE haptics_stub.c)
+    endif()
+endif()
+
 # ---- File watching (DENG-248) ----
 # watch_common.c (pending table, debounce, delivery) plus one backend per OS. Only Debug and
 # Dev builds watch; the sources compile to stubs (DE_ERR_UNSUPPORTED) in Release and Shipping.
