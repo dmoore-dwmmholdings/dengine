@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define DE_EP_PROTOCOL_VERSION "1.28"
-#define DE_EP_SCHEMA_HASH "b875aa2ebdb0ba54"
+#define DE_EP_SCHEMA_HASH "2b238a35742db907"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -1258,14 +1258,14 @@ struct de_ep_field_info {
 };
 
 struct de_ep_foliage_cell {
-    de_ep_list_i32 cell; /* [x, z] */
+    de_ep_list_i32 cell; /* [x, y] */
     uint32_t count; /* instances in the cell */
     uint64_t revision; /* changes when an edit changes the cell */
 };
 
 struct de_ep_foliage_cell_params {
     uint64_t entity;
-    de_ep_list_i32 cell; /* [x, z]; any other length is invalid_params */
+    de_ep_list_i32 cell; /* [x, y]; any other length is invalid_params */
     bool has_type;
     uint32_t type; /* only this palette index */
 };
@@ -1279,13 +1279,13 @@ struct de_ep_foliage_info {
     uint32_t max_per_cell; /* instances per cell; a paint or scatter stops placing in a full cell */
     de_ep_str type_suffix; /* the file suffix of foliage type assets, e.g. ".foliage.toml" */
     uint64_t count; /* instances in the layer */
-    de_ep_list_foliage_cell cells; /* the cells holding at least one instance, sorted by z then x */
+    de_ep_list_foliage_cell cells; /* the cells holding at least one instance, sorted by y then x */
     uint64_t revision; /* the entity revision this reply describes */
 };
 
 /* The instances in one cell, in a stable order. A cell with none gives empty lists. Lists are parallel: one entry per instance (transforms has 10). */
 struct de_ep_foliage_instances {
-    de_ep_list_i32 cell; /* [x, z] */
+    de_ep_list_i32 cell; /* [x, y] */
     uint64_t revision; /* as FoliageCell.revision */
     de_ep_list_u32 types; /* palette index */
     de_ep_list_u32 rules; /* the id of the rule that placed it; 0 = painted */
@@ -1304,7 +1304,7 @@ struct de_ep_foliage_scatter {
     bool clear; /* only remove the rules' instances, for a rule that is deleted or disabled */
 };
 
-/* The `foliage.paint` and `foliage.erase` ops' value: one stroke, or the dabs of one while it is drawn (the IDE merges those into one undo step with a mergeKey). `points` are world [x, y, z, pressure] dabs, already spaced, as in TerrainStroke. Weight at a point is strength x falloff(distance / radius) x pressure. Paint adds instances of `type` until the density under the brush reaches weight x density, keeping the type's minSpacing, slope and height limits; each lands on the highest of `surfaces` at its x, z and nowhere else. Erase removes instances under the brush (of `type`, or of every type when it is absent), each with probability weight, so full weight clears it; painted and scattered instances alike. */
+/* The `foliage.paint` and `foliage.erase` ops' value: one stroke, or the dabs of one while it is drawn (the IDE merges those into one undo step with a mergeKey). `points` are world [x, y, z, pressure] dabs, already spaced, as in TerrainStroke (z is the height). Weight at a point is strength x falloff(distance / radius) x pressure. Paint adds instances of `type` until the density under the brush reaches weight x density, keeping the type's minSpacing, slope and height limits; each lands on the highest of `surfaces` at its x, y and nowhere else. Erase removes instances under the brush (of `type`, or of every type when it is absent), each with probability weight, so full weight clears it; painted and scattered instances alike. */
 struct de_ep_foliage_stroke {
     bool has_type;
     uint32_t type; /* palette index; paint needs it */
@@ -1330,8 +1330,8 @@ struct de_ep_foliage_type {
     float impostor_distance; /* metres */
     float density; /* instances per m2 a paint stroke places at full weight */
     de_ep_list_f32 scale; /* [min, max] uniform scale */
-    de_ep_list_f32 rotation; /* [min, max] degrees about the up axis */
-    bool align_to_normal; /* tilt the instance's up axis to the surface normal */
+    de_ep_list_f32 rotation; /* [min, max] degrees about the up axis (+z) */
+    bool align_to_normal; /* tilt the instance's up axis (+z) to the surface normal */
     de_ep_list_f32 slope; /* [min, max] surface slope in degrees where instances are placed */
     de_ep_list_f32 height; /* [min, max] world height in metres where instances are placed; max <= min does not limit */
     float min_spacing; /* metres between instances of this type */
@@ -2269,7 +2269,7 @@ struct de_ep_snap_result {
     uint32_t snap;
 };
 
-/* The `spline.carve` edit op's value. Terrain within `width` / 2 of the curve (horizontally) moves to the curve's height minus `depth`; the next `falloff` metres blend back to the terrain. */
+/* The `spline.carve` edit op's value. Terrain within `width` / 2 of the curve (horizontally, in x and y) moves to the curve's height (its z) minus `depth`; the next `falloff` metres blend back to the terrain. */
 struct de_ep_spline_carve {
     uint64_t spline; /* the spline entity */
     float width; /* metres */
@@ -2604,7 +2604,7 @@ struct de_ep_terrain_info {
     uint32_t resolution; /* height samples per edge of the whole terrain */
     float size; /* edge length in metres */
     float height; /* height range in metres; samples are 0..height */
-    de_ep_list_f64 origin; /* world [x, y, z] of sample (0, 0) */
+    de_ep_list_f64 origin; /* world [x, y, z] of sample (0, 0); sample (i, j) lies at x + i * size / (resolution - 1), y + j * size / (resolution - 1), and its height adds to z (1.28; before, the second axis was z and the height y) */
     uint32_t tile_size; /* samples per undo/import tile edge */
     de_ep_list_u32 tiles; /* [x, y] tile counts */
     de_ep_list_terrain_layer layers; /* in blend order, bottom first */
@@ -2626,7 +2626,7 @@ struct de_ep_terrain_params {
     uint64_t entity;
 };
 
-/* The terrain at a world point as it renders: height, slope, and splat weights by slot with auto-material rules applied. */
+/* The terrain at a world point (x, y) as it renders: height (world z), slope, and splat weights by slot with auto-material rules applied. */
 struct de_ep_terrain_sample {
     float height;
     float slope; /* degrees */
@@ -2637,11 +2637,11 @@ struct de_ep_terrain_sample {
 
 struct de_ep_terrain_sample_params {
     uint64_t entity;
-    double x;
-    double y;
+    double x; /* world x */
+    double y; /* world y, the forward axis (1.28; before, this field was z) */
 };
 
-/* One stroke, or the dabs of one while it is drawn (the IDE merges those into one undo step with a mergeKey). `points` are world [x, y, z, pressure] dabs, already spaced. Weight at a sample is strength x falloff(distance / radius) x pressure. */
+/* One stroke, or the dabs of one while it is drawn (the IDE merges those into one undo step with a mergeKey). `points` are world [x, y, z, pressure] dabs, already spaced; z is the height (1.28; before, y was). Weight at a sample is strength x falloff(distance / radius) x pressure. */
 struct de_ep_terrain_stroke {
     de_ep_str tool; /* raise, lower, smooth, flatten, ramp, noise, terrace, erodeHydraulic, erodeThermal, stamp, paint or hole */
     de_ep_list_f32 points; /* 4 values per dab */
