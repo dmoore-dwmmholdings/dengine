@@ -17,14 +17,19 @@ static f32 ease(f32 x) {
 }
 de__splash_sample de__splash_at(u64 ns, bool still) {
     if (still)
-        return (de__splash_sample){1, .64f, 1, 1, 1, ns >= 650000000ull};
+        return (de__splash_sample){1, .64f, 1, 1, 1, 0, ns >= 650000000ull};
     f32 seconds = (f32)((f64)ns / 1000000000.0);
-    f32 enter = ease(seconds / .3f), leave = 1 - ease((seconds - 2.55f) / .45f);
+    f32 enter = ease(seconds / DE__SPLASH_ENTER_S),
+        leave = 1 - ease((seconds - DE__SPLASH_LEAVE_START_S) / DE__SPLASH_LEAVE_S);
+    f32 shine = (seconds - DE__SPLASH_SHINE_START_S) /
+                (DE__SPLASH_SHINE_END_S - DE__SPLASH_SHINE_START_S);
+    shine = shine < 0 ? 0 : shine > 1 ? 1 : shine;
     return (de__splash_sample){enter * leave,
                                (f32)((f64)ns / DE__SPLASH_DURATION_NS),
                                ease(seconds / 2.16f),
-                               ease((seconds - 1.14f) / .54f),
+                               ease((seconds - DE__SPLASH_TEXT_DELAY_S) / DE__SPLASH_TEXT_FADE_S),
                                leave,
+                               shine,
                                ns >= DE__SPLASH_DURATION_NS};
 }
 #if DE_HAS_RENDER
@@ -66,7 +71,7 @@ bool de__splash_enabled(const de__host *h) {
 
 #if DE_HAS_RENDER
 typedef struct splash_push {
-    f32 width, height, time, alpha, text_alpha, pad;
+    f32 width, height, time, alpha, text_alpha, shine;
     u32 image, sampler;
 } splash_push;
 static de_result splash_pipeline(de_gpu_device *d, const de_allocator *allocator,
@@ -184,7 +189,7 @@ void de__splash_record(de_gpu_cmd *cmd, de_gpu_texture target, const de__splash_
     de_gpu_cmd_viewport(cmd, 0, 0, (f32)width, (f32)height);
     de_gpu_cmd_scissor(cmd, 0, 0, width, height);
     splash_push p = {(f32)width,        (f32)height, sample.reveal,    sample.alpha,
-                     sample.text_alpha, 0,           gpu->image_index, gpu->sampler_index};
+                     sample.text_alpha, sample.shine, gpu->image_index, gpu->sampler_index};
     de_gpu_cmd_push_constants(cmd, &p, sizeof p);
     de_gpu_cmd_draw(cmd, 3, 1, 0, 0);
     de_gpu_cmd_end_render(cmd);
