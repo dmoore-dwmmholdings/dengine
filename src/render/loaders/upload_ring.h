@@ -184,6 +184,8 @@ struct de_render_uploader {
      * model (NULL: no renderer; render_assets.h de__render_uploader_set_material_models). Main
      * thread. */
     struct de__material_models *material_models;
+    /* DENG-1004: runtime textures from CPU pixels (runtime_texture.c); NULL until the first. */
+    struct de__runtime_textures *runtime_textures;
 };
 
 /** DENG-302: a material or texture changed (de_render_uploader.material_epoch). Any thread. */
@@ -196,6 +198,22 @@ static inline void de__uploader_materials_changed(de_render_uploader *u) {
  * puts it on the retire list (render_assets.h, DENG-422). Any thread. */
 void de__uploader_retire(de_render_uploader *u, struct de__render_retire *node, void *object,
                          void (*free_fn)(de_render_uploader *u, void *object));
+/* ---- Runtime textures (DENG-1004, runtime_texture.c) ---------------------------------------
+ * Handles below 2^20 (asset texture handles have a generation in the high 12 bits, so never
+ * are). The public API is in de_render.h. */
+/** True when `id` is a runtime texture handle (it may be stale). */
+static inline bool de__runtime_texture_is(u32 id) {
+    return id != 0u && (id >> 20) == 0u;
+}
+/** The published record of runtime texture `id`, or NULL (stale, or no copy complete yet). Any
+ * thread; the record stays valid until the frames after its replacement complete. */
+const de_render_texture *de__runtime_texture_get(de_render_uploader *u, u32 id);
+/** Tests: the CPU copy of runtime texture `id` (rows `*pitch` bytes apart), or NULL. */
+const u8 *de__runtime_texture_shadow(de_render_uploader *u, u32 id, u32 *pitch);
+/** Publishes the runtime textures whose copies completed (the flush). Main thread. */
+void de__runtime_textures_poll(de_render_uploader *u);
+/** Frees every runtime texture now (the uploader's destroy; the GPU must be idle). */
+void de__runtime_textures_free_all(de_render_uploader *u);
 /** Frees every retired object now (the uploader's destroy; the GPU must be idle). */
 void de__uploader_retire_all(de_render_uploader *u);
 

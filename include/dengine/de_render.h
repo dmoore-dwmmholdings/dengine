@@ -145,6 +145,72 @@ DE_API void de_renderer_output_size(de_renderer *r, u32 *width, u32 *height);
  * NULL renderer, missing assets, stale/unloaded texture; outputs are then zero. Main thread.
  * Each output pointer may be NULL. */
 DE_API bool de_render_texture_size(de_renderer *r, de_texture texture, u32 *width, u32 *height);
+
+/* ---- Runtime textures from CPU pixels (DENG-1004) -------------------------------------------
+ *
+ * A texture the game fills from CPU memory at run time (for example a mask it rasterises).
+ * Its de_texture handle works wherever an asset texture does: material texture slots, the
+ * `layered` material's mask_tex, sprites, de_render_texture_size and de_render_texture_gpu.
+ * One mip, one layer, 2D. Works on every backend: it uses the uploader's staging ring and copy
+ * queue, as texture assets do.
+ *
+ * Frames in flight: every create or update makes a new GPU texture and copies the pixels into it
+ * on the copy queue. The handle switches to the new texture only once the copy is complete, and
+ * the old texture is freed only after the frames that used it complete. So an update never
+ * changes a texture that the GPU is reading, and the handle stays the same. Until the first
+ * copy is complete the handle resolves to nothing (de_render_texture_size returns false; as a
+ * layered mask that means full coverage); de_texture_pixels_pending tells when it is visible.
+ * Uploads complete in a later frame (de_renderer_pump_uploads or a rendered frame).
+ *
+ * The renderer keeps a CPU copy of the pixels, so an update can give a sub-rectangle only.
+ * Main thread. At most DE_TEXTURE_PIXELS_MAX_COUNT live runtime textures.
+ */
+/** Largest width or height of a runtime texture. */
+#define DE_TEXTURE_PIXELS_MAX_SIZE 16384u
+/** Most live runtime textures of one renderer. */
+#define DE_TEXTURE_PIXELS_MAX_COUNT 4096u
+/** A block of CPU pixels: `height` rows of `width` texels, `row_pitch` bytes apart. */
+typedef struct de_texture_pixels {
+    const void *data; /**< the first texel of the first row; read during the call only */
+    u32 width, height;
+    u32 row_pitch; /**< bytes from one row to the next; 0 = tight (width * texel size) */
+} de_texture_pixels;
+/** How to make a runtime texture. Zero is a valid default (RGBA8 sRGB, linear filtering). */
+typedef struct de_texture_pixels_desc {
+    /** DE_FMT_RGBA8_SRGB (0 selects it: colour), DE_FMT_RGBA8_UNORM (linear data, such as a
+     * layered mask), DE_FMT_RG8_UNORM or DE_FMT_R8_UNORM. An R8 or RG8 texture samples as
+     * (r, 0, 0, 1) or (r, g, 0, 1): as a layered mask_tex, R8 drives layer 0 only and layer 3 gets
+     * full coverage, so use RGBA8_UNORM for a mask of more than one layer. */
+    de_gpu_format format;
+    bool pixel_art;   /**< sample with nearest filtering */
+    const char *name; /**< optional debug name of the GPU texture */
+} de_texture_pixels_desc;
+/**
+ * Makes a runtime texture of `pixels->width` x `pixels->height` texels from `pixels`.
+ * @return DE_OK and *out; DE_ERR_INVALID_ARGUMENT for a NULL argument, a zero or too large size,
+ *         an unsupported format, a row_pitch shorter than a row; DE_ERR_UNSUPPORTED when the
+ *         renderer has no asset system or the texture is larger than the staging ring;
+ *         DE_ERR_OUT_OF_MEMORY when DE_TEXTURE_PIXELS_MAX_COUNT are live or memory runs out;
+ *         a DE_ERR_* of the RHI. On failure *out is {0} and nothing is made.
+ */
+DE_API de_result de_texture_create_from_pixels(de_renderer *r, const de_texture_pixels_desc *desc,
+                                               const de_texture_pixels *pixels, de_texture *out);
+/**
+ * Replaces the texels of the rectangle at (`x`, `y`) of size `pixels->width` x
+ * `pixels->height` (the whole texture when it has the texture's size at (0, 0)). The texture
+ * keeps showing its earlier pixels until the copy is complete.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT for a NULL argument, a stale or non-runtime handle, an
+ *         empty rectangle or one outside the texture, a row_pitch shorter than a row;
+ *         DE_ERR_OUT_OF_MEMORY or a DE_ERR_* of the RHI (the texture is not changed).
+ */
+DE_API de_result de_texture_update_pixels(de_renderer *r, de_texture t, u32 x, u32 y,
+                                          const de_texture_pixels *pixels);
+/** Destroys a runtime texture: the handle is stale at once and the GPU texture is freed after
+ * the frames that use it. NULL, {0}, stale and non-runtime handles are ignored. */
+DE_API void de_texture_destroy(de_renderer *r, de_texture t);
+/** True while the last create or update of runtime texture `t` is not visible yet. False for a
+ * stale or non-runtime handle. */
+DE_API bool de_texture_pixels_pending(de_renderer *r, de_texture t);
 /* Registers render components + the Extract system into the world. */
 /**
  * (DENG-175) Also adds the Extract systems (`de.render.extract_views`, `_meshes`, `_lights` in
