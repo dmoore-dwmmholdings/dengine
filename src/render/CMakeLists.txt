@@ -540,6 +540,7 @@ endif()
 if(TARGET de_render)
     target_sources(de_render PRIVATE sprite/sprite_sort.c)
     target_sources(de_render PRIVATE sprite/material_2d.c) # DENG-985: 2D materials and posts
+    target_sources(de_render PRIVATE sprite/particles_2d.c) # DENG-987: 2D particle emitters
 endif()
 
 if(TARGET de_render)

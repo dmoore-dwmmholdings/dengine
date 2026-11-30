@@ -1026,6 +1026,173 @@ typedef struct de_render_2d_stats {
 } de_render_2d_stats;
 DE_API de_render_2d_stats de_render_2d_get_stats(de_renderer *r);
 
+/* ---------- 2D particles (DENG-987) ----------
+ * CPU particle emitters for 2D scenes and UI, drawn as quads through de_render_2d_draw. One
+ * de_particles_2d is one emitter with a fixed pool of particles: create allocates everything,
+ * and update, burst and draw never allocate. Positions, sizes and velocities are in the view's
+ * output pixels (origin top left, y down), so a positive gravity.y falls.
+ *
+ * Simulation: each update runs fixed-order steps of at most DE_PARTICLES_2D_MAX_STEP seconds.
+ * A step ages and moves the live particles (gravity, then drag, then position and rotation),
+ * frees the expired ones, then spawns that step's continuous (rate) and burst particles. All
+ * random numbers come from the emitter's own de_rng stream, seeded from desc.seed, so the same
+ * seed and the same sequence of calls give the same particles on a given build and platform
+ * (de_particles_2d_checksum compares them). When the pool is full, new particles are dropped and
+ * counted, never recycled.
+ *
+ * Look: size and colour follow curves over each particle's normalised age (0 at birth, 1 at
+ * death), multiplied by per-particle start values. A texture may be an atlas of cols x rows
+ * frames, played over the lifetime or at a frame rate. The material (desc.material, or one the
+ * emitter creates for desc.blend) sets the shader and blend mode.
+ *
+ * Threads: an emitter is not thread-safe. Draw from the main thread (de_render_2d_draw rules).
+ */
+#define DE_PARTICLES_2D_MAX_POOL   DE_RENDER_2D_MAX_QUADS /**< largest pool per emitter */
+#define DE_PARTICLES_2D_CURVE_KEYS 8u                     /**< keys per curve or gradient */
+#define DE_PARTICLES_2D_MAX_BURSTS 4u
+#define DE_PARTICLES_2D_MAX_STEP   (1.0f / 30.0f)         /**< longest simulation step, s */
+#define DE_PARTICLES_2D_MAX_DT     0.25f                  /**< longer updates are clamped */
+
+/** Piecewise-linear scalar curve over t in [0, 1]. Keys have ascending `t` in [0, 1]; before the
+ * first key the curve holds the first value, after the last key the last value. count 0: 1. */
+typedef struct de_particle_curve {
+    u32 count;
+    f32 t[DE_PARTICLES_2D_CURVE_KEYS];
+    f32 value[DE_PARTICLES_2D_CURVE_KEYS];
+} de_particle_curve;
+
+/** Piecewise-linear straight-alpha colour curve, the same rules; count 0: white (1, 1, 1, 1). */
+typedef struct de_particle_gradient {
+    u32 count;
+    f32 t[DE_PARTICLES_2D_CURVE_KEYS];
+    de_vec4 color[DE_PARTICLES_2D_CURVE_KEYS];
+} de_particle_gradient;
+
+/** Evaluates a curve at t (clamped to [0, 1]). A NULL or empty curve gives 1. */
+DE_API f32 de_particle_curve_eval(const de_particle_curve *c, f32 t);
+/** Evaluates a gradient at t (clamped to [0, 1]). A NULL or empty gradient gives white. */
+DE_API de_vec4 de_particle_gradient_eval(const de_particle_gradient *g, f32 t);
+
+/** Where new particles start, in the emitter's frame (its position and rotation). */
+typedef enum de_emitter_shape_2d {
+    DE_EMITTER_SHAPE_2D_POINT,  /**< at the emitter's position */
+    DE_EMITTER_SHAPE_2D_CIRCLE, /**< uniform in a disc of radius size.x (edge_only: on its rim) */
+    DE_EMITTER_SHAPE_2D_RECT,   /**< uniform in a rect of half extents size (edge_only: on its
+                                     outline) */
+    DE_EMITTER_SHAPE_2D_LINE,   /**< uniform on a segment of half length size.x along local +x */
+    DE_EMITTER_SHAPE_2D_COUNT
+} de_emitter_shape_2d;
+
+/** How atlas frames advance. */
+typedef enum de_particle_frames_2d {
+    DE_PARTICLE_FRAMES_2D_LIFETIME, /**< frames spread evenly over each particle's life */
+    DE_PARTICLE_FRAMES_2D_FPS,      /**< frames_per_second, looping */
+    DE_PARTICLE_FRAMES_2D_COUNT
+} de_particle_frames_2d;
+
+/** A burst: `count` particles at `time` seconds into each emitter cycle, repeated `cycles` times
+ * (0: once) every `interval` seconds. */
+typedef struct de_particle_burst_2d {
+    f32 time;
+    u32 count;
+    u32 cycles;
+    f32 interval;
+} de_particle_burst_2d;
+
+/** An emitter. `(de_particles_2d_desc){0}` is valid: a 256-particle pool that emits nothing until
+ * de_particles_2d_burst, white 8 px particles that live 1 s, no texture, alpha blend. Ranges
+ * (`*_min`, `*_max`) pick uniformly between the two; a max below its min is the min. */
+typedef struct de_particles_2d_desc {
+    const de_allocator *allocator; /**< NULL: de_heap_allocator() */
+    u32 max_particles;             /**< pool size; 0: 256; at most DE_PARTICLES_2D_MAX_POOL */
+    u32 seed;                      /**< random stream; de_particles_2d_reset can change it */
+
+    /* Emission. */
+    f32 rate;     /**< continuous particles per second; 0: none */
+    f32 duration; /**< length of one emitter cycle in seconds; 0: endless (bursts fire once) */
+    bool loop;    /**< restart the cycle (and its bursts) at the end; false: stop emitting */
+    bool start_paused; /**< start with emission off (de_particles_2d_set_emitting) */
+    u32 burst_count;
+    de_particle_burst_2d bursts[DE_PARTICLES_2D_MAX_BURSTS];
+
+    /* Shape. */
+    de_emitter_shape_2d shape;
+    de_vec2 shape_size; /**< CIRCLE: radius in x; RECT: half extents; LINE: half length in x */
+    bool edge_only;     /**< CIRCLE and RECT: spawn on the outline only */
+    bool local_space;   /**< particles follow later emitter moves (drawn at emitter + offset) */
+
+    /* Motion. */
+    f32 lifetime_min, lifetime_max; /**< seconds; lifetime_min 0: 1 s */
+    f32 speed_min, speed_max;       /**< px/s */
+    f32 direction;      /**< radians, 0 = +x, clockwise on screen, relative to the emitter */
+    f32 spread;         /**< full cone width in radians around `direction` */
+    bool radial;        /**< direction points out from the shape's centre (POINT: random) */
+    de_vec2 gravity;    /**< px/s^2, screen space */
+    f32 drag;           /**< 1/s; velocity scales by 1 / (1 + drag * dt) each step */
+    f32 rotation_min, rotation_max;                 /**< start rotation, radians */
+    f32 angular_velocity_min, angular_velocity_max; /**< radians/s */
+
+    /* Look. */
+    f32 size_min, size_max; /**< start size in px (square quads); size_min 0: 8 px */
+    de_particle_curve size_over_life;      /**< multiplies the start size */
+    de_vec4 color_min, color_max; /**< start colour, straight alpha; max zero: min; both: white */
+    de_particle_gradient color_over_life;  /**< multiplies the start colour */
+    de_gpu_texture texture;                /**< zero: white */
+    u32 atlas_cols, atlas_rows;            /**< 0: 1 */
+    u32 frame_count;                       /**< 0: atlas_cols * atlas_rows */
+    de_particle_frames_2d frame_mode;
+    f32 frames_per_second;                 /**< FPS mode */
+    bool random_start_frame;
+    de_material_2d material; /**< non-zero: draw with it (blend is ignored); the caller owns it */
+    de_blend_2d blend;       /**< with material zero and blend not ALPHA, the emitter creates a
+                                  built-in material with this blend (needs the renderer) */
+    bool nearest;            /**< point-sample the texture (pixel art) */
+} de_particles_2d_desc;
+
+typedef struct de_particles_2d de_particles_2d;
+
+/** Creates an emitter. `r` may be NULL for simulation only (tests, servers); then
+ * de_particles_2d_draw fails and desc.blend must be ALPHA or desc.material set. Errors:
+ * INVALID_ARGUMENT (NULL out or desc, a bad enum, a non-finite or negative value, a pool over
+ * DE_PARTICLES_2D_MAX_POOL, too many bursts or curve keys, unsorted curve keys), OUT_OF_MEMORY,
+ * and the errors of de_material_2d_create. */
+DE_API de_result de_particles_2d_create(de_renderer *r, const de_particles_2d_desc *desc,
+                                        de_particles_2d **out);
+/** Frees the emitter and any material it created. NULL is ignored. Main thread when it owns a
+ * material. */
+DE_API void de_particles_2d_destroy(de_particles_2d *p);
+/** Moves the emitter. New particles start here; local-space particles move with it. */
+DE_API void de_particles_2d_set_transform(de_particles_2d *p, de_vec2 position, f32 rotation);
+/** Turns continuous and burst emission on or off. Live particles keep simulating. */
+DE_API void de_particles_2d_set_emitting(de_particles_2d *p, bool emitting);
+/** Removes every particle, rewinds the cycle and reseeds the random stream with `seed`. */
+DE_API void de_particles_2d_reset(de_particles_2d *p, u32 seed);
+/** Spawns up to `count` particles now (also while emission is off). Returns how many fit. */
+DE_API u32 de_particles_2d_burst(de_particles_2d *p, u32 count);
+/** Advances the simulation by dt seconds (clamped to [0, DE_PARTICLES_2D_MAX_DT]) in steps of at
+ * most DE_PARTICLES_2D_MAX_STEP. Non-finite dt is ignored. */
+DE_API void de_particles_2d_update(de_particles_2d *p, f32 dt);
+/** Writes the live particles' quads (pool order) to `out`, at most `capacity`; returns how many
+ * were written. Particles whose size or alpha is zero are skipped. */
+DE_API u32 de_particles_2d_build_quads(const de_particles_2d *p, de_quad_2d *out, u32 capacity);
+/** Queues the live particles through de_render_2d_draw at (view, stage, layer). Errors:
+ * INVALID_ARGUMENT (NULL, no renderer), and those of de_render_2d_draw. Main thread. */
+DE_API de_result de_particles_2d_draw(de_particles_2d *p, de_view view, de_2d_stage stage,
+                                      i32 layer);
+
+typedef struct de_particles_2d_stats {
+    u32 alive;        /**< live particles */
+    u32 capacity;     /**< pool size */
+    u64 emitted;      /**< particles spawned since create or reset */
+    u64 dropped;      /**< spawns refused because the pool was full */
+    f32 time;         /**< seconds into the current cycle */
+    bool emitting;
+} de_particles_2d_stats;
+DE_API de_particles_2d_stats de_particles_2d_get_stats(const de_particles_2d *p);
+/** FNV-1a of the live particles' state in pool order, the counters and the random stream: equal
+ * values mean equal simulations. */
+DE_API u64 de_particles_2d_checksum(const de_particles_2d *p);
+
 /* ---------- Viewport and safe area (DENG-917) ----------
  * Two ways to keep a pixel-art image clear of notches, rounded corners and the home indicator:
  *
