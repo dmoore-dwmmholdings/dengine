@@ -1,0 +1,5 @@
+{GET /v1/cards/items/a%2Fb?q=x+y&h=v HTTP/1.1
+Host: x
+Authorization: Bearer ok
+User-Agent: f
+

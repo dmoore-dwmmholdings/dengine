@@ -327,6 +327,59 @@ DE_API de_result de_backend_server_set_auth(de_backend_server *srv, de_backend_a
 DE_API de_result de_backend_server_add_tenant(de_backend_server *srv,
                                               const de_backend_tenant_desc *desc);
 
+/** One registered route, for the route audit and for docs (DBE-R34.AC2). The strings belong to
+ * the server and live until it is destroyed. */
+typedef struct de_backend_route_info {
+    de_backend_method method;
+    de_backend_scope scope;
+    const char *pattern;
+    const char *name;
+    const char *tenant; /**< tenant scope: the one tenant served; NULL = every tenant */
+    u32 max_body_bytes; /**< as declared; 0 = the tenant's limit, else limits.max_body_bytes */
+    bool skip_auth;
+    bool authenticated; /**< the auth hook runs before the handler (now, with the hooks set) */
+    bool rate_limited;  /**< rate limits run before the handler (now, with the hooks set) */
+    de_backend_route_class route_class;
+} de_backend_route_info;
+
+/** The number of routes, the built-in health route included. 0 for NULL. */
+DE_API u32 de_backend_server_route_count(const de_backend_server *srv);
+/** Describes route `index` (in the order added). DE_ERR_INVALID_ARGUMENT when out of range. */
+DE_API de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
+                                              de_backend_route_info *out);
+
+/** A rule a route breaks (DBE-R34.AC2: every route declares auth, scope and a rate limit). */
+typedef enum de_backend_audit_problem {
+    /** A tenant, account or admin route with no auth hook: tenant and account routes run
+     * unauthenticated, admin routes always answer 403. */
+    DE_BACKEND_AUDIT_NO_AUTH = 0,
+    /** The server has no rate limits (de_backend_ratelimit_create was not called). */
+    DE_BACKEND_AUDIT_NO_RATE_LIMIT,
+    /** A route that skips auth is not in the auth class, so it does not use the sign-in buckets
+     * and does not count failed sign-ins. */
+    DE_BACKEND_AUDIT_SKIP_AUTH_CLASS,
+    /** A public (unauthenticated) route that is not GET. */
+    DE_BACKEND_AUDIT_PUBLIC_WRITE,
+    DE_BACKEND_AUDIT_COUNT_
+} de_backend_audit_problem;
+
+/** The stable name of a problem ("no_auth", "no_rate_limit", "skip_auth_class",
+ * "public_write"), or "" for a bad value. */
+DE_API const char *de_backend_audit_problem_name(de_backend_audit_problem p);
+
+typedef void (*de_backend_audit_fn)(const de_backend_route_info *route,
+                                    de_backend_audit_problem problem, void *user);
+
+/**
+ * Checks every route against the rules of de_backend_audit_problem and calls `fn` (may be NULL)
+ * once per problem found. Run it after every route, the auth module and the rate limits are set
+ * up, for example at service start and in a test; a deployment refuses to start on problems.
+ * @return the number of problems; 0 means every route is authenticated (or public and read-only,
+ *         or a sign-in route in the auth class), scoped and rate limited.
+ */
+DE_API u32 de_backend_server_audit_routes(const de_backend_server *srv, de_backend_audit_fn fn,
+                                          void *user);
+
 /** Binds and listens. DE_ERR_NETWORK when the address is taken or invalid. */
 DE_API de_result de_backend_server_listen(de_backend_server *srv);
 /** The bound port (after listen), or 0. */

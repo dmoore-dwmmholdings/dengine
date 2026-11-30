@@ -76,9 +76,14 @@ static void fuzz_steam(de__barena *ar, de_str in) {
     const char *end = memchr(id, 0, sizeof id);
     check(end != NULL, "steamid not terminated");
     const size_t n = (size_t)(end - id);
-    check(n > 0 && n <= 17, "steamid length");
-    for (size_t i = 0; i < n; ++i)
+    check(n > 0 && n <= 20, "steamid length");
+    u64 v = 0; /* fits a u64 (a SteamID64) */
+    for (size_t i = 0; i < n; ++i) {
         check(id[i] >= '0' && id[i] <= '9', "steamid not digits");
+        const u64 d = (u64)(id[i] - '0');
+        check(v <= (UINT64_MAX - d) / 10u, "steamid over UINT64_MAX");
+        v = v * 10u + d;
+    }
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

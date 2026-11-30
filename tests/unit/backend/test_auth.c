@@ -836,5 +836,17 @@ TEST(backend_auth, steam_reply_parser) {
                     &ar, DE_STR("{\"response\":{\"params\":{\"result\":\"NO\",\"steamid\":\"7\"}}}"),
                     id, &banned) != NULL);
     EXPECT_TRUE(de__auth_parse_steam_reply(&ar, DE_STR("nope"), id, &banned) != NULL);
+    /* A SteamID64 is a u64: the largest value passes, one above it is refused (DENG-941). */
+    EXPECT_TRUE(de__auth_parse_steam_reply(
+                    &ar,
+                    DE_STR("{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":"
+                           "\"18446744073709551615\"}}}"),
+                    id, &banned) == NULL);
+    EXPECT_STREQ(id, "18446744073709551615");
+    EXPECT_TRUE(de__auth_parse_steam_reply(
+                    &ar,
+                    DE_STR("{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":"
+                           "\"18446744073709551616\"}}}"),
+                    id, &banned) != NULL);
     de__barena_reset(&ar);
 }

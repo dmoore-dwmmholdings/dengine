@@ -128,3 +128,15 @@ foreach(_lang C CXX)
         endforeach()
     endif()
 endforeach()
+
+# DENG-941 (DBE-R34): every backend SQL statement is a literal with `?` parameters. The fixture
+# run proves the check catches SQL built from input.
+add_test(NAME backend_sql_literal_check
+    COMMAND "${CMAKE_COMMAND}" "-DDE_SCAN_DIR=${DE_ROOT_DIR}/src/backend"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_backend_sql.cmake")
+set_tests_properties(backend_sql_literal_check PROPERTIES LABELS check TIMEOUT 30)
+add_test(NAME backend_sql_literal_check_fixture
+    COMMAND "${CMAKE_COMMAND}" "-DDE_SCAN_DIR=${CMAKE_CURRENT_SOURCE_DIR}/backend_sql"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_backend_sql.cmake")
+set_tests_properties(backend_sql_literal_check_fixture PROPERTIES LABELS check TIMEOUT 30
+    WILL_FAIL TRUE)

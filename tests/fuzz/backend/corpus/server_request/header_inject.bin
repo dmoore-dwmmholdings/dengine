@@ -1,0 +1,4 @@
+{GET /v1/cards/items/1?h=a%0d%0aSet-Cookie:x HTTP/1.1
+Host: x
+Authorization: Bearer ok
+

@@ -1,0 +1,6 @@
+zPOST /v1/cards/auth/device HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 27
+
+{"device_id":"abcdefgh1234"}

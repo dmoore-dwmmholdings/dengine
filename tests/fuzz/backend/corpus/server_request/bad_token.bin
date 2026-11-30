@@ -1,0 +1,4 @@
+GET /v1/account/me HTTP/1.1
+Host: x
+Authorization: Bearer dea1.k1.eyJ9.AAAA
+
