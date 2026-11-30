@@ -42,6 +42,7 @@ typedef struct route {
     de_backend_handler_fn handler;
     void *user;
     bool skip_auth;
+    de_backend_route_class route_class;
     char *text; /* owned copy of pattern, name and tenant: "pattern\0name\0tenant\0" */
     size_t text_size;
     const char *name;
@@ -100,6 +101,7 @@ struct conn {
     u64 last_io_ns;
     u64 req_start_ns;
     u64 bytes_in;
+    u8 peer[16]; /* client address (de__bs_accept) */
     de__http_header *headers; /* limits.max_headers entries */
     struct de_backend_request req;
     struct de_backend_response resp;
@@ -119,6 +121,8 @@ struct de_backend_server {
     void *log_user;
     de_backend_auth_fn auth;
     void *auth_user;
+    de__backend_limit_fn limiter; /* rate limits (DENG-940) */
+    void *limiter_user;
     de_log_category log_cat;
     route *routes;
     u32 route_count, route_cap;
@@ -319,6 +323,8 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: 'tenant' is for the tenant scope only");
     if (d->skip_auth && d->scope == DE_BACKEND_SCOPE_ADMIN)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: admin routes always need auth");
+    if ((unsigned)d->route_class >= DE_BACKEND_CLASS_COUNT_)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad route_class");
     if (d->tenant && !valid_tenant_id(d->tenant))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad tenant id '%s'", d->tenant);
     const size_t plen = strlen(d->pattern);
@@ -336,6 +342,7 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     rt.handler = d->handler;
     rt.user = d->user;
     rt.skip_auth = d->skip_auth;
+    rt.route_class = d->route_class;
     rt.text_size = plen + 1 + nlen + 1 + tlen + 1;
     rt.text = (char *)DE_ALLOC(srv->alloc, rt.text_size, 1, srv->tag);
     if (!rt.text)
@@ -736,6 +743,44 @@ de_result de_backend_server_set_auth(de_backend_server *srv, de_backend_auth_fn 
     return DE_OK;
 }
 
+de_result de__backend_server_set_limiter(de_backend_server *srv, de__backend_limit_fn fn,
+                                         void *user) {
+    if (!srv)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "set_limiter: NULL server");
+    if (fn && srv->limiter)
+        return DE_FAIL(DE_ERR_ALREADY_EXISTS, "set_limiter: rate limits are already set");
+    srv->limiter = fn;
+    srv->limiter_user = fn ? user : NULL;
+    return DE_OK;
+}
+
+const u8 *de__backend_request_peer(const de_backend_request *req) {
+    return req->c->peer;
+}
+
+de_backend_route_class de__backend_request_class(const de_backend_request *req) {
+    return req->rt ? req->rt->route_class : DE_BACKEND_CLASS_API;
+}
+
+bool de__backend_request_needs_auth(const de_backend_request *req) {
+    return req->rt && req->rt->scope != DE_BACKEND_SCOPE_PUBLIC && !req->rt->skip_auth;
+}
+
+de_str de__backend_request_last_header(const de_backend_request *req, const char *name) {
+    const size_t nl = strlen(name);
+    for (u32 i = req->head.header_count; i-- > 0;) {
+        const de_str n = req->head.headers[i].name;
+        if (n.len != nl)
+            continue;
+        bool eq = true;
+        for (size_t k = 0; k < nl && eq; ++k)
+            eq = lower(n.ptr[k]) == lower(name[k]);
+        if (eq)
+            return req->head.headers[i].value;
+    }
+    return (de_str){NULL, 0};
+}
+
 void *de_backend_request_alloc(de_backend_request *req, size_t size) {
     return req ? de__barena_push(&req->arena, size, 16) : NULL;
 }
@@ -1024,12 +1069,16 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
             if (!run && !resp->written)
                 de_backend_respond_error(resp, 401, "unauthenticated",
                                          "authentication is required", (de_str){NULL, 0});
+            if (!run && srv->limiter) /* a refused credential costs an auth token (DBE-R35) */
+                (void)srv->limiter(req, resp, DE__LIMIT_AUTH_FAILED, srv->limiter_user);
         } else if (req->rt->scope == DE_BACKEND_SCOPE_ADMIN) {
             run = false;
             de_backend_respond_error(resp, 403, "forbidden", "no admin authentication is set up",
                                      (de_str){NULL, 0});
         }
     }
+    if (run && srv->limiter)
+        run = srv->limiter(req, resp, DE__LIMIT_AFTER_AUTH, srv->limiter_user);
     if (run) {
         resp->written = false;
         req->rt->handler(req, resp, req->rt->user);
@@ -1081,6 +1130,12 @@ static void on_head(de_backend_server *srv, conn *c, u64 now, i64 used) {
         char msg[96];
         (void)snprintf(msg, sizeof msg, "the body is larger than %u bytes", (unsigned)limit);
         early_error(srv, c, now, 413, "payload_too_large", msg, true); /* DBE-R1.AC1 */
+        return;
+    }
+    /* Rate limits before the body is read, the auth hook or the handler (DBE-R35.AC1). */
+    if (srv->limiter && !srv->limiter(req, &c->resp, DE__LIMIT_BEFORE_AUTH, srv->limiter_user)) {
+        c->close_after = c->close_after || cl > 0;
+        finish_response(srv, c, now);
         return;
     }
     c->body_len = (size_t)cl;
@@ -1295,7 +1350,8 @@ static const char k_busy_response[] =
 
 static void accept_all(de_backend_server *srv, u64 now) {
     for (;;) {
-        const de__bsock s = de__bs_accept(srv->listener);
+        u8 peer[16];
+        const de__bsock s = de__bs_accept(srv->listener, peer);
         if (s == DE__BSOCK_INVALID)
             return;
         if (srv->conn_count >= srv->limits.max_connections) {
@@ -1309,6 +1365,7 @@ static void accept_all(de_backend_server *srv, u64 now) {
             de__bs_close(s);
             continue;
         }
+        memcpy(c->peer, peer, sizeof peer);
         request_reset(c);
         srv->conns[srv->conn_count++] = c;
     }

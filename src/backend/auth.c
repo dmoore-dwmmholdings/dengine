@@ -1383,18 +1383,28 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
         const char *pattern;
         de_backend_handler_fn fn;
         bool open;
+        de_backend_route_class cls; /* rate-limit class (DBE-R35) */
     } routes[] = {
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/apple", h_apple, true},
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/steam", h_steam, true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/apple", h_apple, true,
+         DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/steam", h_steam, true,
+         DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device/challenge", h_device_challenge,
-         true},
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device", h_device, true},
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/refresh", h_refresh, true},
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/logout", h_logout, false},
-        {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "auth/session", h_session, false},
-        {DE_BACKEND_GET, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_list, false},
-        {DE_BACKEND_POST, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_link, false},
-        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ACCOUNT, "credentials/{id}", h_cred_unlink, false},
+         true, DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device", h_device, true,
+         DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/refresh", h_refresh, true,
+         DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/logout", h_logout, false,
+         DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "auth/session", h_session, false,
+         DE_BACKEND_CLASS_API},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_list, false,
+         DE_BACKEND_CLASS_API},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_link, false,
+         DE_BACKEND_CLASS_AUTH},
+        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ACCOUNT, "credentials/{id}", h_cred_unlink, false,
+         DE_BACKEND_CLASS_AUTH},
     };
     for (u32 i = 0; r == DE_OK && i < sizeof routes / sizeof routes[0]; ++i) {
         de_backend_route_desc rd = {0};
@@ -1405,6 +1415,7 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
         rd.user = a;
         rd.skip_auth = routes[i].open;
         rd.max_body_bytes = 32768;
+        rd.route_class = routes[i].cls;
         r = de_backend_server_add_route(srv, &rd);
     }
     if (r != DE_OK) {
