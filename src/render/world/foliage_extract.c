@@ -9,7 +9,7 @@
  * layer's entity, which is every slot's owner (picking a blade of grass picks the layer). A page
  * whose layer is not alive draws nothing.
  *
- * Distance LOD: a cell's instances of a type are dropped when the cell's nearest point (x and z)
+ * Distance LOD: a cell's instances of a type are dropped when the cell's nearest point (x and y)
  * is beyond the type's cullDistance from the main camera. Impostors are not drawn yet: an
  * instance past impostorDistance keeps its mesh until cullDistance.
  *
@@ -60,16 +60,17 @@ bool de__rw_foliage_parse(const char *text, size_t n, char *mesh, size_t cap, f3
     return ok && has_mesh;
 }
 
-de_quat de__rw_foliage_rotation(f32 yaw, i8 nx, i8 nz) {
+de_quat de__rw_foliage_rotation(f32 yaw, i8 nx, i8 ny) {
+    /* Z-up (DENG-872): the yaw is about +z and the tilt takes +z onto the normal. */
     const f32 h = yaw * (DE_PI / 180.0f) * 0.5f;
-    const de_quat q_yaw = {0.0f, sinf(h), 0.0f, cosf(h)};
-    if (nx == 0 && nz == 0)
+    const de_quat q_yaw = {0.0f, 0.0f, sinf(h), cosf(h)};
+    if (nx == 0 && ny == 0)
         return q_yaw;
-    const f32 x = (f32)nx / 127.0f, z = (f32)nz / 127.0f;
-    const f32 y2 = 1.0f - x * x - z * z;
-    const f32 y = y2 > 0.0f ? sqrtf(y2) : 0.0f;
-    /* The shortest arc from +y to n: axis +y x n = (z, 0, -x), half-way quaternion. */
-    const de_quat q_tilt = de_quat_normalize((de_quat){z, 0.0f, -x, 1.0f + y});
+    const f32 x = (f32)nx / 127.0f, y = (f32)ny / 127.0f;
+    const f32 z2 = 1.0f - x * x - y * y;
+    const f32 z = z2 > 0.0f ? sqrtf(z2) : 0.0f;
+    /* The shortest arc from +z to n: axis +z x n = (-y, x, 0), half-way quaternion. */
+    const de_quat q_tilt = de_quat_normalize((de_quat){-y, x, 0.0f, 1.0f + z});
     return de_quat_mul(q_tilt, q_yaw);
 }
 
@@ -168,13 +169,13 @@ static u64 mix(u64 h, u64 v) {
     return h;
 }
 
-/* Distance from the eye to cell (x, z) in the xz plane, metres. */
-static f64 cell_distance(const de__rw_foliage *fo, i32 x, i32 z) {
+/* Distance from the eye to cell (x, y) in the xy (ground) plane, metres (Z-up, DENG-872). */
+static f64 cell_distance(const de__rw_foliage *fo, i32 x, i32 y) {
     const f64 s = (f64)DE_FOLIAGE_CELL_SIZE;
-    const f64 x0 = (f64)x * s, z0 = (f64)z * s;
+    const f64 x0 = (f64)x * s, y0 = (f64)y * s;
     const f64 dx = fo->eye.x < x0 ? x0 - fo->eye.x : (fo->eye.x > x0 + s ? fo->eye.x - x0 - s : 0);
-    const f64 dz = fo->eye.z < z0 ? z0 - fo->eye.z : (fo->eye.z > z0 + s ? fo->eye.z - z0 - s : 0);
-    return sqrt(dx * dx + dz * dz);
+    const f64 dy = fo->eye.y < y0 ? y0 - fo->eye.y : (fo->eye.y > y0 + s ? fo->eye.y - y0 - s : 0);
+    return sqrt(dx * dx + dy * dy);
 }
 
 /* The palette slots drawn in a cell at distance `d`: a bit per slot. */
@@ -217,7 +218,7 @@ static void slot_write(de__render_world *rw, u32 s, const de_foliage_instance *i
     rw->inst.flags[s] = DE__RW_INST_CAST_SHADOWS | DE__RW_INST_VISIBLE_IN_RT;
     de_transform t;
     t.position = (de_dvec3){(f64)in->x, (f64)in->y, (f64)in->z};
-    t.rotation = de__rw_foliage_rotation(in->yaw, in->nx, in->nz);
+    t.rotation = de__rw_foliage_rotation(in->yaw, in->nx, in->ny);
     t.scale = (de_vec3){in->scale, in->scale, in->scale};
     /* fresh: a rebuilt slot gets no motion vector from what it held before. */
     de__rw_pool_set_xform(rw, DE__RW_KIND_INSTANCE, s, &t, true);
@@ -415,8 +416,8 @@ static void all_chunk(const de_query_chunk *c, void *user) {
             types[k] = pal->types[k] != 0 ? type_find(&rw->foliage, pal->types[k]) : NULL;
             sig = mix(sig, pal->types[k]);
         }
-        const u32 mask = cell_mask(ff, types, cell_distance(ff, pg->x, pg->z));
-        sig = mix(sig, ((u64)(u32)pg->x << 32) | (u32)pg->z);
+        const u32 mask = cell_mask(ff, types, cell_distance(ff, pg->x, pg->y));
+        sig = mix(sig, ((u64)(u32)pg->x << 32) | (u32)pg->y);
         sig = mix(sig, ((u64)pg->count << 32) | mask);
         sig = mix(sig, pg->revision);
         if (l->dirty || l->sig != sig)

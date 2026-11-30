@@ -13419,8 +13419,8 @@ void de_ep_write_terrain_sample_params(mpack_writer_t *w, const de_ep_terrain_sa
     mpack_write_u64(w, v->entity);
     mpack_write_cstr(w, "x");
     mpack_write_double(w, v->x);
-    mpack_write_cstr(w, "z");
-    mpack_write_double(w, v->z);
+    mpack_write_cstr(w, "y");
+    mpack_write_double(w, v->y);
     mpack_finish_map(w);
 }
 
@@ -13437,9 +13437,9 @@ void de_ep_read_terrain_sample_params(mpack_reader_t *r, de_ep_arena *a, de_ep_t
         } else if (de_ep_str_eq(k, "x")) {
             seen |= (uint64_t)1 << 1;
             out->x = mpack_expect_double(r);
-        } else if (de_ep_str_eq(k, "z")) {
+        } else if (de_ep_str_eq(k, "y")) {
             seen |= (uint64_t)1 << 2;
-            out->z = mpack_expect_double(r);
+            out->y = mpack_expect_double(r);
         } else {
             mpack_discard(r);
         }

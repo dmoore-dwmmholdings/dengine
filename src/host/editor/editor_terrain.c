@@ -14,7 +14,8 @@
  *
  * The inverse of each is a terrain.restore that holds only the tiles the op changed (and the
  * rules, when they changed). The math is the deterministic CPU model in src/world/terrain; this
- * file reads the protocol, the heightmap files and the undo data.
+ * file reads the protocol, the heightmap files and the undo data. Z-up (DENG-872, protocol
+ * 1.28): the grid lies along +x and +y and heights are along +z; terrain.sample takes {x, y}.
  *
  * Heightmap formats: png16 (16-bit greyscale PNG), raw16 (square 16-bit little-endian samples) and
  * exr (32-bit float metres, first channel). png16 and raw16 hold 0..65535 for 0..height. exr is in
@@ -547,7 +548,7 @@ static void terrain_sample(de__editor *ed, const de_ep_request *req, de_ep_arena
     f64 o[3];
     origin_of(ed, q.entity, o);
     static de_terrain_sample s;
-    if (!de__terrain_sample_at(t, o[0], o[2], q.x, q.z, &s)) {
+    if (!de__terrain_sample_at(t, o[0], o[1], q.x, q.y, &s)) {
         de__ed_error(w, req->id, DE_EP_ERR_NOT_FOUND, "the point is off the terrain");
         return;
     }
@@ -831,7 +832,7 @@ static bool op_stroke(de_ep_arena *a, const de_ep_edit_op *o, DeTerrain *t, cons
         *f->code = DE_EP_ERR_INVALID_PARAMS;
         return false;
     }
-    const bool ok = de__terrain_stroke(t, org[0], org[2], &s, stamp.v != NULL ? &stamp.g : NULL,
+    const bool ok = de__terrain_stroke(t, org[0], org[1], &s, stamp.v != NULL ? &stamp.g : NULL,
                                        f->msg, f->cap);
     free(stamp.v);
     if (!ok)

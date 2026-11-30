@@ -657,7 +657,10 @@ local = ["CMakeLists.txt", "patches/**"]
 # patch 0002 is dropped.
 # DENG-863: pinned at DIDE main 4538ed9 (protocol 1.27, DIDE-403: nav.testPath2d, NavInfo.plane2d,
 # NavOverlayParams.grids).
-patches = ["patches/0001-raw-values-preserve-reader-tracking.patch"]
+# DENG-872: local patch 0002 (Z-up, SPEC §5.5): TerrainSampleParams {x, z} becomes {x, y} and the
+# protocol version 1.28. The DIDE side is a follow-up; re-pinning to DIDE 1.28 drops the patch.
+patches = ["patches/0001-raw-values-preserve-reader-tracking.patch",
+           "patches/0002-z-up-terrain-sample-params.patch"]
 notes = "Dev-only: linked by the host's editor service (src/host/editor), never in Shipping."
 
 [[lib]]

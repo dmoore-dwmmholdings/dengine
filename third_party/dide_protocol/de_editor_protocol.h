@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.27"
+#define DE_EP_PROTOCOL_VERSION "1.28"
 #define DE_EP_SCHEMA_HASH "b875aa2ebdb0ba54"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
@@ -2638,7 +2638,7 @@ struct de_ep_terrain_sample {
 struct de_ep_terrain_sample_params {
     uint64_t entity;
     double x;
-    double z;
+    double y;
 };
 
 /* One stroke, or the dabs of one while it is drawn (the IDE merges those into one undo step with a mergeKey). `points` are world [x, y, z, pressure] dabs, already spaced. Weight at a sample is strength x falloff(distance / radius) x pressure. */

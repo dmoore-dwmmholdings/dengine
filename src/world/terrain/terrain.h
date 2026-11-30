@@ -1,23 +1,27 @@
 /* terrain.h: the CPU terrain model behind the DIDE editor IPC world.terrain, protocol 1.11
- * (DENG-580). Include as "world/terrain/terrain.h". Internal to the engine.
+ * (DENG-580; Z-up since protocol 1.28, DENG-872). Include as "world/terrain/terrain.h".
+ * Internal to the engine.
  *
  * The model is the one of the DIDE mock engine (dide protocol/mock/src/terrain.rs), on the
  * DeTerrain component of de_render.h: a DE_TERRAIN_RES x DE_TERRAIN_RES grid of 16-bit heights
  * (0..65535 maps to 0..height metres) over size x size metres, four splat weights per sample
  * (sum 255), a hole flag per sample, four material layers and four auto-paint rules.
  *
- *   - Sample (x, y) is at world (origin.x + x * d, origin.z + y * d), d = size / (res - 1).
+ *   - Z-up, right-handed (SPEC section 5.5; DENG-872): sample (x, y) is at world
+ *     (origin.x + x * d, origin.y + y * d), d = size / (res - 1), and its height is along +z
+ *     from origin.z. The streamed tiles of the DENG-857 cook use the same axes.
  *   - Slope is atan(|central-difference gradient|) in degrees; curvature is the 4-neighbour
  *     Laplacian in 1/m. Edges clamp.
  *   - A rule (enabled, layer below 4) applies where slope, height and curvature are each in its
  *     range (a range with max <= min is unbounded). Later rules win. A rule changes the shown
  *     weights at once; terrain.bake writes them into the splat map and turns the rules off.
- *   - A stroke is a list of dabs [x, y, z, pressure]. A dab's weight at a sample is
+ *   - A stroke is a list of dabs [x, y, z, pressure]: (x, y) on the ground, z the height. A
+ *     dab's weight at a sample is
  *     clamp(strength) * falloff(distance / radius) * clamp(pressure). The falloff curve is
  *     sampled linearly over 0..1 (empty: 1 - t). Height tools move by weight * step, with step
  *     max(radius / 10, 0.1) m.
- *   - A carve (spline.carve, DENG-777) pulls the samples near a polyline to its height minus a
- *     depth, with a smoothstep falloff.
+ *   - A carve (spline.carve, DENG-777) pulls the samples near a polyline (horizontal distance in
+ *     x, y) to its z minus a depth, with a smoothstep falloff.
  *   - Tiles are DE_TERRAIN_TILE samples on a side (3 x 3 for the 33 grid). Undo data holds the
  *     changed tiles only. Heightmap import and export of one tile include its far edge, shared
  *     with the next tile.
@@ -79,22 +83,23 @@ typedef struct de_terrain_sample {
 /** True when the component's grid is the one this model handles. */
 bool de__terrain_valid(const DeTerrain *t);
 f32 de__terrain_spacing(const DeTerrain *t);
-/** The sample nearest world (wx, wz) on a terrain at origin (ox, oz); false off the grid. */
-bool de__terrain_nearest(const DeTerrain *t, f64 ox, f64 oz, f64 wx, f64 wz, u32 *x, u32 *y);
-bool de__terrain_sample_at(const DeTerrain *t, f64 ox, f64 oz, f64 wx, f64 wz,
+/** The sample nearest world (wx, wy) on a terrain at origin (ox, oy); false off the grid. */
+bool de__terrain_nearest(const DeTerrain *t, f64 ox, f64 oy, f64 wx, f64 wy, u32 *x, u32 *y);
+bool de__terrain_sample_at(const DeTerrain *t, f64 ox, f64 oy, f64 wx, f64 wy,
                            de_terrain_sample *out);
 
 /** Applies a stroke. `stamp` is the stamp heightmap (stamp tool only, else NULL). False with a
  *  message in `err` for a bad stroke; `t` may then be partly changed (work on a copy). */
-bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s,
+bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oy, const de_terrain_stroke *s,
                         const de_terrain_grid *stamp, char *err, size_t err_cap);
 /** Writes the enabled rules into the splat map and turns them off. */
 void de__terrain_bake(DeTerrain *t);
 
 /** spline.carve (DENG-777, DIDE protocol 1.12): moves the terrain under a world-space polyline
- *  (`n` points, xyz each) to the polyline's height minus `depth`. Samples within width / 2 of the
- *  polyline (horizontal distance, to its nearest point) move all the way; the next `falloff`
- *  metres blend back with smoothstep. The terrain is at world (ox, oy, oz). Only heights change.
+ *  (`n` points, xyz each, Z-up) to the polyline's z minus `depth`. Samples within width / 2 of the
+ *  polyline (horizontal distance in x, y, to its nearest point) move all the way; the next
+ *  `falloff` metres blend back with smoothstep. The terrain is at world (ox, oy, oz), its heights
+ *  above oz. Only heights change.
  *  False (and `t` unchanged) for fewer than 2 points, width <= 0, falloff < 0 or a value that is
  *  not finite. The mock's terrain::carve, in the same order of operations. */
 bool de__terrain_carve(DeTerrain *t, f64 ox, f64 oy, f64 oz, const f32 *path, u32 n, f32 width,
@@ -115,7 +120,7 @@ bool de__terrain_tile_changed(const DeTerrain *a, const DeTerrain *b, u32 tx, u3
 bool de__terrain_rules_equal(const DeTerrain *a, const DeTerrain *b);
 
 /** Smooth value noise in [-1, 1] (hash lattice, smoothstep). */
-f32 de__terrain_noise(f32 x, f32 z, u32 seed);
+f32 de__terrain_noise(f32 x, f32 y, u32 seed);
 
 DE_EXTERN_C_END
 

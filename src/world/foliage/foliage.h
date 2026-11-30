@@ -6,8 +6,9 @@
  * instances are in a de_foliage_store, kept per DE_FOLIAGE_CELL_SIZE-metre cell (DENG-823: on the
  * heap, loaded from and written back to the layer's DeFoliagePage entities by the caller).
  *
- *   - Cell (x, z) of a point is (floor(x / 16), floor(z / 16)). Cells are sorted by z, then x.
- *   - A paint stroke is a list of dabs [x, y, z, pressure]. Each dab draws
+ *   - Z-up (DENG-872): +x right, +y forward, +z up. Cell (x, y) of a point is (floor(x / 16),
+ *     floor(y / 16)). Cells are sorted by y, then x.
+ *   - A paint stroke is a list of dabs [x, y, z, pressure] (z the height). Each dab draws
  *     min(ceil(max(density * strength * pressure, 0) * pi * radius^2), 65536) candidates, uniform
  *     in the disc, from a splitmix64 generator seeded seed ^ ((dab + 1) << 32) ^ type. A
  *     candidate with weight w = strength * falloff(r / radius) * pressure is kept with chance w,
@@ -76,7 +77,7 @@ bool de__foliage_parse_type(const char *id, const char *text, size_t n, de_folia
                             char *msg, size_t cap);
 
 /** A surface foliage lands on: a terrain at origin (ox, oy, oz), or (terrain NULL) a horizontal
- * plane at height oy. */
+ * plane at height oz. */
 typedef struct de_foliage_surface {
     const DeTerrain *terrain;
     f64 ox, oy, oz;
@@ -110,13 +111,13 @@ typedef struct de_foliage_stroke {
 
 /** The instances of one cell, contiguous, in placement order. */
 typedef struct de_foliage_cell {
-    i32 x, z;
+    i32 x, y;
     u32 count, cap;
     u64 revision; /**< entity revision of the cell's last edit (DeFoliagePage.revision) */
     de_foliage_instance *inst;
 } de_foliage_cell;
 
-/** The instances of a layer: cells sorted by z, then x; none empty. Heap memory from `alloc`. */
+/** The instances of a layer: cells sorted by y, then x; none empty. Heap memory from `alloc`. */
 typedef struct de_foliage_store {
     const de_allocator *alloc;
     de_foliage_cell *cells;
@@ -130,13 +131,13 @@ void de__foliage_store_init(de_foliage_store *st, const de_allocator *alloc);
 void de__foliage_store_free(de_foliage_store *st);
 /** Makes `dst` (initialised) a copy of `src`. False when out of memory (then `dst` is empty). */
 bool de__foliage_store_copy(de_foliage_store *dst, const de_foliage_store *src);
-/** Appends the `n` instances of a page to cell (x, z), after those it has. Pages of one cell are
+/** Appends the `n` instances of a page to cell (x, y), after those it has. Pages of one cell are
  * added in page order. False (nothing changed) when the cell or the store is full or out of
  * memory. */
-bool de__foliage_store_append(de_foliage_store *st, i32 x, i32 z, u64 revision,
+bool de__foliage_store_append(de_foliage_store *st, i32 x, i32 y, u64 revision,
                               const de_foliage_instance *inst, u32 n);
-/** The cell (x, z), or NULL. */
-de_foliage_cell *de__foliage_store_cell(const de_foliage_store *st, i32 x, i32 z);
+/** The cell (x, y), or NULL. */
+de_foliage_cell *de__foliage_store_cell(const de_foliage_store *st, i32 x, i32 y);
 
 /** Paints `s` on the highest of `surfaces`. */
 de_foliage_error de__foliage_paint(de_foliage_store *st, const de_foliage_env *env,
@@ -152,23 +153,23 @@ de_foliage_error de__foliage_scatter(de_foliage_store *st,
                                      const de_foliage_env *env, const u32 *ids, u32 id_count,
                                      bool clear, char *msg, size_t cap);
 
-/** The instances of cell (x, z), `*n` of them (NULL and 0 when the cell has none). */
-const de_foliage_instance *de__foliage_cell(const de_foliage_store *st, i32 x, i32 z, u32 *n);
-/** True when cell (x, z) holds the same instances, in the same order, in `a` and `b`. */
-bool de__foliage_cell_equal(const de_foliage_store *a, const de_foliage_store *b, i32 x, i32 z);
-/** Replaces the instances of cell (x, z) with `n` of `inst`; an empty cell is dropped. False
+/** The instances of cell (x, y), `*n` of them (NULL and 0 when the cell has none). */
+const de_foliage_instance *de__foliage_cell(const de_foliage_store *st, i32 x, i32 y, u32 *n);
+/** True when cell (x, y) holds the same instances, in the same order, in `a` and `b`. */
+bool de__foliage_cell_equal(const de_foliage_store *a, const de_foliage_store *b, i32 x, i32 y);
+/** Replaces the instances of cell (x, y) with `n` of `inst`; an empty cell is dropped. False
  * (nothing changed) when there is no room. */
-bool de__foliage_set_cell(de_foliage_store *st, i32 x, i32 z, const de_foliage_instance *inst,
+bool de__foliage_set_cell(de_foliage_store *st, i32 x, i32 y, const de_foliage_instance *inst,
                           u32 n);
 /** True when the cell table and the counts are consistent. */
 bool de__foliage_valid(const de_foliage_store *st);
 /** Gives the upright instances of alignToNormal types the normal of the terrain under them: the
- * one of `surfaces` whose height there is within 5 cm of the instance's y. The undo data has no
+ * one of `surfaces` whose height there is within 5 cm of the instance's z. The undo data has no
  * normals (DE_FOLIAGE_STRIDE), so a restore calls this to get them back. */
 void de__foliage_realign(de_foliage_store *st, const de_foliage_env *env,
                          const de_foliage_surface *surfaces, u32 surface_count);
-/** Position, rotation quaternion (x, y, z, w: the yaw about +y, then for an aligned instance the
- * tilt of +y onto its normal) and scale (3): 10 floats. */
+/** Position, rotation quaternion (x, y, z, w: the yaw about +z, then for an aligned instance the
+ * tilt of +z onto its normal) and scale (3): 10 floats. */
 void de__foliage_transform(const de_foliage_instance *i, f32 out[10]);
 
 DE_EXTERN_C_END

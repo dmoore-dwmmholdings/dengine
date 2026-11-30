@@ -268,7 +268,7 @@ static u32 fill_fields(cfx *f, de_type_id t, u8 *obj, u32 k) {
         case DE_FK_U8:
             p[0] = (u8)(1u + (i + k) % 3u);
             break;
-        case DE_FK_I8: /* de_foliage_instance.nx, nz (DENG-822) */
+        case DE_FK_I8: /* de_foliage_instance.nx, ny (DENG-822, DENG-872) */
             p[0] = (u8)(i8)(-3 - (i32)((i + k) % 100u));
             break;
         case DE_FK_STRING:
@@ -919,7 +919,14 @@ TEST_F(render_components, terrain_v1_cell_size_migrates_to_size, cfx) {
 
 /* Version 1 kept its cells and instances inline. A binary object written with that layout (from a
  * second registry) loads into the current DeFoliage, and the loaded hook the scene instantiate
- * calls then gives the layer pages with the same instances. */
+ * calls then gives the layer pages with the same instances. Version 1 is Y-up: its y (height) and
+ * z (ground) swap, and its nz becomes ny (DENG-872). */
+typedef struct v1_inst {
+    f32 x, y, z, yaw, scale;
+    u32 rule;
+    u8 type;
+    i8 nx, nz;
+} v1_inst;
 typedef struct v1_cell {
     i32 x, z;
     u32 count;
@@ -928,20 +935,20 @@ typedef struct v1_cell {
 typedef struct v1_foliage {
     u32 cell_count, instance_count;
     v1_cell cells[32];
-    de_foliage_instance instances[384];
+    v1_inst instances[384];
 } v1_foliage;
 
 static bool v1_foliage_register(de_type_registry *old, de_type_id *out) {
     static const de_field_info k_inst[] = {
-        DE_FIELD(de_foliage_instance, x, DE_FK_F32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, y, DE_FK_F32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, z, DE_FK_F32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, yaw, DE_FK_F32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, scale, DE_FK_F32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, rule, DE_FK_U32, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, type, DE_FK_U8, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, nx, DE_FK_I8, DE_FIELD_DEFAULT),
-        DE_FIELD(de_foliage_instance, nz, DE_FK_I8, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, x, DE_FK_F32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, y, DE_FK_F32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, z, DE_FK_F32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, yaw, DE_FK_F32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, scale, DE_FK_F32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, rule, DE_FK_U32, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, type, DE_FK_U8, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, nx, DE_FK_I8, DE_FIELD_DEFAULT),
+        DE_FIELD(v1_inst, nz, DE_FK_I8, DE_FIELD_DEFAULT),
     };
     static const de_field_info k_cell[] = {
         DE_FIELD(v1_cell, x, DE_FK_I32, DE_FIELD_DEFAULT),
@@ -957,7 +964,8 @@ static bool v1_foliage_register(de_type_registry *old, de_type_id *out) {
         DE_FIELD_EX(v1_foliage, instances, DE_FK_FIXED_ARRAY, DE_FIELD_DEFAULT,
                     {0, 0, 0, 0, "de_foliage_instance", 384}),
     };
-    de_type_desc inst = DE_TYPE_DESC(de_foliage_instance, 1, k_inst);
+    de_type_desc inst = DE_TYPE_DESC(v1_inst, 1, k_inst);
+    inst.name = "de_foliage_instance";
     de_type_desc cell = DE_TYPE_DESC(v1_cell, 1, k_cell);
     cell.name = "de_foliage_cell";
     de_type_desc layer = DE_TYPE_DESC(v1_foliage, 1, k_fields);
@@ -973,6 +981,8 @@ typedef struct page_tally {
     u64 layer;
     u32 pages, instances, cell0, cell1;
     u64 rev0, rev1;
+    f32 y0, z0; /**< cell (0, 0)'s first instance: its ground y and height z */
+    i8 ny0;
 } page_tally;
 
 static void tally_pages(const de_query_chunk *ch, void *user) {
@@ -986,6 +996,11 @@ static void tally_pages(const de_query_chunk *ch, void *user) {
         if (p[r].x == 0) {
             t->cell0 += p[r].count;
             t->rev0 = p[r].revision;
+            if (p[r].page == 0) {
+                t->y0 = p[r].instances[0].y;
+                t->z0 = p[r].instances[0].z;
+                t->ny0 = p[r].instances[0].ny;
+            }
         } else if (p[r].x == 1) {
             t->cell1 += p[r].count;
             t->rev1 = p[r].revision;
@@ -1008,7 +1023,9 @@ TEST_F(render_components, foliage_v1_binary_layer_migrates_to_pages, cfx) {
     v1.cells[1] = (v1_cell){1, 0, 3, 6};
     for (u32 i = 0; i < 383; ++i) {
         v1.instances[i].x = (f32)i;
-        v1.instances[i].z = 2.0f;
+        v1.instances[i].y = 1.0f; /* height (Y-up) */
+        v1.instances[i].z = 2.0f; /* ground */
+        v1.instances[i].nz = -3;
         v1.instances[i].type = (u8)(i % 2);
         v1.instances[i].rule = i;
     }
@@ -1047,7 +1064,7 @@ TEST_F(render_components, foliage_v1_binary_layer_migrates_to_pages, cfx) {
     fo = (DeFoliage *)de_entity_get(f->w, layer, fc);
     ASSERT_TRUE(fo != NULL);
     EXPECT_EQ(fo->source, layer.bits);
-    page_tally t = {layer.bits, 0, 0, 0, 0, 0, 0};
+    page_tally t = {layer.bits, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const de_query_term terms[1] = {{pc, DE_READ}};
     const de_query_desc qd = {terms, 1, NULL, 0};
     const de_query q = de_query_create(f->w, &qd);
@@ -1059,9 +1076,12 @@ TEST_F(render_components, foliage_v1_binary_layer_migrates_to_pages, cfx) {
     EXPECT_EQ(t.cell1, 3u);
     EXPECT_EQ(t.rev0, 5u);
     EXPECT_EQ(t.rev1, 6u);
+    EXPECT_FLOAT_EQ(t.y0, 2.0f, 0.0f); /* Z-up (DENG-872) */
+    EXPECT_FLOAT_EQ(t.z0, 1.0f, 0.0f);
+    EXPECT_EQ(t.ny0, -3);
     /* A second call finds nothing parked. */
     EXPECT_TRUE(de__render_foliage_loaded(f->w, ents, 2));
-    t = (page_tally){layer.bits, 0, 0, 0, 0, 0, 0};
+    t = (page_tally){layer.bits, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const de_query q2 = de_query_create(f->w, &qd);
     de_query_each(f->w, q2, tally_pages, &t);
     de_query_destroy(f->w, q2);

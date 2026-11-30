@@ -1,8 +1,9 @@
 /* DENG-777: the spline.carve edit op (DIDE protocol 1.12, world.splines on a world.terrain
  * entity) through the real handlers, the edit transactions and the generated protocol readers and
  * writers. The terrain is the DIDE mock engine's default (33 x 33 samples over 32 m, height 32 m,
- * spacing 1) at (OX, 0, OZ), so the expected numbers are the mock's (mock-engine/src/splines.rs,
- * test carve_lowers_terrain_under_the_curve_and_its_inverse_restores_it). */
+ * spacing 1) at (OX, OY, 0) (Z-up, DENG-872), so the expected numbers are the mock's
+ * (mock-engine/src/splines.rs, test
+ * carve_lowers_terrain_under_the_curve_and_its_inverse_restores_it). */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
@@ -21,7 +22,7 @@
 #define STORAGE  (2u << 20)
 #define RESPONSE (512u << 10)
 #define OX       10.0
-#define OZ       20.0
+#define OY       20.0
 
 void de__ed_session_shutdown(void);
 
@@ -37,7 +38,7 @@ typedef struct carve_fx {
     bool parsed;
     de_component comp;
     de_spline_ids ids;
-    de_entity t; /**< the terrain, at (OX, 0, OZ) */
+    de_entity t; /**< the terrain, at (OX, OY, 0) (Z-up, DENG-872) */
 } carve_fx;
 
 static void place(carve_fx *f, de_entity e, f64 x, f64 y, f64 z) {
@@ -75,7 +76,7 @@ static void carve_fx_setup(carve_fx *f) {
     ASSERT_EQ(de__spline_register(f->engine.world, &f->ids), DE_OK);
     f->t = de_entity_spawn(f->engine.world);
     ASSERT_TRUE(de_entity_add(f->engine.world, f->t, f->comp) != NULL);
-    place(f, f->t, OX, 0, OZ);
+    place(f, f->t, OX, OY, 0);
 }
 static void carve_fx_teardown(carve_fx *f) {
     if (f->parsed)
@@ -199,9 +200,9 @@ static de_ep_edit_op carve_op(u64 terrain_bits, de_entity s, f32 width, f32 fall
                            .value = {g_value, n}};
 }
 
-/* A straight spline across the terrain at z = OZ + 16, curve height 3 m (the mock's test). */
+/* A straight spline across the terrain at y = OY + 16, curve height (z) 3 m (the mock's test). */
 static de_entity cross_line(carve_fx *f) {
-    const f32 pts[6] = {(f32)OX + 0, 3, (f32)OZ + 16, (f32)OX + 32, 3, (f32)OZ + 16};
+    const f32 pts[6] = {(f32)OX + 0, (f32)OY + 16, 3, (f32)OX + 32, (f32)OY + 16, 3};
     return spline(f, DE_SPLINE_CATMULL_ROM, pts, 2, 0, 0, 0);
 }
 
@@ -289,7 +290,7 @@ TEST_F(editor_spline_carve, set_on_a_fixed_array_field_undoes_to_the_exact_old_a
 TEST_F(editor_spline_carve, inverse_is_a_restore_of_only_the_changed_tiles, carve_fx) {
     level(f, 4.0f);
     /* A short line inside tile (0, 0) (samples 0..15 on each side), no falloff. */
-    const f32 pts[6] = {(f32)OX + 2, 3, (f32)OZ + 4, (f32)OX + 8, 3, (f32)OZ + 4};
+    const f32 pts[6] = {(f32)OX + 2, (f32)OY + 4, 3, (f32)OX + 8, (f32)OY + 4, 3};
     const de_entity s = spline(f, DE_SPLINE_CATMULL_ROM, pts, 2, 0, 0, 0);
     const de_ep_edit_op op = carve_op(f->t.bits, s, 1, 0, 1);
     ASSERT_TRUE(f->ed.terrain_op != NULL);
@@ -318,9 +319,9 @@ TEST_F(editor_spline_carve, inverse_is_a_restore_of_only_the_changed_tiles, carv
 
 TEST_F(editor_spline_carve, follows_the_spline_world_transform, carve_fx) {
     level(f, 4.0f);
-    /* Local points at z = 0; the entity at z = OZ + 10, y = 2 puts the curve on row 10, 2 m up. */
+    /* Local points at y = 0; the entity at y = OY + 10, z = 2 puts the curve on row 10, 2 m up. */
     const f32 pts[6] = {(f32)OX + 0, 0, 0, (f32)OX + 32, 0, 0};
-    const de_entity s = spline(f, DE_SPLINE_CATMULL_ROM, pts, 2, 0, 2, OZ + 10);
+    const de_entity s = spline(f, DE_SPLINE_CATMULL_ROM, pts, 2, 0, OY + 10, 2);
     const de_ep_edit_op op = carve_op(f->t.bits, s, 1, 0, 0.5f);
     ASSERT_EQ(edit(f, &op, NULL), 0);
     const DeTerrain *t = terrain(f);
@@ -354,7 +355,7 @@ TEST_F(editor_spline_carve, bad_values_are_invalid_and_missing_entities_not_foun
     op = carve_op(f->t.bits, s, 2, 1, 0);
     op.has_entity = false; /* entity 0: every entity op answers not_found */
     EXPECT_EQ(edit(f, &op, NULL), DE_EP_ERR_NOT_FOUND);
-    const f32 one[3] = {(f32)OX + 4, 3, (f32)OZ + 4};
+    const f32 one[3] = {(f32)OX + 4, (f32)OY + 4, 3};
     const de_entity dot = spline(f, DE_SPLINE_CATMULL_ROM, one, 1, 0, 0, 0);
     op = carve_op(f->t.bits, dot, 2, 1, 0); /* a curve needs two points */
     EXPECT_EQ(edit(f, &op, NULL), DE_EP_ERR_INVALID_PARAMS);

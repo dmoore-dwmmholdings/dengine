@@ -51,9 +51,11 @@ static void run(u64 *out) {
     u32 step = 0;
     for (u32 k = 0; k < sizeof tools / sizeof tools[0]; ++k) {
         /* Overlapping dabs, so each tool works on the terrain the earlier ones shaped. */
-        const f32 cx = 12.0f + (f32)((k * 3u) % 8u) + 0.37f, cz = 11.0f + (f32)((k * 5u) % 8u) + 0.61f;
-        const f32 points[12] = {cx, 0, cz, 1.0f, cx + 1.3f, 0, cz + 0.7f, 0.75f, cx + 2.9f, 0,
-                                cz + 1.1f, 0.5f};
+        /* Z-up (DENG-872): a dab is [x, y, z, pressure], (x, y) on the ground. */
+        const f32 cx = 12.0f + (f32)((k * 3u) % 8u) + 0.37f;
+        const f32 cy = 11.0f + (f32)((k * 5u) % 8u) + 0.61f;
+        const f32 points[12] = {cx, cy, 0, 1.0f, cx + 1.3f, cy + 0.7f, 0, 0.75f, cx + 2.9f,
+                                cy + 1.1f, 0, 0.5f};
         de_terrain_stroke s;
         memset(&s, 0, sizeof s);
         s.tool = tools[k];
@@ -128,23 +130,24 @@ static void run_carve(u64 *out) {
     static DeTerrain t;
     init(&t);
     for (u32 i = 0; i < DE_TERRAIN_SAMPLES; ++i) {
-        const f32 x = (f32)(i % DE_TERRAIN_RES), z = (f32)(i / DE_TERRAIN_RES);
-        const f32 m = 6.0f + 2.5f * de__terrain_noise(x * 0.21f, z * 0.17f, CARVE_SEED);
+        const f32 x = (f32)(i % DE_TERRAIN_RES), y = (f32)(i / DE_TERRAIN_RES);
+        const f32 m = 6.0f + 2.5f * de__terrain_noise(x * 0.21f, y * 0.17f, CARVE_SEED);
         t.heights[i] = (u16)(m / t.height * 65535.0f + 0.5f);
     }
-    static const f32 straight[] = {0.3f, 5.5f, 4.2f, 31.7f, 5.5f, 4.2f};
-    static const f32 bent[] = {2.0f, 7.0f, 30.0f, 9.5f, 6.2f, 21.3f, 16.25f, 5.1f, 18.9f,
-                               27.0f, 4.4f, 9.75f};
-    static const f32 sloped[] = {4.1f, 9.0f, 2.0f, 4.1f, 3.0f, 30.0f};
-    static const f32 edge[] = {-6.0f, 6.0f, 12.0f, 40.0f, 6.5f, 20.0f};
-    static const f32 diag[] = {31.0f, 8.0f, 1.0f, 1.0f, 5.0f, 31.0f};
+    /* Z-up (DENG-872): points are (x, y) on the ground and z the height. */
+    static const f32 straight[] = {0.3f, 4.2f, 5.5f, 31.7f, 4.2f, 5.5f};
+    static const f32 bent[] = {2.0f, 30.0f, 7.0f, 9.5f, 21.3f, 6.2f, 16.25f, 18.9f, 5.1f,
+                               27.0f, 9.75f, 4.4f};
+    static const f32 sloped[] = {4.1f, 2.0f, 9.0f, 4.1f, 30.0f, 3.0f};
+    static const f32 edge[] = {-6.0f, 12.0f, 6.0f, 40.0f, 20.0f, 6.5f};
+    static const f32 diag[] = {31.0f, 1.0f, 8.0f, 1.0f, 31.0f, 5.0f};
     struct { const f32 *p; u32 n; f32 width, falloff, depth; f64 ox, oy, oz; } k[CARVE_STEPS] = {
         {straight, 2, 2.0f, 2.0f, 1.0f, 0.0, 0.0, 0.0},
         {bent, 4, 3.3f, 1.7f, 0.6f, 0.0, 0.0, 0.0},
         {sloped, 2, 1.25f, 3.5f, 0.0f, 0.0, 0.0, 0.0},
         {edge, 2, 4.0f, 0.0f, -1.5f, 0.0, 0.0, 0.0}, /* a raised berm, no falloff */
         {diag, 2, 0.8f, 2.4f, 2.2f, 0.0, 0.0, 0.0},
-        {bent, 4, 1.9f, 0.9f, 0.3f, 3.5, 1.25, -2.75}, /* the terrain moved: ox, oy, oz */
+        {bent, 4, 1.9f, 0.9f, 0.3f, 3.5, -2.75, 1.25}, /* the terrain moved: ox, oy, oz */
         {straight, 2, 64.0f, 0.0f, 0.0f, 0.0, 0.0, 0.0}, /* the whole grid to the curve */
         {sloped, 2, 2.6f, 5.0f, 40.0f, 0.0, 0.0, 0.0},  /* clamps to the bottom */
     };

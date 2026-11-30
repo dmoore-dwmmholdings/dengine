@@ -1398,13 +1398,14 @@ typedef struct de_terrain_rule {
     f32 min_height, max_height;       /**< metres above the entity */
     f32 min_curvature, max_curvature; /**< 1/m, the Laplacian of the height */
 } de_terrain_rule;
-/** A heightmap terrain, its origin the entity's position, its grid along +x and +z (version 2;
- * version 1 had an external heightmap blob that nothing read). */
+/** A heightmap terrain, its origin the entity's position, its grid along +x and +y and its
+ * heights along +z (Z-up, DENG-872; version 2; version 1 had an external heightmap blob that
+ * nothing read). */
 typedef struct DeTerrain {
     u32 resolution;                                       /**< samples per side (read-only) */
     f32 size;                                             /**< metres per side (read-only) */
     f32 height;                                           /**< metres at the largest sample */
-    u16 heights[DE_TERRAIN_RES * DE_TERRAIN_RES];         /**< row-major, z rows of x */
+    u16 heights[DE_TERRAIN_RES * DE_TERRAIN_RES];         /**< row-major, y rows of x */
     u8 splat[DE_TERRAIN_RES * DE_TERRAIN_RES * DE_TERRAIN_LAYERS]; /**< weights, sum 255 */
     u8 holes[DE_TERRAIN_RES * DE_TERRAIN_RES];            /**< 1: no surface */
     de_terrain_layer layers[DE_TERRAIN_LAYERS];
@@ -1438,18 +1439,18 @@ typedef struct de_foliage_rule {
     f32 noise_threshold;        /**< 0..1 */
     f32 density;                /**< candidates per square metre */
     u32 seed;
-    de_vec2 area_min, area_max; /**< world x and z, metres */
+    de_vec2 area_min, area_max; /**< world x and y, metres */
 } de_foliage_rule;
 /** A foliage instance (reflected as "de_foliage_instance"). */
 typedef struct de_foliage_instance {
     f32 x, y, z;
-    f32 yaw;   /**< degrees about +y */
+    f32 yaw;   /**< degrees about +z (Z-up, DENG-872) */
     f32 scale;
     u32 rule;  /**< the scatter rule that placed it; 0: painted */
     u8 type;   /**< palette slot */
-    /** DENG-822: the surface normal's x and z times 127 when the type has alignToNormal (the
-     * instance is tilted from +y to it after its yaw); 0, 0: upright. In the struct's padding. */
-    i8 nx, nz;
+    /** DENG-822: the surface normal's x and y times 127 when the type has alignToNormal (the
+     * instance is tilted from +z to it after its yaw); 0, 0: upright. In the struct's padding. */
+    i8 nx, ny;
 } de_foliage_instance;
 /** A foliage layer: a palette of foliageType assets (.foliage.toml) and scatter rules. Its
  * instances are on DeFoliagePage entities whose `layer` is this entity. Edit it with the foliage.*
@@ -1462,13 +1463,13 @@ typedef struct DeFoliage {
      * names the original, and the editor copies the original's pages to it. */
     u64 source;
 } DeFoliage;
-/** DENG-823: one page of the instances of foliage cell (x, z) of `layer`. Cell (x, z) covers
- * [x * DE_FOLIAGE_CELL_SIZE, (x + 1) * DE_FOLIAGE_CELL_SIZE) along x and the same along z. A cell
+/** DENG-823: one page of the instances of foliage cell (x, y) of `layer`. Cell (x, y) covers
+ * [x * DE_FOLIAGE_CELL_SIZE, (x + 1) * DE_FOLIAGE_CELL_SIZE) along x and the same along y. A cell
  * with n instances has pages 0 .. ceil(n / DE_FOLIAGE_PAGE_INSTANCES) - 1, each full but the last,
  * in instance order. A page whose layer is not alive is not drawn. About 14 KB. */
 typedef struct DeFoliagePage {
     de_entity layer; /**< the DeFoliage entity */
-    i32 x, z;        /**< the cell */
+    i32 x, y;        /**< the cell */
     u32 page;        /**< index within the cell */
     u32 count;       /**< instances used, 1 .. DE_FOLIAGE_PAGE_INSTANCES */
     u64 revision;    /**< entity revision of the cell's last edit (foliage.info) */

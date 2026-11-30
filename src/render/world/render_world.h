@@ -469,9 +469,9 @@ bool de__rw_foliage_set_type(de__render_world *rw, de_blob blob, de_mesh mesh, f
  * into `mesh`, cap bytes) and `cullDistance` (0 when missing). False when it does not parse or
  * has no mesh. */
 bool de__rw_foliage_parse(const char *text, size_t n, char *mesh, size_t cap, f32 *cull_distance);
-/** The rotation of a foliage instance: `yaw` degrees about +y, then tilted from +y to the surface
- * normal (nx, nz quantised by 127; y from the unit length). */
-de_quat de__rw_foliage_rotation(f32 yaw, i8 nx, i8 nz);
+/** The rotation of a foliage instance (Z-up, DENG-872): `yaw` degrees about +z, then tilted from
+ * +z to the surface normal (nx, ny quantised by 127; z from the unit length). */
+de_quat de__rw_foliage_rotation(f32 yaw, i8 nx, i8 ny);
 
 /** Ends a frame of a pool: frees every slot not seen this frame (`sweep`), recomputes every
  * transform after a rebase, then copies the changes into `f`. */

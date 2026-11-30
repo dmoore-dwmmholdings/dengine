@@ -50,23 +50,24 @@ static void set_metres(DeTerrain *t, u32 i, f32 m) {
     t->heights[i] = (u16)de_dround(clamp01(m / t->height) * 65535.0f);
 }
 
-static void world_of(const DeTerrain *t, f64 ox, f64 oz, u32 x, u32 y, f32 *wx, f32 *wz) {
+/* DENG-872: Z-up (SPEC section 5.5). Sample (x, y) is at world (ox + x * d, oy + y * d). */
+static void world_of(const DeTerrain *t, f64 ox, f64 oy, u32 x, u32 y, f32 *wx, f32 *wy) {
     const f32 d = de__terrain_spacing(t);
     *wx = (f32)ox + (f32)x * d;
-    *wz = (f32)oz + (f32)y * d;
+    *wy = (f32)oy + (f32)y * d;
 }
 
-bool de__terrain_nearest(const DeTerrain *t, f64 ox, f64 oz, f64 wx, f64 wz, u32 *x, u32 *y) {
+bool de__terrain_nearest(const DeTerrain *t, f64 ox, f64 oy, f64 wx, f64 wy, u32 *x, u32 *y) {
     const f64 d = (f64)de__terrain_spacing(t);
-    const f64 fx = (wx - ox) / d, fz = (wz - oz) / d;
+    const f64 fx = (wx - ox) / d, fy = (wy - oy) / d;
     const f64 max = (f64)(RES - 1u);
-    if (!(fx >= -1.0 && fx <= max + 1.0 && fz >= -1.0 && fz <= max + 1.0))
+    if (!(fx >= -1.0 && fx <= max + 1.0 && fy >= -1.0 && fy <= max + 1.0))
         return false; /* NaN or far off, checked before the cast */
-    const f64 rx = round64(fx), rz = round64(fz);
-    if (rx < 0.0 || rx > max || rz < 0.0 || rz > max)
+    const f64 rx = round64(fx), ry = round64(fy);
+    if (rx < 0.0 || rx > max || ry < 0.0 || ry > max)
         return false;
     *x = (u32)rx;
-    *y = (u32)rz;
+    *y = (u32)ry;
     return true;
 }
 
@@ -76,9 +77,9 @@ static f32 slope_at(const DeTerrain *t, u32 x, u32 y) {
     const f32 d = de__terrain_spacing(t);
     const f32 gx = (metres(t, y * RES + x1) - metres(t, y * RES + x0)) /
                    (d * (f32)(x1 - x0 > 0 ? x1 - x0 : 1));
-    const f32 gz = (metres(t, y1 * RES + x) - metres(t, y0 * RES + x)) /
+    const f32 gy = (metres(t, y1 * RES + x) - metres(t, y0 * RES + x)) /
                    (d * (f32)(y1 - y0 > 0 ? y1 - y0 : 1));
-    return de_datan(de_dsqrt(gx * gx + gz * gz)) * (180.0f / DE_PI);
+    return de_datan(de_dsqrt(gx * gx + gy * gy)) * (180.0f / DE_PI);
 }
 
 static f32 curvature_at(const DeTerrain *t, u32 x, u32 y) {
@@ -113,10 +114,10 @@ static void weights_at(const DeTerrain *t, u32 x, u32 y, bool rules, f32 *w) {
     }
 }
 
-bool de__terrain_sample_at(const DeTerrain *t, f64 ox, f64 oz, f64 wx, f64 wz,
+bool de__terrain_sample_at(const DeTerrain *t, f64 ox, f64 oy, f64 wx, f64 wy,
                            de_terrain_sample *out) {
     u32 x, y;
-    if (!de__terrain_nearest(t, ox, oz, wx, wz, &x, &y))
+    if (!de__terrain_nearest(t, ox, oy, wx, wy, &x, &y))
         return false;
     const u32 i = y * RES + x;
     out->height = metres(t, i);
@@ -151,16 +152,16 @@ static f32 falloff(const de_terrain_stroke *s, f32 t) {
     return clamp01(s->falloff[i] * (1.0f - f) + s->falloff[i + 1] * f);
 }
 
-static void dab(const DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s, f32 cx, f32 cz,
+static void dab(const DeTerrain *t, f64 ox, f64 oy, const de_terrain_stroke *s, f32 cx, f32 cy,
                 f32 pressure, area *out) {
     out->n = 0;
     if (!(s->radius > 0.0f))
         return;
     for (u32 y = 0; y < RES; ++y)
         for (u32 x = 0; x < RES; ++x) {
-            f32 wx, wz;
-            world_of(t, ox, oz, x, y, &wx, &wz);
-            const f32 d = de_dsqrt((wx - cx) * (wx - cx) + (wz - cz) * (wz - cz));
+            f32 wx, wy;
+            world_of(t, ox, oy, x, y, &wx, &wy);
+            const f32 d = de_dsqrt((wx - cx) * (wx - cx) + (wy - cy) * (wy - cy));
             const f32 w =
                 clamp01(s->strength) * falloff(s, d / s->radius) * clamp01(pressure);
             if (w > 0.0f) {
@@ -170,11 +171,11 @@ static void dab(const DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s, 
         }
 }
 
-static void tile_area(const DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s, f32 cx,
-                      f32 cz, area *out) {
+static void tile_area(const DeTerrain *t, f64 ox, f64 oy, const de_terrain_stroke *s, f32 cx,
+                      f32 cy, area *out) {
     out->n = 0;
     u32 x, y;
-    if (!de__terrain_nearest(t, ox, oz, (f64)cx, (f64)cz, &x, &y))
+    if (!de__terrain_nearest(t, ox, oy, (f64)cx, (f64)cy, &x, &y))
         return;
     const u32 tx = x / TILE, ty = y / TILE;
     for (u32 yy = ty * TILE; yy < (ty + 1) * TILE && yy < RES; ++yy)
@@ -230,22 +231,22 @@ static void erode(DeTerrain *t, const area *ar, f32 talus, f32 rate, u32 iterati
     }
 }
 
-static f32 hash(i32 x, i32 z, u32 seed) {
-    u32 h = (u32)x * 374761393u ^ (u32)z * 668265263u ^ seed * 2246822519u;
+static f32 hash(i32 x, i32 y, u32 seed) {
+    u32 h = (u32)x * 374761393u ^ (u32)y * 668265263u ^ seed * 2246822519u;
     h = (h ^ (h >> 13)) * 1274126177u;
     h ^= h >> 16;
     return ((f32)h / (f32)UINT32_MAX) * 2.0f - 1.0f;
 }
 
-f32 de__terrain_noise(f32 x, f32 z, u32 seed) {
-    const f32 x0 = de_dfloor(x), z0 = de_dfloor(z);
-    const f32 fx = x - x0, fz = z - z0;
-    const f32 sx = fx * fx * (3.0f - 2.0f * fx), sz = fz * fz * (3.0f - 2.0f * fz);
-    const i32 ix = (i32)x0, iz = (i32)z0;
-    const f32 a = hash(ix, iz, seed) + (hash(ix + 1, iz, seed) - hash(ix, iz, seed)) * sx;
+f32 de__terrain_noise(f32 x, f32 y, u32 seed) {
+    const f32 x0 = de_dfloor(x), y0 = de_dfloor(y);
+    const f32 fx = x - x0, fy = y - y0;
+    const f32 sx = fx * fx * (3.0f - 2.0f * fx), sy = fy * fy * (3.0f - 2.0f * fy);
+    const i32 ix = (i32)x0, iy = (i32)y0;
+    const f32 a = hash(ix, iy, seed) + (hash(ix + 1, iy, seed) - hash(ix, iy, seed)) * sx;
     const f32 b =
-        hash(ix, iz + 1, seed) + (hash(ix + 1, iz + 1, seed) - hash(ix, iz + 1, seed)) * sx;
-    return a + (b - a) * sz;
+        hash(ix, iy + 1, seed) + (hash(ix + 1, iy + 1, seed) - hash(ix, iy + 1, seed)) * sx;
+    return a + (b - a) * sy;
 }
 
 static f32 grid_at(const de_terrain_grid *g, f32 u, f32 v) {
@@ -293,21 +294,21 @@ static bool tool_is(const de_terrain_stroke *s, const char *name) {
     return s->tool_len == n && memcmp(s->tool, name, n) == 0;
 }
 
-static bool ramp(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s) {
+static bool ramp(DeTerrain *t, f64 ox, f64 oy, const de_terrain_stroke *s) {
     const f32 *a = s->points, *b = s->points + s->point_count - 4;
-    const f32 dx = b[0] - a[0], dz = b[2] - a[2];
-    const f32 len2 = maxf(dx * dx + dz * dz, 1e-6f);
+    const f32 dx = b[0] - a[0], dy = b[1] - a[1];
+    const f32 len2 = maxf(dx * dx + dy * dy, 1e-6f);
     for (u32 y = 0; y < RES; ++y)
         for (u32 x = 0; x < RES; ++x) {
-            f32 wx, wz;
-            world_of(t, ox, oz, x, y, &wx, &wz);
-            const f32 u = clamp01(((wx - a[0]) * dx + (wz - a[2]) * dz) / len2);
-            const f32 px = a[0] + dx * u, pz = a[2] + dz * u;
-            const f32 d = de_dsqrt((wx - px) * (wx - px) + (wz - pz) * (wz - pz));
+            f32 wx, wy;
+            world_of(t, ox, oy, x, y, &wx, &wy);
+            const f32 u = clamp01(((wx - a[0]) * dx + (wy - a[1]) * dy) / len2);
+            const f32 px = a[0] + dx * u, py = a[1] + dy * u;
+            const f32 d = de_dsqrt((wx - px) * (wx - px) + (wy - py) * (wy - py));
             const f32 w = clamp01(s->strength) * falloff(s, d / maxf(s->radius, 1e-3f));
             if (w > 0.0f) {
                 const u32 i = y * RES + x;
-                const f32 target = a[1] + (b[1] - a[1]) * u;
+                const f32 target = a[2] + (b[2] - a[2]) * u;
                 const f32 m = metres(t, i);
                 set_metres(t, i, m + (target - m) * w);
             }
@@ -315,7 +316,7 @@ static bool ramp(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s) {
     return true;
 }
 
-bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s,
+bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oy, const de_terrain_stroke *s,
                         const de_terrain_grid *stamp, char *err, size_t err_cap) {
     if (s->point_count == 0 || s->point_count % 4 != 0) {
         snprintf(err, err_cap, "terrain.stroke needs points as [x, y, z, pressure] dabs");
@@ -327,7 +328,7 @@ bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s
     }
     const f32 step = maxf(s->radius * 0.1f, 0.1f);
     if (tool_is(s, "ramp"))
-        return ramp(t, ox, oz, s);
+        return ramp(t, ox, oy, s);
     u32 tool = DE_TERRAIN_TOOL_COUNT;
     for (u32 k = 0; k < DE_TERRAIN_TOOL_COUNT; ++k)
         if (tool_is(s, de__terrain_tools[k]))
@@ -345,12 +346,13 @@ bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s
     static area ar;     /* main thread only */
     static f32 before[N];
     for (u32 k = 0; k < s->point_count; k += 4) {
+        /* A dab is [x, y, z, pressure]: (x, y) on the ground, z the height (Z-up). */
         const f32 cx = s->points[k], cy = s->points[k + 1], cz = s->points[k + 2];
         const f32 p = s->points[k + 3];
         if (erosion && s->area_tile)
-            tile_area(t, ox, oz, s, cx, cz, &ar);
+            tile_area(t, ox, oy, s, cx, cy, &ar);
         else
-            dab(t, ox, oz, s, cx, cz, p, &ar);
+            dab(t, ox, oy, s, cx, cy, p, &ar);
         if (tool_is(s, "raise") || tool_is(s, "lower")) {
             const f32 sign = tool_is(s, "raise") ? 1.0f : -1.0f;
             for (u32 j = 0; j < ar.n; ++j)
@@ -370,7 +372,7 @@ bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s
                 set_metres(t, i, before[i] + (sum / n - before[i]) * ar.w[j]);
             }
         } else if (tool_is(s, "flatten")) {
-            const f32 target = s->has_target ? s->target : cy;
+            const f32 target = s->has_target ? s->target : cz;
             for (u32 j = 0; j < ar.n; ++j) {
                 const f32 m = metres(t, ar.idx[j]);
                 set_metres(t, ar.idx[j], m + (target - m) * ar.w[j]);
@@ -380,10 +382,11 @@ bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s
             const u32 seed = s->has_seed ? s->seed : 1u;
             for (u32 j = 0; j < ar.n; ++j) {
                 const u32 i = ar.idx[j];
-                f32 wx, wz;
-                world_of(t, ox, oz, i % RES, i / RES, &wx, &wz);
+                f32 wx, wy;
+                world_of(t, ox, oy, i % RES, i / RES, &wx, &wy);
                 const f32 m = metres(t, i);
-                set_metres(t, i, m + ar.w[j] * step * de__terrain_noise(wx / scale, wz / scale, seed));
+                set_metres(t, i,
+                           m + ar.w[j] * step * de__terrain_noise(wx / scale, wy / scale, seed));
             }
         } else if (tool_is(s, "terrace")) {
             const f32 st = maxf(s->has_step ? s->step : 2.0f, 0.01f);
@@ -406,13 +409,13 @@ bool de__terrain_stroke(DeTerrain *t, f64 ox, f64 oz, const de_terrain_stroke *s
             const f32 scale = s->has_scale ? s->scale : 4.0f;
             for (u32 j = 0; j < ar.n; ++j) {
                 const u32 i = ar.idx[j];
-                f32 wx, wz;
-                world_of(t, ox, oz, i % RES, i / RES, &wx, &wz);
-                const f32 lx = (wx - cx) / s->radius, lz = (wz - cz) / s->radius;
-                const f32 u = (lx * cs + lz * sn + 1.0f) * 0.5f;
-                const f32 v = (-lx * sn + lz * cs + 1.0f) * 0.5f;
+                f32 wx, wy;
+                world_of(t, ox, oy, i % RES, i / RES, &wx, &wy);
+                const f32 lx = (wx - cx) / s->radius, ly = (wy - cy) / s->radius;
+                const f32 u = (lx * cs + ly * sn + 1.0f) * 0.5f;
+                const f32 v = (-lx * sn + ly * cs + 1.0f) * 0.5f;
                 const f32 m = metres(t, i);
-                set_metres(t, i, m + (cy + grid_at(stamp, u, v) * scale - m) * ar.w[j]);
+                set_metres(t, i, m + (cz + grid_at(stamp, u, v) * scale - m) * ar.w[j]);
             }
         } else if (is_paint) {
             for (u32 j = 0; j < ar.n; ++j)
@@ -449,22 +452,22 @@ static bool finite32(f32 v) {
     return v == v && v - v == 0.0f; /* not NaN, not infinite */
 }
 
-/* The horizontal distance from (x, z) to the polyline and its height at the nearest point; the
- * first segment wins a tie. */
-static void nearest_on(const f32 *path, u32 n, f32 x, f32 z, f32 *dist, f32 *at) {
+/* The horizontal distance from (x, y) to the polyline and its height (z) at the nearest point;
+ * the first segment wins a tie. */
+static void nearest_on(const f32 *path, u32 n, f32 x, f32 y, f32 *dist, f32 *at) {
     bool any = false;
     for (u32 i = 0; i + 1 < n; ++i) {
         const f32 *a = path + 3 * i, *b = path + 3 * (i + 1);
-        const f32 dx = b[0] - a[0], dz = b[2] - a[2];
-        const f32 len2 = dx * dx + dz * dz;
-        const f32 s = len2 > 0.0f ? clampf(((x - a[0]) * dx + (z - a[2]) * dz) / len2, 0.0f, 1.0f)
+        const f32 dx = b[0] - a[0], dy = b[1] - a[1];
+        const f32 len2 = dx * dx + dy * dy;
+        const f32 s = len2 > 0.0f ? clampf(((x - a[0]) * dx + (y - a[1]) * dy) / len2, 0.0f, 1.0f)
                                   : 0.0f;
-        const f32 px = a[0] + dx * s, pz = a[2] + dz * s;
-        const f32 d = de_dsqrt((x - px) * (x - px) + (z - pz) * (z - pz));
+        const f32 px = a[0] + dx * s, py = a[1] + dy * s;
+        const f32 d = de_dsqrt((x - px) * (x - px) + (y - py) * (y - py));
         if (!any || d < *dist) {
             any = true;
             *dist = d;
-            *at = a[1] + (b[1] - a[1]) * s;
+            *at = a[2] + (b[2] - a[2]) * s;
         }
     }
 }
@@ -480,10 +483,10 @@ bool de__terrain_carve(DeTerrain *t, f64 ox, f64 oy, f64 oz, const f32 *path, u3
     const f32 half = width / 2.0f;
     for (u32 y = 0; y < RES; ++y)
         for (u32 x = 0; x < RES; ++x) {
-            f32 wx, wz;
-            world_of(t, ox, oz, x, y, &wx, &wz);
+            f32 wx, wy;
+            world_of(t, ox, oy, x, y, &wx, &wy);
             f32 d = 0.0f, at = 0.0f;
-            nearest_on(path, n, wx, wz, &d, &at);
+            nearest_on(path, n, wx, wy, &d, &at);
             f32 w;
             if (d <= half) {
                 w = 1.0f;
@@ -494,7 +497,7 @@ bool de__terrain_carve(DeTerrain *t, f64 ox, f64 oy, f64 oz, const f32 *path, u3
                 continue;
             }
             const u32 i = y * RES + x;
-            const f32 target = at - (f32)oy - depth;
+            const f32 target = at - (f32)oz - depth;
             const f32 h = metres(t, i);
             set_metres(t, i, h + (target - h) * w);
         }
