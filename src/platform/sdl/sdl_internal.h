@@ -20,6 +20,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "platform/motion_internal.h"
+
 /** Reserved address space of the per-pump drop-path arena. */
 #define DE__PLATFORM_SDL_PATH_ARENA_BYTES ((size_t)16 << 20)
 
@@ -144,6 +146,10 @@ typedef struct de__platform_sdl_pad {
 typedef struct de__platform_sdl_sensor {
     SDL_SensorID id; /**< 0 when the slot is free */
     SDL_Sensor *sensor;
+    /* The last SDL_EVENT_SENSOR_UPDATE sample (DENG-1004, de_platform_sensor_read_ex()). */
+    f32 data[3];
+    u64 time_ns;        /**< de_time_now_ns() timebase; 0 = no event yet */
+    u64 sensor_time_ns; /**< the device's clock; 0 = none */
 } de__platform_sdl_sensor;
 
 typedef struct de__platform_sdl_devices {
@@ -160,6 +166,11 @@ typedef struct de__platform_sdl_devices {
     de__platform_sdl_pad pads[DE_PLATFORM_PAD_MAX]; /**< in connection order, no gaps */
     u32 pad_count;
     de__platform_sdl_sensor sensors[DE__PLATFORM_SDL_SENSOR_MAX];
+    /* Fused device motion (DENG-1004, sensor_sdl.c; not used on iOS, where CoreMotion fuses). */
+    bool motion_on;
+    SDL_SensorID motion_accel, motion_gyro; /**< fused sensors; 0 = none */
+    bool motion_owns_accel, motion_owns_gyro; /**< opened by de_platform_motion_enable() */
+    de__motion_fusion fusion;
     SDL_Cursor *cursors[DE_CURSOR_COUNT_]; /**< system cursors, created on first use */
     de_raw_input_event ring[DE_PLATFORM_INPUT_RING];
 } de__platform_sdl_devices;
@@ -191,6 +202,10 @@ SDL_SensorType de__platform_sdl_sensor_type_to_sdl(de_platform_sensor_type t);
 
 /* sensor_sdl.c */
 void de__platform_sdl_sensors_close_all(de__platform_sdl_devices *dv);
+/** The input hook's SDL_EVENT_SENSOR_UPDATE: keeps the sample and its times for
+ * de_platform_sensor_read_ex() and feeds the motion fusion (DENG-1004). */
+void de__platform_sdl_sensor_update(de__platform_sdl_devices *dv, const SDL_SensorEvent *ev,
+                                    u64 time_ns);
 
 /* cursor_sdl.c */
 void de__platform_sdl_cursors_free(de__platform_sdl_devices *dv);

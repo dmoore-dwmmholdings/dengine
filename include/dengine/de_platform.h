@@ -407,9 +407,12 @@ typedef enum de_app_event_kind {
     DE_EV_WINDOW_ORIENTATION, /**< `window`'s interface orientation changed (DENG-888): `a` =
                                    the new de_orientation, `b` = the old one. The resize and
                                    safe-area events of the rotation come first. */
-    DE_EV_NOTIFICATION_OPENED /**< the user tapped a local notification and the app opened,
+    DE_EV_NOTIFICATION_OPENED, /**< the user tapped a local notification and the app opened,
                                    from the background or a cold start (DENG-982, de_notify.h):
                                    `path` = the notification's id. iOS and iPadOS only. */
+    DE_EV_REDUCE_MOTION       /**< the OS Reduce Motion setting changed (DENG-1004): `a` = 1
+                                   reduce motion now, 0 not; `b` = the old value. See
+                                   de_platform_reduce_motion(). Not sent when headless. */
 } de_app_event_kind;
 
 /** Why a DE_EV_DISPLAY_CHANGED event was sent (its `b` field). */
@@ -810,6 +813,80 @@ DE_API de_result de_platform_sensor_enable(u32 sensor, bool on);
 /** Reads the latest sample of open sensor `sensor` into `out[0..2]` (units as in
  * de_platform_sensor_type). DE_ERR_INVALID_ARGUMENT when it is not open or `out` is NULL. */
 DE_API de_result de_platform_sensor_read(u32 sensor, f32 out[3]);
+
+/** One timestamped device sensor sample (DENG-1004). */
+typedef struct de_platform_sensor_sample {
+    f32 data[3]; /**< units as in de_platform_sensor_type */
+    /** When the host received the sample, in the de_time_now_ns() timebase. 0 when no sample
+     * has arrived since the sensor was opened (`data` is then SDL's current value). */
+    u64 time_ns;
+    /** The device's own timestamp of the sample, in ns, on the device's clock (not the
+     * de_time_now_ns() timebase). Use differences between samples to integrate a gyro; 0 if the
+     * device has none. */
+    u64 sensor_time_ns;
+} de_platform_sensor_sample;
+
+/** de_platform_sensor_read() with the sample's timestamps (DENG-1004). The sample is the last
+ * one a de_platform_pump() received. DE_ERR_INVALID_ARGUMENT when the sensor is not open or
+ * `out` is NULL. */
+DE_API de_result de_platform_sensor_read_ex(u32 sensor, de_platform_sensor_sample *out);
+
+/* ---------- Device motion (DENG-1004) ----------
+ * Fused device attitude and gravity. On iOS and iPadOS from CoreMotion (CMDeviceMotion). Elsewhere
+ * the engine fuses the first device accelerometer and gyroscope (de_platform_sensors()) with a
+ * complementary filter, sample by sample, inside de_platform_pump(); without a gyroscope the
+ * attitude follows the accelerometer only and its yaw stays 0. Machines with no device
+ * accelerometer (most desktops, macOS) and headless builds report DE_ERR_UNSUPPORTED.
+ *
+ * Device axes are the sensor axes: for a phone or tablet in its natural (portrait) orientation
+ * +x points right, +y up the screen and +z out of the screen towards the user. They do not follow
+ * the interface orientation (de_window_orientation()). Main thread only. */
+
+/** de_platform_motion.flags */
+enum {
+    DE_PLATFORM_MOTION_GYRO = 1u << 0, /**< a gyroscope contributes; rotation_rate is valid */
+    DE_PLATFORM_MOTION_OS = 1u << 1    /**< the OS fused the sample (CoreMotion) */
+};
+
+/** One fused motion sample. */
+typedef struct de_platform_motion {
+    /** Gravity in the device axes, in g (about 1.0 long), pointing towards the earth. A device
+     * lying flat, screen up, reads (0, 0, -1); held upright in portrait, (0, -1, 0). */
+    f32 gravity[3];
+    /** Attitude as a Hamilton quaternion (x, y, z, w), the de_quat layout. It rotates a vector
+     * from the device axes into the reference frame, whose +z points up (away from the earth) and
+     * whose x and y are fixed but arbitrary in the horizontal plane (set when motion is enabled).
+     * So rotating (0, 0, -1) by its conjugate gives `gravity`. */
+    f32 attitude[4];
+    /** Rotation rate around the device axes, in rad/s; zeros without DE_PLATFORM_MOTION_GYRO. */
+    f32 rotation_rate[3];
+    u32 flags; /**< DE_PLATFORM_MOTION_* */
+    /** When the newest sample behind this value was taken, in the de_time_now_ns() timebase. */
+    u64 time_ns;
+} de_platform_motion;
+
+/** True when this device can report motion (it has an accelerometer, or CoreMotion device
+ * motion). False when headless or not initialised. */
+DE_API bool de_platform_motion_supported(void);
+
+/** Starts (`on`) or stops fused motion. Starting resets the fusion. DE_ERR_UNSUPPORTED when
+ * de_platform_motion_supported() is false (stopping then still returns DE_OK). Starting opens
+ * the sensors it fuses; stopping closes the ones it opened. */
+DE_API de_result de_platform_motion_enable(bool on);
+
+/** Reads the latest fused motion sample. DE_ERR_INVALID_ARGUMENT for a NULL `out` or when motion
+ * is not enabled; DE_ERR_UNSUPPORTED without motion support; DE_ERR_BUSY until the first sample
+ * arrives (usually a frame or two after de_platform_motion_enable()). */
+DE_API de_result de_platform_motion_read(de_platform_motion *out);
+
+/* ---------- Reduce Motion (DENG-1004) ---------- */
+
+/** True when the user asked the OS to reduce motion: iOS and iPadOS
+ * UIAccessibilityIsReduceMotionEnabled(); macOS NSWorkspace accessibilityDisplayShouldReduceMotion;
+ * Windows "Show animations in Windows" off (SPI_GETCLIENTAREAANIMATION). False on Linux, Android
+ * and headless builds. Can be called before de_platform_init(). Main thread only.
+ * de_platform_pump() sends DE_EV_REDUCE_MOTION when the setting changes. */
+DE_API bool de_platform_reduce_motion(void);
 
 /* ---------- Clipboard ---------- */
 

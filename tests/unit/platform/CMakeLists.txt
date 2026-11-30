@@ -155,3 +155,10 @@ de_add_test(NAME mdns_address SOURCES test_mdns_address.c LIBS de_platform de_ne
 if(TARGET test_mdns_address)
     target_include_directories(test_mdns_address PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# Device motion and Reduce Motion (DENG-1004): fusion, Reduce Motion events, argument checks.
+# Headless.
+de_add_test(NAME motion SOURCES test_motion.c LIBS de_platform)
+if(TARGET test_motion)
+    target_include_directories(test_motion PRIVATE "${DE_ROOT_DIR}/src")
+endif()

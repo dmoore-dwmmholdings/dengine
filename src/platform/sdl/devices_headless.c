@@ -90,6 +90,31 @@ de_result de_platform_sensor_read(u32 sensor, f32 out[3]) {
                    (unsigned)sensor);
 }
 
+de_result de_platform_sensor_read_ex(u32 sensor, de_platform_sensor_sample *out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sensor read: NULL out");
+    return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sensor %u is not open (headless build)",
+                   (unsigned)sensor);
+}
+
+/* ---------- device motion (DENG-1004) ---------- */
+
+bool de_platform_motion_supported(void) {
+    return false;
+}
+
+de_result de_platform_motion_enable(bool on) {
+    if (!on)
+        return DE_OK;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "motion: headless build");
+}
+
+de_result de_platform_motion_read(de_platform_motion *out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "motion read: NULL out");
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "motion: headless build");
+}
+
 /* ---------- clipboard, cursor, text input ---------- */
 
 de_result de_platform_clipboard_set(const char *text) {
