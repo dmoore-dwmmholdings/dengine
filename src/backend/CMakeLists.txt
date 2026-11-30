@@ -32,6 +32,10 @@
 # Admin tools (DENG-957, DBE-R36, R37): auditlog.c keeps the append-only, hash-chained audit log
 # (verify, 2-year prune behind an anchor); admin.c gates /v1/_admin to the allowed networks, asks
 # every write for a reason and audits it, and serves the audit routes and the admin web view.
+#
+# Conformance (DENG-958, DBE-R39): conformance.c checks a deployment's API (auth, scope, errors,
+# limits, pagination, idempotency, cross-tenant isolation) and a content type's hooks; the plug-in
+# part waits for the plug-in ABI (DENG-953). tools/backend_conformance is its CLI.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32)
@@ -68,6 +72,7 @@ de_add_module(
         dev.c
         client.c
         secrets.c
+        conformance.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
     OPTIONAL_OPTION DE_WITH_BACKEND

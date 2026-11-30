@@ -1671,5 +1671,172 @@ DE_API de_backend_server *de_backend_dev_server(de_backend_dev *dev);
 DE_API de_backend_content *de_backend_dev_content(de_backend_dev *dev);
 DE_API de_backend_tenancy *de_backend_dev_tenancy(de_backend_dev *dev);
 
+/* ---------- Conformance suite (DENG-958, Disegno DBE-R39) ---------- */
+
+/*
+ * Checks a deployment (or dev mode) against the backend's rules, so a new game, a module change
+ * or a new deployment can be checked in one run. Three parts:
+ *
+ *   api     every route of the API spec: auth (401 without a token, 403 tenant_mismatch with a
+ *           token of the other tenant), the error model, method and size limits, pagination
+ *           (limit, cursor, no duplicate items), Idempotency-Key replay and mismatch, rate limits,
+ *           and cross-tenant isolation for one account signed in to two tenants.
+ *   hooks   a game's content hooks with valid, invalid, malformed and limit-sized inputs: the
+ *           results, the reasons, the time and memory limits, and repeatability.
+ *   plugin  session host plug-ins: reported as skipped until the plug-in ABI exists (DENG-953).
+ *
+ * Each check is reported to a callback. The suite never prints tokens.
+ */
+
+typedef enum de_backend_conformance_status {
+    DE_BACKEND_CONFORMANCE_PASS = 0,
+    DE_BACKEND_CONFORMANCE_FAIL,
+    DE_BACKEND_CONFORMANCE_SKIP
+} de_backend_conformance_status;
+
+/** One check result. Strings are valid during the callback only. */
+typedef struct de_backend_conformance_check {
+    const char *part;   /**< "api", "hooks" or "plugin" */
+    const char *name;   /**< for example "auth.unauthenticated" */
+    const char *target; /**< "GET /v1/{tenant}/items", "sample.level validate", or "" */
+    de_backend_conformance_status status;
+    const char *detail; /**< why it failed or was skipped; "" for a pass */
+} de_backend_conformance_check;
+
+typedef void (*de_backend_conformance_report_fn)(const de_backend_conformance_check *check,
+                                                 void *user);
+
+typedef struct de_backend_conformance_totals {
+    u32 passed;
+    u32 failed;
+    u32 skipped;
+} de_backend_conformance_totals;
+
+/** "pass", "fail", "skip", or "" for a bad value. */
+DE_API const char *de_backend_conformance_status_name(de_backend_conformance_status s);
+
+/**
+ * Sends one complete HTTP/1.1 request (the suite always sends `Connection: close`) and reads the
+ * whole response into `out`. DE_OK when a response was read; DE_ERR_IO when the target could not
+ * be reached or did not answer in time; DE_ERR_OUT_OF_MEMORY when the response is larger than `cap`.
+ */
+typedef de_result (*de_backend_conformance_exchange_fn)(void *user, de_str request, char *out,
+                                                        size_t cap, size_t *out_len);
+
+/** A deployment over TCP: pass de_backend_conformance_tcp_exchange and a pointer to this. */
+typedef struct de_backend_conformance_tcp {
+    const char *host; /**< a numeric IPv4 or IPv6 address */
+    u16 port;
+    u32 timeout_ms; /**< per exchange; 0 = 30000 */
+} de_backend_conformance_tcp;
+DE_API de_result de_backend_conformance_tcp_exchange(void *user, de_str request, char *out,
+                                                     size_t cap, size_t *out_len);
+
+/**
+ * A server in this process, with no socket: pass de_backend_conformance_server_exchange and a
+ * pointer to this. Each request comes from its own loopback-range peer address, so per-IP rate
+ * limits do not slow the suite (per-account and per-tenant limits still apply).
+ */
+typedef struct de_backend_conformance_server {
+    de_backend_server *server;
+    u32 next_peer; /**< start at 0 */
+} de_backend_conformance_server;
+DE_API de_result de_backend_conformance_server_exchange(void *user, de_str request, char *out,
+                                                        size_t cap, size_t *out_len);
+
+/**
+ * Signs `user_name` in to `tenant` with the dev provider (POST /v1/{tenant}/auth/dev) and copies
+ * the access token to `token` (NUL-terminated). The same name in two tenants is the same account.
+ * DE_ERR_IO, DE_ERR_OUT_OF_MEMORY, DE_ERR_PARSE when the answer is not a token.
+ */
+DE_API de_result de_backend_conformance_dev_sign_in(de_backend_conformance_exchange_fn exchange,
+                                                    void *exchange_user, const char *tenant,
+                                                    const char *user_name, char *token,
+                                                    size_t cap);
+
+/** A request the suite makes in tenant A to create data (the isolation and idempotency checks). */
+typedef struct de_backend_conformance_probe {
+    de_backend_method method;
+    /** After /v1/{tenant}/, for example "items". `{id}` is the id the last earlier probe that
+     * answered with an "id" created. */
+    const char *path;
+    /** JSON body; every `{marker}` is replaced by the run's unique marker text. NULL = none. */
+    const char *body;
+    u16 status; /**< the expected status, for example 201 */
+} de_backend_conformance_probe;
+
+typedef struct de_backend_conformance_api_desc {
+    de_backend_conformance_exchange_fn exchange; /**< required */
+    void *exchange_user;
+    /** The OpenAPI spec (de_backend_server_api_spec). {NULL, 0}: fetched from GET /v1/_api;
+     * when that fails, the per-route checks are reported as skipped. */
+    de_str api_spec;
+    const char *tenant_a; /**< required: two different tenants of the deployment */
+    const char *tenant_b;
+    /** Required: access tokens of ONE account, signed in to tenant A and to tenant B. */
+    const char *token_a;
+    const char *token_b;
+    const de_backend_conformance_probe *probes;
+    u32 probe_count;
+    /** Also burst one route until 429 rate_limited (run last; it uses up the account's budget). */
+    bool check_rate_limits;
+    /** The longest total time spent waiting on Retry-After; 0 = 300 seconds. */
+    u32 max_wait_s;
+    de_backend_conformance_report_fn report; /**< NULL = no per-check reports */
+    void *report_user;
+} de_backend_conformance_api_desc;
+
+/**
+ * Runs the API part (DBE-R39). Adds to `totals` (which the caller zeroes). DE_OK when the suite
+ * ran, whatever the checks found; DE_ERR_INVALID_ARGUMENT or DE_ERR_OUT_OF_MEMORY otherwise.
+ */
+DE_API de_result de_backend_conformance_api(const de_backend_conformance_api_desc *desc,
+                                            de_backend_conformance_totals *totals);
+
+/** One hook input: a version's data and the item's metadata (JSON; {NULL, 0} = "{}"). */
+typedef struct de_backend_conformance_sample {
+    de_str data;
+    de_str metadata;
+} de_backend_conformance_sample;
+
+typedef struct de_backend_conformance_hooks_desc {
+    const de_backend_content_type_desc *type; /**< required: the game's content type */
+    const char *tenant;                       /**< ctx.tenant; NULL = "conformance" */
+    /** Data the validator must ALLOW (at least one; the malformed inputs are made from them). */
+    const de_backend_conformance_sample *valid;
+    u32 valid_count;
+    /** Data the validator must DENY with at least one reason. */
+    const de_backend_conformance_sample *invalid;
+    u32 invalid_count;
+    /** Review texts the text filter must pass, and ones it must DENY with a reason. */
+    const de_str *good_texts;
+    u32 good_text_count;
+    const de_str *bad_texts;
+    u32 bad_text_count;
+    u32 timeout_ms;    /**< the time limit of each call; 0 = 1000 (the service default) */
+    u64 memory_bytes;  /**< the memory limit of each call; 0 = 64 MiB (the service default) */
+    u32 mutations;     /**< malformed inputs made from each valid sample; 0 = 64 */
+    u64 seed;          /**< for the malformed inputs; the same seed gives the same inputs */
+    de_backend_conformance_report_fn report;
+    void *report_user;
+} de_backend_conformance_hooks_desc;
+
+/**
+ * Runs the hook part (DBE-R39): every hook of the type with valid, invalid, malformed (empty,
+ * cut, bit-flipped, random) and limit-sized inputs. A hook fails when it returns ERROR or a value
+ * out of range, DENYs without a reason, takes longer than the time limit, asks its allocator for
+ * more than the memory limit, keeps memory after it returns, or answers the same input twice
+ * differently. The sandbox checks are reported as skipped until the hook sandbox exists
+ * (DENG-1030, DENG-1043). Hooks run in this process: a hook that crashes stops the suite.
+ */
+DE_API de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *desc,
+                                              de_backend_conformance_totals *totals);
+
+/** Runs the plug-in part (DBE-R39): today every check is reported as skipped, because session
+ * host plug-ins have no ABI yet (DENG-953). */
+DE_API de_result de_backend_conformance_plugins(de_backend_conformance_report_fn report,
+                                                void *report_user,
+                                                de_backend_conformance_totals *totals);
+
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

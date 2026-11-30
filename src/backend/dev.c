@@ -95,6 +95,7 @@ de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev 
     sd.port = desc->port ? desc->port : desc->game->dev_port;
     sd.allow_non_loopback = false;
     sd.enable_health = true;
+    sd.enable_api_spec = true; /* GET /v1/_api for local tools and the conformance suite (DBE-R39) */
     de_result r = de_backend_server_create(&sd, &d->srv);
     if (r == DE_OK) {
         de_backend_ratelimit_desc rd;
