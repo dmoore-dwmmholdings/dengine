@@ -50,11 +50,45 @@ typedef struct de_ui_color_part {
     de_entity owner;
     u32 kind, index;
 } de_ui_color_part;
+/* DeUiDataGrid (DENG-933). The source holds borrowed callbacks and a borrowed user pointer. */
+typedef struct de_ui_grid_state {
+    de_entity header, body, editor;
+    de_ui_data_grid_source source;
+    u32 cursor_row, cursor_column, anchor_row, column_anchor, columns_selected;
+    de_ui_data_grid_range ranges[DE_UI_GRID_RANGE_MAX];
+    de_ui_data_grid_range drag_base[DE_UI_GRID_RANGE_MAX];
+    u32 range_count, drag_base_count;
+    u32 generation, header_generation, built_columns;
+    f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
+    u32 edit_row, edit_column;
+    bool edit_pending, edit_live, edit_error;
+    /* Pointer press. zone: 0 none, 1 header, 2 body. */
+    de_vec2 press_at;
+    f32 press_offset;
+    u32 press_row, press_column, press_zone, drag_row;
+    bool press_touch, panned, press_add, press_double;
+    u32 last_row, last_column;
+    f32 last_time;
+    bool last_valid;
+} de_ui_grid_state;
+enum { DE_UI__GRID_HEADER_CELL = 1, DE_UI__GRID_CELL, DE_UI__GRID_EDITOR };
+typedef struct de_ui_grid_part {
+    de_entity owner;
+    u32 kind, column, flags;
+} de_ui_grid_part;
+typedef struct de_ui_grid_row {
+    de_entity owner;
+    u32 row, generation;
+    bool bound;
+} de_ui_grid_row;
 typedef struct de_ui_advanced {
     de_ui *ui;
     de_component input, editor, dropdown, popup, scroll, scroll_state, list, list_state;
     de_component tabs, tab_state, tooltip, tooltip_state, item, header;
     de_component color_picker, color_state, color_part;
+    de_component data_grid, grid_state, grid_part, grid_row;
+    de_action_map grid_map;
+    de_entity grid_map_owner; /* The focused grid whose "ui.grid" map is pushed. */
     de_entity active_input;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
@@ -120,6 +154,13 @@ void de_ui__color_increment(de_ui *ui, de_entity e);
 void de_ui__color_decrement(de_ui *ui, de_entity e);
 bool de_ui__color_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
 void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__grid_prepare(de_ui *ui, de_entity e);
+void de_ui__grid_frame(de_ui *ui, de_entity e);
+void de_ui__grid_event(de_ui *ui, const de_ui_event *event);
+void de_ui__grid_submit(de_ui *ui, de_entity e);
+bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
+void de_ui__grid_release_map(de_ui *ui);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {
