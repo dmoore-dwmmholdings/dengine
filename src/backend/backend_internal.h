@@ -216,6 +216,36 @@ de_str de__backend_request_last_header(const de_backend_request *req, const char
 de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], const void *data,
                                   size_t len, size_t chunk, u64 now_ns, de_strbuf *out);
 
+/* ---------- Admin gate and audit hooks (server.c, DENG-957, DBE-R36, DBE-R37) ---------- */
+
+/* Runs for an admin-scope request before the auth hook. Return false to refuse it; the hook has
+ * written the response. */
+typedef bool (*de__backend_admin_gate_fn)(de_backend_request *req, de_backend_response *resp,
+                                          void *user);
+/* Runs after the handler of every admin-scope request the gate let in (the response is written
+ * or the request was refused by auth, the limiter or the handler). */
+typedef void (*de__backend_admin_after_fn)(de_backend_request *req, de_backend_response *resp,
+                                           void *user);
+/* Sets (or with both NULL clears) the admin gate. DE_ERR_ALREADY_EXISTS when one is set. */
+de_result de__backend_server_set_admin_gate(de_backend_server *srv, de__backend_admin_gate_fn before,
+                                            de__backend_admin_after_fn after, void *user);
+/* The request whose handler or admin gate runs on this thread; NULL outside them. The audit log
+ * takes the request id and the admin reason from it. */
+de_backend_request *de__backend_current_request(void);
+de_backend_scope de__backend_request_scope(const de_backend_request *req);
+const char *de__backend_request_route_name(const de_backend_request *req);
+/* The status written so far; 500 when the handler wrote nothing. */
+u16 de__backend_response_status(const de_backend_response *resp);
+/* A response with a body that is not JSON (the admin web view): `content_type` up to 63 bytes. */
+void de__backend_respond_text(de_backend_response *resp, u16 status, const char *content_type,
+                              de_str body);
+
+/* Audit log listing (auditlog.c): newest first, records with id < `before_id` (0 = from the
+ * newest), at most `limit`; writes "records" and "next_cursor" into the open object. */
+enum { DE__AUDITLOG_ALL = 0, DE__AUDITLOG_DEPLOYMENT, DE__AUDITLOG_TENANT };
+de_result de__auditlog_list(de_backend_db *db, int which, de_str tenant, i64 before_id, u32 limit,
+                            de_backend_jw *w);
+
 /* ---------- Rate-limit parsers (ratelimit.c), exposed for unit tests and the fuzz target ------ */
 
 /* The client address of a request: `peer`, or, when `peer` is trusted, the rightmost address of
@@ -224,6 +254,10 @@ de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], con
  * `trust_loopback` also trusts 127.0.0.0/8 and ::1. */
 void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
                       bool trust_loopback, u8 out[16]);
+/* de__rl_client_ip without the /64 bucketing of IPv6: the full client address, for the admin
+ * network allow-list (DENG-957). */
+void de__rl_client_addr(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+                        bool trust_loopback, u8 out[16]);
 
 /* Parses a tenant's JSON rate config (see de_backend_ratelimit_set_tenant_json) into `out`.
  * Fields left out are 0 (they keep following the defaults). Returns DE_ERR_PARSE (not JSON, an

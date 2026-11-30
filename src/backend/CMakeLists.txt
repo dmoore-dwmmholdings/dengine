@@ -28,6 +28,10 @@
 # sign-in provider, and client.c is the game-side C API (include/dengine/de_backend_client.h).
 # game.toml is read through core's tomlc17 entry point (core/de_toml_internal.h), so the module
 # links de_tp_tomlc17.
+#
+# Admin tools (DENG-957, DBE-R36, R37): auditlog.c keeps the append-only, hash-chained audit log
+# (verify, 2-year prune behind an anchor); admin.c gates /v1/_admin to the allowed networks, asks
+# every write for a reason and audits it, and serves the audit routes and the admin web view.
 if(WIN32)
     set(_de_backend_os win32)
     set(_de_backend_libs de_tp_sqlite de_tp_monocypher de_tp_tomlc17 ws2_32)
@@ -51,6 +55,8 @@ de_add_module(
         auth.c
         ratelimit.c
         tenancy.c
+        auditlog.c
+        admin.c
         content.c
         play_common.h
         lobby.c

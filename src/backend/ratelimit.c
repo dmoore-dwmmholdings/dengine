@@ -232,8 +232,8 @@ static bool is_trusted(const u8 ip[16], const u8 (*trusted)[16], u32 count, bool
 
 static bool is_space(char ch) { return ch == ' ' || ch == '\t'; }
 
-void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
-                      bool trust_loopback, u8 out[16]) {
+void de__rl_client_addr(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+                        bool trust_loopback, u8 out[16]) {
     memcpy(out, peer, 16);
     if (fwd.ptr && is_trusted(out, trusted, count, trust_loopback)) {
         /* Walk the forwarded list from the right: each hop that is a trusted proxy passes the
@@ -257,6 +257,11 @@ void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u3
             end = start > 0 ? start - 1 : 0;
         }
     }
+}
+
+void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+                      bool trust_loopback, u8 out[16]) {
+    de__rl_client_addr(peer, fwd, trusted, count, trust_loopback, out);
     if (!is_v4_mapped(out))
         memset(out + 8, 0, 8); /* IPv6: one bucket per /64 */
 }

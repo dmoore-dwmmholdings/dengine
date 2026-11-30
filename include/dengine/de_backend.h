@@ -1021,6 +1021,10 @@ typedef struct de_backend_admin_io {
  *   remove <id> --export <file> [--yes] | remove <id> --confirm <code>
  *   grant-role|revoke-role <tenant> <account_id> <role>
  *   grant-operator|revoke-operator <account_id>
+ *   audit [--tenant <id>|deployment] [--limit <n>] [--cursor <c>] | audit-verify
+ * Every command that changes something needs `--reason <text>` (1..500 bytes, anywhere on the
+ * line): it is sent as the `reason` query parameter and stored in the audit log (DBE-R36).
+ * audit-verify exits 1 when the chain is broken.
  * @return the exit code: 0 done, 1 refused or failed, 2 usage.
  */
 DE_API int de_backend_admin_run(int argc, const char *const *argv, const de_backend_admin_io *io);
@@ -1030,6 +1034,102 @@ DE_API int de_backend_admin_run(int argc, const char *const *argv, const de_back
 DE_API de_result de_backend_admin_http_send(void *user, const char *method, const char *path,
                                             const char *token, de_str body, u16 *status,
                                             char *reply, size_t cap, size_t *reply_len);
+
+/* ---------- Audit log (DENG-957, Disegno DBE-R37) ---------- */
+
+/*
+ * One append-only, hash-chained log for the deployment (table audit_log, component "auditlog",
+ * applied by de_backend_server_create). Each record holds the SHA-256 of its fields and of the
+ * record before it; triggers refuse UPDATE and DELETE, and only de_backend_auditlog_prune removes
+ * records (older than the retention), after storing an anchor the chain then starts from.
+ * Tenancy, moderation and every admin write append to it. Never put secrets in a record.
+ */
+
+/** Records are kept this long (2 years); call de_backend_auditlog_prune daily. */
+#define DE_BACKEND_AUDITLOG_RETENTION_S ((i64)2 * 366 * 86400)
+
+/** One record. String fields of length 0 are stored as NULL. */
+typedef struct de_backend_auditlog_entry {
+    i64 actor;     /**< the account that acted; 0 = the system */
+    de_str tenant; /**< the tenant; empty = deployment-wide */
+    de_str target; /**< what was acted on, e.g. "tenant:acme" or "account:42" */
+    de_str action; /**< required, e.g. "role_granted" */
+    /** Why. Empty in an admin request = the request's `reason` query parameter. */
+    de_str reason;
+    de_str detail; /**< short extra facts (no secrets) */
+    i64 at;        /**< Unix seconds; 0 = now */
+} de_backend_auditlog_entry;
+
+/** Applies the "auditlog" schema (de_backend_server_create already does). */
+DE_API de_result de_backend_auditlog_migrate(de_backend_db *db);
+/**
+ * Appends a record at the head of the chain, inside the caller's transaction when there is one
+ * (a rolled-back change leaves no record). During a request it also stores the request id.
+ * DE_ERR_INVALID_ARGUMENT for a missing action or a field that is not UTF-8 or over 2048 bytes.
+ */
+DE_API de_result de_backend_auditlog_append(de_backend_db *db, const de_backend_auditlog_entry *e);
+
+/** The result of a chain check (DBE-R37.AC1). */
+typedef struct de_backend_auditlog_check {
+    bool ok;
+    u64 checked;          /**< records that verified */
+    i64 first_bad_id;     /**< the first record that failed (or is missing); 0 when ok */
+    const char *problem;  /**< "missing record", "chain broken", "record altered"; "" when ok */
+    i64 pruned_through;   /**< the last id retention removed; 0 = none */
+} de_backend_auditlog_check;
+
+/** Recomputes the whole chain from the newest anchor. DE_OK even when the chain is broken. */
+DE_API de_result de_backend_auditlog_verify(de_backend_db *db, de_backend_auditlog_check *out);
+/** Removes the records older than `before` (Unix seconds): stores an anchor, deletes them and
+ * appends an "audit_pruned" record. `now` 0 = the clock. */
+DE_API de_result de_backend_auditlog_prune(de_backend_db *db, i64 before, i64 now, u64 *removed);
+
+/* ---------- Admin tools (DENG-957, Disegno DBE-R36) ---------- */
+
+/*
+ * de_backend_admin guards the admin scope (/v1/_admin) and adds the audit routes and the admin
+ * web view:
+ * - Network: an admin request (and the web view) from a client address outside
+ *   `allowed_networks` gets 403 admin_network_denied before the auth hook runs (DBE-R36.AC1).
+ *   The client address is the peer, or the forwarded-header address behind trusted proxies.
+ * - Reason: an admin request other than GET needs `?reason=` (1..500 bytes of UTF-8, no control
+ *   characters), else 400 reason_required. A `dry_run=true` request changes nothing and needs
+ *   none.
+ * - Audit: every admin write the gate lets in appends a record (action "admin:<METHOD> <route>",
+ *   target the path, detail the status, actor the operator), refused or not (DBE-R36.AC2).
+ * Routes:
+ *   GET /v1/_admin/audit[?tenant=<id>|deployment&limit=&cursor=]  operator: the log, newest first
+ *   GET /v1/_admin/audit/verify                                   operator: the chain check
+ *   GET /v1/{tenant}/audit[?limit=&cursor=]  a tenant admin: that tenant's records only
+ *                                            (DBE-R37.AC2)
+ *   GET /v1/_admin-ui, /v1/_admin-ui/app.js  the web view (enable_web_view): a page that takes a
+ *                                            pasted operator token and calls the routes above
+ */
+typedef struct de_backend_admin de_backend_admin;
+
+typedef struct de_backend_admin_desc {
+    de_backend_tenancy *tenancy; /**< required: tenant admins read their tenant's audit */
+    /** CIDR blocks ("127.0.0.0/8", "10.8.0.0/16", "fd00::/8") or single addresses. 0 = loopback
+     * only (127.0.0.0/8 and ::1). */
+    const char *const *allowed_networks;
+    u32 allowed_network_count;
+    /** Proxies whose forwarded header is believed (numeric addresses). 0 = loopback proxies. */
+    const char *const *trusted_proxies;
+    u32 trusted_proxy_count;
+    const char *forwarded_header; /**< NULL = "X-Forwarded-For" */
+    bool enable_web_view;
+    de_backend_clock_fn clock; /**< Unix seconds for pruning; NULL = the system clock */
+    void *clock_user;
+} de_backend_admin_desc;
+
+/** Installs the admin gate and adds the routes. DE_ERR_INVALID_ARGUMENT for a bad network or
+ * proxy address, DE_ERR_ALREADY_EXISTS when the server has an admin gate. Also prunes the audit
+ * log past its retention, then at most once a day on an admin write. */
+DE_API de_result de_backend_admin_create(de_backend_server *srv, const de_backend_admin_desc *desc,
+                                         de_backend_admin **out);
+/** Removes the gate. Call it right before de_backend_server_destroy: the routes stay with the
+ * server and must not run after this. */
+DE_API void de_backend_admin_destroy(de_backend_admin *admin);
 
 /* ---------- Content, publishing and moderation (DENG-951, DBE-R5, R6, R8, R9) ---------- */
 

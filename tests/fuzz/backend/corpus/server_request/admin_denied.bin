@@ -1,0 +1,12 @@
+POST /v1/_admin/tenants/racer/suspend HTTP/1.1
+Host: x
+Authorization: Bearer zz
+Content-Length: 0
+
+POST /v1/_admin/tenants/racer/suspend?reason=fuzz%20test HTTP/1.1
+Host: x
+Content-Length: 0
+
+GET /v1/_admin/audit?tenant=racer&limit=2 HTTP/1.1
+Host: x
+

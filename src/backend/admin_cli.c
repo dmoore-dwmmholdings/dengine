@@ -1,9 +1,10 @@
-/* admin_cli.c: the de-backend-admin command line (DENG-949, Disegno DBE-R11).
+/* admin_cli.c: the de-backend-admin command line (DENG-949, Disegno DBE-R11; DENG-957, DBE-R36).
  *
  * Operators change tenants while the service runs: every command is one or two calls to the
  * /v1/_admin routes of tenancy.c, so the service never restarts. The host (tools/backend_admin)
  * gives the I/O; tests run de_backend_admin_run in-process with their own `send`. The access
- * token is never printed. */
+ * token is never printed. Every change carries `--reason <text>`, which goes to the service as
+ * ?reason= and into the audit log; `audit` and `audit-verify` read the log (DBE-R37). */
 #define _CRT_SECURE_NO_WARNINGS /* strncat, sscanf (bounded uses) */
 #include "backend_internal.h"
 
@@ -11,7 +12,9 @@
 #include <string.h>
 
 #define REPLY_CAP   (16u * 1024u * 1024u)
-#define PATH_CAP    256u
+#define PATH_CAP    2048u
+#define REASON_MAX  500u
+#define ARGS_MAX    16
 #define HTTP_TIMEOUT_MS 30000
 
 static const char *last_error(void) {
@@ -24,10 +27,11 @@ typedef struct cli {
     char *reply;
     size_t reply_len;
     u16 status;
+    const char *reason; /* --reason, NULL when not given */
 } cli;
 
 static void outf(const cli *c, bool err, const char *fmt, const char *a, const char *b) {
-    char line[512];
+    char line[1024];
     snprintf(line, sizeof line, fmt, a ? a : "", b ? b : "");
     if (err) {
         if (c->io->err)
@@ -42,7 +46,10 @@ static int usage(const cli *c) {
          "usage: de-backend-admin validate|apply <config.json> | list | show|suspend|resume <id>\n"
          "       remove <id> --export <file> [--yes] | remove <id> --confirm <code>\n"
          "       grant-role|revoke-role <tenant> <account_id> <role>\n"
-         "       grant-operator|revoke-operator <account_id>\n%s%s",
+         "       grant-operator|revoke-operator <account_id>\n"
+         "       audit [--tenant <id>|deployment] [--limit <n>] [--cursor <c>] | audit-verify\n"
+         "every change (apply, suspend, resume, remove, grant-*, revoke-*) needs --reason <text>\n"
+         "%s%s",
          NULL, NULL);
     return 2;
 }
@@ -74,7 +81,28 @@ static bool account_ok(const char *s) {
 }
 
 /* Sends one request; prints the reply (out on 2xx, err otherwise). Returns the exit code. */
-static int call(cli *c, const char *method, const char *path, de_str body, bool print) {
+static int call(cli *c, const char *method, const char *path_in, de_str body, bool print) {
+    char path[PATH_CAP + 3 * REASON_MAX + 16];
+    snprintf(path, sizeof path, "%s", path_in);
+    if (c->reason && strcmp(method, "GET") != 0 && !strstr(path_in, "dry_run=true")) {
+        strncat(path, strchr(path_in, '?') ? "&reason=" : "?reason=",
+                sizeof path - strlen(path) - 1);
+        size_t n = strlen(path);
+        static const char k_hex[] = "0123456789ABCDEF";
+        for (const unsigned char *p = (const unsigned char *)c->reason; *p && n + 4 < sizeof path;
+             ++p) {
+            const unsigned char ch = *p;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+                path[n++] = (char)ch;
+            } else {
+                path[n++] = '%';
+                path[n++] = k_hex[ch >> 4];
+                path[n++] = k_hex[ch & 15];
+            }
+        }
+        path[n] = '\0';
+    }
     c->reply_len = 0;
     c->status = 0;
     if (c->io->send(c->io->user, method, path, c->io->token, body, &c->status, c->reply,
@@ -215,12 +243,97 @@ static int remove_cmd(cli *c, int argc, const char *const *argv) {
     return rc;
 }
 
-int de_backend_admin_run(int argc, const char *const *argv, const de_backend_admin_io *io) {
+/* True when the reply's "ok" member is true (audit-verify). */
+static bool reply_ok(const cli *c) {
+    de_backend_json_doc *doc = NULL;
+    if (de_backend_json_parse(de_heap_allocator(), (de_str){c->reply, c->reply_len}, 0, &doc,
+                              NULL) != DE_OK) {
+        de_error_clear();
+        return false;
+    }
+    const de_backend_json *v = de_backend_json_get(de_backend_json_doc_root(doc), "ok");
+    const bool ok = v && de_backend_json_type_of(v) == DE_BACKEND_JSON_TRUE;
+    de_backend_json_doc_destroy(doc);
+    return ok;
+}
+
+static int audit_cmd(cli *c, int argc, const char *const *argv) {
+    char path[PATH_CAP];
+    snprintf(path, sizeof path, "/v1/_admin/audit");
+    char sep = '?';
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc)
+            return usage(c);
+        const char *k = argv[i], *v = argv[i + 1];
+        const char *name = NULL;
+        if (strcmp(k, "--tenant") == 0 && (tenant_ok(v) || strcmp(v, "deployment") == 0))
+            name = "tenant";
+        else if (strcmp(k, "--limit") == 0 && account_ok(v) && strlen(v) <= 4)
+            name = "limit";
+        else if (strcmp(k, "--cursor") == 0 && chars_ok(v, 1, 128, "_-=", true))
+            name = "cursor";
+        if (!name)
+            return usage(c);
+        const size_t n = strlen(path);
+        snprintf(path + n, sizeof path - n, "%c%s=%s", sep, name, v);
+        sep = '&';
+    }
+    return call(c, "GET", path, (de_str){NULL, 0}, true);
+}
+
+static bool is_change(const char *cmd) {
+    static const char *const k_changes[] = {"apply",         "suspend",         "resume",
+                                            "remove",        "grant-role",      "revoke-role",
+                                            "grant-operator", "revoke-operator"};
+    for (size_t i = 0; i < sizeof k_changes / sizeof k_changes[0]; ++i) {
+        if (strcmp(cmd, k_changes[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool reason_ok(const char *r) {
+    const size_t n = strlen(r);
+    if (n < 1 || n > REASON_MAX)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        if ((unsigned char)r[i] < 0x20 || r[i] == 0x7F)
+            return false;
+    }
+    return true;
+}
+
+int de_backend_admin_run(int argc_in, const char *const *argv_in, const de_backend_admin_io *io) {
     if (!io || !io->send || !io->read_file || !io->free_file || !io->write_file)
         return 2;
-    cli c = {io, NULL, 0, 0};
-    if (argc < 2 || !argv)
+    cli c = {io, NULL, 0, 0, NULL};
+    if (argc_in < 2 || !argv_in)
         return usage(&c);
+    /* Take `--reason <text>` out wherever it is. */
+    const char *args[ARGS_MAX];
+    int argc = 0;
+    for (int i = 0; i < argc_in; ++i) {
+        if (i > 0 && argv_in[i] && strcmp(argv_in[i], "--reason") == 0) {
+            if (i + 1 >= argc_in || c.reason || !reason_ok(argv_in[i + 1])) {
+                outf(&c, true, "error: --reason needs a text of 1 to 500 characters%s%s\n", NULL,
+                     NULL);
+                return 2;
+            }
+            c.reason = argv_in[++i];
+            continue;
+        }
+        if (argc >= ARGS_MAX)
+            return usage(&c);
+        args[argc++] = argv_in[i];
+    }
+    const char *const *argv = args;
+    if (argc < 2)
+        return usage(&c);
+    if (is_change(argv[1]) && !c.reason) {
+        outf(&c, true, "error: '%s' changes the service and needs --reason <text>%s\n", argv[1],
+             NULL);
+        return 2;
+    }
     const de_allocator *a = de_heap_allocator();
     c.reply = (char *)DE_ALLOC(a, REPLY_CAP, 1, de__backend_tag());
     if (!c.reply) {
@@ -254,6 +367,14 @@ int de_backend_admin_run(int argc, const char *const *argv, const de_backend_adm
                argc == 3 && account_ok(argv[2])) {
         snprintf(path, sizeof path, "/v1/_admin/operators/%s%s", argv[2], "");
         rc = call(&c, cmd[0] == 'g' ? "PUT" : "DELETE", path, none, true);
+    } else if (strcmp(cmd, "audit") == 0) {
+        rc = audit_cmd(&c, argc, argv);
+    } else if (strcmp(cmd, "audit-verify") == 0 && argc == 2) {
+        rc = call(&c, "GET", "/v1/_admin/audit/verify", none, true);
+        if (rc == 0 && !reply_ok(&c)) {
+            outf(&c, true, "error: the audit log chain is broken%s%s\n", NULL, NULL);
+            rc = 1;
+        }
     } else {
         rc = usage(&c);
     }
@@ -308,7 +429,7 @@ de_result de_backend_admin_http_send(void *user, const char *method, const char 
         de__bs_cleanup();
         return r;
     }
-    char head[1024];
+    char head[4096];
     const int hn = snprintf(head, sizeof head,
                             "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
                             "Content-Type: application/json\r\nContent-Length: %llu\r\n",

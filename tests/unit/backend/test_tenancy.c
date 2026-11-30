@@ -6,7 +6,10 @@
  * DBE-R10.AC3 role_grant_hides_other_tenants
  * DBE-R11.AC1 add_tenant_while_serving   DBE-R11.AC2 invalid_config_*   DBE-R11.AC3 remove_tenant_*
  * DBE-R12.AC2 role_scoped_to_tenant      DBE-R12.AC3 tenant_admin_is_not_operator
- * DBE-R41 remove_tenant_exports_then_purges */
+ * DBE-R41 remove_tenant_exports_then_purges
+ * DENG-957: DBE-R36.AC1 network_not_allowed_is_refused   DBE-R36.AC2 every_write_needs_reason_*
+ * DBE-R37.AC1 tampering_breaks_the_chain   DBE-R37.AC2 tenant_admin_reads_only_own_records
+ * DBE-R37 retention prune_keeps_chain_verifiable */
 #define _CRT_SECURE_NO_WARNINGS /* strncat (bounded) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,13 +140,16 @@ static void cli_err(void *user, const char *text) {
     strncat(e->err, text, sizeof e->err - strlen(e->err) - 1);
 }
 
-/* Runs `de-backend-admin <args...>` (NULL-terminated) as the operator. */
+/* Runs `de-backend-admin <args...> --reason test` (NULL-terminated) as the operator. Every change
+ * needs a reason (DENG-957, DBE-R36); reads ignore it. */
 static int cli(env *e, const char *a1, const char *a2, const char *a3, const char *a4,
                const char *a5) {
-    const char *argv[7] = {"de-backend-admin", a1, a2, a3, a4, a5, NULL};
+    const char *argv[9] = {"de-backend-admin", a1, a2, a3, a4, a5, NULL, NULL, NULL};
     int argc = 1;
     while (argc < 6 && argv[argc])
         ++argc;
+    argv[argc++] = "--reason";
+    argv[argc++] = "test";
     e->out[0] = e->err[0] = 0;
     de_backend_admin_io io = {0};
     io.send = cli_send;
@@ -971,5 +977,303 @@ TEST(backend_tenancy, tenant_prepare_and_blob_path) {
     de_error_clear();
     EXPECT_STREQ(de_backend_role_name(DE_BACKEND_ROLE_MODERATOR), "moderator");
     EXPECT_STREQ(de_backend_role_name(DE_BACKEND_ROLE_COUNT_), "");
+    env_close(&e);
+}
+
+/* ---------- DENG-957: admin tools (DBE-R36) and the audit log (DBE-R37) ---------- */
+
+static i64 count_sql(env *e, const char *sql) {
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e->srv), sql, &st), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    const i64 n = row ? de_backend_stmt_column_i64(st, 0) : -1;
+    de_backend_stmt_finalize(st);
+    return n;
+}
+
+static de_backend_admin *admin_open(env *e, const char *const *nets, u32 net_count, bool web) {
+    de_backend_admin_desc ad = {0};
+    ad.tenancy = e->tc;
+    ad.allowed_networks = nets;
+    ad.allowed_network_count = net_count;
+    ad.enable_web_view = web;
+    ad.clock = fake_clock;
+    de_backend_admin *a = NULL;
+    ASSERT_EQ(de_backend_admin_create(e->srv, &ad, &a), DE_OK);
+    return a;
+}
+
+static void verify_ok(env *e) {
+    de_backend_auditlog_check chk;
+    ASSERT_EQ(de_backend_auditlog_verify(de_backend_server_db(e->srv), &chk), DE_OK);
+    EXPECT_TRUE(chk.ok);
+}
+
+/* DBE-R36.AC1: a client outside the allowed networks is refused, before auth, on the admin routes
+ * and the web view; through a trusted (loopback) proxy the forwarded address counts. */
+TEST(backend_admin, network_not_allowed_is_refused) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    {
+        const char *nets[] = {"10.0.0.0/8", "fd00::/8"};
+        de_backend_admin *a = admin_open(&e, nets, 2, true);
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/tenants", e.op_token, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 403);
+        EXPECT_STREQ(code_of(&e.r, buf), "admin_network_denied");
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/tenants", NULL, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 403); /* refused before the auth hook */
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin-ui", NULL, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 403);
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin-ui/app.js", NULL, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 403);
+        /* A loopback proxy forwards an allowed VPN address. */
+        ASSERT_TRUE(bt_roundtrip(e.srv,
+                                 "GET /v1/_admin-ui HTTP/1.1\r\nHost: x\r\n"
+                                 "X-Forwarded-For: 10.8.0.7\r\n\r\n",
+                                 &e.r));
+        EXPECT_EQ(e.r.status, 200);
+        de_backend_admin_destroy(a);
+        env_close(&e);
+    }
+    {
+        env_open(&e); /* the routes stay with the server: a fresh one */
+        de_backend_admin *a = admin_open(&e, NULL, 0, true); /* loopback only */
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/tenants", e.op_token, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 200);
+        ASSERT_TRUE(bt_roundtrip(e.srv,
+                                 "GET /v1/_admin/tenants HTTP/1.1\r\nHost: x\r\n"
+                                 "X-Forwarded-For: 203.0.113.5\r\n\r\n",
+                                 &e.r));
+        EXPECT_EQ(e.r.status, 403);
+        EXPECT_STREQ(code_of(&e.r, buf), "admin_network_denied");
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin-ui", NULL, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 200);
+        char h[256];
+        EXPECT_TRUE(strstr(bt_header(&e.r, "Content-Type", h, sizeof h), "text/html") != NULL);
+        EXPECT_TRUE(strstr(bt_header(&e.r, "Content-Security-Policy", h, sizeof h),
+                           "default-src 'none'") != NULL);
+        EXPECT_STREQ(bt_header(&e.r, "X-Frame-Options", h, sizeof h), "DENY");
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin-ui/app.js", NULL, NULL, &e.r));
+        EXPECT_EQ(e.r.status, 200);
+        EXPECT_TRUE(strstr(bt_header(&e.r, "Content-Type", h, sizeof h), "javascript") != NULL);
+        de_backend_admin_destroy(a);
+    }
+    env_close(&e);
+    env_open(&e);
+    /* Bad network lists are refused at create. */
+    const char *bad[] = {"10.0.0.0/33"};
+    de_backend_admin_desc ad = {0};
+    ad.tenancy = e.tc;
+    ad.allowed_networks = bad;
+    ad.allowed_network_count = 1;
+    de_backend_admin *a = NULL;
+    EXPECT_EQ(de_backend_admin_create(e.srv, &ad, &a), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    env_close(&e);
+}
+
+/* DBE-R36: every write needs a reason; DBE-R36.AC2: every admin write leaves an audit record. */
+TEST(backend_admin, every_write_needs_reason_and_is_audited) {
+    env e;
+    env_open(&e);
+    de_backend_admin *a = admin_open(&e, NULL, 0, false);
+    char buf[64];
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/_admin/tenants/beta/suspend", e.op_token, NULL,
+                           &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    EXPECT_STREQ(code_of(&e.r, buf), "reason_required");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/_admin/tenants/beta/suspend?reason=%01x",
+                           e.op_token, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'admin:%'"), 0);
+    /* The CLI refuses a change without --reason before it sends anything. */
+    const char *argv[] = {"de-backend-admin", "suspend", "beta"};
+    de_backend_admin_io io = {0};
+    io.send = cli_send;
+    io.read_file = cli_read;
+    io.free_file = cli_free;
+    io.write_file = cli_write;
+    io.out = cli_out;
+    io.err = cli_err;
+    io.token = e.op_token;
+    io.user = &e;
+    e.out[0] = e.err[0] = 0;
+    EXPECT_EQ(de_backend_admin_run(3, argv, &io), 2);
+    EXPECT_TRUE(strstr(e.err, "--reason") != NULL);
+
+    /* Five writes, each audited with its reason; reads and dry runs are not. */
+    EXPECT_EQ(cli(&e, "suspend", "beta", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "resume", "beta", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "list", NULL, NULL, NULL, NULL), 0);
+    char cfg[256];
+    config_of("gamma", cfg, sizeof cfg);
+    file_put(&e, "gamma.json", cfg, strlen(cfg));
+    EXPECT_EQ(cli(&e, "validate", "gamma.json", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "apply", "gamma.json", NULL, NULL, NULL), 0);
+    char acc[24];
+    snprintf(acc, sizeof acc, "%lld", (long long)e.op_account);
+    EXPECT_EQ(cli(&e, "grant-role", "alpha", acc, "moderator", NULL), 0);
+    EXPECT_EQ(cli(&e, "revoke-role", "alpha", acc, "moderator", NULL), 0);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'admin:%'"), 5);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'admin:%'"
+                            " AND reason = 'test' AND actor > 0 AND request_id IS NOT NULL"),
+              5);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action ="
+                            " 'admin:POST tenants/{id}/suspend' AND tenant = 'beta'"
+                            " AND target = '/v1/_admin/tenants/beta/suspend'"),
+              1);
+    /* The tenancy events are in the chain too, with the account as the target. */
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action ="
+                            " 'tenancy:role_granted' AND tenant = 'alpha' AND target LIKE 'account:%'"),
+              1);
+    /* A refused write (404) is still audited. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/_admin/tenants/nope/suspend?reason=typo",
+                           e.op_token, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE detail = 'status=404'"), 1);
+    /* The CLI reads the log back and verifies it. */
+    EXPECT_EQ(cli(&e, "audit", "--tenant", "beta", NULL, NULL), 0);
+    EXPECT_TRUE(strstr(e.out, "tenants/{id}/suspend") && !strstr(e.out, "\"alpha\""));
+    EXPECT_EQ(cli(&e, "audit", "--limit", "2", NULL, NULL), 0);
+    EXPECT_TRUE(strstr(e.out, "next_cursor") != NULL);
+    EXPECT_EQ(cli(&e, "audit-verify", NULL, NULL, NULL, NULL), 0);
+    EXPECT_TRUE(strstr(e.out, "\"ok\":true") != NULL);
+    de_backend_admin_destroy(a);
+    env_close(&e);
+}
+
+/* DBE-R37.AC1: records cannot be changed in place; altering or removing a past record breaks
+ * the chain and verify names it. */
+TEST(backend_admin, tampering_breaks_the_chain) {
+    env e;
+    env_open(&e);
+    de_backend_admin *a = admin_open(&e, NULL, 0, false);
+    de_backend_db *db = de_backend_server_db(e.srv);
+    for (int i = 0; i < 4; ++i) {
+        de_backend_auditlog_entry x = {0};
+        x.actor = 7;
+        x.tenant = DE_STR("alpha");
+        x.target = DE_STR("tenant:alpha");
+        x.action = DE_STR("test:event");
+        x.reason = DE_STR("because");
+        ASSERT_EQ(de_backend_auditlog_append(db, &x), DE_OK);
+    }
+    verify_ok(&e);
+    EXPECT_EQ(cli(&e, "audit-verify", NULL, NULL, NULL, NULL), 0);
+    const i64 mid = count_sql(&e, "SELECT MIN(id) + 1 FROM audit_log WHERE action = 'test:event'");
+    /* The triggers refuse UPDATE and DELETE. */
+    EXPECT_NE(de_backend_db_exec(db, "UPDATE audit_log SET reason = 'x'"), DE_OK);
+    de_error_clear();
+    EXPECT_NE(de_backend_db_exec(db, "DELETE FROM audit_log"), DE_OK);
+    de_error_clear();
+    verify_ok(&e);
+    /* Someone with the database file drops the triggers and edits a record. */
+    ASSERT_EQ(de_backend_db_exec(db, "DROP TRIGGER audit_log_no_update"), DE_OK);
+    ASSERT_EQ(de_backend_db_exec(db, "UPDATE audit_log SET reason = 'edited' WHERE id ="
+                                     " (SELECT MIN(id) + 1 FROM audit_log WHERE action = 'test:event')"),
+              DE_OK);
+    de_backend_auditlog_check chk;
+    ASSERT_EQ(de_backend_auditlog_verify(db, &chk), DE_OK);
+    EXPECT_FALSE(chk.ok);
+    EXPECT_EQ(chk.first_bad_id, mid);
+    EXPECT_STREQ(chk.problem, "record altered");
+    EXPECT_EQ(cli(&e, "audit-verify", NULL, NULL, NULL, NULL), 1);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/audit/verify", e.op_token, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"ok\":false") != NULL);
+    /* Put the text back: the record hashes again, then remove one. */
+    ASSERT_EQ(de_backend_db_exec(db, "UPDATE audit_log SET reason = 'because' WHERE id ="
+                                     " (SELECT MIN(id) + 1 FROM audit_log WHERE action = 'test:event')"),
+              DE_OK);
+    verify_ok(&e);
+    ASSERT_EQ(de_backend_db_exec(db, "DROP TRIGGER audit_log_no_delete"), DE_OK);
+    ASSERT_EQ(de_backend_db_exec(db, "DELETE FROM audit_log WHERE id ="
+                                     " (SELECT MIN(id) + 1 FROM audit_log WHERE action = 'test:event')"),
+              DE_OK);
+    ASSERT_EQ(de_backend_auditlog_verify(db, &chk), DE_OK);
+    EXPECT_FALSE(chk.ok);
+    EXPECT_EQ(chk.first_bad_id, mid);
+    de_backend_admin_destroy(a);
+    env_close(&e);
+}
+
+/* DBE-R37: retention removes records older than 2 years behind an anchor; the rest verifies. */
+TEST(backend_admin, prune_keeps_chain_verifiable) {
+    env e;
+    env_open(&e);
+    de_backend_db *db = de_backend_server_db(e.srv);
+    for (int i = 0; i < 3; ++i) {
+        de_backend_auditlog_entry x = {0};
+        x.action = DE_STR("test:old");
+        x.at = T0 + i;
+        ASSERT_EQ(de_backend_auditlog_append(db, &x), DE_OK);
+    }
+    de_backend_auditlog_entry x = {0};
+    x.action = DE_STR("test:new");
+    x.at = T0 + DE_BACKEND_AUDITLOG_RETENTION_S + 10;
+    ASSERT_EQ(de_backend_auditlog_append(db, &x), DE_OK);
+    const i64 before = count_sql(&e, "SELECT COUNT(*) FROM audit_log");
+    u64 removed = 0;
+    ASSERT_EQ(de_backend_auditlog_prune(db, T0 + 100, x.at + 1, &removed), DE_OK);
+    EXPECT_GE(removed, 3u);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action = 'test:old'"), 0);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log WHERE action = 'audit_pruned'"), 1);
+    EXPECT_EQ(count_sql(&e, "SELECT COUNT(*) FROM audit_log"), before - (i64)removed + 1);
+    de_backend_auditlog_check chk;
+    ASSERT_EQ(de_backend_auditlog_verify(db, &chk), DE_OK);
+    EXPECT_TRUE(chk.ok);
+    EXPECT_GT(chk.pruned_through, 0);
+    /* The anchor itself cannot be edited. */
+    EXPECT_NE(de_backend_db_exec(db, "DELETE FROM audit_anchor"), DE_OK);
+    de_error_clear();
+    env_close(&e);
+}
+
+/* DBE-R37.AC2: a tenant admin reads only that tenant's records; the full log is operators'. */
+TEST(backend_admin, tenant_admin_reads_only_own_records) {
+    env e;
+    env_open(&e);
+    de_backend_admin *a = admin_open(&e, NULL, 0, false);
+    device d;
+    device_make(&d, 31);
+    char tok[512], buf[64];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "alpha", &d, tok, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", acc, DE_BACKEND_ROLE_ADMIN), DE_OK);
+    EXPECT_EQ(cli(&e, "suspend", "beta", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "resume", "beta", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "suspend", "alpha", NULL, NULL, NULL), 0);
+    EXPECT_EQ(cli(&e, "resume", "alpha", NULL, NULL, NULL), 0);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/alpha/audit?limit=200", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"tenant\":\"alpha\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "beta") == NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"tenant\":null") == NULL);
+    /* Not another tenant's, not the operators' log, not as a player. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/beta/audit", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/audit", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    EXPECT_STREQ(code_of(&e.r, buf), "operator_required");
+    device p;
+    device_make(&p, 32);
+    char ptok[512];
+    ASSERT_EQ(sign_in(&e, "alpha", &p, ptok, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/alpha/audit", ptok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    /* Operators read all, one tenant, or the deployment-wide records. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/audit?tenant=beta&limit=200", e.op_token,
+                           NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"tenant\":\"beta\"") && !strstr(e.r.body, "\"alpha\""));
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/audit?tenant=deployment", e.op_token, NULL,
+                           &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "operator_granted_offline") != NULL);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/audit?tenant=Bad!", e.op_token, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    de_backend_admin_destroy(a);
     env_close(&e);
 }

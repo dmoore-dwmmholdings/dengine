@@ -394,10 +394,28 @@ static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, cons
                            const char *target_kind, i64 target, de_str reason) {
     const arg args[] = {AI(now_s(c)), AI(actor), AC(action), AC(target_kind), AI(target),
                         AS(reason)};
-    return tq(c->db,
+    DE_TRY(tq(c->db,
               "INSERT INTO moderation_audit(tenant, at, actor, action, target_kind, target, reason)"
               " VALUES(?1,?2,?3,?4,?5,?6,?7)",
-              tenant, args, 6, NULL, NULL);
+              tenant, args, 6, NULL, NULL));
+    /* The hash-chained audit log (DBE-R37) keeps the same event. */
+    char tgt[64], act[64];
+    (void)snprintf(tgt, sizeof tgt, "%s:%lld", target_kind, (long long)target);
+    (void)snprintf(act, sizeof act, "moderation:%s", action);
+    de_str why = reason;
+    if (why.len > 2048) { /* the audit log's field cap; cut on a UTF-8 boundary */
+        why.len = 2048;
+        while (why.len && ((u8)why.ptr[why.len] & 0xC0) == 0x80)
+            why.len--;
+    }
+    de_backend_auditlog_entry e = {0};
+    e.actor = actor;
+    e.tenant = tenant;
+    e.target = de_str_from_cstr(tgt);
+    e.action = de_str_from_cstr(act);
+    e.reason = why;
+    e.at = now_s(c);
+    return de_backend_auditlog_append(c->db, &e);
 }
 
 static de_result notice(de_backend_content *c, de_str tenant, i64 account, i64 item,
