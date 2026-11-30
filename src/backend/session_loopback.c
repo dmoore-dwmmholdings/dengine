@@ -17,7 +17,9 @@ typedef struct lb_msg {
 } lb_msg;
 
 typedef struct lb_conn {
-    u64 id;
+    u64 id;       /* 0 while the slot is free */
+    u32 gen;      /* bumped each time the slot is reclaimed */
+    u32 next_free; /* free list link: slot index + 1, 0 ends the list */
     bool open;
     lb_msg *head, *tail;
     u64 bytes;
@@ -27,16 +29,19 @@ struct de_session_loopback {
     const de_allocator *alloc;
     de_session_endpoint ep; /* the host or pool that receives client messages */
     lb_conn *conns;
-    u32 count, cap;
-    u64 next_id;
+    u32 count, cap; /* slots ever used, slots allocated */
+    u32 free_head;  /* first free slot index + 1, 0 when none */
 };
 
-/* Ids are issued in sequence from 1 and entries are never removed, so id N sits at index N - 1:
- * a slot index, not a scan (DENG-1108). */
+/* An id is (generation << 32) | (slot index + 1). A slot's first generation is 0, so the first
+ * ids are 1, 2, 3 ... as before. A closed and drained connection frees its slot (DENG-1109) and
+ * the next use of the slot gets a new generation, so a stale id never finds the new connection.
+ * Lookup is a slot index, not a scan (DENG-1108). */
 static lb_conn *find(const de_session_loopback *lb, u64 id) {
-    if (id == 0 || id > lb->count)
+    const u32 slot = (u32)(id & 0xFFFFFFFFu);
+    if (slot == 0 || slot > lb->count)
         return NULL;
-    lb_conn *c = &lb->conns[id - 1u];
+    lb_conn *c = &lb->conns[slot - 1u];
     return c->id == id ? c : NULL;
 }
 
@@ -47,6 +52,20 @@ static void drain(de_session_loopback *lb, lb_conn *c) {
         DE_FREE(lb->alloc, m, sizeof *m + m->size);
     }
     c->tail = NULL;
+}
+
+/* Frees the slot of a connection that is closed and has no queued messages. */
+static void reclaim(de_session_loopback *lb, u64 id) {
+    lb_conn *c = find(lb, id);
+    if (!c || c->open || c->head)
+        return;
+    const u32 slot = (u32)(id & 0xFFFFFFFFu);
+    c->id = 0;
+    c->gen += 1u;
+    c->bytes = 0;
+    c->tail = NULL;
+    c->next_free = lb->free_head;
+    lb->free_head = slot;
 }
 
 static de_result lb_send(void *user, u64 conn, const void *data, u32 size) {
@@ -72,9 +91,12 @@ static de_result lb_send(void *user, u64 conn, const void *data, u32 size) {
 }
 
 static void lb_disconnect(void *user, u64 conn) {
-    lb_conn *c = find((de_session_loopback *)user, conn);
-    if (c)
+    de_session_loopback *lb = (de_session_loopback *)user;
+    lb_conn *c = find(lb, conn);
+    if (c) {
         c->open = false; /* queued messages stay readable, as on a real socket */
+        reclaim(lb, conn);
+    }
 }
 
 de_result de_session_loopback_create(const de_allocator *alloc, de_session_loopback **out,
@@ -85,7 +107,7 @@ de_result de_session_loopback_create(const de_allocator *alloc, de_session_loopb
     de_session_loopback *lb = DE_NEW(a, de_session_loopback, DE_MEM_NET);
     if (!lb)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "loopback");
-    *lb = (de_session_loopback){.alloc = a, .next_id = 1};
+    *lb = (de_session_loopback){.alloc = a};
     *out = lb;
     *out_transport = (de_session_transport){.send = lb_send, .disconnect = lb_disconnect,
                                             .user = lb};
@@ -115,7 +137,7 @@ void de_session_loopback_bind_endpoint(de_session_loopback *lb, const de_session
 de_result de_session_loopback_connect(de_session_loopback *lb, u64 *out_conn) {
     if (!lb || !lb->ep.on_connect || !out_conn)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL loopback, unbound endpoint or NULL out");
-    if (lb->count == lb->cap) {
+    if (!lb->free_head && lb->count == lb->cap) {
         u32 n = lb->cap ? lb->cap * 2u : 8u;
         lb_conn *p = (lb_conn *)DE_REALLOC(lb->alloc, lb->conns, sizeof(lb_conn) * lb->cap,
                                            sizeof(lb_conn) * n, DE_ALIGNOF(lb_conn), DE_MEM_NET);
@@ -124,11 +146,23 @@ de_result de_session_loopback_connect(de_session_loopback *lb, u64 *out_conn) {
         lb->conns = p;
         lb->cap = n;
     }
-    u64 id = lb->next_id++;
-    lb->conns[lb->count++] = (lb_conn){.id = id, .open = true};
+    u32 slot;
+    if (lb->free_head) {
+        slot = lb->free_head;
+        lb->free_head = lb->conns[slot - 1u].next_free;
+    } else {
+        slot = ++lb->count;
+        lb->conns[slot - 1u] = (lb_conn){0};
+    }
+    lb_conn *c = &lb->conns[slot - 1u];
+    const u64 id = ((u64)c->gen << 32) | slot;
+    *c = (lb_conn){.id = id, .gen = c->gen, .open = true};
     de_result r = lb->ep.on_connect(lb->ep.user, id);
     if (r != DE_OK) {
-        lb->conns[lb->count - 1].open = false;
+        lb_conn *failed = find(lb, id); /* the endpoint may have dropped it already */
+        if (failed)
+            failed->open = false;
+        reclaim(lb, id);
         return r;
     }
     *out_conn = id;
@@ -160,6 +194,8 @@ u32 de_session_loopback_recv(de_session_loopback *lb, u64 conn, void *buf, u32 c
     if (!c->head)
         c->tail = NULL;
     DE_FREE(lb->alloc, m, sizeof *m + size);
+    if (!c->open)
+        reclaim(lb, conn); /* the last message of a closed connection */
     return size;
 }
 
@@ -170,6 +206,7 @@ void de_session_loopback_close(de_session_loopback *lb, u64 conn) {
     c->open = false;
     if (lb->ep.on_disconnect)
         lb->ep.on_disconnect(lb->ep.user, conn);
+    reclaim(lb, conn);
 }
 
 bool de_session_loopback_is_open(const de_session_loopback *lb, u64 conn) {

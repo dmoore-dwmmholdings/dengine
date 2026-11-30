@@ -48,9 +48,23 @@ so tick order, logs and replay are unchanged.
 | 1,000 | 7,303 | 1,291,030 |
 | 5,000 | 6,915 | 1,202,636 |
 
-At this rate the loopback transport's table of connections grows (it never drops a closed
-connection, by design), so `peak_alloc_mb` in a long run is about 640 MB. Compare actions per
-second only; use `--ms 5000` or less when you read the peak allocation.
+## After reclaiming closed connections (DENG-1109, same machine, macos-release, `--ms 20000`, load 4 to 5)
+
+The loopback transport now frees the slot of a connection that is closed and has no queued
+messages. A connection id is `(generation << 32) | (slot + 1)`: the first ids are still 1, 2, 3,
+and a reused slot gets a new generation, so a stale id finds nothing and never reaches the new
+connection. Lookup stays a slot index. A closed connection with unread messages keeps its slot
+until the client reads them. The byte count of a reclaimed connection reads 0. The session pool
+finds a connection through a hash index over its ordered array (`find_conn` was a linear scan).
+
+| Sessions (4 seats) | Actions per second | Peak allocation | Peak RSS |
+| :- | -: | -: | -: |
+| 200 | 1,299,579 | 0.18 MB | 8.7 MB |
+| 1,000 | 1,289,532 | 0.78 MB | 9.5 MB |
+| 5,000 | 1,214,919 | 4.98 MB | 14.7 MB |
+
+Before, `peak_alloc_mb` in a 20 s run was about 640 MB; it now follows the session count, so a
+long run is as meaningful as a short one. The rate is the same as after DENG-1108.
 
 ## Windows (x64, clang-cl or MSVC)
 
