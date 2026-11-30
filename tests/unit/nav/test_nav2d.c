@@ -680,13 +680,21 @@ TEST(nav2d, test_nav2d_mesh_index_matches_linear_scans) {
                          sizeof(u32) * ((size_t)ref->corner_count + 1u)),
                   0);
         EXPECT_EQ(memcmp(fast->vis_nbr, ref->vis_nbr, sizeof(u32) * (size_t)ref->vis_count), 0);
-        u32 bad_locate = 0, bad_path = 0;
+        u32 bad_locate = 0, bad_path = 0, bad_nearest = 0;
         for (u32 i = 0; i < 300u; ++i) {
             /* Slightly outside the bounds too, and on whole units (vertices, edges). */
             de_vec2 p = v2(-2.0f + de_rng_f32(&r) * (ew + 4.0f), -2.0f + de_rng_f32(&r) * (eh + 4.0f));
             if (i % 3u == 0)
                 p = v2((f32)(i32)p.x, (f32)(i32)p.y);
             bad_locate += de__nav2d_mesh_locate(fast, p) != de__nav2d_mesh_locate(ref, p);
+            /* Nearest point: the grid ring search equals the linear scan, bit for bit, also
+             * for points far outside. */
+            if (i % 5u == 0)
+                p = v2(p.x * 6.0f - 2.0f * ew, p.y * 6.0f - 2.0f * eh);
+            de_vec2 na = v2(0, 0), nb = v2(1, 1);
+            const bool oa = de_nav2d_mesh_nearest_point(fast, p, &na);
+            const bool ob = de_nav2d_mesh_nearest_point(ref, p, &nb);
+            bad_nearest += oa != ob || memcmp(&na, &nb, sizeof na) != 0;
         }
         for (u32 i = 0; i < 120u; ++i) {
             de_vec2 a = v2(de_rng_f32(&r) * ew, de_rng_f32(&r) * eh);
@@ -703,6 +711,7 @@ TEST(nav2d, test_nav2d_mesh_index_matches_linear_scans) {
         }
         EXPECT_EQ(bad_locate, 0u);
         EXPECT_EQ(bad_path, 0u);
+        EXPECT_EQ(bad_nearest, 0u);
         de_nav2d_mesh_destroy(fast);
         de_nav2d_mesh_destroy(ref);
     }
@@ -724,8 +733,11 @@ TEST(nav2d, test_nav2d_mesh_index_timing_500_corners) {
         from[i] = v2(de_rng_f32(&r) * ew, de_rng_f32(&r) * eh);
         to[i] = v2(de_rng_f32(&r) * ew, de_rng_f32(&r) * eh);
     }
-    f64 build_ms[2], query_ms[2];
-    u64 sum[2] = {0, 0};
+    de_vec2 outside[Q];
+    for (u32 i = 0; i < Q; ++i)
+        outside[i] = v2(-1.0f - de_rng_f32(&r) * ew, de_rng_f32(&r) * eh * 2.0f - eh * 0.5f);
+    f64 build_ms[2], query_ms[2], near_ms[2];
+    u64 sum[2] = {0, 0}, nsum[2] = {0, 0};
     u32 corners = 0, edges = 0, tris = 0;
     for (u32 brute = 0; brute < 2u; ++brute) {
         u64 t0 = de_time_now_ns();
@@ -744,12 +756,23 @@ TEST(nav2d, test_nav2d_mesh_index_timing_500_corners) {
             de_nav2d_path_free(NULL, p, np);
         }
         query_ms[brute] = (f64)(de_time_now_ns() - t0) / 1e6;
+        t0 = de_time_now_ns();
+        for (u32 rep = 0; rep < 10u; ++rep)
+            for (u32 i = 0; i < Q; ++i) {
+                de_vec2 np = v2(0, 0);
+                de_nav2d_mesh_nearest_point(m, outside[i], &np);
+                nsum[brute] = fnv(nsum[brute] ^ rep, &np, sizeof np);
+            }
+        near_ms[brute] = (f64)(de_time_now_ns() - t0) / 1e6 / (10.0 * Q);
         de_nav2d_mesh_destroy(m);
     }
     EXPECT_EQ(sum[0], sum[1]);
+    EXPECT_EQ(nsum[0], nsum[1]);
     printf("nav2d index timing: %u corners, %u boundary edges, %u triangles, %u queries\n"
            "  linear scans: build %.1f ms, queries %.2f ms (%.3f ms each)\n"
            "  grid index:   build %.1f ms, queries %.2f ms (%.3f ms each)\n",
            corners, edges, tris, (u32)Q, build_ms[1], query_ms[1], query_ms[1] / Q, build_ms[0],
            query_ms[0], query_ms[0] / Q);
+    printf("  nearest_point outside the mesh: linear %.4f ms each, grid %.4f ms each\n", near_ms[1],
+           near_ms[0]);
 }

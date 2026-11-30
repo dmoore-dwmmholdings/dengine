@@ -859,6 +859,18 @@ static bool seg_visible(const de_nav2d_mesh *m, dv2 p, dv2 q) {
     }
 }
 
+/* Can the segment c-t be a taut edge at corner c? A shortest path bends at c around the
+ * boundary wedge, which then lies wholly on one side of the line through c and t. If the two
+ * boundary neighbours of c lie strictly on opposite sides of that line, no shortest path uses
+ * the edge there. `pv` and `nx` are the neighbours; pv == NONE (pinched corner): always. */
+static bool taut_at(const de_nav2d_mesh *m, u32 c, u32 pv, u32 nx, dv2 t) {
+    if (pv == NONE)
+        return true;
+    const dv2 cv = V(m, c);
+    const f64 s1 = area2(cv, t, V(m, pv)), s2 = area2(cv, t, V(m, nx));
+    return !((s1 > 0 && s2 < 0) || (s1 < 0 && s2 > 0));
+}
+
 /* Visibility graph over the corners (built once, by de_nav2d_mesh_build). Corners are the
  * reflex boundary vertices, plus any boundary vertex where the boundary touches itself; a
  * shortest path in a polygonal area bends only at such vertices. */
@@ -907,8 +919,11 @@ static de_result build_visibility(de_nav2d_mesh *m) {
             continue;
         const bool simple = out_n[v] == 1u && in_n[v] == 1u;
         /* Interior on the left of each boundary edge: a right turn is a reflex vertex. */
-        if (!simple || area2(V(m, prev[v]), V(m, v), V(m, next[v])) < 0)
+        if (!simple || area2(V(m, prev[v]), V(m, v), V(m, next[v])) < 0) {
+            if (!simple)
+                prev[v] = NONE; /* pinched: no tangent pruning (see taut_at) */
             in_n[nc++] = v; /* in_n[] is free from here on: reuse it for the corner list */
+        }
     }
     if (nc > 0) {
         m->corners = (u32 *)DE_ALLOC(a, sizeof(u32) * (size_t)nc, DE_ALIGNOF(u32), DE_MEM_GENERAL);
@@ -919,11 +934,21 @@ static de_result build_visibility(de_nav2d_mesh *m) {
         memcpy(m->corners, in_n, sizeof(u32) * (size_t)nc);
     }
     m->corner_count = nc;
-    for (u32 i = 0; i < nc; ++i)
-        for (u32 j = i + 1u; j < nc; ++j)
-            if (seg_visible(m, V(m, m->corners[i]), V(m, m->corners[j])))
+    for (u32 i = 0; i < nc; ++i) {
+        const u32 vi = m->corners[i];
+        const dv2 pi = V(m, vi);
+        for (u32 j = i + 1u; j < nc; ++j) {
+            const u32 vj = m->corners[j];
+            const dv2 pj = V(m, vj);
+            /* Both tangent conditions first: they cost a few multiplies, a visibility test
+             * walks the grid. */
+            if (!taut_at(m, vi, prev[vi], next[vi], pj) || !taut_at(m, vj, prev[vj], next[vj], pi))
+                continue;
+            if (seg_visible(m, pi, pj))
                 if (!buf_push(&pairs, i) || !buf_push(&pairs, j))
                     goto oom;
+        }
+    }
     {
         const u32 np = pairs.count / 2u;
         if (np > 0) {
@@ -1164,6 +1189,18 @@ static dv2 closest_on_tri(dv2 p, dv2 a, dv2 b, dv2 c) {
     return r;
 }
 
+/* Keeps the closest triangle point to q; the lowest triangle id wins a tie. */
+static void near_tri(const de_nav2d_mesh *m, u32 t, dv2 q, f64 *best, dv2 *bp, u32 *bt) {
+    const de__nav2d_tri *tr = &m->tris[t];
+    const dv2 c = closest_on_tri(q, V(m, tr->v[0]), V(m, tr->v[1]), V(m, tr->v[2]));
+    const f64 d = (c.x - q.x) * (c.x - q.x) + (c.y - q.y) * (c.y - q.y);
+    if (*bt == NONE || d < *best || (d == *best && t < *bt)) {
+        *best = d;
+        *bp = c;
+        *bt = t;
+    }
+}
+
 bool de_nav2d_mesh_nearest_point(const de_nav2d_mesh *m, de_vec2 p, de_vec2 *out) {
     if (m == NULL || m->tri_count == 0)
         return false;
@@ -1175,13 +1212,62 @@ bool de_nav2d_mesh_nearest_point(const de_nav2d_mesh *m, de_vec2 p, de_vec2 *out
     }
     f64 best = 0;
     dv2 bp = q;
-    for (u32 t = 0; t < m->tri_count; ++t) {
-        const de__nav2d_tri *tr = &m->tris[t];
-        const dv2 c = closest_on_tri(q, V(m, tr->v[0]), V(m, tr->v[1]), V(m, tr->v[2]));
-        const f64 d = (c.x - q.x) * (c.x - q.x) + (c.y - q.y) * (c.y - q.y);
-        if (t == 0 || d < best) {
-            best = d;
-            bp = c;
+    u32 bt = NONE;
+    if (!grid_on(m)) {
+        for (u32 t = 0; t < m->tri_count; ++t)
+            near_tri(m, t, q, &best, &bp, &bt);
+    } else {
+        /* Rings of cells around the cell nearest q. A triangle in no scanned cell lies wholly
+         * outside the scanned block, so once the best distance is under the distance to the
+         * block's open sides, nothing unscanned can win or tie. Ties go to the lowest id, as
+         * in the linear scan. */
+        const de__nav2d_grid_index *g = &m->gi;
+        const u32 cx = cell_of(q.x, g->x0, g->sx, g->gx), cy = cell_of(q.y, g->y0, g->sy, g->gy);
+        const u32 rmax = g->gx > g->gy ? g->gx : g->gy;
+        for (u32 r = 0; r <= rmax; ++r) {
+            const u32 x0 = cx > r ? cx - r : 0, x1 = cx + r < g->gx ? cx + r : g->gx - 1u;
+            const u32 y0 = cy > r ? cy - r : 0, y1 = cy + r < g->gy ? cy + r : g->gy - 1u;
+            for (u32 iy = y0; iy <= y1; ++iy)
+                for (u32 ix = x0; ix <= x1; ++ix) {
+                    const u32 ddx = ix > cx ? ix - cx : cx - ix, ddy = iy > cy ? iy - cy : cy - iy;
+                    if ((ddx > ddy ? ddx : ddy) != r)
+                        continue; /* inner cells were scanned by earlier rings */
+                    const u32 c = iy * g->gx + ix;
+                    for (u32 k = g->tri_off[c]; k < g->tri_off[c + 1u]; ++k)
+                        near_tri(m, g->tri_idx[k], q, &best, &bp, &bt);
+                }
+            /* Everything unscanned lies in an open side of the block, inside the grid bounds
+             * (the border cells take what lies beyond). Bound: the squared distance from q to
+             * the nearest such region, each gap cut by the pad. A side on the grid border has
+             * nothing beyond it. */
+            const f64 gx0 = g->x0, gx1 = g->x0 + (f64)g->gx * g->sx;
+            const f64 gy0 = g->y0, gy1 = g->y0 + (f64)g->gy * g->sy;
+            const f64 bx0 = g->x0 + (f64)x0 * g->sx, bx1 = g->x0 + (f64)(x1 + 1u) * g->sx;
+            const f64 by0 = g->y0 + (f64)y0 * g->sy, by1 = g->y0 + (f64)(y1 + 1u) * g->sy;
+            /* Regions as [xlo, xhi] x [ylo, yhi]: left, right, below, above the block. */
+            const f64 reg[4][4] = {{gx0, bx0, gy0, gy1},
+                                   {bx1, gx1, gy0, gy1},
+                                   {gx0, gx1, gy0, by0},
+                                   {gx0, gx1, by1, gy1}};
+            const bool edge[4] = {x0 == 0, x1 + 1u == g->gx, y0 == 0, y1 + 1u == g->gy};
+            f64 bound = 0;
+            bool open = false;
+            for (u32 k = 0; k < 4u; ++k) {
+                if (edge[k])
+                    continue;
+                f64 ex = reg[k][0] - q.x > q.x - reg[k][1] ? reg[k][0] - q.x : q.x - reg[k][1];
+                f64 ey = reg[k][2] - q.y > q.y - reg[k][3] ? reg[k][2] - q.y : q.y - reg[k][3];
+                ex = ex > g->pad ? ex - g->pad : 0;
+                ey = ey > g->pad ? ey - g->pad : 0;
+                const f64 d2 = ex * ex + ey * ey;
+                if (!open || d2 < bound)
+                    bound = d2;
+                open = true;
+            }
+            if (!open)
+                break;
+            if (bt != NONE && best < bound)
+                break;
         }
     }
     if (out != NULL) {
