@@ -59,6 +59,7 @@ typedef struct tenant {
     void *user;
     bool suspended; /* answers 503 tenant_suspended (DBE-R11) */
     bool removed;   /* kept until destroy: a request in flight may still point at it */
+    u32 order;      /* 1-based place in the order tenants were added; never reused */
 } tenant;
 
 typedef enum conn_state { CS_READ_HEAD, CS_READ_BODY, CS_WRITE, CS_DRAIN, CS_DEAD } conn_state;
@@ -581,6 +582,7 @@ de_result de_backend_server_add_tenant(de_backend_server *srv, const de_backend_
     memcpy(t->id, desc->id, t->id_len + 1);
     t->max_body_bytes = desc->max_body_bytes;
     t->user = desc->user;
+    t->order = srv->tenant_count + 1;
     srv->tenants[srv->tenant_count++] = t;
     return DE_OK;
 }
@@ -647,6 +649,7 @@ de_result de_backend_server_tenant_info(const de_backend_server *srv, u32 index,
             out->state = t->suspended ? DE_BACKEND_TENANT_SUSPENDED : DE_BACKEND_TENANT_ACTIVE;
             out->max_body_bytes = t->max_body_bytes;
             out->user = t->user;
+            out->order = t->order;
             return DE_OK;
         }
     }

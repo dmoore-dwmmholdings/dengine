@@ -980,15 +980,33 @@ static const char *state_name(de_backend_tenant_state s) {
 
 static void h_list(de_backend_request *req, de_backend_response *resp, void *user) {
     de_backend_tenancy *tc = (de_backend_tenancy *)user;
+    /* In the order tenants were added; the cursor holds the `order` of the last tenant sent, so a
+     * tenant added or removed between pages moves nothing (DBE-R28.AC1). */
+    de_backend_page pg;
+    if (de_backend_page_read(req, resp, 50, 100, 1, &pg) != DE_OK) {
+        de_error_clear();
+        return;
+    }
     de_backend_jw *jw = de_backend_respond_writer(resp, 200);
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("tenants"));
     de_backend_jw_array_begin(jw);
     const u32 n = de_backend_server_tenant_count(tc->srv);
+    u32 sent = 0;
+    bool more = false;
+    i64 last = 0;
     for (u32 i = 0; i < n; ++i) {
         de_backend_tenant_info info;
         if (de_backend_server_tenant_info(tc->srv, i, &info) != DE_OK)
             continue;
+        if (pg.has_cursor && (i64)info.order <= pg.keys[0])
+            continue;
+        if (sent == pg.limit) {
+            more = true;
+            break;
+        }
+        ++sent;
+        last = (i64)info.order;
         bool managed = false;
         const arg args[] = {AC(info.id)};
         if (q(tc->db, "SELECT 1 FROM tenant_config WHERE tenant = ?1 AND config IS NOT NULL",
@@ -1006,8 +1024,8 @@ static void h_list(de_backend_request *req, de_backend_response *resp, void *use
         de_backend_jw_object_end(jw);
     }
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
-    (void)req;
 }
 
 /* Writes the stored config of `id` (null when none) as the current value of `jw`. */

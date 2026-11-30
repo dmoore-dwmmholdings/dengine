@@ -232,12 +232,19 @@ static void h_list(de_backend_request *req, de_backend_response *resp, void *use
     reqctx rc;
     if (!start(user, req, resp, &rc, false))
         return;
+    /* Oldest slot first; the cursor holds the rowid of the last slot sent (DBE-R28.AC1). A slot
+     * written again keeps its row, so it never moves across a cursor. */
+    de_backend_page pg;
+    if (de_backend_page_read(req, resp, 50, 100, 1, &pg) != DE_OK) {
+        de_error_clear();
+        return;
+    }
     de_backend_stmt *st = NULL;
-    const arg args[] = {AI(rc.caller)};
+    const arg args[] = {AI(rc.caller), AI(pg.has_cursor ? pg.keys[0] : 0), AI((i64)pg.limit + 1)};
     if (tstmt(rc.s->db,
-              "SELECT slot, schema, version, size, hash, updated_at FROM save_slot"
-              " WHERE tenant = ?1 AND account_id = ?2 ORDER BY slot",
-              rc.tenant, args, 1, &st) != DE_OK) {
+              "SELECT slot, schema, version, size, hash, updated_at, rowid FROM save_slot"
+              " WHERE tenant = ?1 AND account_id = ?2 AND rowid > ?3 ORDER BY rowid LIMIT ?4",
+              rc.tenant, args, 3, &st) != DE_OK) {
         play_fail_db(rc.s->db, resp, false);
         return;
     }
@@ -245,15 +252,25 @@ static void h_list(de_backend_request *req, de_backend_response *resp, void *use
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("slots"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK || !row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 6);
         de_backend_jw_object_begin(jw);
         (void)write_slot_members(rc.s, jw, st, false);
         de_backend_jw_object_end(jw);
     }
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
     de_backend_stmt_finalize(st);
     de_error_clear();
@@ -426,9 +443,13 @@ static void h_put(de_backend_request *req, de_backend_response *resp, void *user
     if (r == DE_OK) {
         const arg args[] = {AI(rc.caller), AS(rc.slot), AS(schema), AI(current + 1),
                             AI((i64)len), AC(hex), AB(data, len), AI(now)};
+        /* An upsert keeps the row (and its rowid, the paging key of GET saves). */
         r = tq(db,
-               "INSERT OR REPLACE INTO save_slot(tenant, account_id, slot, schema, version, size,"
-               " hash, data, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+               "INSERT INTO save_slot(tenant, account_id, slot, schema, version, size,"
+               " hash, data, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"
+               " ON CONFLICT(tenant, account_id, slot) DO UPDATE SET schema = excluded.schema,"
+               " version = excluded.version, size = excluded.size, hash = excluded.hash,"
+               " data = excluded.data, updated_at = excluded.updated_at",
                rc.tenant, args, 8, NULL, NULL);
     }
     DE_FREE(rc.s->alloc, data, cap);

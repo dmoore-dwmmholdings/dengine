@@ -3,6 +3,8 @@
  * DBE-R27.AC1 every_error_matches_schema       DBE-R27.AC2 spec_matches_route_table
  * DBE-R27.AC3 deprecated_route_sends_sunset    DBE-R28.AC1 paging_while_adding_has_no_duplicates
  * (DBE-R28.AC2 is idempotent_post_creates_one in test_content_meta.c.)
+ * DBE-R28.AC1 also: paging_remaining_lists_while_adding (item versions, saves, lobbies/mine,
+ * account credentials, the admin tenant list) and empty_ratings_page_reports_average_and_count.
  * also: the spec is served at GET /v1/_api, cursor and limit errors. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +105,7 @@ static de_result apply_config(env *e, const char *id, const char *extra) {
 static const char k_alpha_cfg[] =
     ",\"lobbies\":{\"min_seats\":2,\"max_seats\":4}"
     ",\"leaderboards\":{\"boards\":{\"weekly\":{\"order\":\"desc\",\"reset\":\"none\"}}}"
-    ",\"saves\":{\"max_bytes\":16,\"max_slots\":2}";
+    ",\"saves\":{\"max_bytes\":16,\"max_slots\":16}";
 
 /* Every backend module, so the route table is the whole API. */
 static void env_open(env *e) {
@@ -518,7 +520,15 @@ static void read_page(const bt_resp *r, const char *key, const char *field, i64 
     const de_backend_json *arr = de_backend_json_get(root, key);
     for (u32 i = 0; i < de_backend_json_count(arr); ++i) {
         i64 v = 0;
-        ASSERT_TRUE(de_backend_json_i64(de_backend_json_get(de_backend_json_at(arr, i), field), &v));
+        const de_backend_json *m = de_backend_json_get(de_backend_json_at(arr, i), field);
+        const de_str str = de_backend_json_string(m);
+        if (str.ptr) { /* a name made of digits (save slots) */
+            char tmp[32];
+            snprintf(tmp, sizeof tmp, "%.*s", (int)str.len, str.ptr);
+            v = strtoll(tmp, NULL, 10);
+        } else {
+            ASSERT_TRUE(de_backend_json_i64(m, &v));
+        }
         ids[(*count)++] = v;
     }
     const de_str nc = de_backend_json_string(de_backend_json_get(root, "next_cursor"));
@@ -562,17 +572,18 @@ static void rate(env *e, i64 id, int stars) {
 }
 
 /* Pages through `base` two at a time; `between` runs after the first page. */
-static u32 page_all(env *e, const char *base, const char *key, const char *field, i64 *ids,
-                    void (*between)(env *, void *), void *user) {
+static u32 page_all_at(env *e, const char *prefix, int who, const char *base, const char *key,
+                       const char *field, i64 *ids, void (*between)(env *, void *), void *user) {
     u32 count = 0;
     char next[128] = "", path[256];
     for (u32 page = 0; page < 10; ++page) {
+        const char sep = strchr(base, '?') ? '&' : '?';
         if (page == 0)
-            snprintf(path, sizeof path, "%s%climit=2", base, strchr(base, '?') ? '&' : '?');
+            snprintf(path, sizeof path, "%s%s%climit=2", prefix, base, sep);
         else
-            snprintf(path, sizeof path, "%s%climit=2&cursor=%s", base,
-                     strchr(base, '?') ? '&' : '?', next);
-        ASSERT_EQ(req(e, 0, "GET", path, NULL), 200);
+            snprintf(path, sizeof path, "%s%s%climit=2&cursor=%s", prefix, base, sep, next);
+        ASSERT_TRUE(at_request(e->srv, "GET", path, e->tok[who], NULL, &e->r));
+        ASSERT_EQ(e->r.status, 200);
         read_page(&e->r, key, field, ids, &count, next, sizeof next);
         if (page == 0 && between)
             between(e, user);
@@ -580,6 +591,11 @@ static u32 page_all(env *e, const char *base, const char *key, const char *field
             break;
     }
     return count;
+}
+
+static u32 page_all(env *e, const char *base, const char *key, const char *field, i64 *ids,
+                    void (*between)(env *, void *), void *user) {
+    return page_all_at(e, "/v1/alpha/", 0, base, key, field, ids, between, user);
 }
 
 static void add_mine(env *e, void *user) {
@@ -633,5 +649,173 @@ TEST(backend_api, paging_while_adding_has_no_duplicates) {
     EXPECT_TRUE(no_duplicates(ids, n));
     for (int i = 0; i < 5; ++i)
         EXPECT_TRUE(has(ids, n, 5000 + i));
+    env_close(&e);
+}
+
+/* ---------- DBE-R28.AC1: the remaining list routes ---------- */
+
+static void add_version(env *e, void *user) {
+    char path[64];
+    snprintf(path, sizeof path, "items/%lld/versions", (long long)*(i64 *)user);
+    ASSERT_EQ(req(e, 0, "POST", path, "{\"data\":\"YmJi\",\"changelog\":\"late\"}"), 201);
+}
+
+static void put_save(env *e, int slot, int base_version) {
+    char path[32], body[96];
+    snprintf(path, sizeof path, "saves/%d", slot);
+    snprintf(body, sizeof body,
+             "{\"schema\":\"pf.save.1\",\"base_version\":%d,\"data\":\"YWFh\"}", base_version);
+    ASSERT_EQ(req(e, 0, "PUT", path, body), 200);
+}
+
+/* A new slot, and slot 1 (already sent) written again: neither may repeat or skip a slot. */
+static void add_save(env *e, void *user) {
+    (void)user;
+    put_save(e, 6, 0);
+    put_save(e, 1, 1);
+}
+
+static void add_lobby(env *e, void *user) {
+    ASSERT_EQ(req(e, 0, "POST", "lobbies", "{}"), 201);
+    *(i64 *)user = at_int(e->r.body, "id");
+}
+
+/* Links a new device to player 0's account; returns the credential id. */
+static i64 link_device(env *e, u8 seed_byte) {
+    device d;
+    device_make(&d, seed_byte);
+    ASSERT_TRUE(at_request(e->srv, "POST", "/v1/alpha/auth/device/challenge", NULL, "{}", &e->r));
+    char ch[64];
+    at_str(e->r.body, "challenge", ch, sizeof ch);
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s%s", DE_BACKEND_DEVICE_SIGN_PREFIX, ch);
+    u8 sig[64];
+    crypto_eddsa_sign(sig, d.sk, (const u8 *)msg, strlen(msg));
+    char pk64[64], sig64[96], body[512];
+    de__b64url_encode(d.pk, 32, pk64);
+    de__b64url_encode(sig, 64, sig64);
+    snprintf(body, sizeof body,
+             "{\"provider\":\"device\",\"public_key\":\"%s\",\"challenge\":\"%s\","
+             "\"signature\":\"%s\"}",
+             pk64, ch, sig64);
+    ASSERT_TRUE(at_request(e->srv, "POST", "/v1/account/credentials", e->tok[0], body, &e->r));
+    ASSERT_EQ(e->r.status, 201);
+    return at_int(e->r.body, "id");
+}
+
+static void add_credential(env *e, void *user) {
+    *(i64 *)user = link_device(e, 200);
+}
+
+static void add_tenant(env *e, void *user) {
+    (void)user;
+    ASSERT_EQ(apply_config(e, "tenant9", NULL), DE_OK);
+}
+
+TEST(backend_api, paging_remaining_lists_while_adding) {
+    env e;
+    env_open(&e);
+    i64 made[5], ids[32], added = 0;
+    char path[96];
+    u32 n;
+
+    /* items/{id}/versions, newest first: a new version lands before the cursor. */
+    const i64 item = new_item(&e, true); /* v1 */
+    for (int i = 0; i < 4; ++i) {
+        snprintf(path, sizeof path, "items/%lld/versions", (long long)item);
+        ASSERT_EQ(req(&e, 0, "POST", path, "{\"data\":\"YWFh\",\"changelog\":\"more\"}"), 201);
+    }
+    snprintf(path, sizeof path, "items/%lld/versions", (long long)item);
+    i64 vitem = item;
+    n = page_all(&e, path, "versions", "version", ids, add_version, &vitem);
+    EXPECT_EQ(n, 5u);
+    EXPECT_TRUE(no_duplicates(ids, n));
+    for (i64 v = 1; v <= 5; ++v)
+        EXPECT_TRUE(has(ids, n, v));
+    EXPECT_FALSE(has(ids, n, 6));
+    EXPECT_EQ(ids[0], 5);
+
+    /* saves, oldest first: a new slot is reached, and a slot written again does not move. */
+    for (int i = 1; i <= 5; ++i)
+        put_save(&e, i, 0);
+    n = page_all(&e, "saves", "slots", "slot", ids, add_save, NULL);
+    EXPECT_EQ(n, 6u);
+    EXPECT_TRUE(no_duplicates(ids, n));
+    for (i64 v = 1; v <= 6; ++v)
+        EXPECT_TRUE(has(ids, n, v));
+
+    /* lobbies/mine, newest first: a new lobby lands before the cursor. */
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(req(&e, 0, "POST", "lobbies", "{}"), 201);
+        made[i] = at_int(e.r.body, "id");
+    }
+    n = page_all(&e, "lobbies/mine", "lobbies", "id", ids, add_lobby, &added);
+    EXPECT_EQ(n, 5u);
+    EXPECT_TRUE(no_duplicates(ids, n));
+    for (int i = 0; i < 5; ++i)
+        EXPECT_TRUE(has(ids, n, made[i]));
+    EXPECT_FALSE(has(ids, n, added));
+
+    /* account credentials, oldest first: the sign-in device plus four linked ones. */
+    for (int i = 0; i < 4; ++i)
+        made[i] = link_device(&e, (u8)(100 + i));
+    n = page_all_at(&e, "/v1/account/", 0, "credentials", "credentials", "id", ids, add_credential,
+                    &added);
+    EXPECT_EQ(n, 6u);
+    EXPECT_TRUE(no_duplicates(ids, n));
+    for (int i = 0; i < 4; ++i)
+        EXPECT_TRUE(has(ids, n, made[i]));
+    EXPECT_TRUE(has(ids, n, added));
+
+    /* The admin tenant list, in the order tenants were added. */
+    ASSERT_EQ(de_backend_tenancy_grant_operator_db(de_backend_server_db(e.srv), e.acc[0]), DE_OK);
+    ASSERT_EQ(apply_config(&e, "tenant1", NULL), DE_OK);
+    ASSERT_EQ(apply_config(&e, "tenant2", NULL), DE_OK);
+    ASSERT_EQ(apply_config(&e, "tenant3", NULL), DE_OK);
+    ASSERT_EQ(apply_config(&e, "tenant4", NULL), DE_OK);
+    u32 count = 0;
+    char next[128] = "";
+    i64 seen[16];
+    for (u32 page = 0; page < 10; ++page) {
+        if (page == 0)
+            snprintf(path, sizeof path, "/v1/_admin/tenants?limit=2");
+        else
+            snprintf(path, sizeof path, "/v1/_admin/tenants?limit=2&cursor=%s", next);
+        ASSERT_TRUE(at_request(e.srv, "GET", path, e.tok[0], NULL, &e.r));
+        ASSERT_EQ(e.r.status, 200);
+        read_page(&e.r, "tenants", "id", seen, &count, next, sizeof next); /* ids: count rows */
+        if (page == 0)
+            add_tenant(&e, NULL);
+        if (!next[0])
+            break;
+    }
+    EXPECT_EQ(count, 6u); /* alpha, tenant1..4 and the one added after page 1 */
+    env_close(&e);
+}
+
+TEST(backend_api, empty_ratings_page_reports_average_and_count) {
+    env e;
+    env_open(&e);
+    const i64 id = new_item(&e, true);
+    char path[96];
+    snprintf(path, sizeof path, "items/%lld/ratings", (long long)id);
+    ASSERT_EQ(req(&e, 0, "GET", path, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "count"), 0);
+    rate(&e, id, 4);
+    ASSERT_EQ(req(&e, 0, "GET", path, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "count"), 1);
+    char next[128] = "";
+    i64 ids[4];
+    u32 count = 0;
+    read_page(&e.r, "ratings", "account_id", ids, &count, next, sizeof next);
+    EXPECT_EQ(count, 1u);
+    /* A cursor past the last rating gives an empty page that still has the average. */
+    snprintf(path, sizeof path, "items/%lld/ratings?cursor=c1.0.0", (long long)id);
+    ASSERT_EQ(req(&e, 0, "GET", path, NULL), 200);
+    count = 0;
+    read_page(&e.r, "ratings", "account_id", ids, &count, next, sizeof next);
+    EXPECT_EQ(count, 0u);
+    EXPECT_EQ(at_int(e.r.body, "count"), 1);
+    EXPECT_TRUE(strstr(e.r.body, "\"average\":4") != NULL);
     env_close(&e);
 }

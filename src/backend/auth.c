@@ -1176,12 +1176,20 @@ static void h_cred_list(de_backend_request *req, de_backend_response *resp, void
         fail(resp, 401, "unauthenticated", "authentication is required");
         return;
     }
+    /* Oldest link first; the cursor holds the id of the last credential sent (DBE-R28.AC1). */
+    de_backend_page pg;
+    if (de_backend_page_read(req, resp, 50, 100, 1, &pg) != DE_OK) {
+        de_error_clear();
+        return;
+    }
     de_backend_stmt *st = NULL;
     if (de_backend_db_prepare(a->db,
                               "SELECT id, provider, linked_at FROM account_credential"
-                              " WHERE account_id = ? ORDER BY id",
+                              " WHERE account_id = ? AND id > ? ORDER BY id LIMIT ?",
                               &st) != DE_OK ||
-        de_backend_stmt_bind_i64(st, 1, p.account_id) != DE_OK) {
+        de_backend_stmt_bind_i64(st, 1, p.account_id) != DE_OK ||
+        de_backend_stmt_bind_i64(st, 2, pg.has_cursor ? pg.keys[0] : 0) != DE_OK ||
+        de_backend_stmt_bind_i64(st, 3, (i64)pg.limit + 1) != DE_OK) {
         de_backend_stmt_finalize(st);
         fail_db(a, resp, false);
         return;
@@ -1193,10 +1201,19 @@ static void h_cred_list(de_backend_request *req, de_backend_response *resp, void
     de_backend_jw_key(w, DE_STR("credentials"));
     de_backend_jw_array_begin(w);
     bool row = false;
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     while (de_backend_stmt_step(st, &row) == DE_OK && row) {
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(w);
         de_backend_jw_key(w, DE_STR("id"));
-        de_backend_jw_i64(w, de_backend_stmt_column_i64(st, 0));
+        de_backend_jw_i64(w, last);
         de_backend_jw_key(w, DE_STR("provider"));
         de_backend_jw_string(w, de_backend_stmt_column_text(st, 1));
         de_backend_jw_key(w, DE_STR("linked_at"));
@@ -1205,6 +1222,7 @@ static void h_cred_list(de_backend_request *req, de_backend_response *resp, void
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(w);
+    de_backend_page_write_next(w, more, &last, 1);
     de_backend_jw_object_end(w);
 }
 

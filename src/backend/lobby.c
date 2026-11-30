@@ -20,7 +20,8 @@
 #define KEY_MAX          ((FIELD_MAX + KEY_VALUE_MAX + 5u) * QUEUE_FIELDS_MAX + 1u)
 #define SETTINGS_MAX     4096u
 #define INVITES_MAX      64
-#define MINE_MAX         50u
+#define MINE_DEFAULT     50u
+#define MINE_MAX         100u
 #define CODE_LEN         6u
 #define TICKET_BYTES     32u
 #define SMALL_BODY       8192u
@@ -795,20 +796,32 @@ static void h_mine(de_backend_request *req, de_backend_response *resp, void *use
     reqctx rc;
     if (!start(user, req, resp, &rc))
         return;
+    /* Newest lobby first; the cursor holds the id of the last lobby sent (DBE-R28.AC1). */
+    de_backend_page pg;
+    if (de_backend_page_read(req, resp, MINE_DEFAULT, MINE_MAX, 1, &pg) != DE_OK) {
+        de_error_clear();
+        return;
+    }
     i64 ids[MINE_MAX];
     u32 n = 0;
+    bool more = false;
     de_backend_stmt *st = NULL;
-    const arg args[] = {AI(rc.caller), AI(LOBBY_CLOSED), AI(MINE_MAX)};
+    const arg args[] = {AI(rc.caller), AI(LOBBY_CLOSED), AI((i64)pg.limit + 1),
+                        AI(pg.has_cursor ? pg.keys[0] : INT64_MAX)};
     de_result r = tstmt(rc.l->db,
                         "SELECT l.id FROM lobby_seat s JOIN lobby l ON l.id = s.lobby_id"
                         " WHERE s.tenant = ?1 AND l.tenant = ?1 AND s.account_id = ?2"
-                        " AND l.state <> ?3 ORDER BY l.id DESC LIMIT ?4",
-                        rc.tenant, args, 3, &st);
-    while (r == DE_OK && n < MINE_MAX) {
+                        " AND l.state <> ?3 AND l.id < ?5 ORDER BY l.id DESC LIMIT ?4",
+                        rc.tenant, args, 4, &st);
+    while (r == DE_OK) {
         bool row = false;
         r = de_backend_stmt_step(st, &row);
         if (r != DE_OK || !row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
         ids[n++] = de_backend_stmt_column_i64(st, 0);
     }
     de_backend_stmt_finalize(st);
@@ -823,6 +836,7 @@ static void h_mine(de_backend_request *req, de_backend_response *resp, void *use
     for (u32 i = 0; i < n && r == DE_OK; ++i)
         r = write_lobby(&rc, jw, ids[i]);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, n ? &ids[n - 1] : NULL, 1);
     de_backend_jw_object_end(jw);
     if (r != DE_OK)
         play_fail_db(rc.l->db, resp, false);

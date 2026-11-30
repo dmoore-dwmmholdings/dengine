@@ -2929,14 +2929,20 @@ static void h_versions(de_backend_request *req, de_backend_response *resp, void 
     if (!start(user, req, resp, &rc) || !load_item(&rc, req, resp, &it) ||
         !visible(&rc, req, resp, &it))
         return;
-    /* Others see only versions that were published (listed at some time). */
-    const arg args[] = {AI(it.id), AI(is_owner(&rc, &it) ? 0 : 1)};
+    de_backend_page pg;
+    if (!list_page(req, resp, 1, &pg))
+        return;
+    /* Others see only versions that were published (listed at some time). Newest first; the
+     * cursor holds the last version sent (DBE-R28.AC1). */
+    const arg args[] = {AI(it.id), AI(is_owner(&rc, &it) ? 0 : 1), AI((i64)pg.limit + 1),
+                        AI(pg.keys[0])};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT version, hash, size, changelog, created_at, data IS NULL AND blob = 0"
               " FROM content_version"
-              " WHERE tenant = ?1 AND item_id = ?2 AND published >= ?3 ORDER BY version DESC",
-              rc.tenant, args, 2, &st) != DE_OK) {
+              " WHERE tenant = ?1 AND item_id = ?2 AND published >= ?3 AND version < ?5"
+              " ORDER BY version DESC LIMIT ?4",
+              rc.tenant, args, 4, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
@@ -2944,6 +2950,9 @@ static void h_versions(de_backend_request *req, de_backend_response *resp, void 
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("versions"));
     de_backend_jw_array_begin(jw);
+    u32 n = 0;
+    bool more = false;
+    i64 last = 0;
     for (;;) {
         bool row = false;
         if (de_backend_stmt_step(st, &row) != DE_OK) {
@@ -2953,9 +2962,15 @@ static void h_versions(de_backend_request *req, de_backend_response *resp, void 
         }
         if (!row)
             break;
+        if (n == pg.limit) {
+            more = true;
+            break;
+        }
+        ++n;
+        last = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("version"));
-        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
+        de_backend_jw_i64(jw, last);
         de_backend_jw_key(jw, DE_STR("hash"));
         de_backend_jw_string(jw, de_backend_stmt_column_text(st, 1));
         de_backend_jw_key(jw, DE_STR("size"));
@@ -2970,6 +2985,7 @@ static void h_versions(de_backend_request *req, de_backend_response *resp, void 
     }
     de_backend_stmt_finalize(st);
     de_backend_jw_array_end(jw);
+    de_backend_page_write_next(jw, more, &last, 1);
     de_backend_jw_object_end(jw);
 }
 
@@ -3322,14 +3338,33 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
     de_backend_page pg;
     if (!list_page(req, resp, 2, &pg))
         return;
+    /* The average and count cover every rating, so an empty page (a cursor past the last
+     * rating, or an item nobody rated) still reports them. */
+    f64 avg = 0;
+    i64 count = 0;
+    {
+        const arg item_arg[] = {AI(it.id)};
+        de_backend_stmt *ag = NULL;
+        bool arow = false;
+        if (tstmt(rc.c->db,
+                  "SELECT coalesce(avg(stars), 0), count(*) FROM content_rating"
+                  " WHERE tenant = ?1 AND item_id = ?2",
+                  rc.tenant, item_arg, 1, &ag) != DE_OK ||
+            de_backend_stmt_step(ag, &arow) != DE_OK || !arow) {
+            de_backend_stmt_finalize(ag);
+            fail_db(rc.c, resp, false);
+            return;
+        }
+        avg = de_backend_stmt_column_f64(ag, 0);
+        count = de_backend_stmt_column_i64(ag, 1);
+        de_backend_stmt_finalize(ag);
+    }
     const arg args[] = {AI(it.id), AI((i64)pg.limit + 1), AI(pg.has_cursor ? 1 : 0),
                         AI(pg.keys[0]), AI(pg.keys[1])};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
-              "SELECT account_id, stars, review, at,"
-              " (SELECT avg(stars) FROM content_rating WHERE tenant = ?1 AND item_id = ?2),"
-              " (SELECT count(*) FROM content_rating WHERE tenant = ?1 AND item_id = ?2)"
-              " FROM content_rating WHERE tenant = ?1 AND item_id = ?2"
+              "SELECT account_id, stars, review, at FROM content_rating"
+              " WHERE tenant = ?1 AND item_id = ?2"
               " AND (?4 = 0 OR (at, account_id) < (?5, ?6))"
               " ORDER BY at DESC, account_id DESC LIMIT ?3",
               rc.tenant, args, 5, &st) != DE_OK) {
@@ -3340,8 +3375,6 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
     de_backend_jw_object_begin(jw);
     de_backend_jw_key(jw, DE_STR("ratings"));
     de_backend_jw_array_begin(jw);
-    f64 avg = 0;
-    i64 count = 0;
     u32 n = 0;
     bool more = false;
     i64 last[2] = {0, 0};
@@ -3354,8 +3387,6 @@ static void h_ratings(de_backend_request *req, de_backend_response *resp, void *
         }
         if (!row)
             break;
-        avg = de_backend_stmt_column_f64(st, 4);
-        count = de_backend_stmt_column_i64(st, 5);
         if (n == pg.limit) {
             more = true;
             break;
