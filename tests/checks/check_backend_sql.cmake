@@ -4,9 +4,11 @@
 #   cmake -DDE_SCAN_DIR=<dir> -P check_backend_sql.cmake
 #
 # Scans <dir>/*.c. Fails when the SQL argument of de_backend_db_prepare, de_backend_db_exec,
-# sqlite3_exec, sqlite3_prepare*, de_backend_tenant_prepare, de_backend_request_prepare or q() is not a string literal (the wrappers' own `sql`
-# parameter, the migration steps and the pragma block are allowed), or when a snprintf or
-# de_strbuf_appendf format holds an SQL keyword (SQL put together from parts).
+# sqlite3_exec, sqlite3_prepare*, de_backend_tenant_prepare, de_backend_request_prepare, q(),
+# tq() or tstmt() is not a string literal (the wrappers' own `sql` parameter, the migration steps,
+# the pragma block, content.c's literal ITEM_SELECT prefix and its static table_dump literals
+# (t->sql) are allowed), or when a snprintf or de_strbuf_appendf format holds an SQL keyword (SQL
+# put together from parts).
 if(NOT DE_SCAN_DIR)
     message(FATAL_ERROR "check_backend_sql: DE_SCAN_DIR is not set")
 endif()
@@ -14,7 +16,8 @@ file(GLOB files "${DE_SCAN_DIR}/*.c")
 if(NOT files)
     message(FATAL_ERROR "check_backend_sql: no .c files in ${DE_SCAN_DIR}")
 endif()
-set(allowed "sql" "const char \\*sql" "steps\\[v - 1\\]\\.sql" "pragmas")
+set(allowed "sql" "const char \\*sql" "steps\\[v - 1\\]\\.sql" "pragmas" "ITEM_SELECT \".*"
+    "t->sql")
 set(problems 0)
 set(calls 0)
 foreach(f IN LISTS files)
@@ -23,7 +26,7 @@ foreach(f IN LISTS files)
     string(REPLACE ";" "," text "${text}") # CMake lists split on ';'
     string(REGEX REPLACE "[\r\n\t ]+" " " text "${text}")
     string(REGEX MATCHALL
-        "[^A-Za-z0-9_](q|de_backend_db_prepare|de_backend_tenant_prepare|de_backend_request_prepare|de_backend_db_exec|sqlite3_exec|sqlite3_prepare[_v23]*)\\( ?[^,()]*(\\([^()]*\\))?[^,()]*, ?[^,)]+"
+        "[^A-Za-z0-9_](q|tq|tstmt|de_backend_db_prepare|de_backend_tenant_prepare|de_backend_request_prepare|de_backend_db_exec|sqlite3_exec|sqlite3_prepare[_v23]*)\\( ?[^,()]*(\\([^()]*\\))?[^,()]*, ?[^,)]+"
         found "${text}")
     foreach(m IN LISTS found)
         math(EXPR calls "${calls} + 1")

@@ -298,6 +298,10 @@ typedef de_result (*de__auth_operator_fn)(i64 account_id, bool *is_operator, voi
 /* With `fn` set, admin-scope requests need a valid access token (any tenant) of an operator;
  * without it they all get 403. */
 void de__auth_set_operator_check(de_backend_auth *a, de__auth_operator_fn fn, void *user);
+/* Answers whether `account_id` is banned in `tenant` (DENG-951, DBE-R9.AC4). */
+typedef de_result (*de__auth_ban_fn)(i64 account_id, de_str tenant, bool *banned, void *user);
+/* With `fn` set, tenant-scope requests and sign-ins of a banned account get 403 account_banned. */
+void de__auth_set_ban_check(de_backend_auth *a, de__auth_ban_fn fn, void *user);
 /* Whether the account has signed in to `tenant` (an account_tenant row). */
 de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
                                      bool *found);

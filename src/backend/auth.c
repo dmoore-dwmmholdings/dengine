@@ -83,6 +83,8 @@ struct de_backend_auth {
     char *fetch_buf; /* DE_BACKEND_FETCH_MAX + 1 */
     de__auth_operator_fn operator_fn; /* admin scope: is this account an operator? (DENG-949) */
     void *operator_user;
+    de__auth_ban_fn ban_fn; /* tenant bans (DENG-951) */
+    void *ban_user;
 };
 
 typedef struct principal_box {
@@ -844,6 +846,16 @@ static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_resp
             goto db_error;
         created = true;
     }
+    if (found && a->ban_fn) {
+        bool banned = false;
+        if (a->ban_fn(account, tenant, &banned, a->ban_user) != DE_OK)
+            goto db_error;
+        if (banned) {
+            (void)de_backend_db_rollback(a->db);
+            fail(resp, 403, "account_banned", "the account is banned in this game");
+            return;
+        }
+    }
     const arg mem[] = {AI(account), AS(tenant), AI(now)};
     if (q(a->db,
           "INSERT OR IGNORE INTO account_tenant(account_id, tenant, first_seen) VALUES(?,?,?)",
@@ -1250,6 +1262,18 @@ static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_bac
         if (!live)
             code = "token_revoked";
     }
+    if (!code && scope == DE_BACKEND_SCOPE_TENANT && a->ban_fn) {
+        /* A tenant ban closes only this tenant; the account works elsewhere (DBE-R9.AC4). */
+        bool banned = false;
+        if (a->ban_fn(box->p.account_id, box->p.tenant, &banned, a->ban_user) != DE_OK) {
+            fail_db(a, resp, false);
+            return false;
+        }
+        if (banned) {
+            fail(resp, 403, "account_banned", "the account is banned in this game");
+            return false;
+        }
+    }
     if (code && strcmp(code, "tenant_mismatch") == 0) {
         /* A valid token of another tenant: refused, never 404, never data (DBE-R10.AC2). */
         fail(resp, 403, code, "the token is for another tenant");
@@ -1558,6 +1582,13 @@ void de__auth_set_operator_check(de_backend_auth *a, de__auth_operator_fn fn, vo
         return;
     a->operator_fn = fn;
     a->operator_user = fn ? user : NULL;
+}
+
+void de__auth_set_ban_check(de_backend_auth *a, de__auth_ban_fn fn, void *user) {
+    if (!a)
+        return;
+    a->ban_fn = fn;
+    a->ban_user = fn ? user : NULL;
 }
 
 de_result de__auth_account_in_tenant(de_backend_auth *a, i64 account, const char *tenant,
