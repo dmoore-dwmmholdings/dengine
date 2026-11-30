@@ -328,6 +328,8 @@ const de_backend_migration de__backend_core_migrations[] = {
         " method_path TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL,"
         " created_at INTEGER NOT NULL, PRIMARY KEY(tenant, account_id, key)) STRICT;"
         "CREATE INDEX de_idempotency_age ON de_idempotency(created_at);"},
+    /* DBE-R28.AC2: a retry must send the same body; the SHA-256 (hex) of the first is kept. */
+    {3, "ALTER TABLE de_idempotency ADD COLUMN body_hash TEXT NOT NULL DEFAULT '';"},
 };
 const u32 de__backend_core_migration_count =
     (u32)(sizeof de__backend_core_migrations / sizeof de__backend_core_migrations[0]);

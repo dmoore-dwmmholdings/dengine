@@ -49,6 +49,7 @@ struct de_task_system; /* de_task.h */
     X(HOOK_TIMEOUT, "hook_timeout") \
     X(HTTP_VERSION_NOT_SUPPORTED, "http_version_not_supported") \
     X(IDEMPOTENCY_KEY_REUSED, "idempotency_key_reused") \
+    X(IDEMPOTENCY_KEY_MISMATCH, "idempotency_key_mismatch") \
     X(INTERNAL_ERROR, "internal_error") \
     X(INVALID_ACCESS_TOKEN, "invalid_access_token") \
     X(INVALID_ACCOUNT_ID, "invalid_account_id") \

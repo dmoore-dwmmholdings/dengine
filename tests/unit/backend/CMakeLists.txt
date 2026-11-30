@@ -5,17 +5,25 @@
 # The auth tests sign Apple tokens with a test-only RSA key (auth_test_key.h) and device
 # challenges with Monocypher. The rate-limit tests (DENG-940, DBE-R35) use both setups.
 # test_play.c covers lobbies, matchmaking, leaderboards and saves (DENG-952, DBE-R13..R15).
+# test_api.c covers the API conventions (DENG-955, DBE-R27, DBE-R28); its route-table and spec
+# test also runs as backend_api_spec_check (label `check`).
 # Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
-                test_dev.c test_client.c test_content_meta.c test_profile.c
+                test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c
                 backend_test_client.c backend_test_client.h
                 auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
     if(TARGET test_backend)
         target_include_directories(test_backend PRIVATE "${DE_ROOT_DIR}/src")
         target_link_libraries(test_backend PRIVATE de_tp_sqlite de_tp_monocypher)
+        if(NOT CMAKE_CROSSCOMPILING)
+            # DBE-R27.AC2: the published API spec and the route table cannot differ.
+            add_test(NAME backend_api_spec_check
+                COMMAND test_backend --filter=backend_api.spec_matches_route_table)
+            set_tests_properties(backend_api_spec_check PROPERTIES LABELS check)
+        endif()
     endif()
 endif()

@@ -6,9 +6,9 @@
 # Scans <dir>/*.c. Fails when the SQL argument of de_backend_db_prepare, de_backend_db_exec,
 # sqlite3_exec, sqlite3_prepare*, de_backend_tenant_prepare, de_backend_request_prepare, q(),
 # tq() or tstmt() is not a string literal (the wrappers' own `sql` parameter, the migration steps,
-# the pragma block, content.c's literal ITEM_SELECT prefix and its static table_dump literals
-# (t->sql) are allowed), or when a snprintf or de_strbuf_appendf format holds an SQL keyword (SQL
-# put together from parts).
+# the pragma block, content.c's literal ITEM_SELECT and ITEM_COLUMNS prefixes and its static
+# table_dump literals (t->sql) are allowed), or when a snprintf or de_strbuf_appendf format holds
+# an SQL keyword (SQL put together from parts).
 if(NOT DE_SCAN_DIR)
     message(FATAL_ERROR "check_backend_sql: DE_SCAN_DIR is not set")
 endif()
@@ -16,7 +16,7 @@ file(GLOB files "${DE_SCAN_DIR}/*.c")
 if(NOT files)
     message(FATAL_ERROR "check_backend_sql: no .c files in ${DE_SCAN_DIR}")
 endif()
-set(allowed "sql" "const char \\*sql" "steps\\[v - 1\\]\\.sql" "pragmas" "ITEM_SELECT \".*"
+set(allowed "sql" "const char \\*sql" "steps\\[v - 1\\]\\.sql" "pragmas" "ITEM_SELECT \".*" "ITEM_COLUMNS \".*"
     "t->sql")
 set(problems 0)
 set(calls 0)

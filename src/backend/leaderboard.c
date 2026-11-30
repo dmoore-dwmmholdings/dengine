@@ -379,10 +379,12 @@ static void h_submit(de_backend_request *req, de_backend_response *resp, void *u
 
 typedef enum range_kind { RANGE_TOP = 0, RANGE_AROUND, RANGE_FRIENDS } range_kind;
 
-static void write_entries(de_backend_jw *jw, de_backend_stmt *st, i64 limit, i64 *last,
+/* Rows: account_id, score, at, rn, rank_key. `last` gets the keyset of the last entry written
+ * (rank_key, at, account_id). */
+static void write_entries(de_backend_jw *jw, de_backend_stmt *st, i64 limit, i64 last[3],
                           bool *more) {
     *more = false;
-    *last = 0;
+    last[0] = last[1] = last[2] = 0;
     i64 n = 0;
     de_backend_jw_key(jw, DE_STR("entries"));
     de_backend_jw_array_begin(jw);
@@ -395,10 +397,12 @@ static void write_entries(de_backend_jw *jw, de_backend_stmt *st, i64 limit, i64
             break;
         }
         ++n;
-        *last = de_backend_stmt_column_i64(st, 3);
+        last[0] = de_backend_stmt_column_i64(st, 4);
+        last[1] = de_backend_stmt_column_i64(st, 2);
+        last[2] = de_backend_stmt_column_i64(st, 0);
         de_backend_jw_object_begin(jw);
         de_backend_jw_key(jw, DE_STR("rank"));
-        de_backend_jw_i64(jw, *last);
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 3));
         de_backend_jw_key(jw, DE_STR("account_id"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
         de_backend_jw_key(jw, DE_STR("score"));
@@ -471,9 +475,15 @@ static void h_read(de_backend_request *req, de_backend_response *resp, void *use
         play_fail(resp, 422, "invalid_limit", "limit must be 1..100");
         return;
     }
+    /* The cursor is a keyset ("c1.<rank_key>.<at>.<account_id>", DBE-R28.AC1): scores added
+     * ahead of it do not repeat entries on the next page. A plain rank number still works. */
     i64 cursor = 0;
+    i64 keyset[3] = {0, 0, 0};
+    bool by_key = false;
     const de_str cs = de_backend_request_query(req, "cursor");
-    if (cs.len && (!play_parse_i64(cs, &cursor) || cursor < 0)) {
+    if (cs.len && de__cursor_parse(cs, 3, keyset))
+        by_key = true;
+    else if (cs.len && (!play_parse_i64(cs, &cursor) || cursor < 0)) {
         play_fail(resp, 422, "invalid_cursor", "cursor is not one this board gave");
         return;
     }
@@ -531,41 +541,28 @@ static void h_read(de_backend_request *req, de_backend_response *resp, void *use
         cursor = me_rank - 1 - limit / 2 > 0 ? me_rank - 1 - limit / 2 : 0;
 
     de_backend_stmt *st = NULL;
-    de_result r = DE_OK;
     char friends[(FRIENDS_MAX + 1) * 21 + 2];
-    if (range == RANGE_FRIENDS) {
-        if (!friend_list(de_backend_request_query(req, "accounts"), caller, friends,
-                         sizeof friends)) {
-            play_fail(resp, 422, "invalid_accounts", "accounts must be up to 100 account ids");
-            return;
-        }
-        const arg args[] = {AS(id), AI(content), AI(start), AI(cursor), AI(limit + 1),
-                            AC(friends)};
-        r = tstmt(db,
-                  "SELECT account_id, score, at, rn FROM (SELECT account_id, score, at,"
-                  " ROW_NUMBER() OVER (ORDER BY rank_key, at, account_id) AS rn FROM lb_score"
-                  " WHERE tenant = ?1 AND board = ?2 AND content_item = ?3 AND period = ?4)"
-                  " WHERE rn > ?5 AND instr(?7, ',' || account_id || ',') > 0 ORDER BY rn"
-                  " LIMIT ?6",
-                  tenant, args, 6, &st);
-    } else if (range == RANGE_AROUND && me_rank == 0) {
-        limit = 0; /* the caller has no score: no neighbours */
-        const arg args[] = {AS(id), AI(content), AI(start), AI(cursor), AI(0)};
-        r = tstmt(db,
-                  "SELECT account_id, score, at, rn FROM (SELECT account_id, score, at,"
-                  " ROW_NUMBER() OVER (ORDER BY rank_key, at, account_id) AS rn FROM lb_score"
-                  " WHERE tenant = ?1 AND board = ?2 AND content_item = ?3 AND period = ?4)"
-                  " WHERE rn > ?5 ORDER BY rn LIMIT ?6",
-                  tenant, args, 5, &st);
-    } else {
-        const arg args[] = {AS(id), AI(content), AI(start), AI(cursor), AI(limit + 1)};
-        r = tstmt(db,
-                  "SELECT account_id, score, at, rn FROM (SELECT account_id, score, at,"
-                  " ROW_NUMBER() OVER (ORDER BY rank_key, at, account_id) AS rn FROM lb_score"
-                  " WHERE tenant = ?1 AND board = ?2 AND content_item = ?3 AND period = ?4)"
-                  " WHERE rn > ?5 ORDER BY rn LIMIT ?6",
-                  tenant, args, 5, &st);
+    friends[0] = '\0';
+    if (range == RANGE_FRIENDS &&
+        !friend_list(de_backend_request_query(req, "accounts"), caller, friends, sizeof friends)) {
+        play_fail(resp, 422, "invalid_accounts", "accounts must be up to 100 account ids");
+        return;
     }
+    if (range == RANGE_AROUND && me_rank == 0)
+        limit = 0; /* the caller has no score: no neighbours */
+    const arg args[] = {AS(id),       AI(content),   AI(start),     AI(cursor),
+                        AI(limit + 1), AC(friends),  AI(by_key),    AI(keyset[0]),
+                        AI(keyset[1]), AI(keyset[2])};
+    const de_result r =
+        tstmt(db,
+              "SELECT account_id, score, at, rn, rank_key FROM (SELECT account_id, score, at,"
+              " rank_key, ROW_NUMBER() OVER (ORDER BY rank_key, at, account_id) AS rn"
+              " FROM lb_score WHERE tenant = ?1 AND board = ?2 AND content_item = ?3"
+              " AND period = ?4)"
+              " WHERE ((?8 = 0 AND rn > ?5) OR (?8 = 1 AND (rank_key, at, account_id) >"
+              " (?9, ?10, ?11)))"
+              " AND (?7 = '' OR instr(?7, ',' || account_id || ',') > 0) ORDER BY rn LIMIT ?6",
+              tenant, args, 10, &st);
     if (r != DE_OK) {
         play_fail_db(db, resp, false);
         return;
@@ -581,18 +578,11 @@ static void h_read(de_backend_request *req, de_backend_response *resp, void *use
         de_backend_jw_null(jw);
     else
         de_backend_jw_i64(jw, end);
-    i64 last = 0;
+    i64 last[3];
     bool more = false;
-    write_entries(jw, st, limit, &last, &more);
+    write_entries(jw, st, limit, last, &more);
     de_backend_stmt_finalize(st);
-    de_backend_jw_key(jw, DE_STR("next_cursor"));
-    if (more) {
-        char buf[24];
-        snprintf(buf, sizeof buf, "%lld", (long long)last);
-        de_backend_jw_cstr(jw, buf);
-    } else {
-        de_backend_jw_null(jw);
-    }
+    de_backend_page_write_next(jw, more, last, 3);
     de_backend_jw_key(jw, DE_STR("me"));
     if (me_rank > 0) {
         de_backend_jw_object_begin(jw);

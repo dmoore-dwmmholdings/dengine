@@ -46,6 +46,7 @@ de_add_module(
         http.c
         db.c
         server.c
+        api.c
         crypto.c
         auth.c
         ratelimit.c

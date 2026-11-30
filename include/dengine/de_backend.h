@@ -258,6 +258,9 @@ typedef struct de_backend_server_desc {
     /** A non-loopback bind_address is refused unless this is set (the proxy is the front door). */
     bool allow_non_loopback;
     bool enable_health;                   /**< adds GET /v1/_health -> {"status":"ok"} */
+    /** Adds GET /v1/_api: the API spec (OpenAPI 3.1 JSON) made from the route table at request
+     * time, so the published spec and the routes cannot differ (DBE-R27.AC2). */
+    bool enable_api_spec;
     de_backend_limits limits;
     de_backend_log_fn log; /**< also logged at Info in category "backend"; NULL = log only */
     void *log_user;
@@ -305,6 +308,10 @@ typedef struct de_backend_route_desc {
     bool skip_auth;
     /** The route's rate-limit class (DBE-R35); 0 = DE_BACKEND_CLASS_API. */
     de_backend_route_class route_class;
+    /** A deprecated route: the date it goes away, as an HTTP date (IMF-fixdate, for example
+     * "Sun, 06 Jun 2027 00:00:00 GMT"). Every response then carries a `Sunset` header and the API
+     * spec marks the route deprecated (DBE-R27; give at least 6 months' notice). NULL = current. */
+    const char *sunset;
 } de_backend_route_desc;
 
 /** Adds a route. A second route with the same method, scope, tenant and shape is
@@ -380,6 +387,7 @@ typedef struct de_backend_route_info {
     bool authenticated; /**< the auth hook runs before the handler (now, with the hooks set) */
     bool rate_limited;  /**< rate limits run before the handler (now, with the hooks set) */
     de_backend_route_class route_class;
+    const char *sunset; /**< the Sunset date of a deprecated route; NULL = current */
 } de_backend_route_info;
 
 /** The number of routes, the built-in health route included. 0 for NULL. */
@@ -387,6 +395,49 @@ DE_API u32 de_backend_server_route_count(const de_backend_server *srv);
 /** Describes route `index` (in the order added). DE_ERR_INVALID_ARGUMENT when out of range. */
 DE_API de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
                                               de_backend_route_info *out);
+
+/** The lowercase HTTP method name ("get", "post", ...), or "" for a bad value. */
+DE_API const char *de_backend_method_name(de_backend_method m);
+
+/**
+ * Writes the API spec of every registered route as one OpenAPI 3.1 JSON object (DBE-R27.AC2):
+ * paths (`/v1/{tenant}/...`, `/v1/account/...`, `/v1/_admin/...`), parameters, bearer security,
+ * the error schema as every operation's default response, and per operation the extensions
+ * `x-route-name`, `x-tenants`, `x-rate-class`, `x-max-body-bytes`, and for a deprecated route
+ * `deprecated` and `x-sunset`. The spec is made from the route table, so it cannot differ from it.
+ * GET /v1/_api serves it when de_backend_server_desc.enable_api_spec is set.
+ */
+DE_API de_result de_backend_server_api_spec(const de_backend_server *srv, de_backend_jw *w);
+
+/* ---------- Pagination (DBE-R28) ---------- */
+
+/** Most keys a cursor holds. */
+#define DE_BACKEND_CURSOR_MAX_KEYS 4
+
+/**
+ * A page request: `limit` (1 or more, default when absent, more than max is max) and an opaque
+ * keyset `cursor` that holds the sort keys of the last item of the previous page. A keyset
+ * cursor gives no duplicates and no skips when items are added between pages (DBE-R28.AC1).
+ */
+typedef struct de_backend_page {
+    u32 limit;
+    bool has_cursor;
+    u32 key_count;
+    i64 keys[DE_BACKEND_CURSOR_MAX_KEYS];
+} de_backend_page;
+
+/**
+ * Reads `limit` and `cursor` from the query. A bad limit or cursor writes 400 invalid_limit or
+ * invalid_cursor to `resp` and returns DE_ERR_INVALID_ARGUMENT; the handler should just return.
+ * A cursor must hold exactly `key_count` keys.
+ */
+DE_API de_result de_backend_page_read(de_backend_request *req, de_backend_response *resp,
+                                      u32 default_limit, u32 max_limit, u32 key_count,
+                                      de_backend_page *out);
+/** Writes `"next_cursor":"<cursor>"` (the keys of the last item sent), or `"next_cursor":null`
+ * when `more` is false. Call it inside the response object. */
+DE_API void de_backend_page_write_next(de_backend_jw *w, bool more, const i64 *keys,
+                                       u32 key_count);
 
 /** A rule a route breaks (DBE-R34.AC2: every route declares auth, scope and a rate limit). */
 typedef enum de_backend_audit_problem {
