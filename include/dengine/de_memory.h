@@ -70,8 +70,9 @@ typedef struct de_arena de_arena;
 
 /** Arena settings. `(de_arena_desc){0}` is valid and gives the defaults. */
 typedef struct de_arena_desc {
-    /** Address space to reserve (default 64 GiB). If the OS refuses a reservation larger than
-     * 1 GiB, it is halved until it succeeds or reaches 1 GiB; that is logged once per process. */
+    /** Address space to reserve (default 64 GiB; 1 GiB on iOS, which caps the address space of a
+     * process). If the OS refuses a reservation larger than 64 MiB, it is halved until it
+     * succeeds or reaches 64 MiB; the size that worked is logged. Frame arenas use the default. */
     size_t reserve_bytes;
     /** Commit granularity (default 64 KiB), rounded up to the OS page size. */
     size_t commit_step;
