@@ -7,6 +7,7 @@
 #include "de_platform.h"
 #include "de_notify.h"
 #include "de_haptics.h"
+#include "de_share.h"
 #include "de_task.h"
 #include "de_reflect.h"
 #include "de_ecs.h"
