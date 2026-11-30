@@ -1,0 +1,24 @@
+# Unit tests of the headless session host and its game plug-in ABI (src/backend/session_*.c,
+# DENG-942, Disegno DBE-R16, DBE-R17). CTest names are session.<test>.
+# The sample plug-in count21_plugin.c is built three ways: linked into the test (the device form),
+# as a loadable module (the server form) and as a module with a wrong ABI major version.
+# Skipped with the backend module (DE_WITH_BACKEND=OFF).
+if(TARGET de_backend)
+    foreach(_c21 count21_plugin count21_bad_plugin)
+        add_library(${_c21} MODULE count21_plugin.c)
+        target_include_directories(${_c21} PRIVATE "${DE_ROOT_DIR}/include")
+        target_compile_definitions(${_c21} PRIVATE COUNT21_SHARED=1)
+        set_target_properties(${_c21} PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+    endforeach()
+    target_compile_definitions(count21_bad_plugin PRIVATE COUNT21_ABI_MAJOR=2u)
+
+    de_add_test(NAME session
+        SOURCES test_session.c count21_plugin.c
+        LIBS de_backend)
+    if(TARGET test_session)
+        add_dependencies(test_session count21_plugin count21_bad_plugin)
+        target_compile_definitions(test_session PRIVATE
+            COUNT21_PLUGIN_PATH="$<TARGET_FILE:count21_plugin>"
+            COUNT21_BAD_PLUGIN_PATH="$<TARGET_FILE:count21_bad_plugin>")
+    endif()
+endif()
