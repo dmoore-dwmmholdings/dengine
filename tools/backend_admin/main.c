@@ -5,7 +5,9 @@
  *   de-backend-admin [--server host:port] [--token-file <file>] <command> ...
  *
  * The server defaults to $DE_BACKEND_ADMIN_ADDR. The operator's access token comes from
- * --token-file or $DE_BACKEND_ADMIN_TOKEN; it is never printed.
+ * --token-file or $DE_BACKEND_ADMIN_TOKEN; it is never printed. Every change needs
+ * `--reason <text>`, which the service writes to its audit log; `audit` and `audit-verify` read
+ * that log (DENG-957, DBE-R36, DBE-R37).
  */
 #define _CRT_SECURE_NO_WARNINGS /* fopen, getenv */
 #include <stdio.h>

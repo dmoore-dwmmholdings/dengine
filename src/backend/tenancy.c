@@ -204,13 +204,38 @@ static de_result q(de_backend_db *db, const char *sql, const arg *args, u32 n, i
     return r;
 }
 
+/* Records a tenancy event in tenancy_audit and in the hash-chained audit log (DBE-R37). The
+ * audit-log target is `account` ("account:<n>") when it is > 0, else the tenant, else the
+ * deployment. The reason comes from the admin request's ?reason= (auditlog.c). */
+static de_result audit_t(de_backend_db *db, i64 at, i64 actor, const char *tenant,
+                         const char *event, const char *detail, i64 account) {
+    const arg args[] = {AI(at), actor > 0 ? AI(actor) : ANULL, tenant ? AC(tenant) : ANULL,
+                        AC(event), detail ? AC(detail) : ANULL};
+    DE_TRY(q(db,
+             "INSERT INTO tenancy_audit(at, actor, tenant, event, detail) VALUES(?1,?2,?3,?4,?5)",
+             args, 5, NULL, NULL));
+    char target[48];
+    if (account > 0)
+        (void)snprintf(target, sizeof target, "account:%lld", (long long)account);
+    else if (tenant)
+        (void)snprintf(target, sizeof target, "tenant:%.32s", tenant);
+    else
+        (void)snprintf(target, sizeof target, "deployment");
+    char action[64];
+    (void)snprintf(action, sizeof action, "tenancy:%s", event);
+    de_backend_auditlog_entry e = {0};
+    e.actor = actor > 0 ? actor : 0;
+    e.tenant = tenant ? de_str_from_cstr(tenant) : (de_str){NULL, 0};
+    e.target = de_str_from_cstr(target);
+    e.action = de_str_from_cstr(action);
+    e.detail = detail ? de_str_from_cstr(detail) : (de_str){NULL, 0};
+    e.at = at;
+    return de_backend_auditlog_append(db, &e);
+}
+
 static de_result audit(de_backend_tenancy *tc, i64 actor, const char *tenant, const char *event,
                        const char *detail) {
-    const arg args[] = {AI(now_s(tc)), actor > 0 ? AI(actor) : ANULL,
-                        tenant ? AC(tenant) : ANULL, AC(event), detail ? AC(detail) : ANULL};
-    return q(tc->db,
-             "INSERT INTO tenancy_audit(at, actor, tenant, event, detail) VALUES(?1,?2,?3,?4,?5)",
-             args, 5, NULL, NULL);
+    return audit_t(tc->db, now_s(tc), actor, tenant, event, detail, 0);
 }
 
 /* ---------- JSON helpers ---------- */
@@ -738,7 +763,7 @@ static de_result grant_role(de_backend_tenancy *tc, const char *tenant, i64 acco
              "INSERT OR IGNORE INTO tenant_role(tenant, account_id, role, granted_at, granted_by)"
              " VALUES(?1,?2,?3,?4,?5)",
              args, 5, NULL, NULL));
-    return audit(tc, actor, tenant, "role_granted", k_role_names[role]);
+    return audit_t(tc->db, now_s(tc), actor, tenant, "role_granted", k_role_names[role], account);
 }
 
 static de_result revoke_role(de_backend_tenancy *tc, const char *tenant, i64 account,
@@ -749,7 +774,7 @@ static de_result revoke_role(de_backend_tenancy *tc, const char *tenant, i64 acc
     DE_TRY(q(tc->db,
              "DELETE FROM tenant_role WHERE tenant = ?1 AND account_id = ?2 AND role = ?3", args,
              3, NULL, NULL));
-    return audit(tc, actor, tenant, "role_revoked", k_role_names[role]);
+    return audit_t(tc->db, now_s(tc), actor, tenant, "role_revoked", k_role_names[role], account);
 }
 
 de_result de_backend_tenancy_grant_role(de_backend_tenancy *tc, const char *tenant,
@@ -786,11 +811,10 @@ de_result de_backend_tenancy_grant_operator_db(de_backend_db *db, i64 account_id
     const arg args[] = {AI(account_id), AI((i64)time(NULL))};
     DE_TRY(q(db, "INSERT OR IGNORE INTO deployment_operator(account_id, granted_at) VALUES(?1,?2)",
              args, 2, NULL, NULL));
-    const arg aa[] = {AI((i64)time(NULL)), AI(account_id)};
-    return q(db,
-             "INSERT INTO tenancy_audit(at, actor, tenant, event, detail)"
-             " VALUES(?1, NULL, NULL, 'operator_granted_offline', ?2)",
-             aa, 2, NULL, NULL);
+    DE_TRY(de_backend_auditlog_migrate(db));
+    char detail[32];
+    (void)snprintf(detail, sizeof detail, "%lld", (long long)account_id);
+    return audit_t(db, (i64)time(NULL), 0, NULL, "operator_granted_offline", detail, account_id);
 }
 
 /* ---------- Data-access layer (DBE-R10, DBE-R41) ---------- */
@@ -1571,7 +1595,7 @@ static void h_operator(de_backend_request *req, de_backend_response *resp, void 
         if (q(tc->db,
               "INSERT OR IGNORE INTO deployment_operator(account_id, granted_at) VALUES(?1,?2)",
               args, 2, NULL, NULL) != DE_OK ||
-            audit(tc, actor, NULL, "operator_granted", NULL) != DE_OK) {
+            audit_t(tc->db, now_s(tc), actor, NULL, "operator_granted", NULL, account) != DE_OK) {
             fail_db(tc, resp, false);
             return;
         }
@@ -1588,7 +1612,7 @@ static void h_operator(de_backend_request *req, de_backend_response *resp, void 
         }
         if (q(tc->db, "DELETE FROM deployment_operator WHERE account_id = ?1", one, 1, NULL,
               NULL) != DE_OK ||
-            audit(tc, actor, NULL, "operator_revoked", NULL) != DE_OK) {
+            audit_t(tc->db, now_s(tc), actor, NULL, "operator_revoked", NULL, account) != DE_OK) {
             fail_db(tc, resp, false);
             return;
         }

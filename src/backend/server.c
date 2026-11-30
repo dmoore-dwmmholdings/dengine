@@ -11,6 +11,7 @@
  * path, tenant, route, status, error code, duration and sizes. Never headers, the query string
  * or the body. */
 #include "backend/backend_internal.h"
+#include "core/de_compiler.h"
 
 #include <dengine/de_platform.h>
 
@@ -69,6 +70,7 @@ struct de_backend_response {
     de_backend_jw jw;    /* also the body of respond_json / respond_error */
     de_strbuf headers;   /* extra "Name: value\r\n" lines */
     char error_code[ERR_CODE_MAX];
+    char content_type[64]; /* "" = JSON; set by de__backend_respond_text (DENG-957) */
 };
 
 typedef struct conn conn;
@@ -126,6 +128,9 @@ struct de_backend_server {
     void *auth_user;
     de__backend_limit_fn limiter; /* rate limits (DENG-940) */
     void *limiter_user;
+    de__backend_admin_gate_fn admin_before; /* admin network, reason and audit (DENG-957) */
+    de__backend_admin_after_fn admin_after;
+    void *admin_user;
     de_log_category log_cat;
     /* Pointer arrays: a request keeps `rt` and `tn` while its body arrives, and adding a route or
      * a tenant during traffic must not move them (DBE-R11.AC1). */
@@ -300,6 +305,8 @@ de_result de_backend_server_create(const de_backend_server_desc *desc, de_backen
     if (r == DE_OK)
         r = de_backend_db_migrate(srv->db, "core", de__backend_core_migrations,
                                   de__backend_core_migration_count);
+    if (r == DE_OK)
+        r = de_backend_auditlog_migrate(srv->db); /* DBE-R37: every module may append */
     if (r == DE_OK && d.enable_health) {
         const de_backend_route_desc h = {.method = DE_BACKEND_GET,
                                          .scope = DE_BACKEND_SCOPE_PUBLIC,
@@ -720,6 +727,19 @@ static void respond_reset(de_backend_response *resp) {
     resp->using_writer = false;
     resp->no_body = false;
     resp->error_code[0] = 0;
+    resp->content_type[0] = 0;
+}
+
+void de__backend_respond_text(de_backend_response *resp, u16 status, const char *content_type,
+                              de_str body) {
+    if (!resp || !content_type)
+        return;
+    de_backend_respond_json(resp, status, body);
+    const size_t n = strlen(content_type);
+    if (n < sizeof resp->content_type)
+        memcpy(resp->content_type, content_type, n + 1);
+    else
+        resp->jw.w.failed = true; /* finish_response answers 500 */
 }
 
 void de_backend_respond_json(de_backend_response *resp, u16 status, de_str json) {
@@ -893,6 +913,37 @@ de_result de__backend_server_set_limiter(de_backend_server *srv, de__backend_lim
 
 const u8 *de__backend_request_peer(const de_backend_request *req) {
     return req->c->peer;
+}
+
+/* The request whose handler (or admin gate) is running on this thread (DENG-957). */
+static DE_THREAD_LOCAL de_backend_request *g_current_request;
+
+de_backend_request *de__backend_current_request(void) {
+    return g_current_request;
+}
+
+u16 de__backend_response_status(const de_backend_response *resp) {
+    return resp && resp->written ? resp->status : 500;
+}
+
+de_backend_scope de__backend_request_scope(const de_backend_request *req) {
+    return req && req->rt ? req->rt->scope : DE_BACKEND_SCOPE_PUBLIC;
+}
+
+const char *de__backend_request_route_name(const de_backend_request *req) {
+    return req && req->rt ? req->rt->name : "";
+}
+
+de_result de__backend_server_set_admin_gate(de_backend_server *srv, de__backend_admin_gate_fn before,
+                                            de__backend_admin_after_fn after, void *user) {
+    if (!srv)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "set_admin_gate: NULL server");
+    if ((before || after) && (srv->admin_before || srv->admin_after))
+        return DE_FAIL(DE_ERR_ALREADY_EXISTS, "set_admin_gate: an admin gate is already set");
+    srv->admin_before = before;
+    srv->admin_after = after;
+    srv->admin_user = (before || after) ? user : NULL;
+    return DE_OK;
 }
 
 de_backend_route_class de__backend_request_class(const de_backend_request *req) {
@@ -1184,8 +1235,10 @@ static void finish_response(de_backend_server *srv, conn *c, u64 now) {
                                     de__http_reason(st));
     if (r == DE_OK && !bodyless)
         r = de_strbuf_appendf(&c->out,
-                              "Content-Type: application/json; charset=utf-8\r\n"
+                              "Content-Type: %s\r\n"
                               "Content-Length: %llu\r\n",
+                              resp->content_type[0] ? resp->content_type
+                                                    : "application/json; charset=utf-8",
                               (unsigned long long)body.len);
     else if (r == DE_OK && st != 204 && st != 304)
         r = de_strbuf_append_cstr(&c->out, "Content-Length: 0\r\n");
@@ -1405,6 +1458,15 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
         de_backend_respond_error(resp, 503, "tenant_suspended", "the tenant is suspended",
                                  (de_str){NULL, 0});
     }
+    /* Admin scope: the network allow-list and the reason check run before the auth hook
+     * (DBE-R36). */
+    bool gated = false;
+    if (run && req->rt->scope == DE_BACKEND_SCOPE_ADMIN && (srv->admin_before || srv->admin_after)) {
+        g_current_request = req;
+        run = !srv->admin_before || srv->admin_before(req, resp, srv->admin_user);
+        g_current_request = NULL;
+        gated = run;
+    }
     if (run && req->rt->scope != DE_BACKEND_SCOPE_PUBLIC && !req->rt->skip_auth) {
         if (srv->auth) {
             run = srv->auth(req, resp, req->rt->scope, srv->auth_user);
@@ -1424,11 +1486,16 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     idem im = {0};
     if (run)
         run = idem_begin(srv, req, resp, &im);
+    g_current_request = req;
     if (run) {
         resp->written = false;
         req->rt->handler(req, resp, req->rt->user);
         idem_end(srv, resp, &im);
     }
+    /* Every admin request the gate let in is audited, refused or not (DBE-R36.AC2). */
+    if (gated && srv->admin_after)
+        srv->admin_after(req, resp, srv->admin_user);
+    g_current_request = NULL;
     finish_response(srv, c, now);
 }
 

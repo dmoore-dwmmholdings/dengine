@@ -11,7 +11,9 @@
  *            (DENG-951) adds the item, version, rating, report and moderation routes. DENG-954
  *            adds the dev sign-in provider, tenant "play" (environment "dev", a "hooks" section),
  *            type "deck" with reflected metadata (content-types, meta.* filters) and the
- *            Idempotency-Key replay.
+ *            Idempotency-Key replay. DENG-957 adds the admin gate (allowed networks: loopback
+ *            and 2001:db8::/32, so the 203.0.113.7 client is refused; a reason on every write)
+ *            and the audit routes, without the HTML web view (the body check wants JSON).
  *   setup 1: an auth hook that accepts "Bearer ok" (and "Bearer admin" for admin routes), rate
  *            limits, and echo handlers that read path parameters, the query, headers and a JSON
  *            body and write them back.
@@ -51,6 +53,8 @@ static bool has(const char *p, size_t n, const char *needle) {
 }
 
 /* ---------- fixed clocks and fetch ---------- */
+
+static de_backend_admin *g_admin; /* DENG-957: made in make_server, freed per run */
 
 static i64 wall_clock(void *user) {
     (void)user;
@@ -410,6 +414,14 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
                          "\"profiles\":{\"avatar_type\":\"level\",\"display_name_max\":8}}"),
                   false, NULL) == DE_OK,
               "tenancy apply dev");
+        /* admin tools (DENG-957): network and reason gate, audit routes */
+        static const char *const k_nets[] = {"127.0.0.0/8", "::1", "2001:db8::/32"};
+        de_backend_admin_desc ad = {0};
+        ad.tenancy = *tc;
+        ad.allowed_networks = k_nets;
+        ad.allowed_network_count = 3;
+        ad.clock = wall_clock;
+        check(de_backend_admin_create(srv, &ad, &g_admin) == DE_OK, "admin create");
     }
     /* Every route is authenticated (or public GET, or sign-in), scoped and limited. */
     check(de_backend_server_audit_routes(srv, NULL, NULL) == 0, "route audit");
@@ -450,6 +462,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
           "feed failed");
     check_output(de_strbuf_view(&out));
     de_strbuf_free(&out);
+    de_backend_admin_destroy(g_admin);
+    g_admin = NULL;
     de_backend_profiles_destroy(pf);
     de_backend_content_destroy(ct);
     de_backend_tenancy_destroy(tc);

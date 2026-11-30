@@ -33,6 +33,7 @@ struct de_task_system; /* de_task.h */
 #define DE_BACKEND_API_ERRORS(X) \
     X(ACCOUNT_BANNED, "account_banned") \
     X(ACCOUNT_NOT_FOUND, "account_not_found") \
+    X(ADMIN_NETWORK_DENIED, "admin_network_denied") \
     X(ALREADY_RESOLVED, "already_resolved") \
     X(ALREADY_SEATED, "already_seated") \
     X(BOARD_NOT_FOUND, "board_not_found") \
@@ -89,6 +90,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_STATE, "invalid_state") \
     X(INVALID_STATUS, "invalid_status") \
     X(INVALID_TAGS, "invalid_tags") \
+    X(INVALID_TENANT, "invalid_tenant") \
     X(INVALID_TENANT_ID, "invalid_tenant_id") \
     X(INVALID_TITLE, "invalid_title") \
     X(INVALID_TYPE, "invalid_type") \
