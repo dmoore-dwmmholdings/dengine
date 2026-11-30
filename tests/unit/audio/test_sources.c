@@ -159,7 +159,7 @@ TEST(audio_sources, manifest_sound_cooks_loads_and_plays) {
     ad.backend = DE_AUDIO_NULL;
     ad.max_voices = 4;
     de_audio *a = NULL;
-    de__audio_create_opts options = {true};
+    de__audio_create_opts options = {.null_manual = true};
     ASSERT_EQ(de__audio_create_ex(&ad, &options, &a), DE_OK);
     de_play_desc play = {0};
     play.sound = de_asset_sound(assets, de_asset_id_from("sfx/click"));

@@ -159,7 +159,7 @@ float4 material_sss(uint2 p, DeSceneConstants sc, SssParams pc)
     uint slot = de_vis_instance_material(inst, de_vis_meshlet_info(mesh, vm.meshlet).submesh);
     if (sc.materials == DE_BINDLESS_INVALID || slot == DE_GPU_NONE || slot >= sc.material_count)
         return float4(0.0, 0.0, 0.0, 0.0);
-    DeGpuMaterial m = de_robuffer<DeGpuMaterial>(sc.materials)[slot];
+    DeGpuMaterial m = de_material_standard_view(de_robuffer<DeGpuMaterial>(sc.materials)[slot]);
     if ((m.flags & DE_GPU_MATERIAL_READY) == 0u)
         return float4(0.0, 0.0, 0.0, 0.0);
     return float4(max(m.subsurface.xyz, float3(0.0, 0.0, 0.0)), saturate(m.extra.z));

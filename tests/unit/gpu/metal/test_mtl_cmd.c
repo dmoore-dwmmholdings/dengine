@@ -7,6 +7,7 @@
  *     bytes (51, 102, 153, 255) in every texel.
  *   - copy_bc7_mips: a 64x64 BC7 texture with 4 mips, filled from a buffer (byte i of mip m's
  *     region = (u8)(i * 13 + 7 + m)), copied back byte for byte.
+ *   - copy_astc_mips (DENG-895): the same with a 60x60 ASTC 6x6 sRGB texture, 3 mips.
  *   - cross_queue_timeline: 64 KiB (byte i = (u8)(i * 7 + 3)) copied on the copy queue, read on
  *     the graphics queue after a fence wait submitted first (wait before signal).
  * Then:
@@ -592,4 +593,79 @@ TEST(mtl, barrier_translation_table) {
     EXPECT_EQ(r.depth, 4u);
     EXPECT_EQ(r.width, 64u);
     EXPECT_EQ(r.bytes_per_image, 256u * 64u);
+}
+
+/* DENG-895: a 60x60 ASTC 6x6 sRGB texture with 3 mips (10, 5 and 3 blocks a row: mip 2 ends inside
+ * a block), filled from a buffer and read back byte for byte. ASTC needs an Apple GPU (Apple2+),
+ * which the iOS simulator on Apple silicon has too; false (nothing run) on a Mac without one. */
+static bool copy_astc_mips_body(de_gpu_device *d) {
+    enum { SIZE = 60, MIPS = 3, PITCH = 256, BLOCK = 6 };
+    de_gpu_texture tex = de_gpu_texture_create(
+        d, &(de_gpu_texture_desc){.format = DE_FMT_ASTC_6X6_SRGB,
+                                  .width = SIZE,
+                                  .height = SIZE,
+                                  .mip_count = MIPS,
+                                  .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_SRC | DE_USAGE_COPY_DST,
+                                  .name = "astc"});
+    if (!DE_HANDLE_VALID(tex) && de_error_last() && de_error_last()->result == DE_ERR_UNSUPPORTED)
+        return false;
+    ASSERT_TRUE(DE_HANDLE_VALID(tex));
+    u64 offset[MIPS], rows[MIPS], row_bytes[MIPS], total = 0;
+    for (u32 m = 0; m < MIPS; ++m) {
+        offset[m] = total;
+        rows[m] = ((u64)(SIZE >> m) + BLOCK - 1u) / BLOCK;
+        row_bytes[m] = rows[m] * 16u;
+        total += (rows[m] * PITCH + 511u) & ~(u64)511u;
+    }
+    de_gpu_buffer up = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = total,
+                                                                     .usage = DE_USAGE_COPY_SRC,
+                                                                     .memory = DE_MEM_UPLOAD,
+                                                                     .name = "astc upload"});
+    de_gpu_buffer rb = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = total,
+                                                                     .usage = DE_USAGE_COPY_DST,
+                                                                     .memory = DE_MEM_READBACK,
+                                                                     .name = "astc readback"});
+    de_gpu_fence fence = de_gpu_fence_create(d, 0);
+    ASSERT_TRUE(DE_HANDLE_VALID(up) && DE_HANDLE_VALID(rb) && DE_HANDLE_VALID(fence));
+    u8 *src = (u8 *)de_gpu_buffer_map(d, up);
+    u8 *dst = (u8 *)de_gpu_buffer_map(d, rb);
+    ASSERT_TRUE(src && dst);
+    for (u32 m = 0; m < MIPS; ++m)
+        for (u64 i = 0; i < rows[m] * PITCH; ++i)
+            src[offset[m] + i] = (u8)(i * 29u + 3u + m);
+    memset(dst, 0, (size_t)total);
+
+    de_gpu_cmd *c = de_gpu_cmd_begin(d, DE_QUEUE_GRAPHICS, "astc round trip");
+    ASSERT_TRUE(c != NULL);
+    de_gpu_barrier b = tex_barrier(tex, DE_ACCESS_NONE, DE_ACCESS_COPY_DST);
+    de_gpu_cmd_barriers(c, &b, 1);
+    for (u32 m = 0; m < MIPS; ++m)
+        de_gpu_cmd_copy_buffer_to_texture(c, tex, m, 0, up, offset[m], PITCH);
+    b = tex_barrier(tex, DE_ACCESS_COPY_DST, DE_ACCESS_COPY_SRC);
+    de_gpu_cmd_barriers(c, &b, 1);
+    for (u32 m = 0; m < MIPS; ++m)
+        de_gpu_cmd_copy_texture_to_buffer(c, rb, offset[m], PITCH, tex, m, 0);
+    submit_wait(d, DE_QUEUE_GRAPHICS, c, fence, 1);
+
+    for (u32 m = 0; m < MIPS; ++m) {
+        u32 bad = 0;
+        for (u64 r = 0; r < rows[m]; ++r)
+            for (u64 k = 0; k < row_bytes[m]; ++k) {
+                const u64 i = offset[m] + r * PITCH + k;
+                bad += dst[i] != src[i];
+            }
+        EXPECT_EQ(bad, 0u);
+        if (bad)
+            printf("mip %u: %u bytes differ\n", m, bad);
+    }
+    de_gpu_texture_destroy(d, tex);
+    de_gpu_buffer_destroy(d, up);
+    de_gpu_buffer_destroy(d, rb);
+    de_gpu_fence_destroy(d, fence);
+    return true;
+}
+
+TEST_F(mtl, copy_astc_mips, cmd_fx) {
+    if (!copy_astc_mips_body(f->d))
+        SKIP("this Metal device has no ASTC formats");
 }

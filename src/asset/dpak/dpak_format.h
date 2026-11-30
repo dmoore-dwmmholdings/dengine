@@ -90,6 +90,10 @@ typedef enum dpak_platform {
     DPAK_PLATFORM_WINDOWS = 1,
     DPAK_PLATFORM_LINUX = 2,
     DPAK_PLATFORM_MACOS = 3,
+    /* Added in format version 2 without a version bump (DENG-895): the layout is unchanged,
+     * and a reader from before this change rejects these packs as "unknown platform". */
+    DPAK_PLATFORM_IOS = 4,           /**< iOS devices */
+    DPAK_PLATFORM_IOS_SIMULATOR = 5, /**< the iOS simulator (its metallibs differ from device) */
     DPAK_PLATFORM_COUNT_
 } dpak_platform;
 

@@ -33,7 +33,19 @@ typedef struct de__platform_sdl_window {
     /* Graphics surface (DENG-250, surface_sdl.c). */
     de_window_surface surface; /**< what the window was created for */
     SDL_MetalView metal_view;  /**< made by the first de_window_native() of a METAL window */
+    /* Orientation and system UI (DENG-888, window_sdl.c). */
+    de_orientation orientation;       /**< last DE_EV_WINDOW_ORIENTATION state sent */
+    u32 orientations;                 /**< the mask asked for (0 = the bundle's list) */
+    u32 orientations_unlocked;        /**< the mask to restore when the lock ends */
+    bool orientation_locked;
+    de_home_indicator home_indicator;
+    bool status_bar;
 } de__platform_sdl_window;
+
+/** Test hook (tests/unit/platform): replaces the OS query of a window's interface
+ * orientation, so desktop tests can drive DE_EV_WINDOW_ORIENTATION. NULL = the OS query. */
+typedef de_orientation (*de__platform_sdl_orientation_hook)(SDL_Window *win, void *user);
+void de__platform_sdl_set_orientation_hook(de__platform_sdl_orientation_hook fn, void *user);
 
 /** Called for each routed input event, during de_platform_pump(). */
 typedef void (*de__platform_sdl_input_hook)(const SDL_Event *ev, void *user);
@@ -57,7 +69,21 @@ typedef struct de__platform_sdl_state {
     struct de__platform_sdl_devices *devices;
     /* The engine's one reference on SDL's Vulkan loader (DENG-250), taken lazily. */
     bool vulkan_loaded;
+    /* App lifecycle events (DENG-886). SDL3 does not queue them: it only calls event watches,
+     * from inside the UIKit callback. The watch (events_sdl.c) calls app_event_fn and keeps
+     * the events it did not handle here, in order, for the next de_platform_pump(). */
+    de_app_event_fn app_event_fn;
+    void *app_event_user;
+    SDL_SpinLock app_events_lock;
+    de_app_event app_events[16];
+    u32 app_event_count;
+    /* DENG-888: test override of the orientation query (see the hook above). */
+    de__platform_sdl_orientation_hook orientation_hook;
+    void *orientation_hook_user;
 } de__platform_sdl_state;
+
+/** The SDL event watch that takes the app lifecycle events (events_sdl.c, DENG-886). */
+bool SDLCALL de__platform_sdl_app_event_watch(void *user, SDL_Event *ev);
 
 /** The state, or NULL before de_platform_init() / after de_platform_shutdown(). */
 de__platform_sdl_state *de__platform_sdl_get(void);
@@ -196,6 +222,31 @@ de_result de__platform_sdl_surface_flags(de__platform_sdl_state *st, de_window_s
 void de__platform_sdl_surface_release(de__platform_sdl_window *s);
 /** Drops the engine's Vulkan loader reference. Called at shutdown, after the windows are gone. */
 void de__platform_sdl_surface_shutdown(de__platform_sdl_state *st);
+
+/** The window's interface orientation: the test hook, the UIKit query on iOS, otherwise
+ * DE_ORIENTATION_UNKNOWN (window_sdl.c, DENG-888). */
+de_orientation de__platform_sdl_query_orientation(const de__platform_sdl_state *st,
+                                                  SDL_Window *win);
+/** Appends a DE_EV_WINDOW_ORIENTATION event for each window whose orientation changed since
+ * the last one, up to `max` (with `drop`, records the change without an event). Returns the
+ * number appended. Called at the end of de_platform_pump. */
+u32 de__platform_sdl_orientation_events(de__platform_sdl_state *st, de_app_event *events,
+                                        u32 max, bool drop);
+
+#if defined(SDL_PLATFORM_IOS)
+/** window_uikit.m: the window scene's interface orientation. */
+de_orientation de__platform_sdl_uikit_orientation(SDL_Window *win);
+/** window_uikit.m: makes UIKit re-read the supported orientations (SDL_HINT_ORIENTATIONS)
+ * and rotates when the current one is not in `mask` (0 = no forced rotation). */
+void de__platform_sdl_uikit_orientations_changed(SDL_Window *win, u32 mask);
+#endif
+
+/* 1 on iOS and iPadOS, where the one window always fills the screen (DENG-886). */
+#if defined(SDL_PLATFORM_IOS)
+#define DE__PLATFORM_SDL_MOBILE 1
+#else
+#define DE__PLATFORM_SDL_MOBILE 0
+#endif
 
 #if defined(SDL_PLATFORM_APPLE)
 /** surface_metal.m: sets the Metal layer's contents scale to `scale` (the window's pixel

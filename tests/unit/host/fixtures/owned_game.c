@@ -70,6 +70,15 @@ static de_result init(de_engine *e) {
         e->gpu = NULL;
         return DE_FAIL(DE_ERR_INTERNAL, "owned game: intentional failure after self-destroy");
     }
+    /* The renderer needs a Base-tier device; the iOS simulator GPU is below it. The host still
+     * owns and destroys e->gpu. */
+    de_gpu_tier_report tier;
+    de_gpu_evaluate_tier(de_gpu_get_caps(e->gpu), &tier);
+    if (!tier.base_ok) {
+        result.unavailable = true;
+        DE_INFO((de_log_category){0}, "owned_game: native GPU unavailable (below Base)");
+        return DE_ERR_UNSUPPORTED;
+    }
     DE_TRY(de_renderer_create(
         &(de_renderer_desc){
             .device = e->gpu, .assets = e->assets, .types = e->types, .allocator = &allocator},

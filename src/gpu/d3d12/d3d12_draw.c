@@ -135,7 +135,7 @@ void de__d3d12_cmd_set_index_buffer(de_gpu_cmd *c, de__gpu_buffer *b, u64 offset
     if (!dc)
         return;
     D3D12_INDEX_BUFFER_VIEW v;
-    v.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(res_of(b)) + offset;
+    v.BufferLocation = de__d3d12_buffer_va(b) + offset;
     const u64 left = b->size > offset ? b->size - offset : 0u;
     v.SizeInBytes = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (UINT)left;
     v.Format = index_u16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
@@ -171,9 +171,9 @@ static void execute_indirect(de_gpu_cmd *c, ID3D12CommandSignature *sig, const c
                      f, c->name);
         return;
     }
-    ID3D12GraphicsCommandList_ExecuteIndirect(dc->list, sig, max, res_of(args), offset,
-                                              count ? res_of(count) : NULL,
-                                              count ? count_offset : 0u);
+    ID3D12GraphicsCommandList_ExecuteIndirect(
+        dc->list, sig, max, res_of(args), de__d3d12_buffer_base(args) + offset,
+        count ? res_of(count) : NULL, count ? de__d3d12_buffer_base(count) + count_offset : 0u);
 }
 
 void de__d3d12_cmd_dispatch_indirect(de_gpu_cmd *c, de__gpu_buffer *args, u64 offset) {

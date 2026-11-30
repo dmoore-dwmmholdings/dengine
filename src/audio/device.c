@@ -97,6 +97,7 @@ static void close_stream(de_audio *a) {
     vt->stop(d->stream);
     vt->close(d->stream);
     d->stream = NULL;
+    d->stream_running = false;
     d->stream_is_fallback = false;
     de__audio_ring_flush(a);
 }
@@ -110,12 +111,16 @@ static de_result open_on(de_audio *a, const de__audio_backend_vtbl *vt, void *ba
         return r;
     if (s->vt == NULL)
         s->vt = vt;
-    r = s->vt->start(s);
+    /* DENG-892: a paused output (background, interruption, lost route) opens but does not start;
+     * the session pump starts it when nothing pauses it any more. */
+    const bool run = de__audio_session_ready(a);
+    r = run ? s->vt->start(s) : DE_OK;
     if (r != DE_OK) {
         s->vt->close(s);
         return r;
     }
     a->dev.stream = s;
+    a->dev.stream_running = run;
     return DE_OK;
 }
 
@@ -207,6 +212,11 @@ static i32 ctl_main(void *user) {
         if (de_atomic_load_u32(&d->quit, DE_ATOMIC_ACQUIRE) != 0)
             break;
         de__audio_collect(a);
+        if (d->inputs_ready) { /* DENG-892: session inputs first; they may raise STREAM_LOST */
+            de_mutex_lock(&d->lock);
+            de__audio_session_pump(a);
+            de_mutex_unlock(&d->lock);
+        }
         if (d->vt->poll_devices)
             d->vt->poll_devices(d->backend);
         u32 ev = de_atomic_exchange_u32(&d->events, 0, DE_ATOMIC_ACQ_REL);
@@ -234,6 +244,9 @@ u32 de__audio_device_opens(const de_audio *a) {
 
 de_result de__audio_device_init(de_audio *a, de_audio_backend kind) {
     de__audio_devmgr *d = &a->dev;
+    /* DENG-892: the caller left a test's session in `session_ops`; it is created below. */
+    const de__audio_session_ops *test_session = d->session_ops;
+    d->session_ops = NULL;
     de_mutex_init(&d->lock);
     de_result r = de_sem_init(&d->wake, 0);
     if (r != DE_OK) {
@@ -287,6 +300,11 @@ de_result de__audio_device_init(de_audio *a, de_audio_backend kind) {
         d->fallback_vt = &de__audio_backend_null;
     }
 
+    /* DENG-892: the audio session (iOS), or the test's. */
+    r = de__audio_session_init(a, test_session);
+    if (r != DE_OK)
+        goto fail;
+
     r = de_thread_create(ctl_main, a, "de-audio-ctl", DE_THREAD_NORMAL, 0, &d->thread);
     if (r != DE_OK) {
         r = DE_FAIL_WRAP(r, "audio: cannot start the device control thread");
@@ -325,7 +343,9 @@ void de__audio_device_shutdown(de_audio *a) {
         vt->stop(d->stream);
         vt->close(d->stream);
         d->stream = NULL;
+        d->stream_running = false;
     }
+    de__audio_session_shutdown(a); /* DENG-892 */
     if (d->fallback != NULL)
         d->fallback_vt->destroy(d->fallback);
     if (d->backend != NULL && d->vt != NULL)

@@ -73,7 +73,10 @@ typedef enum de_ui_widget_type {
     DE_UI_WIDGET_LIST,
     DE_UI_WIDGET_TABS,
     DE_UI_WIDGET_TREE,
-    DE_UI_WIDGET_CANVAS
+    DE_UI_WIDGET_CANVAS,
+    DE_UI_WIDGET_COLOR_PICKER, /**< DeUiColorPicker root and its area/hue parts (DENG-931). */
+    DE_UI_WIDGET_DATA_GRID,    /**< DeUiDataGrid root (DENG-933). */
+    DE_UI_WIDGET_NODE_GRAPH    /**< DeUiNodeGraph canvas (DENG-932). */
 } de_ui_widget_type;
 typedef struct DeUiWidgetType {
     de_ui_widget_type type;
@@ -349,6 +352,11 @@ DE_API bool de_ui_pointer_consumed(const de_ui *ui);
 typedef struct DeUiToggle {
     bool on;
 } DeUiToggle;
+/** A text input. IME composition (DENG-934): marked text shows at the caret with a thin
+ * underline on every line it covers and a thick one under the IME's target clause. While the
+ * IME composes, and for one frame after it commits, the arrows, Home, End, Backspace, Delete,
+ * Return and shortcuts go to the IME, not the editor. Escape still ends editing and discards
+ * the marked text. */
 typedef struct DeUiTextInput {
     char buffer[256]; /**< Legacy inline input. After growth use text_input_get/set. */
     u32 length, caret;
@@ -383,6 +391,13 @@ DE_API de_str de_ui_text_input_get(const de_ui *ui, de_entity entity);
 /** Undo/redo a committed edit, restoring selection and emitting CHANGED. */
 DE_API bool de_ui_text_input_undo(de_ui *ui, de_entity entity);
 DE_API bool de_ui_text_input_redo(de_ui *ui, de_entity entity);
+/** On-screen keyboard hints for one text input (DENG-934). The UI passes them to
+ * de_text_input_start_ex() when the input gains focus. Without a call, the UI derives them:
+ * PASSWORD kind with autocorrect off when `password` is set, and `multiline` from the input.
+ * `multiline` in `opts` is ignored: the input's own flag is used. Desktop ignores the hints.
+ * Returns false when `entity` is not a text input. */
+DE_API bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity entity,
+                                          const de_platform_text_options *opts);
 typedef struct DeUiScroll {
     de_vec2 offset;
     bool horizontal, vertical;
@@ -494,7 +509,23 @@ typedef enum de_ui_event_kind {
     DE_UI_EV_FOCUS,
     DE_UI_EV_BLUR,
     DE_UI_EV_HOVER,
-    DE_UI_EV_BIND_ITEM /**< target is pooled row, value is the newly visible item index. */
+    DE_UI_EV_BIND_ITEM, /**< target is pooled row, value is the newly visible item index. */
+    /** target is a DeUiColorPicker whose eyedropper was pressed. Answer with
+     * de_ui_color_picker_sample(). */
+    DE_UI_EV_EYEDROPPER,
+    /** target is a DeUiDataGrid whose sortable header was clicked: action = the column id,
+     * value = the column index. The app sorts its rows, then writes sort_column and sort. */
+    DE_UI_EV_SORT,
+    /** target is a DeUiDataGrid whose selection or cursor changed: value = the cursor row. */
+    DE_UI_EV_SELECT,
+    /** target is a DeUiContextMenu owner whose item was chosen: action = the item's loc id,
+     * value = the item index (DENG-934). */
+    DE_UI_EV_MENU_SELECT,
+    /** target is a DeUiModalSheet that closed by Escape or a scrim tap (DENG-934). */
+    DE_UI_EV_DISMISS,
+    /** target is a text input whose DeUiAutocomplete suggestion was accepted: value = the
+     * suggestion index. A CHANGED event follows (DENG-934). */
+    DE_UI_EV_COMPLETE
 } de_ui_event_kind;
 typedef struct de_ui_event {
     de_ui_event_kind kind;
@@ -502,6 +533,509 @@ typedef struct de_ui_event {
     de_name action;
     f32 value;
 } de_ui_event;
+
+/* ---------- Colour conversion and picker (DENG-931) ----------
+ * A packed colour is 0xRRGGBBAA: sRGB-encoded 8-bit channels with straight (not premultiplied)
+ * alpha, the form a stylesheet hex value uses. All conversions are pure, thread-safe and
+ * allocation-free. Round trips are exact (PFL-R86.AC3):
+ *   de_ui_hsv_to_rgba(de_ui_rgba_to_hsv(c), c & 0xFF) == c for every 8-bit RGBA value, and
+ *   de_ui_color_from_hex() of de_ui_color_to_hex(c, true) gives c back. */
+/** Bytes a hex buffer needs: "#RRGGBBAA" and the NUL terminator. */
+#define DE_UI_HEX_MAX 10u
+/** h in degrees [0, 360); s and v in [0, 1]. Grey has s == 0 and h == 0; black has v == 0. */
+typedef struct de_ui_hsv {
+    f32 h, s, v;
+} de_ui_hsv;
+DE_API de_ui_hsv de_ui_rgba_to_hsv(u32 rgba);
+/** h wraps modulo 360; s and v clamp to [0, 1]; NaN components count as 0. Channels round to the
+ * nearest 8-bit value. */
+DE_API u32 de_ui_hsv_to_rgba(de_ui_hsv hsv, u8 alpha);
+/** Write canonical upper-case "#RRGGBB", or "#RRGGBBAA" when `alpha` is true, and a NUL into
+ * `out` (at least DE_UI_HEX_MAX bytes). @return the length without the NUL: 7 or 9. */
+DE_API u32 de_ui_color_to_hex(u32 rgba, bool alpha, char *out);
+/** Parse an optional '#' and 3 (RGB), 4 (RGBA), 6 (RRGGBB) or 8 (RRGGBBAA) hex digits in any
+ * case, with surrounding ASCII white space allowed. Short forms repeat each digit; a missing
+ * alpha is 0xFF. @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL `rgba`) or DE_ERR_PARSE;
+ * `*rgba` is written only on DE_OK. */
+DE_API de_result de_ui_color_from_hex(de_str text, u32 *rgba);
+/** The linear float colour that UI fills and DeUiStyle use (the stylesheet's sRGB decode). */
+DE_API de_vec4 de_ui_color_linear(u32 rgba);
+
+#define DE_UI_COLOR_SWATCH_MAX 16u
+/** Colour picker widget: a saturation/value area, a hue strip, a preview, a hex field, an
+ * optional alpha field (0-255), an optional eyedropper button and a swatch row. The picker
+ * spawns and owns these parts as children; give the root a DeUiNode (and a DeUiText for the
+ * fields' font). `rgba` is authoritative: writing it re-derives hue/saturation/value, keeping
+ * hue (and saturation) where the colour has none. Writing only hue/saturation/value applies
+ * them. Every user change sends DE_UI_EV_CHANGED with target = the picker and value =
+ * (f32)(rgba >> 8), which is exact. Mouse, touch (pointer emulation) and pen drive the area and
+ * the hue strip by drag; a cancelled drag restores the colour it started from. */
+typedef struct DeUiColorPicker {
+    u32 rgba;
+    f32 hue, saturation, value;
+    u32 swatches[DE_UI_COLOR_SWATCH_MAX];
+    u32 swatch_count;
+    bool alpha;      /**< Show the alpha field. Hidden alpha is still kept in `rgba`. */
+    bool eyedropper; /**< Show the eyedropper button. */
+} DeUiColorPicker;
+/** Answer a DE_UI_EV_EYEDROPPER request. `rgba` (its alpha is ignored; the picker keeps its own)
+ * is the colour the host sampled, or NULL when sampling was cancelled. Sends CHANGED when the
+ * colour changes. The engine itself never captures the screen. Main thread.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `picker` is not a live colour picker) or
+ *         DE_ERR_BUSY (the picker has no eyedropper request pending). */
+DE_API de_result de_ui_color_picker_sample(de_ui *ui, de_entity picker, const u32 *rgba);
+/** True while `picker` waits for de_ui_color_picker_sample(). */
+DE_API bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker);
+
+/* ---------- Data grid (DENG-933) ----------
+ * A virtualized table: a frozen header row and a body that builds only the visible rows (plus
+ * two), so the per-frame cost depends on the viewport, not on row_count (PFL-R86.AC1). The grid
+ * owns no data. The app gives it a de_ui_data_grid_source that writes the text of one cell on
+ * request and accepts or rejects edits. The app also sorts: a header click sends DE_UI_EV_SORT
+ * and the grid only shows the sort_column and sort that the app writes back.
+ *
+ * Rows and columns are display indices (0 .. row_count - 1, 0 .. column_count - 1). After the
+ * app sorts or filters, it calls de_ui_data_grid_clear_selection() or selects again, and
+ * de_ui_data_grid_invalidate() so the visible cells are read again.
+ *
+ * Input. Mouse, pen and touch use the shared pointer route (de_ui_pointer_inject() for a host
+ * touch or pen source):
+ * - Press on a cell: move the cursor there and focus the grid. With DE_UI_GRID_SELECT_ROWS the
+ *   row is selected. With DE_UI_GRID_SELECT_MULTI, Shift selects the range from the anchor row
+ *   and Ctrl or Cmd toggles the row (Ctrl+Shift adds the range). A mouse or pen drag selects the
+ *   range from the press row. A second press on the same cell within 0.45 s starts editing
+ *   when it is released.
+ * - Touch: a drag scrolls the body; a tap selects like a press. With touch_toggle (a "select"
+ *   mode on a tablet) a tap toggles the row instead, and a double tap does not edit.
+ * - Header click: a DE_UI_GRID_COLUMN_SORTABLE column sends DE_UI_EV_SORT. With
+ *   DE_UI_GRID_SELECT_COLUMNS the click selects the column (Shift: range, Ctrl or Cmd: toggle);
+ *   a sortable column then sorts only from the right 24 px of its header cell.
+ * Keyboard, while the grid has focus: arrows, Page Up and Page Down move the cursor; Home and End
+ * go to the first and last column, and with Ctrl or Cmd to the first and last row. Shift extends
+ * the row range. Space toggles the cursor row, Shift+Space selects it, Ctrl+Space selects the
+ * cursor column. Ctrl+A (or Cmd+A) selects all rows. Return or F2 edits the cursor cell. Keys do
+ * not auto-repeat. In the editor, Return commits and Escape cancels. Moving focus away, opening
+ * another editor, or scrolling the edited row out of view also commits; a value the source
+ * rejects then is discarded.
+ *
+ * Selection is row ranges (at most DE_UI_GRID_RANGE_MAX disjoint ranges) or a column set; the
+ * two are exclusive. The grid sends DE_UI_EV_SELECT when user input or a select call changes
+ * the selection, or when user input moves the cursor. An accepted edit sends
+ * DE_UI_EV_CHANGED with target = the grid, action = the column id, value = the row. No call
+ * allocates. Call the functions below on the main thread, outside a running schedule. */
+#define DE_UI_GRID_COLUMN_MAX 32u
+#define DE_UI_GRID_RANGE_MAX 128u
+/** Bytes of one cell's text, NUL included. Longer text is cut at a UTF-8 boundary. */
+#define DE_UI_GRID_CELL_TEXT_MAX 256u
+typedef enum de_ui_grid_column_flags {
+    DE_UI_GRID_COLUMN_SORTABLE = 1u << 0, /**< A header click sends DE_UI_EV_SORT. */
+    DE_UI_GRID_COLUMN_EDITABLE = 1u << 1  /**< Cells edit in place (needs a commit callback). */
+} de_ui_grid_column_flags;
+typedef enum de_ui_grid_select_flags {
+    DE_UI_GRID_SELECT_ROWS = 1u << 0,    /**< Pressing a cell selects its row. */
+    DE_UI_GRID_SELECT_COLUMNS = 1u << 1, /**< Clicking a header selects its column. */
+    DE_UI_GRID_SELECT_MULTI = 1u << 2    /**< Ranges and toggles; otherwise one row or column. */
+} de_ui_grid_select_flags;
+typedef enum de_ui_grid_sort {
+    DE_UI_GRID_SORT_NONE,
+    DE_UI_GRID_SORT_ASCENDING,
+    DE_UI_GRID_SORT_DESCENDING
+} de_ui_grid_sort;
+/** Flags a source cell callback returns. */
+typedef enum de_ui_grid_cell_flags {
+    DE_UI_GRID_CELL_ERROR = 1u << 0 /**< Draw the cell with an error border (invalid value). */
+} de_ui_grid_cell_flags;
+/** Data grid widget. Give the root a DeUiNode with a size (and a DeUiText for the cells' font).
+ * The grid spawns and owns its header, body, row and cell nodes as children. Column i is
+ * described by column_ids[i] (sent back in events), column_titles[i] (a localization id; the
+ * header shows its translation, else the source's header text, else the id's string),
+ * column_widths[i] (reference pixels; 0 shares the free width) and column_flags[i]. */
+typedef struct DeUiDataGrid {
+    u32 row_count;
+    f32 row_height;    /**< Reference pixels; 0 means 28. */
+    f32 header_height; /**< Reference pixels; 0 means row_height. */
+    de_name column_ids[DE_UI_GRID_COLUMN_MAX];
+    de_name column_titles[DE_UI_GRID_COLUMN_MAX];
+    f32 column_widths[DE_UI_GRID_COLUMN_MAX];
+    u32 column_flags[DE_UI_GRID_COLUMN_MAX]; /**< de_ui_grid_column_flags */
+    u32 column_count;                        /**< At most DE_UI_GRID_COLUMN_MAX. */
+    u32 sort_column;                         /**< Shown with `sort`; the app sorts. */
+    u32 sort;                                /**< de_ui_grid_sort */
+    u32 select;                              /**< de_ui_grid_select_flags */
+    bool read_only;                          /**< No cell edits, whatever the columns say. */
+    bool touch_toggle;                       /**< A touch tap toggles its row (needs MULTI). */
+} DeUiDataGrid;
+typedef struct de_ui_data_grid_source {
+    /** Write the text of (row, column) as a NUL-terminated string of at most `capacity` bytes
+     * (DE_UI_GRID_CELL_TEXT_MAX). @return de_ui_grid_cell_flags. Called only for visible cells,
+     * and again only after a rebind or de_ui_data_grid_invalidate(). */
+    u32 (*cell)(void *user, u32 row, u32 column, char *text, u32 capacity);
+    /** Optional header text for `column` when its title has no translation. */
+    void (*header)(void *user, u32 column, char *text, u32 capacity);
+    /** Accept an edit of (row, column). Return DE_OK to accept; any other result rejects it. On
+     * Return the editor then stays open with an error border; on a blur the text is discarded.
+     * NULL makes every cell read-only. */
+    de_result (*commit)(void *user, u32 row, u32 column, de_str text);
+    void *user;
+} de_ui_data_grid_source;
+typedef struct de_ui_data_grid_cell {
+    u32 row, column;
+} de_ui_data_grid_cell;
+typedef struct de_ui_data_grid_range {
+    u32 first, count;
+} de_ui_data_grid_range;
+typedef enum de_ui_grid_select_op {
+    DE_UI_GRID_SET,    /**< Replace the selection with the range. */
+    DE_UI_GRID_ADD,    /**< Add the range. */
+    DE_UI_GRID_REMOVE, /**< Remove the range. */
+    DE_UI_GRID_TOGGLE  /**< Toggle each index of the range. */
+} de_ui_grid_select_op;
+/** Set the data source (copied; `user` is borrowed). NULL clears it and the cells show empty.
+ * The visible cells are read again in the next frame.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `grid` is not a live DeUiDataGrid). */
+DE_API de_result de_ui_data_grid_set_source(de_ui *ui, de_entity grid,
+                                            const de_ui_data_grid_source *source);
+/** Read the visible cells and headers again in the next frame (after the data changed). */
+DE_API void de_ui_data_grid_invalidate(de_ui *ui, de_entity grid);
+/** The cursor cell. @return false (and `*out` zeroed) when `grid` has no rows or columns. */
+DE_API bool de_ui_data_grid_cursor(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out);
+/** Move the cursor (clamped to the grid) and scroll it into view. Does not change the selection.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_ui_data_grid_set_cursor(de_ui *ui, de_entity grid, de_ui_data_grid_cell cell);
+/** Change the row selection by `count` rows from `first` (clamped to row_count). A row change
+ * clears the column selection. Sends DE_UI_EV_SELECT when the selection changes.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT, or DE_ERR_OUT_OF_MEMORY when the result would need
+ *         more than DE_UI_GRID_RANGE_MAX ranges (the selection is then unchanged). */
+DE_API de_result de_ui_data_grid_select_rows(de_ui *ui, de_entity grid, u32 first, u32 count,
+                                             de_ui_grid_select_op op);
+/** Change the column selection, like de_ui_data_grid_select_rows(). Clears the row selection.
+ * @return DE_OK or DE_ERR_INVALID_ARGUMENT. */
+DE_API de_result de_ui_data_grid_select_columns(de_ui *ui, de_entity grid, u32 first, u32 count,
+                                                de_ui_grid_select_op op);
+DE_API void de_ui_data_grid_clear_selection(de_ui *ui, de_entity grid);
+DE_API bool de_ui_data_grid_row_selected(const de_ui *ui, de_entity grid, u32 row);
+DE_API bool de_ui_data_grid_column_selected(const de_ui *ui, de_entity grid, u32 column);
+/** Number of selected rows. */
+DE_API u32 de_ui_data_grid_selected_row_count(const de_ui *ui, de_entity grid);
+/** Copy up to `capacity` selected row ranges, in ascending order, into `out` (may be NULL).
+ * @return the total number of ranges. */
+DE_API u32 de_ui_data_grid_selected_ranges(const de_ui *ui, de_entity grid,
+                                           de_ui_data_grid_range *out, u32 capacity);
+/** The selected columns as a bit set (bit i is column i). */
+DE_API u32 de_ui_data_grid_selected_columns(const de_ui *ui, de_entity grid);
+/** Open the in-place editor on `cell`: move the cursor there, scroll it into view, and focus a
+ * text field seeded with the cell text in the next frame.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT (not a live grid, or the cell is out of range) or
+ *         DE_ERR_UNSUPPORTED (read-only grid, column not editable, or no commit callback). */
+DE_API de_result de_ui_data_grid_begin_edit(de_ui *ui, de_entity grid, de_ui_data_grid_cell cell);
+/** True while an editor is open or pending; `out` (optional) gets its cell. */
+DE_API bool de_ui_data_grid_editing(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out);
+/** Close the editor without committing. */
+DE_API void de_ui_data_grid_cancel_edit(de_ui *ui, de_entity grid);
+/** The sort a click on `column` asks for: ascending, or descending when `column` is already
+ * sorted ascending. A helper for a DE_UI_EV_SORT handler. */
+DE_API de_ui_grid_sort de_ui_data_grid_next_sort(const DeUiDataGrid *grid, u32 column);
+
+/* ---------- Node graph (DENG-932) ----------
+ * A canvas for node-graph editors (PFL-R86): it pans, zooms, draws nodes, ports and bezier edges,
+ * hit-tests them, and turns mouse, touch and pen input into edits (PFL-R85.AC1). The app owns
+ * the graph. It gives the canvas a de_ui_node_graph_source that reports nodes and edges by index,
+ * and it applies each de_ui_graph_edit the canvas sends (it moves, connects, disconnects,
+ * selects or deletes). The canvas holds no copy of the graph. It reads the source every frame,
+ * draws only what is inside its rect, and stores only the view (pan and zoom) in DeUiNodeGraph.
+ *
+ * Coordinates. Graph units are reference pixels at zoom 1. A graph point g is drawn at
+ *   physical = rect.xy + (g - pan) * zoom * ui scale,
+ * where rect is the canvas DeUiNode computed_rect. de_ui_node_graph_to_screen() and
+ * de_ui_node_graph_from_screen() do this mapping. A node is a rect at `position` (its top-left)
+ * with `width` (0 means 160) and a height of a 24-unit header, 20 units for each port row and an
+ * 8-unit footer. Inputs are on the left edge and outputs on the right edge, one per row.
+ *
+ * Input (mouse and pen through the shared pointer route; touch through de_input touch pointer
+ * emulation or de_ui_pointer_inject()):
+ * - Press on a node: select it (Shift adds, Ctrl or Cmd toggles; a press on a selected node keeps
+ *   the selection so a drag moves all of it). Drag: MOVE edits for the selected nodes.
+ * - Drag from an output port, or from an input port with no edge: a wire follows the pointer and
+ *   shows if the port under it can connect (green) or not (red). Release on a valid port: CONNECT.
+ *   Release elsewhere: DROP_WIRE (an app can open a node menu there). Drag from a connected input
+ *   port: DISCONNECT that edge and carry its wire from the output end.
+ * - Press on an edge: select it. Press on empty space: mouse and pen draw a marquee that selects
+ *   the nodes it touches (Shift adds, Ctrl or Cmd toggles); a click without a drag clears the
+ *   selection. A one-finger touch drag on empty space pans instead (or draws the marquee with
+ *   DE_UI_GRAPH_TOUCH_MARQUEE). Space+drag, middle-button drag and right-button drag also pan.
+ * - Two fingers: pinch zooms about their midpoint and the midpoint pans (the graph point under
+ *   the fingers stays under them). It cancels a node move or a wire in progress.
+ * - Wheel zooms about the pointer (DE_UI_GRAPH_WHEEL_PANS: the wheel pans and Ctrl or Cmd+wheel
+ *   zooms, for trackpads).
+ * - Double click or double tap: ACTIVATE. Right click, or a 0.5 s touch hold that does not move:
+ *   CONTEXT. With DE_UI_GRAPH_TOUCH_TOGGLE a tap toggles a node instead of selecting only it.
+ * - Keys while the canvas has focus: Delete or Backspace sends DELETE for the selection, Ctrl+A
+ *   (Cmd+A) selects every node, Escape cancels a drag.
+ * Touch uses larger hit radii for ports and edges than mouse and pen. A touch on a port, node or
+ * edge does the same edit as the mouse, so every edit is reachable by touch and by mouse.
+ *
+ * Drawing is solid quads and anti-aliased line segments, culled to the canvas rect. The canvas
+ * shows less detail when zoomed out (no ports or titles under zoom 0.4, plain node rects under
+ * 0.2) and it keeps under DE_UI_GRAPH_QUAD_BUDGET quads per frame. Edges get two thirds of the
+ * budget, so a very dense graph drops edges before nodes (stats.truncated is then set). Titles are DeUiText children
+ * (at most DE_UI_GRAPH_LABEL_MAX, for the visible nodes) that use the canvas DeUiText style.
+ * Call the functions below on the main thread, outside a running schedule. No call allocates,
+ * except that edits for large selections grow one scratch array. */
+#define DE_UI_GRAPH_NONE 0xFFFFFFFFu
+#define DE_UI_GRAPH_LABEL_MAX 128u
+#define DE_UI_GRAPH_QUAD_BUDGET 24000u
+typedef enum de_ui_graph_flags {
+    DE_UI_GRAPH_READ_ONLY = 1u << 0,     /**< Pan, zoom and select only: no move or wiring. */
+    DE_UI_GRAPH_WHEEL_PANS = 1u << 1,    /**< The wheel pans; Ctrl or Cmd+wheel zooms. */
+    DE_UI_GRAPH_TOUCH_MARQUEE = 1u << 2, /**< A one-finger drag on empty space draws a marquee. */
+    DE_UI_GRAPH_TOUCH_TOGGLE = 1u << 3,  /**< A touch tap toggles a node (a tablet select mode). */
+    DE_UI_GRAPH_NO_GRID = 1u << 4        /**< No background grid. */
+} de_ui_graph_flags;
+/** Node graph canvas. Give it a DeUiNode with a size, and a DeUiText for the title font. The
+ * canvas writes pan and zoom when the user pans or zooms; the app may write them too. */
+typedef struct DeUiNodeGraph {
+    de_vec2 pan;        /**< The graph point at the top-left of the canvas. */
+    f32 zoom;           /**< 0 means 1. Kept in [min_zoom, max_zoom]. */
+    f32 min_zoom;       /**< 0 means 0.1. */
+    f32 max_zoom;       /**< 0 means 4. */
+    f32 grid_spacing;   /**< Graph units between grid lines; 0 means 32. */
+    u32 flags;          /**< de_ui_graph_flags */
+} DeUiNodeGraph;
+typedef enum de_ui_graph_node_flags {
+    DE_UI_GRAPH_NODE_SELECTED = 1u << 0, /**< Drawn selected; drags move it. */
+    DE_UI_GRAPH_NODE_ERROR = 1u << 1     /**< Drawn with an error border. */
+} de_ui_graph_node_flags;
+typedef enum de_ui_graph_edge_flags {
+    DE_UI_GRAPH_EDGE_SELECTED = 1u << 0
+} de_ui_graph_edge_flags;
+typedef struct de_ui_graph_node {
+    de_vec2 position; /**< Top-left, graph units. */
+    f32 width;        /**< Graph units; 0 means 160. */
+    u32 inputs, outputs;
+    de_vec4 color;    /**< Header colour; zero alpha uses the default. */
+    u32 flags;        /**< de_ui_graph_node_flags */
+} de_ui_graph_node;
+/** An edge from output port `from_port` of `from_node` to input port `to_port` of `to_node`. */
+typedef struct de_ui_graph_edge {
+    u32 from_node, from_port, to_node, to_port;
+    de_vec4 color; /**< Zero alpha uses the default. */
+    u32 flags;     /**< de_ui_graph_edge_flags */
+} de_ui_graph_edge;
+typedef enum de_ui_graph_hit_kind {
+    DE_UI_GRAPH_HIT_NONE,
+    DE_UI_GRAPH_HIT_NODE,
+    DE_UI_GRAPH_HIT_INPUT,  /**< Input port `port` of `node`. */
+    DE_UI_GRAPH_HIT_OUTPUT, /**< Output port `port` of `node`. */
+    DE_UI_GRAPH_HIT_EDGE
+} de_ui_graph_hit_kind;
+typedef struct de_ui_graph_hit {
+    u32 kind; /**< de_ui_graph_hit_kind */
+    u32 node, port, edge; /**< DE_UI_GRAPH_NONE when they do not apply. */
+} de_ui_graph_hit;
+typedef enum de_ui_graph_edit_kind {
+    DE_UI_GRAPH_EDIT_SELECT,     /**< Change the selection by `op` with nodes and edges. */
+    DE_UI_GRAPH_EDIT_MOVE,       /**< Move `nodes` by `delta` (`phase` tells the drag stage). */
+    DE_UI_GRAPH_EDIT_CONNECT,    /**< Add `edge` (can_connect accepted it). */
+    DE_UI_GRAPH_EDIT_DISCONNECT, /**< Remove edge `edges[0]` (also in `edge`). */
+    DE_UI_GRAPH_EDIT_DELETE,     /**< Delete `nodes` and `edges` (the selection). */
+    DE_UI_GRAPH_EDIT_DROP_WIRE,  /**< A wire from `edge`'s output (or input) side was released
+                                      on no valid port at `position`. */
+    DE_UI_GRAPH_EDIT_CONTEXT,    /**< Right click or touch hold on `hit` at `position`. */
+    DE_UI_GRAPH_EDIT_ACTIVATE    /**< Double click or double tap on `hit` at `position`. */
+} de_ui_graph_edit_kind;
+typedef enum de_ui_graph_select_op {
+    DE_UI_GRAPH_SELECT_SET,    /**< Select exactly these (none: clear the selection). */
+    DE_UI_GRAPH_SELECT_ADD,
+    DE_UI_GRAPH_SELECT_TOGGLE
+} de_ui_graph_select_op;
+typedef enum de_ui_graph_move_phase {
+    DE_UI_GRAPH_MOVE_BEGIN,  /**< The drag passed the slop; delta is the first step. */
+    DE_UI_GRAPH_MOVE_UPDATE,
+    DE_UI_GRAPH_MOVE_END,    /**< Release; delta is zero. Commit the move (one undo step). */
+    DE_UI_GRAPH_MOVE_CANCEL  /**< Escape, pinch or a lost pointer: move the nodes back by -total. */
+} de_ui_graph_move_phase;
+/** One edit. Arrays are borrowed for the length of the callback. */
+typedef struct de_ui_graph_edit {
+    u32 kind;  /**< de_ui_graph_edit_kind */
+    u32 op;    /**< SELECT: de_ui_graph_select_op */
+    u32 phase; /**< MOVE: de_ui_graph_move_phase */
+    const u32 *nodes;
+    u32 node_count;
+    const u32 *edges;
+    u32 edge_count;
+    de_ui_graph_edge edge; /**< CONNECT, DISCONNECT, DROP_WIRE (the free end is DE_UI_GRAPH_NONE) */
+    de_vec2 delta;         /**< MOVE: graph units since the previous MOVE edit. */
+    de_vec2 total;         /**< MOVE: graph units since BEGIN. */
+    de_vec2 position;      /**< Graph point of the pointer (DROP_WIRE, CONTEXT, ACTIVATE). */
+    de_ui_graph_hit hit;   /**< What was under the pointer (CONTEXT, ACTIVATE). */
+    bool touch;            /**< The edit came from a touch. */
+} de_ui_graph_edit;
+typedef struct de_ui_node_graph_source {
+    u32 (*node_count)(void *user);
+    /** Describe node `index` (0 .. node_count - 1). Later nodes draw on top of earlier ones. */
+    void (*node)(void *user, u32 index, de_ui_graph_node *out);
+    u32 (*edge_count)(void *user); /**< Optional: NULL means no edges. */
+    void (*edge)(void *user, u32 index, de_ui_graph_edge *out);
+    /** Optional: write the title of node `index` (NUL-terminated, at most `capacity` bytes). It is
+     * read when a title label is bound to the node and after de_ui_node_graph_invalidate(). */
+    void (*title)(void *user, u32 index, char *text, u32 capacity);
+    /** Optional: can the proposed edge be added? NULL accepts any output to input of another
+     * node. Called while a wire is over a port, so keep it cheap. */
+    bool (*can_connect)(void *user, const de_ui_graph_edge *edge);
+    /** Optional: apply an edit. Called inside the UI frame; do not destroy the canvas here. */
+    void (*edit)(void *user, const de_ui_graph_edit *edit);
+    void *user;
+} de_ui_node_graph_source;
+/** Counts from the last drawn frame (for tests and tools). */
+typedef struct de_ui_node_graph_stats {
+    u32 visible_nodes, visible_edges, quads, labels;
+    bool truncated; /**< The quad budget cut the frame short. */
+} de_ui_node_graph_stats;
+/** Set the source (copied; `user` is borrowed). NULL clears it. @return DE_OK or
+ * DE_ERR_INVALID_ARGUMENT (NULL `ui`, or `graph` is not a live DeUiNodeGraph). */
+DE_API de_result de_ui_node_graph_set_source(de_ui *ui, de_entity graph,
+                                             const de_ui_node_graph_source *source);
+/** Read the titles again in the next frame. */
+DE_API void de_ui_node_graph_invalidate(de_ui *ui, de_entity graph);
+/** Map a graph point to physical pixels, and back (see the mapping above). */
+DE_API de_vec2 de_ui_node_graph_to_screen(const de_ui *ui, de_entity graph, de_vec2 point);
+DE_API de_vec2 de_ui_node_graph_from_screen(const de_ui *ui, de_entity graph, de_vec2 physical);
+/** Set the zoom (clamped) and keep the graph point under `physical` where it is. */
+DE_API void de_ui_node_graph_zoom_at(de_ui *ui, de_entity graph, de_vec2 physical, f32 zoom);
+/** Pan and zoom so that every node fits in the canvas with `margin` reference pixels around it.
+ * The zoom is not raised above 1. Does nothing without nodes. */
+DE_API void de_ui_node_graph_fit(de_ui *ui, de_entity graph, f32 margin);
+/** Graph-unit rect (x, y, w, h) of `node`, and the graph point of one of its ports. */
+DE_API de_vec4 de_ui_node_graph_node_rect(const de_ui_graph_node *node);
+DE_API de_vec2 de_ui_node_graph_port_position(const de_ui_graph_node *node, bool output, u32 port);
+/** What is under `physical`. Ports win over nodes, nodes over edges; later nodes over earlier.
+ * `touch` uses the larger touch hit radii. */
+DE_API de_ui_graph_hit de_ui_node_graph_hit_test(de_ui *ui, de_entity graph, de_vec2 physical,
+                                                 bool touch);
+/** Send DELETE for the selected nodes and edges (for a touch toolbar). @return the number of
+ * selected items (0: nothing was sent). */
+DE_API u32 de_ui_node_graph_delete_selection(de_ui *ui, de_entity graph);
+/** True while a wire is dragged; `from` (optional) gets its fixed end and `valid` (optional) is
+ * true when it is over a port it can connect to. */
+DE_API bool de_ui_node_graph_wiring(const de_ui *ui, de_entity graph, de_ui_graph_hit *from,
+                                    bool *valid);
+DE_API de_ui_node_graph_stats de_ui_node_graph_last_stats(const de_ui *ui, de_entity graph);
+
+/* ---------- Forms: validation, context menu, sheet, autocomplete (DENG-934) ----------
+ * Four form pieces built on the popup and focus systems. All are headless-testable: they read
+ * the shared pointer route (mouse, touch and injected pointers) and the focus system.
+ */
+
+/** Validation state of a form field. */
+typedef enum de_ui_validation {
+    DE_UI_VALIDATION_NONE,    /**< no state: no border, no message */
+    DE_UI_VALIDATION_VALID,   /**< green border; the message, if any, is shown */
+    DE_UI_VALIDATION_WARNING, /**< amber border and message */
+    DE_UI_VALIDATION_ERROR    /**< red border and message */
+} de_ui_validation;
+
+/** A form field. Put it on the field's container (for example a column that holds a label and a
+ * text input). The UI adds one inline message text node as the container's last child. It shows
+ * `message` (a loc id) when the state is not NONE and the message is set, else it is hidden.
+ * The message node has the style class "ui_field_valid", "ui_field_warning" or
+ * "ui_field_error". The UI draws a state border around `control` (the container when `control`
+ * is null). The app runs the validation itself and writes the result here or with
+ * de_ui_form_field_set(). */
+typedef struct DeUiFormField {
+    u32 state;          /**< de_ui_validation */
+    de_name message;    /**< loc id of the inline message; empty for none */
+    de_entity control;  /**< the control that gets the border; null = the container */
+} DeUiFormField;
+/** Set the state and message of a field, adding DeUiFormField when missing. False when
+ * `entity` is not a UI node or `state` is out of range. */
+DE_API bool de_ui_form_field_set(de_ui *ui, de_entity entity, de_ui_validation state,
+                                 de_name message);
+/** The state of a field; NONE when `entity` has no DeUiFormField. */
+DE_API de_ui_validation de_ui_form_field_get(const de_ui *ui, de_entity entity);
+
+#define DE_UI_MENU_ITEM_MAX 16
+/** A context menu on any UI node. It opens on a right-click over the node, on a long press
+ * (the pointer held still for `hold` seconds), on Shift+F10 or the Menu key while the node has
+ * focus, or with de_ui_context_menu_open(). The menu is a modal popup: focus moves to the first
+ * enabled item and stays in the menu. Up and Down move between items (Home and End go to the
+ * first and last), Return selects, and Escape or a press outside closes it and restores focus.
+ * Choosing an item sends DE_UI_EV_MENU_SELECT and closes the menu. A node with no widget tag
+ * gets the "panel" tag so the pointer can hit it. */
+typedef struct DeUiContextMenu {
+    de_name items[DE_UI_MENU_ITEM_MAX]; /**< item labels (loc ids); also the event action */
+    u32 item_count;
+    u32 disabled; /**< bit i set: item i is shown but cannot be chosen */
+    f32 hold;     /**< long-press time in seconds: 0 = 0.5 s, negative = no long press */
+} DeUiContextMenu;
+/** Open the menu of `target`. `at` is a point in UI pixels (the pointer space); a negative x
+ * places the menu below the target. False when `target` has no items. */
+DE_API bool de_ui_context_menu_open(de_ui *ui, de_entity target, de_vec2 at);
+DE_API void de_ui_context_menu_close(de_ui *ui, de_entity target);
+DE_API bool de_ui_context_menu_is_open(const de_ui *ui, de_entity target);
+
+/** A modal sheet. The DeUiModalSheet node becomes a full-screen modal layer while `open` is true:
+ * it covers the safe area, draws `scrim` behind its children and traps focus in them. Lay out
+ * the sheet panel as a child (for example with justify END for a bottom sheet). Focus moves to
+ * the first focusable child and goes back to the previous focus when the sheet closes. When
+ * `dismissible` is true, Escape and a tap on the scrim (outside every child) set `open` to false
+ * and send DE_UI_EV_DISMISS; when false, only the app closes it. Put the sheet at the top
+ * level or under a parent that does not clip. */
+typedef struct DeUiModalSheet {
+    bool open;
+    bool dismissible;
+    de_vec4 scrim; /**< scrim colour; all zero = translucent black */
+} DeUiModalSheet;
+/** Open or close a sheet. Closing does not send DE_UI_EV_DISMISS. */
+DE_API bool de_ui_modal_sheet_set_open(de_ui *ui, de_entity sheet, bool open);
+
+#define DE_UI_COMPLETE_MAX 8
+#define DE_UI_COMPLETE_TEXT 64
+/** Autocomplete for a text input. Add DeUiAutocomplete to the text input. When the text changes
+ * (DE_UI_EV_CHANGED), give the suggestions with de_ui_autocomplete_set(). A popup below the
+ * input lists them. While it is open and the input has focus, Up and Down move the highlight,
+ * Return accepts the highlighted suggestion (with no highlight, Return submits as usual), and
+ * Escape closes the list. A click or tap on a suggestion accepts it. Accepting replaces the
+ * byte span [start, end) of the text with the suggestion, puts the caret after it, closes the
+ * list and sends DE_UI_EV_COMPLETE, then DE_UI_EV_CHANGED. The list also closes when the input
+ * loses focus. */
+typedef struct DeUiAutocomplete {
+    u32 max_visible; /**< rows shown; 0 = all (at most DE_UI_COMPLETE_MAX) */
+} DeUiAutocomplete;
+/** Replace the suggestions of `input` (UTF-8, each cut to DE_UI_COMPLETE_TEXT - 1 bytes on a
+ * code point boundary, at most DE_UI_COMPLETE_MAX). `start` and `end` are the byte span that
+ * an accepted suggestion replaces; they clamp to the text. A count of 0 closes the list. */
+DE_API bool de_ui_autocomplete_set(de_ui *ui, de_entity input, const de_str *items, u32 count,
+                                   u32 start, u32 end);
+/** The highlighted suggestion, or UINT32_MAX when there is none or the list is closed. */
+DE_API u32 de_ui_autocomplete_highlight(const de_ui *ui, de_entity input);
+
+/* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
+ * The UI routes the mouse (and touch through de_input pointer emulation) by itself each
+ * PreUpdate. A host with its own touch or pen (Apple Pencil) source injects events here instead;
+ * a host that injects touch should turn pointer emulation off so a touch is not routed twice. */
+typedef enum de_ui_pointer_kind {
+    DE_UI_POINTER_MOUSE,
+    DE_UI_POINTER_TOUCH,
+    DE_UI_POINTER_PEN
+} de_ui_pointer_kind;
+typedef enum de_ui_pointer_phase {
+    DE_UI_POINTER_MOVE,
+    DE_UI_POINTER_DOWN,
+    DE_UI_POINTER_UP,
+    DE_UI_POINTER_CANCEL /**< Release without activation; a drag restores its start value. */
+} de_ui_pointer_phase;
+typedef struct de_ui_pointer_input {
+    de_ui_pointer_kind kind;
+    de_ui_pointer_phase phase;
+    de_vec2 position; /**< Window logical points, like de_mouse_position(). */
+    f32 pressure;     /**< 0..1 for a pen; 0 when unknown. Recorded, not used for routing. */
+} de_ui_pointer_input;
+/** Route one pointer event now, as the PreUpdate pointer pass does. While an injected pointer is
+ * down, the PreUpdate mouse pass leaves the capture alone. Main thread, outside a running
+ * schedule. @return true when the UI consumed the event (it hit UI or UI holds the capture). */
+DE_API bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input);
+/** The most recent injected pointer event (kind, phase, position, pressure); zero before any. */
+DE_API de_ui_pointer_input de_ui_pointer_last(const de_ui *ui);
 
 /** UI action context policy. NONE releases the context; NON_MODAL passes bindings through;
  * MODAL consumes bound inputs. A visible modal popup temporarily enforces MODAL. */

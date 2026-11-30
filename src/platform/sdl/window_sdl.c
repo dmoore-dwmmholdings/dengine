@@ -80,6 +80,12 @@ static de_result de__apply_mode(SDL_Window *win, de_window_mode mode) {
     return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "window: bad mode %d", (int)mode);
 }
 
+static void de__init_orientation(de__platform_sdl_state *st, de__platform_sdl_window *s,
+                                 u32 orientations);
+#if defined(SDL_PLATFORM_IOS)
+static void de__orientation_hint(u32 mask);
+#endif
+
 de_result de_window_create(const de_window_desc *desc, de_window *out) {
     static const de_window_desc defaults = {0};
     if (!out)
@@ -95,6 +101,9 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
         return DE_FAIL(DE_ERR_UNSUPPORTED, "de_window_create: headless platform");
     if ((u32)desc->mode > (u32)DE_WINDOW_FULLSCREEN)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_create: bad mode %d", (int)desc->mode);
+    if (desc->orientations & ~(u32)DE_ORIENTATIONS_ALL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_create: bad orientations %#x",
+                       desc->orientations);
 
     u32 slot = DE_WINDOW_MAX;
     for (u32 i = 0; i < DE_WINDOW_MAX; i++) {
@@ -123,10 +132,19 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
         flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (desc->hidden)
         flags |= SDL_WINDOW_HIDDEN;
+#if defined(SDL_PLATFORM_IOS)
+    /* iOS and iPadOS (DENG-886): one window that fills the screen, at the screen's native scale
+     * (@2x, @3x) so the drawable has every pixel. The status bar is hidden until
+     * de_window_set_status_bar() (DENG-888). The requested size and mode are ignored. */
+    flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+#endif
     de_result sr = de__platform_sdl_surface_flags(st, desc->surface, &flags); /* DENG-250 */
     if (sr != DE_OK)
         return DE_FAIL_WRAP(sr, "de_window_create: surface");
 
+#if defined(SDL_PLATFORM_IOS)
+    de__orientation_hint(desc->orientations); /* DENG-888; defined below */
+#endif
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_window_create: %s", SDL_GetError());
@@ -145,7 +163,7 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
     if (!win)
         return DE_FAIL(DE_ERR_INTERNAL, "de_window_create: SDL_CreateWindow: %s", SDL_GetError());
 
-    if (desc->mode != DE_WINDOW_WINDOWED) {
+    if (desc->mode != DE_WINDOW_WINDOWED && !DE__PLATFORM_SDL_MOBILE) {
         de_result r = de__apply_mode(win, desc->mode);
         if (r != DE_OK) {
             SDL_DestroyWindow(win);
@@ -162,6 +180,7 @@ de_result de_window_create(const de_window_desc *desc, de_window *out) {
     s->minimized = false;
     s->surface = desc->surface;
     s->metal_view = NULL;
+    de__init_orientation(st, s, desc->orientations); /* DENG-888 */
     *out = de__make_handle(slot, s->gen);
     return DE_OK;
 }
@@ -261,4 +280,214 @@ de_display_info de_window_display(de_window w) {
     if (id)
         de__platform_sdl_display_fill(st, id, s->sdl, &info);
     return info;
+}
+
+de_window_insets de_window_safe_area_points(de_window w) {
+    de__platform_sdl_window *slot = de__slot(de__platform_sdl_get(), w);
+    if (!slot)
+        return (de_window_insets){0};
+    SDL_Rect safe;
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSize(slot->sdl, &width, &height) || width <= 0 || height <= 0 ||
+        !SDL_GetWindowSafeArea(slot->sdl, &safe))
+        return (de_window_insets){0};
+    int right = width - safe.x - safe.w, bottom = height - safe.y - safe.h;
+    return (de_window_insets){safe.x > 0 ? (u32)safe.x : 0u, safe.y > 0 ? (u32)safe.y : 0u,
+                              right > 0 ? (u32)right : 0u, bottom > 0 ? (u32)bottom : 0u};
+}
+
+/* ---------- Orientation and system UI (DENG-888) ---------- */
+
+void de__platform_sdl_set_orientation_hook(de__platform_sdl_orientation_hook fn, void *user) {
+    de__platform_sdl_state *st = de__platform_sdl_get();
+    if (!st)
+        return;
+    DE__PLATFORM_SDL_ASSERT_MAIN(st);
+    st->orientation_hook = fn;
+    st->orientation_hook_user = fn ? user : NULL;
+}
+
+de_orientation de__platform_sdl_query_orientation(const de__platform_sdl_state *st,
+                                                  SDL_Window *win) {
+    if (st->orientation_hook)
+        return st->orientation_hook(win, st->orientation_hook_user);
+#if defined(SDL_PLATFORM_IOS)
+    return de__platform_sdl_uikit_orientation(win);
+#else
+    return DE_ORIENTATION_UNKNOWN;
+#endif
+}
+
+u32 de__platform_sdl_orientation_events(de__platform_sdl_state *st, de_app_event *events,
+                                        u32 max, bool drop) {
+    u32 n = 0;
+    for (u32 i = 0; i < DE_WINDOW_MAX; i++) {
+        de__platform_sdl_window *s = &st->windows[i];
+        if (!s->sdl)
+            continue;
+        const de_orientation now = de__platform_sdl_query_orientation(st, s->sdl);
+        if (now == s->orientation)
+            continue;
+        if (!drop) {
+            if (n == max)
+                break; /* the rest are found again by the next pump */
+            de_app_event *ev = &events[n++];
+            memset(ev, 0, sizeof *ev);
+            ev->kind = DE_EV_WINDOW_ORIENTATION;
+            ev->window = de__make_handle(i, s->gen);
+            ev->a = (u32)now;
+            ev->b = (u32)s->orientation;
+        }
+        s->orientation = now;
+    }
+    return n;
+}
+
+#if defined(SDL_PLATFORM_IOS)
+/* Sets SDL_HINT_ORIENTATIONS from `mask` (0 = all four, which SDL limits to the bundle's
+ * list). SDL reads the hint each time UIKit asks the view controller; the hint is global,
+ * which matches iOS's one window. */
+static void de__orientation_hint(u32 mask) {
+    static const struct {
+        de_orientation o;
+        const char *name;
+    } k_names[] = {{DE_ORIENTATION_LANDSCAPE_LEFT, "LandscapeLeft"},
+                   {DE_ORIENTATION_LANDSCAPE_RIGHT, "LandscapeRight"},
+                   {DE_ORIENTATION_PORTRAIT, "Portrait"},
+                   {DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN, "PortraitUpsideDown"}};
+    char names[96] = "";
+    if (mask == 0)
+        mask = DE_ORIENTATIONS_ALL;
+    for (u32 i = 0; i < (u32)(sizeof k_names / sizeof k_names[0]); i++) {
+        if (!(mask & DE_ORIENTATION_BIT(k_names[i].o)))
+            continue;
+        if (names[0])
+            SDL_strlcat(names, " ", sizeof names);
+        SDL_strlcat(names, k_names[i].name, sizeof names);
+    }
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, names);
+}
+#endif
+
+/* Gives the window's mask to the OS, which rotates when the current orientation is no longer
+ * allowed. Desktop: nothing to do. */
+static void de__apply_orientations(de__platform_sdl_window *s) {
+#if defined(SDL_PLATFORM_IOS)
+    de__orientation_hint(s->orientations);
+    de__platform_sdl_uikit_orientations_changed(s->sdl, s->orientations);
+#else
+    (void)s;
+#endif
+}
+
+/* Called by de_window_create() once the slot is filled. */
+static void de__init_orientation(de__platform_sdl_state *st, de__platform_sdl_window *s,
+                                 u32 orientations) {
+    s->orientations = orientations & DE_ORIENTATIONS_ALL;
+    s->orientations_unlocked = 0;
+    s->orientation_locked = false;
+    s->home_indicator = DE_HOME_INDICATOR_DEFAULT;
+    s->status_bar = false;
+    s->orientation = de__platform_sdl_query_orientation(st, s->sdl);
+    /* The hint was set before SDL created the window (its first size uses it); now rotate if
+     * the launch orientation is not allowed. */
+    if (s->orientations)
+        de__apply_orientations(s);
+}
+
+de_orientation de_window_orientation(de_window w) {
+    de__platform_sdl_state *st = de__platform_sdl_get();
+    de__platform_sdl_window *s = de__slot(st, w);
+    return s ? de__platform_sdl_query_orientation(st, s->sdl) : DE_ORIENTATION_UNKNOWN;
+}
+
+de_result de_window_set_orientations(de_window w, u32 mask) {
+    de__platform_sdl_window *s = de__slot(de__platform_sdl_get(), w);
+    if (!s)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_set_orientations: stale window %#x",
+                       w.id);
+    if (mask & ~(u32)DE_ORIENTATIONS_ALL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_set_orientations: bad mask %#x",
+                       mask);
+    s->orientations = mask;
+    s->orientation_locked = false;
+    s->orientations_unlocked = 0;
+    de__apply_orientations(s);
+    return DE_OK;
+}
+
+u32 de_window_get_orientations(de_window w) {
+    de__platform_sdl_window *s = de__slot(de__platform_sdl_get(), w);
+    return s ? s->orientations : 0u;
+}
+
+de_result de_window_lock_orientation(de_window w, bool lock) {
+    de__platform_sdl_state *st = de__platform_sdl_get();
+    de__platform_sdl_window *s = de__slot(st, w);
+    if (!s)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_lock_orientation: stale window %#x",
+                       w.id);
+    if (lock == s->orientation_locked)
+        return DE_OK;
+    if (lock) {
+        const de_orientation now = de__platform_sdl_query_orientation(st, s->sdl);
+        if (now == DE_ORIENTATION_UNKNOWN)
+            return DE_FAIL(DE_ERR_UNSUPPORTED,
+                           "de_window_lock_orientation: the window has no orientation");
+        s->orientations_unlocked = s->orientations;
+        s->orientations = DE_ORIENTATION_BIT(now);
+        s->orientation_locked = true;
+    } else {
+        s->orientations = s->orientations_unlocked;
+        s->orientations_unlocked = 0;
+        s->orientation_locked = false;
+    }
+    de__apply_orientations(s);
+    return DE_OK;
+}
+
+bool de_window_orientation_locked(de_window w) {
+    de__platform_sdl_window *s = de__slot(de__platform_sdl_get(), w);
+    return s && s->orientation_locked;
+}
+
+de_result de_window_set_home_indicator(de_window w, de_home_indicator mode) {
+    de__platform_sdl_window *s = de__slot(de__platform_sdl_get(), w);
+    if (!s)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_set_home_indicator: stale window %#x",
+                       w.id);
+    if ((u32)mode > (u32)DE_HOME_INDICATOR_DEFER_GESTURES)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_set_home_indicator: bad mode %d",
+                       (int)mode);
+    s->home_indicator = mode;
+#if defined(SDL_PLATFORM_IOS)
+    /* SDL's view controller watches the hint: "0" shown, "1" auto-hide, "2" defer gestures. */
+    static const char *const k_values[] = {NULL, "0", "1", "2"};
+    if (k_values[mode])
+        SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, k_values[mode]);
+    else
+        SDL_ResetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR);
+#endif
+    return DE_OK;
+}
+
+de_result de_window_set_status_bar(de_window w, bool visible) {
+    de__platform_sdl_window *s = de__slot(de__platform_sdl_get(), w);
+    if (!s)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_window_set_status_bar: stale window %#x",
+                       w.id);
+#if defined(SDL_PLATFORM_IOS)
+    /* SDL hides the status bar while the window is fullscreen or borderless. The window keeps
+     * filling the screen either way; a visible bar only adds to the top safe-area inset. */
+    if (visible != s->status_bar) {
+        bool ok = visible ? SDL_SetWindowFullscreen(s->sdl, false) &&
+                                SDL_SetWindowBordered(s->sdl, true)
+                          : SDL_SetWindowBordered(s->sdl, false) &&
+                                SDL_SetWindowFullscreen(s->sdl, true);
+        if (!ok)
+            return DE_FAIL(DE_ERR_INTERNAL, "de_window_set_status_bar: %s", SDL_GetError());
+    }
+#endif
+    s->status_bar = visible;
+    return DE_OK;
 }

@@ -14,6 +14,7 @@
 #include <dengine/de_memory.h>
 
 #include "core/de_compiler.h"
+#include "core/mem_internal.h"
 #include "core/vmem.h"
 #include "platform/de_atomic.h"
 
@@ -22,14 +23,21 @@
 #include <string.h>
 
 #define DE__KIB ((size_t)1 << 10)
+#define DE__MIB ((size_t)1 << 20)
 #define DE__GIB ((size_t)1 << 30)
 
 /* The defaults of de_arena_desc. 64 GiB of address space per arena is cheap on 64-bit hosts
- * (macOS arm64 and x86-64 Windows/Linux give user space 128 TiB). */
+ * (macOS arm64 and x86-64 Windows/Linux give user space 128 TiB). iOS caps the address space of
+ * a process (no extended-virtual-addressing entitlement), so an arena asks for 1 GiB there. */
+#if DE__VMEM_ADDRESS_CAPPED
+#define DE__ARENA_DEFAULT_RESERVE DE__GIB
+#else
 #define DE__ARENA_DEFAULT_RESERVE ((size_t)64 * DE__GIB)
+#endif
 #define DE__ARENA_DEFAULT_COMMIT  ((size_t)64 * DE__KIB)
-/* Reservations larger than this are halved on failure down to this size. */
-#define DE__ARENA_MIN_FALLBACK  DE__GIB
+/* Reservations larger than this are halved on failure down to this size (a request below it is
+ * not halved). */
+#define DE__ARENA_MIN_FALLBACK  ((size_t)64 * DE__MIB)
 #define DE__ARENA_DEFAULT_ALIGN 16u
 #define DE__ARENA_NAME_MAX      32
 
@@ -70,19 +78,11 @@ static void de__debug_fill(void *p, int byte, size_t n) {
 
 /* ---- Creation ---------------------------------------------------------------------------- */
 
-/* Logs the first reservation fallback of the process (DENG-150's logger is not available to
- * core yet, so this goes to stderr). */
-static void de__log_fallback_once(size_t wanted, size_t got) {
-    static de_atomic_u32 logged = DE_ATOMIC_INIT(0);
-    if (de_atomic_exchange_u32(&logged, 1, DE_ATOMIC_RELAXED) != 0)
-        return;
-    fprintf(stderr,
-            "dengine: arena reservation of %zu MiB failed; using %zu MiB (logged once per "
-            "process)\n",
-            wanted >> 20, got >> 20);
+de_result de_arena_create(const de_arena_desc *desc, de_arena **out) {
+    return de__arena_create_min(desc, DE__ARENA_MIN_FALLBACK, out);
 }
 
-de_result de_arena_create(const de_arena_desc *desc, de_arena **out) {
+de_result de__arena_create_min(const de_arena_desc *desc, size_t min_reserve, de_arena **out) {
     if (out == NULL)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_arena_create: out is NULL");
     *out = NULL;
@@ -103,19 +103,14 @@ de_result de_arena_create(const de_arena_desc *desc, de_arena **out) {
     if (want < step)
         want = de__align_up(step, gran);
 
-    size_t size = want;
-    u8 *base = (u8 *)de__vmem_reserve(size);
-    while (base == NULL && size > DE__ARENA_MIN_FALLBACK) {
-        size = de__align_up(size / 2, gran);
-        if (size < DE__ARENA_MIN_FALLBACK)
-            size = DE__ARENA_MIN_FALLBACK;
-        base = (u8 *)de__vmem_reserve(size);
-    }
+    size_t size = 0;
+    /* Never below one commit step, or the header page would not fit. */
+    min_reserve = de__align_up(min_reserve > step ? min_reserve : step, gran);
+    u8 *base =
+        (u8 *)de__vmem_reserve_fallback(d.name ? d.name : "arena", want, min_reserve, &size);
     if (base == NULL)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_arena_create(%s): cannot reserve %zu bytes",
                        d.name ? d.name : "arena", want);
-    if (size != want)
-        de__log_fallback_once(want, size);
 
     const size_t first = step < size ? step : size;
     if (!de__vmem_commit(base, first)) {

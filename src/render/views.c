@@ -141,6 +141,8 @@ typedef struct de__views {
     u32 last_order_count;
     de__composite *composite;
     de__pixel *pixel;
+    de_window_insets test_safe; /**< DENG-917 de__views_test_safe_area (lock) */
+    bool test_safe_set;
     u32 out_w, out_h;
     de_gpu_format out_format;
     /* The view whose graph is being built (de_view_color, de_view_size). */
@@ -457,6 +459,27 @@ void de_view_set_max_fps(de_renderer *r, de_view v, u32 fps) {
     if (m != NULL)
         m->max_fps = fps > 240 ? 240 : fps;
     de_mutex_unlock(&vs->lock);
+}
+
+de_result de_view_set_viewport(de_renderer *r, de_view v, const f32 viewport[4]) {
+    de__views *vs = views_of(r);
+    if (vs == NULL || viewport == NULL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_view_set_viewport: NULL %s",
+                       vs == NULL ? "renderer" : "viewport");
+    f32 vp[4];
+    if (!viewport_ok(viewport, vp))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_view_set_viewport: viewport (%g, %g, %g, %g) is not a rectangle "
+                       "inside 0..1 (all zero = the whole target)",
+                       (double)viewport[0], (double)viewport[1], (double)viewport[2],
+                       (double)viewport[3]);
+    de_mutex_lock(&vs->lock);
+    view_main *m = main_of(vs, v);
+    if (m != NULL)
+        memcpy(m->viewport, vp, sizeof m->viewport);
+    de_mutex_unlock(&vs->lock);
+    return m != NULL ? DE_OK
+                     : DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_view_set_viewport: stale view handle");
 }
 
 void de_view_set_paused(de_renderer *r, de_view v, bool paused) {
@@ -894,6 +917,28 @@ static void camera_metadata(de_renderer *r, const de__render_world_frame *world,
         vf->view_proj = de_m4_mul(&vf->proj, &vf->view_matrix);
     }
 }
+/* DENG-917: under vs->lock, after the pixel-art sizes are set. Only swapchain views have insets. */
+static void pixel_safe_area(de_renderer *r, const de__views *vs, const view_main *m, u32 tw,
+                            u32 th, de__view_frame *vf) {
+    if (!m->pixel_art || !m->pixel.fit_safe_area || m->target.id)
+        return;
+    de_window_insets in = {0};
+    if (vs->test_safe_set)
+        in = vs->test_safe;
+    else if (r->window.id)
+        in = de_window_safe_area(r->window);
+    vf->pixel_safe_area = true;
+    (void)de__pixel_safe_rect(vf->viewport_px, tw, th, in, vf->pixel_safe);
+}
+void de__views_test_safe_area(de_renderer *r, const de_window_insets *insets) {
+    de__views *vs = r != NULL ? r->views : NULL;
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    vs->test_safe_set = insets != NULL;
+    vs->test_safe = insets != NULL ? *insets : (de_window_insets){0};
+    de_mutex_unlock(&vs->lock);
+}
 static de_view_frame_info metadata(const de__view_frame *vf) {
     de_view_frame_info out = {.view = vf->view,
                               .frame_index = vf->frame_index,
@@ -921,6 +966,9 @@ static de_view_frame_info metadata(const de__view_frame *vf) {
         de__pixel_layout fit = de__pixel_layout_make(
             out.pixel.internal_width, out.pixel.internal_height, out.output_width,
             out.output_height, out.pixel.integer_scale_only);
+        if (vf->pixel_safe_area)
+            fit = de__pixel_layout_in(out.pixel.internal_width, out.pixel.internal_height,
+                                      vf->pixel_safe, out.pixel.integer_scale_only);
         out.content_px = (de_vec4){fit.x, fit.y, fit.width, fit.height};
     }
     return out;
@@ -990,6 +1038,7 @@ void de__views_freeze(de_renderer *r, de__render_world_frame *world) {
             vf.output_width = vf.viewport_px[2];
             vf.output_height = vf.viewport_px[3];
         }
+        pixel_safe_area(r, vs, m, tw, th, &vf);
         camera_metadata(r, world, cam, &vf);
         u32 at = world->frozen_view_count++;
         world->frozen_views[at] = metadata(&vf);
@@ -1057,6 +1106,7 @@ bool de_view_layout_info(de_renderer *r, de_view view, de_view_frame_info *out) 
         vf.output_width = vf.viewport_px[2];
         vf.output_height = vf.viewport_px[3];
     }
+    pixel_safe_area(r, vs, m, width, height, &vf);
     *out = metadata(&vf);
     out->frame_index = UINT64_MAX;
     out->ring_index = UINT32_MAX;
@@ -1332,6 +1382,11 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
         vf.proj = frozen->projection;
         vf.view_proj = frozen->view_projection;
         vf.pixel_residual = frozen->pixel_residual;
+        if (vf.pixel_art && frozen->pixel_art && frozen->pixel.fit_safe_area &&
+            !DE_HANDLE_VALID(s->copy.target)) {
+            vf.pixel_safe_area = true;
+            vf.pixel_content = frozen->content_px;
+        }
     }
     vf.prev_view_proj = s->has_prev ? s->prev_view_proj : vf.view_proj;
     vf.unjittered_proj = vf.proj;

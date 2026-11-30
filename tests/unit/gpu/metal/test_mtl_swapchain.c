@@ -472,3 +472,50 @@ TEST_F(mtl, swapchain_resize_render_thread_without_runloop, sc_fx) {
     EXPECT_EQ(de_thread_join(thread), 0);
     EXPECT_EQ(c.rendered, 8u);
 }
+
+/* DENG-888: iPad multitasking resizes the window to arbitrary sizes (Split View 1/3, 1/2, 2/3,
+ * Slide Over, Stage Manager, rotation). Each size, odd ones too, must give images at the
+ * window's new pixel size and present; the swapchain never breaks. */
+TEST_F(mtl, swapchain_multitasking_resizes, sc_fx) {
+#if !defined(DE_MTL_TEST_SDL)
+    SKIP("needs the SDL window to resize");
+#else
+    f->sc = de_gpu_swapchain_create(f->d, &(de_gpu_swapchain_desc){.window = f->window});
+    if (!DE_HANDLE_VALID(f->sc) && de_error_last() &&
+        de_error_last()->result == DE_ERR_UNSUPPORTED) {
+        snprintf(f->skip, sizeof f->skip, "cannot present: %s", errchain(f->err, sizeof f->err));
+        SKIP(f->skip);
+    }
+    ASSERT_TRUE(DE_HANDLE_VALID(f->sc));
+    SDL_Window *sw = (SDL_Window *)de_window_native(f->window).sdl_window;
+    ASSERT_TRUE(sw != NULL);
+    /* Points, scaled from an 11-inch iPad (1180x820): full, 1/2, 1/3, 2/3, portrait, Slide
+     * Over, an odd Stage Manager size, and full again. */
+    static const int k_sizes[][2] = {{590, 410}, {295, 410}, {196, 410}, {393, 410},
+                                     {410, 590}, {160, 410}, {333, 217}, {590, 410}};
+    de_gpu_texture img = {0};
+    for (u32 i = 0; i < sizeof k_sizes / sizeof k_sizes[0]; ++i) {
+        EXPECT_TRUE(SDL_SetWindowSize(sw, k_sizes[i][0], k_sizes[i][1]));
+        SDL_SyncWindow(sw);
+        de_platform_pump(NULL, 0);
+        u32 pw = 0, ph = 0;
+        de_window_size_pixels(f->window, &pw, &ph);
+        ASSERT_TRUE(pw > 0 && ph > 0);
+        ASSERT_EQ(de_gpu_swapchain_resize(f->d, f->sc, pw, ph), DE_OK);
+        /* The next image has the new size (the first frame below presents it). */
+        ASSERT_EQ(de_gpu_swapchain_acquire(f->d, f->sc, &img), DE_OK);
+        u32 iw = 0, ih = 0;
+        image_size(f->d, img, &iw, &ih);
+        EXPECT_EQ(iw, pw);
+        EXPECT_EQ(ih, ph);
+        u32 presented = 0;
+        for (u32 n = 0; n < 4; ++n)
+            presented += plain_frame(f, n, &img) ? 1u : 0u;
+        EXPECT_GE(presented, 3u);
+        de_test_mtl_layer li = layer_info(f);
+        EXPECT_EQ((u32)li.drawable_w, pw);
+        EXPECT_EQ((u32)li.drawable_h, ph);
+    }
+    de_gpu_wait_idle(f->d);
+#endif
+}

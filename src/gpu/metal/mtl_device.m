@@ -19,6 +19,22 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <pthread.h> /* pthread_main_np (DENG-919) */
+#endif
+
+/* Every Metal device, in device_create's `adapter` order. iOS and iPadOS have one GPU and no
+ * MTLCopyAllDevices before iOS 18 (the floor is 17.0), so the list is the system default. */
+static NSArray<id<MTLDevice>> *mtl_all_devices(void) {
+#if TARGET_OS_OSX
+    return MTLCopyAllDevices();
+#else
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev ? @[ dev ] : @[];
+#endif
+}
+
 
 static const char *const k_queue_names[DE_QUEUE_COUNT_] = {"graphics", "compute", "copy"};
 
@@ -58,7 +74,32 @@ static void device_release(de_gpu_device *d) {
     de_mutex_destroy(&m->size_lock);
     de_mutex_destroy(&m->library_lock);
     de_mutex_destroy(&m->archive_lock);
+    de_mutex_destroy(&m->archive_save_lock);
 }
+
+#if TARGET_OS_IPHONE
+/* DENG-919: renderer creation compiles its pipelines on the main thread inside UIKit's run loop
+ * (SDL calls the game's main from the app delegate), and iOS ends an app whose run loop does not
+ * turn for about 5 s ("App Exit Runloop Hang"). de_gpu_pipeline_create calls this between
+ * pipelines on the device's thread at most every OWNER_YIELD_NS. It turns the run loop the way
+ * SDL's event pump does (tracking mode, then default mode, until no source is handled); UIKit
+ * input and lifecycle events go to SDL's queue as during a frame. */
+#define OWNER_YIELD_NS (50ull * 1000ull * 1000ull)
+
+static void mtl_turn_run_loop(void *user) {
+    (void)user;
+    if (!pthread_main_np())
+        return;
+    @autoreleasepool {
+        /* UIKit's UITrackingRunLoopMode by its value: the backend does not link UIKit. */
+        const CFStringRef modes[2] = {CFSTR("UITrackingRunLoopMode"), kCFRunLoopDefaultMode};
+        for (u32 m = 0; m < 2; ++m)
+            for (u32 i = 0; i < 64; ++i)
+                if (CFRunLoopRunInMode(modes[m], 0.000002, TRUE) != kCFRunLoopRunHandledSource)
+                    break;
+    }
+}
+#endif
 
 static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *desc,
                                    de_gpu_caps *caps) {
@@ -68,6 +109,8 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
     de_mutex_init(&m->size_lock);
     de_mutex_init(&m->library_lock);
     de_mutex_init(&m->archive_lock);
+    de_mutex_init(&m->archive_save_lock); /* DENG-920 */
+    de_atomic_init_u32(&m->archive_save_queued, 0);
     de_result r = DE_OK;
     @autoreleasepool {
         id<MTLDevice> dev = nil;
@@ -76,7 +119,7 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
             if (dev == nil)
                 r = DE_FAIL(DE_ERR_UNSUPPORTED, "metal: this machine has no Metal device");
         } else {
-            NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+            NSArray<id<MTLDevice>> *all = mtl_all_devices();
             if (desc->adapter <= all.count)
                 dev = all[desc->adapter - 1];
             else
@@ -114,6 +157,10 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
             r = de__mtl_residency_init(d);
         if (r == DE_OK)
             de__mtl_archive_open(d, desc); /* DENG-325: never fails */
+#if TARGET_OS_IPHONE
+        if (r == DE_OK)
+            de__gpu_set_owner_yield(d, mtl_turn_run_loop, NULL, OWNER_YIELD_NS); /* DENG-919 */
+#endif
         if (r == DE_OK)
             r = de__mtl_errors_init(d, desc); /* DENG-328 */
     }
@@ -178,7 +225,7 @@ static void mtl_wait_idle(de_gpu_device *d) {
  * de__mtl_caps_fill reports for the same device. */
 static de_result mtl_enumerate_adapters(de_gpu_adapter_info *out, u32 cap, u32 *count) {
     @autoreleasepool {
-        NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+        NSArray<id<MTLDevice>> *all = mtl_all_devices();
         const u32 total = (u32)all.count;
         for (u32 i = 0; i < total && i < cap; ++i) {
             id<MTLDevice> dev = all[i];
@@ -193,8 +240,12 @@ static de_result mtl_enumerate_adapters(de_gpu_adapter_info *out, u32 cap, u32 *
             o->shared_memory = c.shared_memory;
             /* Apple silicon has unified memory; an Intel Mac's integrated GPU is the low-power
              * one; anything else (built-in or eGPU) has its own memory. */
+#if TARGET_OS_OSX
             o->type = dev.hasUnifiedMemory || dev.lowPower ? DE_GPU_ADAPTER_INTEGRATED
                                                            : DE_GPU_ADAPTER_DISCRETE;
+#else
+            o->type = DE_GPU_ADAPTER_INTEGRATED; /* iOS: always the SoC GPU */
+#endif
         }
         *count = total;
     }
@@ -219,6 +270,7 @@ const de__gpu_backend_vtable de__gpu_metal_vtable = {
     .device_create = mtl_device_create,
     .device_destroy = mtl_device_destroy,
     .wait_idle = mtl_wait_idle,
+    .pipeline_cache_save = de__mtl_archive_save_request, /* DENG-920 */
     .buffer_create = de__mtl_buffer_create,
     .buffer_destroy = de__mtl_buffer_destroy,
     .texture_create = de__mtl_texture_create,

@@ -445,6 +445,83 @@ TEST_F(window, pump_window_and_app_events, plat_fx) {
     de_window_destroy(w);
 }
 
+/* DENG-886: SDL's mobile lifecycle events become DE_EV_APP_BACKGROUND / DE_EV_APP_TERMINATING.
+ * UIKit sends them on iOS; pushed here so the mapping is checked on every platform. */
+TEST_F(window, pump_app_lifecycle_events, plat_fx) {
+    (void)f;
+    drain();
+    static const Uint32 k_types[] = {SDL_EVENT_WILL_ENTER_BACKGROUND,
+                                     SDL_EVENT_DID_ENTER_BACKGROUND,
+                                     SDL_EVENT_WILL_ENTER_FOREGROUND,
+                                     SDL_EVENT_DID_ENTER_FOREGROUND, SDL_EVENT_TERMINATING};
+    for (u32 i = 0; i < (u32)(sizeof k_types / sizeof k_types[0]); i++) {
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = k_types[i];
+        ASSERT_TRUE(SDL_PushEvent(&e));
+    }
+    de_app_event ev[8];
+    u32 n = de_platform_pump(ev, 8);
+    ASSERT_EQ(n, 3u); /* the "did enter background" and "will enter foreground" halves drop */
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[0].a, 1u);
+    EXPECT_EQ(ev[1].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[1].a, 0u);
+    EXPECT_EQ(ev[2].kind, DE_EV_APP_TERMINATING);
+    EXPECT_EQ(ev[0].window.id, 0u);
+}
+
+/* DENG-886: the app-event callback sees lifecycle events synchronously, from the OS callback
+ * (SDL's event watch), and the pump does not return the events it handled. */
+static de_app_event g_cb_events[8];
+static u32 g_cb_count;
+static bool g_cb_handle;
+static bool record_app_event(const de_app_event *ev, void *user) {
+    *(u32 *)user += 1;
+    if (g_cb_count < 8)
+        g_cb_events[g_cb_count++] = *ev;
+    return g_cb_handle;
+}
+
+TEST_F(window, app_event_callback, plat_fx) {
+    (void)f;
+    drain();
+    u32 calls = 0;
+    g_cb_count = 0;
+    g_cb_handle = true;
+    de_platform_set_app_event_callback(record_app_event, &calls);
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 1u); /* before any pump */
+    e.type = SDL_EVENT_LOW_MEMORY;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    ASSERT_EQ(g_cb_count, 2u);
+    EXPECT_EQ(g_cb_events[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(g_cb_events[0].a, 1u);
+    EXPECT_EQ(g_cb_events[1].kind, DE_EV_LOW_MEMORY);
+    de_app_event ev[8];
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u); /* handled: not returned again */
+
+    /* A callback that declines leaves the event to the pump. */
+    g_cb_handle = false;
+    e.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 3u);
+    ASSERT_EQ(de_platform_pump(ev, 8), 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_BACKGROUND);
+    EXPECT_EQ(ev[0].a, 0u);
+
+    /* Without a callback, nothing is called. */
+    de_platform_set_app_event_callback(NULL, NULL);
+    e.type = SDL_EVENT_TERMINATING;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    EXPECT_EQ(calls, 3u);
+    ASSERT_EQ(de_platform_pump(ev, 8), 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_APP_TERMINATING);
+}
+
 static u32 g_hook_calls;
 static void count_hook(const SDL_Event *ev, void *user) {
     (void)ev;
@@ -485,6 +562,217 @@ TEST_F(window, input_hook_routing, plat_fx) {
     EXPECT_EQ(raw[0].kind, DE_RAW_MOUSE_MOVE);
 }
 
+/* ---------- safe area, orientation, system UI (DENG-888) ---------- */
+
+/* SDL's UIKit backend calls this internal function from safeAreaInsetsDidChange. SDL is linked
+ * statically, so the test calls it to fake a notch on desktop. */
+extern bool SDL_SetWindowSafeAreaInsets(SDL_Window *window, int left, int right, int top,
+                                        int bottom);
+
+TEST_F(window, safe_area_points_pixels_event, plat_fx) {
+    (void)f;
+    de_window w = open_hidden(400, 300, true);
+    drain();
+    /* A desktop window starts with no insets. */
+    de_window_insets z = de_window_safe_area(w), zp = de_window_safe_area_points(w);
+    EXPECT_EQ(z.left + z.top + z.right + z.bottom, 0u);
+    EXPECT_EQ(zp.left + zp.top + zp.right + zp.bottom, 0u);
+
+    SDL_Window *sw = de__platform_sdl_window_get(w);
+    ASSERT_TRUE(sw != NULL);
+    ASSERT_TRUE(SDL_SetWindowSafeAreaInsets(sw, 10, 20, 30, 40));
+    de_app_event ev[8];
+    u32 n = de_platform_pump(ev, 8);
+    bool seen = false;
+    for (u32 i = 0; i < n; i++)
+        if (ev[i].kind == DE_EV_WINDOW_SAFE_AREA && ev[i].window.id == w.id)
+            seen = true;
+    EXPECT_TRUE(seen);
+
+    de_window_insets p = de_window_safe_area_points(w);
+    EXPECT_EQ(p.left, 10u);
+    EXPECT_EQ(p.right, 20u);
+    EXPECT_EQ(p.top, 30u);
+    EXPECT_EQ(p.bottom, 40u);
+    /* Pixels are the points scaled by the window's pixel density (rounded). */
+    u32 ww = 0, wh = 0, pw = 0, ph = 0;
+    de_window_size_points(w, &ww, &wh);
+    de_window_size_pixels(w, &pw, &ph);
+    ASSERT_TRUE(ww > 0 && wh > 0);
+    de_window_insets px = de_window_safe_area(w);
+    EXPECT_EQ(px.left, (10u * pw + ww / 2u) / ww);
+    EXPECT_EQ(px.right, (20u * pw + ww / 2u) / ww);
+    EXPECT_EQ(px.top, (30u * ph + wh / 2u) / wh);
+    EXPECT_EQ(px.bottom, (40u * ph + wh / 2u) / wh);
+    printf("safe area: points %u,%u,%u,%u pixels %u,%u,%u,%u (window %ux%u pt, %ux%u px)\n",
+           p.left, p.top, p.right, p.bottom, px.left, px.top, px.right, px.bottom, ww, wh, pw,
+           ph);
+
+    /* Back to none: another event, zero insets. */
+    ASSERT_TRUE(SDL_SetWindowSafeAreaInsets(sw, 0, 0, 0, 0));
+    n = de_platform_pump(ev, 8);
+    seen = false;
+    for (u32 i = 0; i < n; i++)
+        if (ev[i].kind == DE_EV_WINDOW_SAFE_AREA)
+            seen = true;
+    EXPECT_TRUE(seen);
+    p = de_window_safe_area_points(w);
+    EXPECT_EQ(p.left + p.top + p.right + p.bottom, 0u);
+
+    /* A stale handle has none. */
+    de_window_destroy(w);
+    p = de_window_safe_area_points(w);
+    EXPECT_EQ(p.left + p.top + p.right + p.bottom, 0u);
+}
+
+static de_orientation g_orient = DE_ORIENTATION_UNKNOWN;
+static de_orientation fake_orientation(SDL_Window *win, void *user) {
+    (void)win;
+    (void)user;
+    return g_orient;
+}
+
+static u32 count_kind(const de_app_event *ev, u32 n, de_app_event_kind kind) {
+    u32 c = 0;
+    for (u32 i = 0; i < n; i++)
+        c += ev[i].kind == kind ? 1u : 0u;
+    return c;
+}
+
+TEST_F(window, orientation_events_and_lock, plat_fx) {
+    (void)f;
+    g_orient = DE_ORIENTATION_PORTRAIT;
+    de__platform_sdl_set_orientation_hook(fake_orientation, NULL);
+
+    /* Bad bits in the desc are refused. */
+    de_window_desc d = {0};
+    d.title = "test_window";
+    d.width = 320;
+    d.height = 240;
+    d.display_index = -1;
+    d.hidden = true;
+    d.orientations = 1u << 7;
+    de_window bad = {0};
+    EXPECT_EQ(de_window_create(&d, &bad), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+
+    d.orientations = DE_ORIENTATIONS_PORTRAIT;
+    de_window w = {0};
+    ASSERT_EQ(de_window_create(&d, &w), DE_OK);
+    drain();
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_PORTRAIT);
+    EXPECT_EQ(de_window_orientation(w), DE_ORIENTATION_PORTRAIT);
+
+    /* No change: no event. */
+    de_app_event ev[8];
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u);
+
+    /* A rotation: the resize comes first, then the orientation event (new in a, old in b). */
+    SDL_Window *sw = de__platform_sdl_window_get(w);
+    ASSERT_TRUE(sw != NULL);
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+    e.window.windowID = SDL_GetWindowID(sw);
+    e.window.data1 = 480;
+    e.window.data2 = 320;
+    ASSERT_TRUE(SDL_PushEvent(&e));
+    g_orient = DE_ORIENTATION_LANDSCAPE_LEFT;
+    u32 n = de_platform_pump(ev, 8);
+    ASSERT_GE(n, 2u);
+    EXPECT_EQ(ev[n - 1].kind, DE_EV_WINDOW_ORIENTATION);
+    EXPECT_EQ(ev[n - 1].window.id, w.id);
+    EXPECT_EQ(ev[n - 1].a, (u32)DE_ORIENTATION_LANDSCAPE_LEFT);
+    EXPECT_EQ(ev[n - 1].b, (u32)DE_ORIENTATION_PORTRAIT);
+    EXPECT_EQ(count_kind(ev, n, DE_EV_WINDOW_RESIZED), 1u);
+    EXPECT_EQ(count_kind(ev, n, DE_EV_WINDOW_ORIENTATION), 1u);
+    /* Reported once. */
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u);
+
+    /* A full array: the orientation event waits for the next pump. */
+    for (int i = 0; i < 2; i++) {
+        SDL_zero(e);
+        e.type = SDL_EVENT_LOW_MEMORY;
+        ASSERT_TRUE(SDL_PushEvent(&e));
+    }
+    g_orient = DE_ORIENTATION_LANDSCAPE_RIGHT;
+    EXPECT_EQ(de_platform_pump(ev, 2), 2u);
+    EXPECT_EQ(count_kind(ev, 2, DE_EV_WINDOW_ORIENTATION), 0u);
+    n = de_platform_pump(ev, 8);
+    ASSERT_EQ(n, 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_WINDOW_ORIENTATION);
+    EXPECT_EQ(ev[0].a, (u32)DE_ORIENTATION_LANDSCAPE_RIGHT);
+    EXPECT_EQ(ev[0].b, (u32)DE_ORIENTATION_LANDSCAPE_LEFT);
+
+    /* A pump that takes no events records the change without one. */
+    g_orient = DE_ORIENTATION_PORTRAIT;
+    EXPECT_EQ(de_platform_pump(NULL, 0), 0u);
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u);
+
+    /* Setting the mask: bad bits refused, the old mask kept. */
+    EXPECT_EQ(de_window_set_orientations(w, 1u << 9), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_PORTRAIT);
+    EXPECT_EQ(de_window_set_orientations(w, DE_ORIENTATIONS_ALL), DE_OK);
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_ALL);
+
+    /* Lock: the mask becomes the current orientation; unlock restores it. */
+    EXPECT_FALSE(de_window_orientation_locked(w));
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_OK);
+    EXPECT_TRUE(de_window_orientation_locked(w));
+    EXPECT_EQ(de_window_get_orientations(w), DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT));
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_OK); /* already locked */
+    EXPECT_EQ(de_window_lock_orientation(w, false), DE_OK);
+    EXPECT_FALSE(de_window_orientation_locked(w));
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_ALL);
+    /* A new mask clears a lock. */
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_OK);
+    EXPECT_EQ(de_window_set_orientations(w, DE_ORIENTATIONS_LANDSCAPE), DE_OK);
+    EXPECT_FALSE(de_window_orientation_locked(w));
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_LANDSCAPE);
+    EXPECT_EQ(de_window_lock_orientation(w, false), DE_OK);
+    EXPECT_EQ(de_window_get_orientations(w), (u32)DE_ORIENTATIONS_LANDSCAPE);
+
+    /* No hook on desktop: the orientation is unknown, a lock is unsupported, no events. */
+    de__platform_sdl_set_orientation_hook(NULL, NULL);
+    EXPECT_EQ(de_window_orientation(w), DE_ORIENTATION_UNKNOWN);
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_ERR_UNSUPPORTED);
+    de_error_clear();
+    EXPECT_FALSE(de_window_orientation_locked(w));
+    n = de_platform_pump(ev, 8); /* portrait -> unknown is reported once */
+    EXPECT_EQ(count_kind(ev, n, DE_EV_WINDOW_ORIENTATION), 1u);
+    EXPECT_EQ(de_platform_pump(ev, 8), 0u);
+
+    /* Stale handles. */
+    de_window_destroy(w);
+    EXPECT_EQ(de_window_orientation(w), DE_ORIENTATION_UNKNOWN);
+    EXPECT_EQ(de_window_get_orientations(w), 0u);
+    EXPECT_EQ(de_window_set_orientations(w, DE_ORIENTATIONS_ALL), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    EXPECT_FALSE(de_window_orientation_locked(w));
+}
+
+TEST_F(window, home_indicator_and_status_bar, plat_fx) {
+    (void)f;
+    de_window w = open_hidden(320, 240, false);
+    static const de_home_indicator k_modes[] = {DE_HOME_INDICATOR_SHOWN,
+                                                DE_HOME_INDICATOR_AUTO_HIDE,
+                                                DE_HOME_INDICATOR_DEFER_GESTURES,
+                                                DE_HOME_INDICATOR_DEFAULT};
+    for (u32 i = 0; i < 4; i++)
+        EXPECT_EQ(de_window_set_home_indicator(w, k_modes[i]), DE_OK);
+    EXPECT_EQ(de_window_set_home_indicator(w, (de_home_indicator)99), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    /* Desktop: the status bar setting is stored and has no effect. */
+    EXPECT_EQ(de_window_set_status_bar(w, true), DE_OK);
+    EXPECT_EQ(de_window_set_status_bar(w, false), DE_OK);
+    de_window_destroy(w);
+    EXPECT_EQ(de_window_set_home_indicator(w, DE_HOME_INDICATOR_SHOWN), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_window_set_status_bar(w, true), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+}
+
 #else /* DE_HEADLESS */
 
 TEST(window, headless_build_stubs) {
@@ -495,6 +783,17 @@ TEST(window, headless_build_stubs) {
     EXPECT_EQ(de_window_set_mode(w, DE_WINDOW_WINDOWED), DE_ERR_UNSUPPORTED);
     EXPECT_EQ(de_display_count(), 0u);
     EXPECT_EQ(de_display_modes(0, NULL, 0), 0u);
+    /* DENG-888 stubs. */
+    de_window_insets in = de_window_safe_area_points(w);
+    EXPECT_EQ(in.left + in.top + in.right + in.bottom, 0u);
+    EXPECT_EQ(de_window_orientation(w), DE_ORIENTATION_UNKNOWN);
+    EXPECT_EQ(de_window_set_orientations(w, DE_ORIENTATIONS_ALL), DE_ERR_UNSUPPORTED);
+    EXPECT_EQ(de_window_get_orientations(w), 0u);
+    EXPECT_EQ(de_window_lock_orientation(w, true), DE_ERR_UNSUPPORTED);
+    EXPECT_FALSE(de_window_orientation_locked(w));
+    EXPECT_EQ(de_window_set_home_indicator(w, DE_HOME_INDICATOR_SHOWN), DE_ERR_UNSUPPORTED);
+    EXPECT_EQ(de_window_set_status_bar(w, true), DE_ERR_UNSUPPORTED);
+    de_error_clear();
     de_app_event ev[2];
     EXPECT_EQ(de_platform_pump(ev, 2), 0u);
     de_platform_shutdown();

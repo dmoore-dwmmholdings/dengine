@@ -34,6 +34,19 @@ endif()
 if(TARGET test_text_import)
  target_sources(test_text_import PRIVATE test_atlas_packer.c test_glyph_cache.c)
 endif()
+# DENG-910: strict shape cache budget; Release/Shipping only (optimised, unloaded), label bench,
+# not in default ctest. Same fixture libraries as text_import.
+if(DE_BUILD_TOOLS)
+ de_add_test(NAME text_shape_cache_strict SOURCES test_shape_cache_strict.c
+   LIBS de_cooker de_text de_platform de_tp_stb de_tp_harfbuzz de_pack_lib
+   LABELS bench text CONFIGURATIONS Release Shipping)
+ if(TARGET test_text_shape_cache_strict)
+  target_include_directories(test_text_shape_cache_strict PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tools")
+  target_compile_definitions(test_text_shape_cache_strict PRIVATE
+   "DE_FONT_DATA=\"${DE_ROOT_DIR}/tests/data/fonts/latin\""
+   "DE_TEXT_PACK_TMP=\"${CMAKE_CURRENT_BINARY_DIR}/packed-tmp\"")
+ endif()
+endif()
 if(DE_BUILD_TOOLS AND DE_HAS_RENDER)
  de_add_test(NAME text_render SOURCES test_text_batch.c LIBS de_text de_cooker de_render de_gpu de_platform)
  if(TARGET test_text_render)

@@ -68,6 +68,19 @@ if(TARGET test_render_loaders)
     endif()
 endif()
 
+# DENG-901: the public cooked-texture API (include/dengine/de_texture.h): parse, subresources,
+# upload size and the texture desc, against the blobs of loader_test_util.h (null backend only).
+de_add_test(NAME texture_api
+    SOURCES test_texture_api.c render_d3d12_test.c
+    LIBS ${_de_rl_libs}
+    LABELS unit render)
+if(TARGET test_texture_api)
+    target_include_directories(test_texture_api PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tools")
+    if(DE_HAS_GPU_D3D12)
+        target_link_libraries(test_texture_api PRIVATE version)
+    endif()
+endif()
+
 # DENG-174: the renderer, its settings, tiers, quality presets and cvars, executable
 # test_renderer; CTest names renderer.<test>. Pure settings tests on synthetic caps; the renderer
 # on the null backend and on Metal (macOS; skipped without a device or below the Base tier); 100
@@ -787,6 +800,19 @@ if(TARGET test_render_material_instances)
         "$<$<AND:$<CONFIG:Debug,Dev>,$<TARGET_EXISTS:de_cooker>>:de_cooker>")
 endif()
 
+# DENG-935: the layered material's CPU side (src/render/materials/layered_material.c, the DMAT v3
+# layer section), executable test_render_layered; CTest names render_layered.layered.<test>:
+# validation, the half and unorm packing, pack / unpack, NaN- and denormal-free words, the
+# Standard fallback, the cooked section round trip. Pure: no device.
+de_add_test(NAME render_layered
+    SOURCES test_layered_material.c
+    LIBS de_render
+    LABELS unit render
+    TIMEOUT 60)
+if(TARGET test_render_layered)
+    target_include_directories(test_render_layered PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-770: the runtime `material_graph` asset type (src/render/loaders/material_graph_loader.c),
 # executable test_render_material_graph; CTest names render_material_graph.material_graph.<test>.
 # A null-backend renderer with a SOURCE-mode asset system cooks a graph in-process: the model
@@ -1266,6 +1292,12 @@ de_add_test(NAME sprite_sort SOURCES test_sprite_sort.c LIBS de_render de_core d
 if(TARGET test_sprite_sort)
     target_include_directories(test_sprite_sort PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+# Strict 1 ms budget: Release/Shipping only (optimised, unloaded), label bench, not in default ctest.
+de_add_test(NAME sprite_sort_strict SOURCES test_sprite_sort_strict.c LIBS de_render de_core de_platform de_test_support
+    LABELS bench render CONFIGURATIONS Release Shipping)
+if(TARGET test_sprite_sort_strict)
+    target_include_directories(test_sprite_sort_strict PRIVATE "${DE_ROOT_DIR}/src")
+endif()
 
 if(DE_BUILD_TOOLS)
     de_add_test(NAME render_sprite_rt SOURCES test_sprite_rt.c render_d3d12_test.c
@@ -1289,6 +1321,14 @@ de_add_test(NAME render_pixel_art SOURCES test_pixel_art.c render_d3d12_test.c
     LIBS ${_de_vis_libs} LABELS unit gpu render TIMEOUT 300)
 if(TARGET test_render_pixel_art)
     target_include_directories(test_render_pixel_art PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
+# DENG-917 pixel-art fit inside the safe-area insets and de_view_set_viewport, headless (null
+# backend, no window; insets from the de__views_test_safe_area hook).
+de_add_test(NAME render_pixel_safe_area SOURCES test_pixel_safe_area.c render_d3d12_test.c
+    LIBS ${_de_vis_libs} LABELS unit render TIMEOUT 120)
+if(TARGET test_render_pixel_safe_area)
+    target_include_directories(test_render_pixel_safe_area PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
 # DENG-199 OKLab LUT, Bayer thresholds and independent per-view sprite grids.

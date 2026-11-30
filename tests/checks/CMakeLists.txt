@@ -23,6 +23,34 @@ add_test(NAME linux_pkgconfig_isolation
 set_tests_properties(linux_pkgconfig_isolation PROPERTIES LABELS check
     SKIP_REGULAR_EXPRESSION "linux_pkgconfig_isolation: SKIPPED" TIMEOUT 30)
 
+# DENG-897: the iOS Info.plist keys from game.toml [window] (script mode, runs on every host).
+add_test(NAME ios_plist_window_keys
+    COMMAND "${CMAKE_COMMAND}" "-DDE_ROOT_DIR=${DE_ROOT_DIR}"
+        "-DDE_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ios-plist"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_plist.cmake")
+set_tests_properties(ios_plist_window_keys PROPERTIES LABELS check TIMEOUT 30)
+
+# DENG-916: de_ios_bundle(RESOURCE_DIRS) builds a tiny simulator bundle and checks the nested files
+# and the signature. macOS only (skipped elsewhere); builds only, launches nothing.
+add_test(NAME ios_resource_dirs
+    COMMAND "${CMAKE_COMMAND}" "-DDE_ROOT_DIR=${DE_ROOT_DIR}"
+        "-DDE_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ios-resource-dirs"
+        "-DDE_GENERATOR_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_resource_dirs.cmake")
+set_tests_properties(ios_resource_dirs PROPERTIES LABELS check TIMEOUT 180
+    SKIP_REGULAR_EXPRESSION "ios_resource_dirs: SKIPPED")
+
+# DENG-918: tools/ios/provision.sh's xcodebuild arguments (Xcode 27 needs -scheme with
+# -derivedDataPath). A dry run plus `xcodebuild -showBuildSettings`: no Apple account, device,
+# signing or network. macOS with Xcode only (skipped elsewhere).
+if(CMAKE_HOST_APPLE)
+    add_test(NAME ios_provision_args
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_ios_provision.sh"
+            "${CMAKE_CURRENT_BINARY_DIR}/ios-provision-args")
+    set_tests_properties(ios_provision_args PROPERTIES LABELS check TIMEOUT 180
+        SKIP_REGULAR_EXPRESSION "ios_provision_args: SKIPPED")
+endif()
+
 set(_de_det_list "${CMAKE_CURRENT_BINARY_DIR}/deterministic_objects_$<CONFIG>.txt")
 
 function(de__write_deterministic_objects out)

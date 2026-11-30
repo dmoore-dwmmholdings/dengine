@@ -31,6 +31,7 @@
 #include <dengine/de_render.h>
 #include <dengine/de_task.h>
 
+#include "gpu/gpu_backend.h" /* de__gpu_pipeline_stats (DENG-919) */
 #include "render/loaders/render_assets.h"
 #include "render/loaders/upload_ring.h"
 #include "render/renderer_internal.h"
@@ -457,6 +458,21 @@ static void run_create_destroy(rfx *f, de_gpu_backend b) {
     start(f, b, true);
     de_renderer *r = f->r;
     EXPECT_EQ(r->frames_in_flight, 2u);
+    /* DENG-919: create reports the pipelines it made on this fresh device; no desktop device
+     * turns an event loop between them (only the Metal backend on iOS does). */
+    {
+        const de_render_stats *cs = de_renderer_stats(r);
+        de__gpu_pipeline_stats ps;
+        de__gpu_pipeline_stats_get(f->d, &ps);
+        EXPECT_EQ((u64)cs->create_pipelines, ps.created);
+        EXPECT_EQ(cs->create_yields, 0u);
+        EXPECT_EQ(ps.yields, 0u);
+        EXPECT_TRUE(cs->create_pipeline_ms >= 0.0f);
+        if (b == DE_GPU_METAL)
+            EXPECT_TRUE(cs->create_pipelines > 0u);
+        printf("renderer create: %u pipelines, %.1f ms on the device's thread\n",
+               cs->create_pipelines, (double)cs->create_pipeline_ms);
+    }
     EXPECT_TRUE(de__renderer_uploader(r) != NULL);
     EXPECT_TRUE(DE_HANDLE_VALID(de__renderer_offscreen(r)));
     /* The settings start at auto, clamped: a preset of the device's recommended tier. */

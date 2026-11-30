@@ -8,6 +8,7 @@
 #include <dengine/de_memory.h>
 
 #include "core/de_compiler.h"
+#include "core/vmem.h"
 
 #include "platform/de_atomic.h"
 
@@ -37,10 +38,13 @@ de_result de_frame_arenas_init(u32 count) {
 
     static const char *const names[DE_FRAME_ARENA_MAX_COUNT] = {"frame0", "frame1", "frame2",
                                                                 "frame3"};
+    /* 0 (the arena default) except on address-capped hosts, where the budget sets it. */
+    const size_t reserve = de__vm_budget_get().frame_arena;
     for (u32 i = 0; i < count; ++i) {
         de_arena_desc d = {0};
         d.tag = DE_MEM_SCRATCH;
         d.name = names[i];
+        d.reserve_bytes = reserve;
         de_result r = de_arena_create(&d, &de__frame_arenas[i]);
         if (r != DE_OK) {
             for (u32 j = 0; j < i; ++j) {

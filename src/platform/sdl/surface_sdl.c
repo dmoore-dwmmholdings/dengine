@@ -53,11 +53,11 @@ de_result de__platform_sdl_surface_flags(de__platform_sdl_state *st, de_window_s
         break;
     }
     case DE_WINDOW_SURFACE_METAL:
-#if defined(SDL_PLATFORM_MACOS)
+#if defined(SDL_PLATFORM_APPLE) /* macOS, iOS and iPadOS (DENG-886) */
         *flags |= SDL_WINDOW_METAL;
         break;
 #else
-        return DE_FAIL(DE_ERR_UNSUPPORTED, "surface: Metal is macOS only");
+        return DE_FAIL(DE_ERR_UNSUPPORTED, "surface: Metal is Apple only");
 #endif
     default:
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "surface: bad surface kind %d", (int)surface);
@@ -95,7 +95,7 @@ de_native_window de_window_native(de_window w) {
     n.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(s->sdl),
                                     SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 #endif
-#if defined(SDL_PLATFORM_MACOS)
+#if defined(SDL_PLATFORM_APPLE) /* macOS, iOS and iPadOS (DENG-886) */
     if (s->surface == DE_WINDOW_SURFACE_METAL) {
         if (!s->metal_view) {
             s->metal_view = SDL_Metal_CreateView(s->sdl);

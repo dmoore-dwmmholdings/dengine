@@ -234,6 +234,10 @@ static const char *pk_platform_name(u32 p) {
         return "linux";
     case DPAK_PLATFORM_MACOS:
         return "macos";
+    case DPAK_PLATFORM_IOS:
+        return "ios";
+    case DPAK_PLATFORM_IOS_SIMULATOR:
+        return "ios-simulator";
     default:
         return "unknown";
     }

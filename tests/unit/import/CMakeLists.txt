@@ -89,6 +89,14 @@ if(TARGET test_import)
     target_link_libraries(test_import PRIVATE de_tp_bcdec)
 endif()
 
+# DENG-895: ASTC compression of the texture importer for iOS cooks (texture_astc*.c): the BC-to-ASTC
+# rule table, astc_block, quality through astc-encoder's own decoder (de_tex_astc_shim_decompress),
+# identical output for 1, 4 and 16 workers, and iOS, iOS-simulator and macOS cooks. Built into
+# test_import; CTest names import.texture_astc.<test>. data/texture_bc/ is mounted as astd:/.
+if(TARGET test_import)
+    target_sources(test_import PRIVATE test_texture_astc.c)
+endif()
+
 # DENG-302: the `.mat.toml` material importer (tools/cook/importers/material/): values, defaults,
 # flags, textures and dependencies, game-model hashes, unknown keys and wrong types, byte-identical
 # output for reordered keys. CTest names import_material.import.<test>. Sources go to

@@ -404,6 +404,7 @@ static void bk_fx_teardown(bk_fx *f) {
     EXPECT_EQ(de_tracking_allocator_stats(&f->track).blocks_live, 0);
 }
 
+#if defined(DE_BRDF_TEST_COOK) && DE_BRDF_TEST_COOK /* only the cooked-shader tests use it */
 static bool backend_built(de_gpu_backend b) {
     switch (b) {
 #if DE_HAS_GPU_METAL
@@ -422,6 +423,7 @@ static bool backend_built(de_gpu_backend b) {
         return false;
     }
 }
+#endif
 
 #if defined(DE_BRDF_TEST_COOK) && DE_BRDF_TEST_COOK
 

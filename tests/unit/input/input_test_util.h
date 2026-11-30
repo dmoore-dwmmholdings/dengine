@@ -166,4 +166,26 @@ static inline de_gamepad input_test_pad(const de_input *in, u32 device) {
     return (de_gamepad){0};
 }
 
+/* DENG-887: window the touch helpers report: 400 x 300 points at 2 pixels per point. */
+#define INPUT_TEST_TOUCH_W 400.0f
+#define INPUT_TEST_TOUCH_H 300.0f
+#define INPUT_TEST_TOUCH_DENSITY 2.0f
+
+/** A finger event on touch device 1 of window 1, at (`x_pt`, `y_pt`) in points. */
+static inline void input_test_touch(de_input *in, u64 finger, de_touch_phase phase, f32 x_pt,
+                                    f32 y_pt) {
+    de__input_event ev = input_test_event(DE_RAW_TOUCH);
+    ev.window = (de_window){1};
+    ev.device = 1;
+    ev.touch.finger = finger;
+    ev.touch.x = x_pt / INPUT_TEST_TOUCH_W;
+    ev.touch.y = y_pt / INPUT_TEST_TOUCH_H;
+    ev.touch.pressure = 0.5f;
+    ev.touch.window_w = INPUT_TEST_TOUCH_W;
+    ev.touch.window_h = INPUT_TEST_TOUCH_H;
+    ev.touch.pixel_density = INPUT_TEST_TOUCH_DENSITY;
+    ev.touch.phase = (u8)phase;
+    de__input_inject(in, &ev);
+}
+
 #endif

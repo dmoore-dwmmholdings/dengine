@@ -96,10 +96,12 @@ static void wp_fx_setup(wp_fx *f) {
 
 static void wp_fx_teardown(wp_fx *f) {
     de_world_partition_close(f->p);
-    if (f->w != NULL)
-        de_world_destroy(f->w);
+    /* The asset system first: it removes its ECS system and resource from the world, which must
+     * still exist (de_asset_system_update). */
     if (f->s != NULL)
         de_asset_system_destroy(f->s);
+    if (f->w != NULL)
+        de_world_destroy(f->w);
     de_task_system_destroy(f->tasks);
     de_type_registry_destroy(f->reg);
     EXPECT_EQ(de_tracking_allocator_stats(&f->t_asset).bytes_live, 0u);

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Entitlements of a dengine iOS / iPadOS app (cmake/DeIos.cmake, DENG-889). A placeholder for
+     signing: de_ios_bundle() configures it per target (@ONLY) to <target>_ios/<target>.entitlements
+     and records the path in the target property DE_IOS_ENTITLEMENTS. Nothing uses it yet:
+     simulator bundles are signed ad hoc without entitlements, and device signing with a team,
+     a provisioning profile and these entitlements is DENG-890. A game passes its own template with
+     de_ios_bundle(ENTITLEMENTS) or de_add_game(IOS_BUNDLE ENTITLEMENTS). Development signing
+     adds application-identifier, team identifier and get-task-allow from the profile. -->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>

@@ -5,6 +5,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The one platform state. SDL is process-wide, so the layer on top of it is too (like logging
@@ -75,6 +77,15 @@ de_result de_platform_init(const de_platform_desc *desc) {
     if (!st->headless)
         de__platform_sdl_displays_refresh(st);
     de__platform = st;
+    /* DENG-886: SDL only gives the app lifecycle events to event watches. */
+    if (!SDL_AddEventWatch(de__platform_sdl_app_event_watch, st)) {
+        r = DE_FAIL(DE_ERR_INTERNAL, "platform: SDL_AddEventWatch failed: %s", SDL_GetError());
+        de__platform = NULL;
+        SDL_Quit();
+        de_arena_destroy(st->paths);
+        DE_FREE(a, st, sizeof *st);
+        return r;
+    }
 
     /* Raw input devices (DENG-246): raw input ring, gamepads, sensors; installs the input hook
      * that de_platform_pump() routes every input event through (the only input path). */
@@ -97,10 +108,36 @@ void de_platform_shutdown(void) {
     de__platform_sdl_devices_shutdown(st); /* DENG-246; needs the windows for text input */
     de__platform_sdl_windows_destroy_all(st);
     de__platform_sdl_surface_shutdown(st); /* the Vulkan loader reference (DENG-250) */
+    SDL_RemoveEventWatch(de__platform_sdl_app_event_watch, st);
     SDL_Quit();
     de__platform = NULL;
     de_arena_destroy(st->paths);
     DE_FREE(st->alloc, st, sizeof *st);
+}
+
+#if defined(SDL_PLATFORM_IOS)
+static int (*de__ios_main_fn)(int argc, char **argv);
+
+/* SDL's app delegate keeps UIApplicationMain running after the main function returns. A game's
+ * main function returns when the game is over, so end the process there with its status. */
+static int de__ios_main_then_exit(int argc, char **argv) {
+    const int rc = de__ios_main_fn(argc, argv);
+    fflush(NULL);
+    exit(rc);
+}
+#endif
+
+int de_platform_run_main(int argc, char **argv, int (*main_fn)(int argc, char **argv)) {
+    if (!main_fn)
+        return 1;
+#if defined(SDL_PLATFORM_IOS)
+    /* UIApplicationMain; SDL's app delegate calls main_fn once UIKit has launched (DENG-886).
+     * de_platform_pump() runs the UIKit run loop from then on. */
+    de__ios_main_fn = main_fn;
+    return SDL_RunApp(argc, argv, de__ios_main_then_exit, NULL);
+#else
+    return main_fn(argc, argv);
+#endif
 }
 
 bool de_platform_headless(void) {

@@ -318,9 +318,9 @@ void de__d3d12_cmd_copy_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off, 
     d3d12_cmd *dc = de__d3d12_cmd(c);
     if (!dc->open)
         return;
-    ID3D12GraphicsCommandList_CopyBufferRegion(dc->list, DE__GPU_PAYLOAD(d3d12_buffer, dst)->res,
-                                               dst_off, DE__GPU_PAYLOAD(d3d12_buffer, src)->res,
-                                               src_off, bytes);
+    ID3D12GraphicsCommandList_CopyBufferRegion(
+        dc->list, DE__GPU_PAYLOAD(d3d12_buffer, dst)->res, de__d3d12_buffer_base(dst) + dst_off,
+        DE__GPU_PAYLOAD(d3d12_buffer, src)->res, de__d3d12_buffer_base(src) + src_off, bytes);
 }
 
 /* The two copy locations of a buffer <-> texture copy: subresource (mip, layer) of `t`, and the
@@ -339,7 +339,7 @@ static void copy_locations(de_gpu_device *d, de__gpu_texture *t, u32 mip, u32 la
     UINT64 row_bytes = 0, total = 0;
     ID3D12Device_GetCopyableFootprints(de__d3d12(d)->dev, &rd, sub, 1, 0, &fp, &rows, &row_bytes,
                                        &total);
-    fp.Offset = offset;
+    fp.Offset = de__d3d12_buffer_base(b) + offset; /* DENG-417: 512-aligned when pooled */
     fp.Footprint.RowPitch = row_pitch;
     memset(tex, 0, sizeof *tex);
     tex->pResource = res;

@@ -41,7 +41,7 @@ data (raw size 0) has no chunks and `data_offset` 0.
 | 0 | u8[4] | magic | `D` `P` `A` `K` |
 | 4 | u32 | version | 2 (1 for an old pack) |
 | 8 | u32 | header_size | 256 |
-| 12 | u32 | platform | 0 any, 1 Windows, 2 Linux, 3 macOS |
+| 12 | u32 | platform | 0 any, 1 Windows, 2 Linux, 3 macOS, 4 iOS (device), 5 iOS simulator |
 | 16 | u8[16] | build_id | opaque, chosen by the cooker |
 | 32 | u64 | content_hash | `de_hash64` of bytes `[header_size, file_size)` |
 | 40 | u64 | file_size | total bytes |
@@ -50,6 +50,13 @@ data (raw size 0) has no chunks and `data_offset` 0.
 | 56 | u32 | alignment | data alignment, a power of two, 8 to 1 MiB (default 4096) |
 | 60 | u32 | reserved | 0 |
 | 64 | desc[8] | sections | one 24-byte descriptor per section, indexed as below |
+
+The reader takes a pack only when its `platform` is 0 (any) or the reader's own platform, or the
+caller asks for 0. Another platform fails the open with `DE_ERR_UNSUPPORTED` ("cooked for ios,
+this build is macos"): the cooked data (texture formats, metallibs) is for that platform only, so
+a warning and a later failure on the GPU would be worse. A value of 6 or more is `DE_ERR_PARSE`.
+The iOS ids came in without a version bump (DENG-895): the values 0 to 3 keep their meaning, so
+every desktop pack reads as before, and an older reader refuses an iOS pack as malformed.
 
 Section descriptor (24 bytes): `u64 offset`, `u64 size`, `u32 count` (records; bytes for
 STRINGS), `u32 reserved` (0). `size == count * record size`.

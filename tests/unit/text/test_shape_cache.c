@@ -1,4 +1,5 @@
 #include "runtime_test_util.h"
+#include "shape_cache_bench.h"
 #include "text/shape/shape_state.h"
 #include "text/glyph_cache_internal.h"
 #include <string.h>
@@ -167,33 +168,12 @@ TEST_F(shape_cache, hit_eviction_and_generation, runtime_fx) {
     de_arena_destroy(arena);
 }
 TEST_F(shape_cache, performance_budget, runtime_fx) {
-    de_arena *arena;
-    ASSERT_EQ(de_arena_create(NULL, &arena), DE_OK);
-    de_allocator a = de_arena_allocator(arena);
-    char text[1001];
-    for (u32 i = 0; i < 1000; ++i)
-        text[i] = "A quick brown fox jumps over the lazy dog. "[i % 42];
-    text[1000] = 0;
-    de_text_style s = {.font = f->latin, .size_px = 48};
-    de_shaped_run run;
-    u64 start = de_time_now_ns();
-    ASSERT_EQ(de_text__shape(f->t, (de_str){text, 1000}, &s, DE_DIR_LTR, &a, &run), DE_OK);
-    u64 cold = de_time_now_ns() - start;
-    de_arena_reset(arena);
-    ASSERT_EQ(de_text__shape(f->t, (de_str){text, 100}, &s, DE_DIR_LTR, &a, &run), DE_OK);
-    de_arena_reset(arena);
-    start = de_time_now_ns();
-    for (u32 i = 0; i < 1000; ++i) {
-        ASSERT_EQ(de_text__shape(f->t, (de_str){text, 100}, &s, DE_DIR_LTR, &a, &run), DE_OK);
-        de_arena_reset(arena);
-    }
-    u64 hit = (de_time_now_ns() - start) / 1000;
-    printf("Shape1000 cold %.3fms cache100 hit %.3fus\n", (double)cold / 1e6, (double)hit / 1e3);
-#if defined(DE_DEV)
-    EXPECT_LT(cold, 300000u);
-    EXPECT_LT(hit, 2000u);
-#endif
-    de_arena_destroy(arena);
+    u64 cold = 0, hit = 0;
+    ASSERT_TRUE(shape_cache_bench_run(f, &cold, &hit));
+    /* DENG-910: loaded budget (10x the strict one); the strict budget is
+     * text_shape_cache_strict (label bench, Release/Shipping only). */
+    EXPECT_LT(cold, SHAPE_CACHE_STRICT_COLD_NS * SHAPE_CACHE_LOADED_FACTOR);
+    EXPECT_LT(hit, SHAPE_CACHE_STRICT_HIT_NS * SHAPE_CACHE_LOADED_FACTOR);
 }
 typedef struct concurrent_shape {
     de_text_system *t;

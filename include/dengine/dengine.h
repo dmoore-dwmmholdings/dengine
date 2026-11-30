@@ -12,6 +12,8 @@
 #include "de_gpu.h"
 #include "de_shader.h"
 #include "de_render.h"
+#include "de_texture.h"
+#include "de_image.h"
 #include "de_anim.h"
 #include "de_physics.h"
 #include "de_audio.h"

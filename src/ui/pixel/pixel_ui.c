@@ -46,7 +46,9 @@ bool de_ui__pixel_extract(de_ui *ui) {
                  exact.pixel.internal_height == built->pixel.internal_height)) &&
                exact.output_width == built->output_width &&
                exact.output_height == built->output_height &&
-               memcmp(&exact.viewport_px, &built->viewport_px, sizeof exact.viewport_px) == 0;
+               memcmp(&exact.viewport_px, &built->viewport_px, sizeof exact.viewport_px) == 0 &&
+               /* DENG-917: fit_safe_area moves the image when the insets change */
+               memcmp(&exact.content_px, &built->content_px, sizeof exact.content_px) == 0;
     }
 #endif
     return true;

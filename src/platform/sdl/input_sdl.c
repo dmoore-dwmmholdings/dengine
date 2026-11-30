@@ -169,6 +169,37 @@ static f32 de__axis(SDL_GamepadAxis axis, Sint16 v) {
     return f < -1.0f ? -1.0f : f;
 }
 
+/* DENG-887: fills a DE_RAW_TOUCH event, or returns false for touches that are not a finger on a
+ * direct touchscreen (SDL's mouse- and pen-synthesized touches, trackpads). */
+static bool de__touch_event(de__platform_sdl_state *st, const SDL_TouchFingerEvent *t,
+                            de_raw_input_event *e) {
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID)
+        return false;
+    if (SDL_GetTouchDeviceType(t->touchID) != SDL_TOUCH_DEVICE_DIRECT)
+        return false;
+    e->kind = DE_RAW_TOUCH;
+    e->window = de__platform_sdl_window_from_id(st, t->windowID);
+    e->device = (u32)t->touchID;
+    e->touch.finger = (u64)t->fingerID;
+    e->touch.x = t->x;
+    e->touch.y = t->y;
+    e->touch.pressure = t->pressure;
+    switch (t->type) {
+    case SDL_EVENT_FINGER_DOWN: e->touch.phase = DE_TOUCH_DOWN; break;
+    case SDL_EVENT_FINGER_UP: e->touch.phase = DE_TOUCH_UP; break;
+    case SDL_EVENT_FINGER_CANCELED: e->touch.phase = DE_TOUCH_CANCEL; break;
+    default: e->touch.phase = DE_TOUCH_MOVE; break;
+    }
+    SDL_Window *win = t->windowID ? SDL_GetWindowFromID(t->windowID) : NULL;
+    int w = 0, h = 0;
+    if (win && SDL_GetWindowSize(win, &w, &h)) {
+        e->touch.window_w = (f32)w;
+        e->touch.window_h = (f32)h;
+        e->touch.pixel_density = SDL_GetWindowPixelDensity(win);
+    }
+    return true;
+}
+
 void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
     de__platform_sdl_state *st = (de__platform_sdl_state *)user;
     de__platform_sdl_devices *dv = st->devices;
@@ -205,6 +236,8 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        if (ev->motion.which == SDL_TOUCH_MOUSEID)
+            return; /* a touch SDL turned into a mouse: de_input emulates the pointer itself */
         e.kind = DE_RAW_MOUSE_MOVE;
         e.window = de__platform_sdl_window_from_id(st, ev->motion.windowID);
         e.device = ev->motion.which;
@@ -215,6 +248,8 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (ev->button.which == SDL_TOUCH_MOUSEID)
+            return;
         e.kind = DE_RAW_MOUSE_BUTTON;
         e.window = de__platform_sdl_window_from_id(st, ev->button.windowID);
         e.device = ev->button.which;
@@ -225,6 +260,8 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         e.mouse_button.clicks = ev->button.clicks;
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
+        if (ev->wheel.which == SDL_TOUCH_MOUSEID)
+            return;
         e.kind = DE_RAW_MOUSE_WHEEL;
         e.window = de__platform_sdl_window_from_id(st, ev->wheel.windowID);
         e.device = ev->wheel.which;
@@ -295,8 +332,16 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         e.sensor.sensor_time_ns = ev->gsensor.sensor_timestamp;
         break;
 
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        if (!de__touch_event(st, &ev->tfinger, &e))
+            return;
+        break;
+
     default:
-        /* Joystick (non-gamepad), touchscreen, pinch, pen, clipboard, device-sensor and
+        /* Joystick (non-gamepad), pinch, pen, clipboard, device-sensor and
          * keyboard/mouse hot-plug events are not part of the raw stream. Device sensors are read
          * with de_platform_sensor_read(). */
         return;
@@ -313,6 +358,10 @@ de_result de__platform_sdl_devices_init(de__platform_sdl_state *st) {
     memset(dv, 0, sizeof *dv);
     st->devices = dv;
 
+    /* DENG-887: SDL must not turn touches into mouse events or the mouse into touches; de_input
+     * does pointer emulation itself, so one finger never arrives twice. */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     if (!st->headless) {
         /* Missing gamepad or sensor support is not fatal: those calls then report nothing. */
         dv->pads_ok = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
@@ -375,6 +424,34 @@ static de_result de__set_area(SDL_Window *win, const de_platform_text_area *area
 }
 
 de_result de_platform_text_input_start(de_window w, const de_platform_text_area *area) {
+    return de_platform_text_input_start_ex(w, area, NULL);
+}
+
+/* DENG-887: on-screen keyboard hints. */
+static bool de__start_with_options(SDL_Window *win, const de_platform_text_options *o) {
+    static const Sint64 kinds[] = {
+        SDL_TEXTINPUT_TYPE_TEXT,     SDL_TEXTINPUT_TYPE_TEXT_NAME,
+        SDL_TEXTINPUT_TYPE_TEXT_EMAIL, SDL_TEXTINPUT_TYPE_TEXT_USERNAME,
+        SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN, SDL_TEXTINPUT_TYPE_NUMBER};
+    static const Sint64 caps[] = {SDL_CAPITALIZE_NONE, SDL_CAPITALIZE_NONE,
+                                  SDL_CAPITALIZE_SENTENCES, SDL_CAPITALIZE_WORDS,
+                                  SDL_CAPITALIZE_LETTERS};
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props)
+        return false;
+    u32 kind = (u32)o->kind < sizeof kinds / sizeof kinds[0] ? (u32)o->kind : 0;
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, kinds[kind]);
+    if (o->caps != DE_TEXT_CAPS_DEFAULT && (u32)o->caps < sizeof caps / sizeof caps[0])
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, caps[o->caps]);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, !o->autocorrect_off);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, o->multiline);
+    bool ok = SDL_StartTextInputWithProperties(win, props);
+    SDL_DestroyProperties(props);
+    return ok;
+}
+
+de_result de_platform_text_input_start_ex(de_window w, const de_platform_text_area *area,
+                                          const de_platform_text_options *opts) {
     de_result r = DE_OK;
     SDL_Window *win = de__text_window(w, &r);
     if (!win)
@@ -382,9 +459,19 @@ de_result de_platform_text_input_start(de_window w, const de_platform_text_area 
     r = de__set_area(win, area);
     if (r != DE_OK)
         return r;
-    if (!SDL_StartTextInput(win))
+    if (!(opts ? de__start_with_options(win, opts) : SDL_StartTextInput(win)))
         return DE_FAIL(DE_ERR_IO, "text input: start: %s", SDL_GetError());
     return DE_OK;
+}
+
+bool de_platform_screen_keyboard_supported(void) {
+    de__platform_sdl_state *st = de__platform_sdl_get();
+    return st && !st->headless && SDL_HasScreenKeyboardSupport();
+}
+
+bool de_platform_screen_keyboard_shown(de_window w) {
+    SDL_Window *win = de__platform_sdl_window_get(w);
+    return win && SDL_ScreenKeyboardShown(win);
 }
 
 de_result de_platform_text_input_area(de_window w, const de_platform_text_area *area) {

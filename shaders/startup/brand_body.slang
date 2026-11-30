@@ -52,13 +52,18 @@ float4 brandPixel(float2 uv,BrandData p){
   float rim=pow(1-saturate(dot(n,view)),3);
   float reveal=easeBrand(.02,.37,time);
   float brush=.98+.02*sin(rotateBrand(point,time).y*1300);
-  float sweep=exp(-pow((point.x+point.y*.35-lerp(-1.4,1.4,easeBrand(.08,.62,time)))*5,2));
+  // DENG-979: one shine band travels across the logo surface, driven by p.shine (0..1, CPU timeline,
+ // frame-rate independent). It is evaluated per surface hit, so it is clipped to the logo, and
+ // its position is in logo space, so it does not depend on screen aspect or safe area.
+ float shineAxis=point.x+point.y*.35;
+ float shineBand=exp(-pow((shineAxis-lerp(-1.5,1.5,p.shine))*6,2))*sin(3.14159265*p.shine);
+ float sweep=exp(-pow((shineAxis-lerp(-1.4,1.4,p.shine))*5,2));
   float3 metal=float3(.045,.065,.10)*(.14+diffuse*.85)*brush;
   metal+=float3(.91,.94,1)*spec*1.8;
   float3 reflected=reflect(-view,n);
   float studio=exp(-pow((reflected.x+reflected.y*.25-lerp(-.4,.40,easeBrand(.08,.62,time)))*3.2,2));
   metal+=float3(.27,.33,.43)*studio*.72;
-  metal+=float3(.12,.36,.68)*(rim*.9+sweep*.13);
+  metal+=float3(.12,.36,.68)*(rim*.9+sweep*.13)+float3(.25,.48,.8)*shineBand*.45;
   float edgeLight=pow(saturate(1-abs(dot(n,normalize(float3(-.5,1.2,1)))-.91)/.12),3);
   metal+=float3(.76,.84,1)*edgeLight*.6;
   color=lerp(color,metal,reveal);
@@ -67,8 +72,6 @@ float4 brandPixel(float2 uv,BrandData p){
  float caption=brandText(screen,float2(0,-.222),float2(.40,.10),5,p);
  color=lerp(color,float3(.81,.84,.90),word*p.text_alpha);
  color=lerp(color,float3(.30,.36,.47),caption*p.text_alpha);
- float glint=exp(-pow((time-.43)/.045,2));
- color+=float3(.25,.48,.8)*exp(-abs(screen.y-.22)*650)*exp(-abs(screen.x-.16)*18)*glint*.40;
  color=(1-exp(-color*1.1))*p.alpha;
  return float4(color,1);
 }

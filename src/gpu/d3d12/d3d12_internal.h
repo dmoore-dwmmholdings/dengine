@@ -18,6 +18,7 @@
  */
 #ifndef DE_GPU_D3D12_INTERNAL_H
 #define DE_GPU_D3D12_INTERNAL_H
+#include <dengine/de_debug.h>
 #include <dengine/de_gpu.h>
 
 /* ---------- Bindless table sizes (one CBV_SRV_UAV heap, one sampler heap) ---------- */
@@ -447,16 +448,48 @@ typedef struct d3d12_device {
     struct d3d12_pipe_state *pipe;
     /* DENG-328 (d3d12_dred.c): DRED was switched on before the device was made. */
     bool dred;
+    /* DENG-417 (d3d12_resources.c): small buffers share one placed buffer per block heap of
+     * class `class_small[memory]` (de_gpu_memory index); `suballoc_max` is the cvar
+     * gpu.d3d12.suballoc_max_bytes. `buffer_resources` counts the live buffer ID3D12Resources
+     * (own resources and block resources). */
+    u32 class_small[3];
+    de_cvar suballoc_max;
+    de_atomic_u32 buffer_resources;
 } d3d12_device;
 
+/* DENG-417: buffers below gpu.d3d12.suballoc_max_bytes (default, upper limit) are ranges of a
+ * shared block resource, at DE__D3D12_SUBALLOC_ALIGN: the texture-copy placement alignment, so
+ * copies to and from textures, CBVs (256), shader tables (64) and every power-of-two structure
+ * stride up to 512 stay aligned. */
+#define DE__D3D12_SUBALLOC_DEFAULT_MAX ((u64)64 << 10)
+#define DE__D3D12_SUBALLOC_LIMIT       ((u64)1 << 20)
+#define DE__D3D12_SUBALLOC_ALIGN       ((u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+
 typedef struct d3d12_buffer {
+    /** The buffer's own resource, or (`pooled`) the block resource it is a range of (borrowed). */
     ID3D12Resource *res;
     de__gpu_alloc alloc; /**< zero for a placed transient buffer (the region owns the memory) */
+    /** DENG-417: the buffer's first byte in `res`; 0 unless `pooled`. Every view, copy, address
+     * and offset adds it (de__d3d12_buffer_va). */
+    u64 base;
+    bool pooled;
     /* DENG-286, legacy barriers: the state set by the recording numbered `legacy_serial`. Buffers
      * decay to COMMON at the end of every ExecuteCommandLists, so another serial means COMMON. */
     u32 legacy_state;
     u64 legacy_serial;
+    /** `pooled`: the debug name (the block resource keeps the block's name). */
+    char label[DE__GPU_NAME_MAX];
 } d3d12_buffer;
+
+/** GPU virtual address of byte 0 of a buffer (sub-allocated or not). */
+static inline D3D12_GPU_VIRTUAL_ADDRESS de__d3d12_buffer_va(de__gpu_buffer *b) {
+    const d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, b);
+    return ID3D12Resource_GetGPUVirtualAddress(db->res) + db->base;
+}
+/** Offset of byte 0 of a buffer in its resource (0 unless sub-allocated). */
+static inline u64 de__d3d12_buffer_base(de__gpu_buffer *b) {
+    return DE__GPU_PAYLOAD(d3d12_buffer, b)->base;
+}
 
 typedef struct d3d12_texture {
     ID3D12Resource *res;
@@ -473,6 +506,8 @@ typedef struct d3d12_texture {
 
 typedef struct d3d12_heap {
     ID3D12Heap *heap;
+    /** DENG-417: a small-buffer class's block: one buffer resource over the whole heap. */
+    ID3D12Resource *buffer;
 } d3d12_heap;
 
 static inline d3d12_device *de__d3d12(de_gpu_device *d) {
@@ -554,6 +589,12 @@ bool de__d3d12_debug_layer_active(de_gpu_device *d);
 ID3D12Device *de__d3d12_native_device(de_gpu_device *d);
 /** The resource of a buffer / texture of a D3D12 device (borrowed), or NULL. */
 ID3D12Resource *de__d3d12_buffer_resource(de_gpu_device *d, de_gpu_buffer b);
+/** GPU virtual address of a buffer of a D3D12 device (its sub-allocation offset added), or 0. */
+D3D12_GPU_VIRTUAL_ADDRESS de__d3d12_buffer_address(de_gpu_device *d, de_gpu_buffer b);
+/** DENG-417: true when buffer `b` is a range of a shared block resource. */
+bool de__d3d12_buffer_pooled(de_gpu_device *d, de_gpu_buffer b);
+/** DENG-417: live buffer ID3D12Resources of the device (own and block resources). */
+u32 de__d3d12_buffer_resource_count(de_gpu_device *d);
 ID3D12Resource *de__d3d12_texture_resource(de_gpu_device *d, de_gpu_texture t);
 /**
  * Copies the bytes of descriptor slot `index` of the resource heap (`sampler_heap` false) or the

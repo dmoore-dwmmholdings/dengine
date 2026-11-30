@@ -32,6 +32,28 @@ TEST(splash, reveal_hold_and_fade_are_bounded) {
     }
     EXPECT_TRUE(de__splash_at(UINT64_MAX, false).done);
 }
+/* DENG-979: wordmark follows the logo closely; the shine is a bounded monotonic sweep. */
+TEST(splash, wordmark_starts_with_logo_and_shine_is_monotonic) {
+    u64 logo_start_ns = 0, limit_ns = logo_start_ns + 150000000ull;
+    EXPECT_TRUE(de__splash_at(logo_start_ns, false).text_alpha == 0.f);
+    EXPECT_TRUE(de__splash_at(limit_ns, false).text_alpha > 0.f);
+    EXPECT_TRUE(de__splash_at(limit_ns, false).alpha > 0.f);
+    f32 prev_text = 0, prev_shine = 0;
+    for (u64 t = 0; t <= DE__SPLASH_DURATION_NS; t += 1000000ull) {
+        de__splash_sample s = de__splash_at(t, false);
+        EXPECT_TRUE(s.shine >= 0.f && s.shine <= 1.f);
+        EXPECT_TRUE(s.shine >= prev_shine);
+        prev_shine = s.shine;
+        if (t < 2550000000ull) {
+            EXPECT_TRUE(s.text_alpha >= prev_text && s.text_alpha <= 1.f);
+            prev_text = s.text_alpha;
+        }
+    }
+    EXPECT_TRUE(de__splash_at(0, false).shine == 0.f);
+    EXPECT_TRUE(de__splash_at(1860000000ull, false).shine == 1.f);
+    EXPECT_TRUE(de__splash_at(1000000000ull, false).shine > 0.f &&
+                de__splash_at(1000000000ull, false).shine < 1.f);
+}
 TEST(splash, still_mode_has_no_reveal_motion) {
     de__splash_sample s = de__splash_at(0, true);
     EXPECT_TRUE(s.alpha == 1.f);

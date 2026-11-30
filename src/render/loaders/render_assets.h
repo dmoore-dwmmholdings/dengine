@@ -291,6 +291,11 @@ typedef struct de_render_material {
      * decides), else de_cooked_material_model_hash of the model's name, resolved against the
      * renderer's models each time the block is packed (a game model may register later). */
     u32 model_hash;
+    /** DENG-935: the layer stack (de_material_set_layered, or a DMAT v3 layer section). Packed
+     * only while the model resolves to the registered "layered" one; else the block is plain
+     * Standard (render/materials/layered_material.h). The textures are in `textures[5..13]`. */
+    bool layered;
+    de_layered_material layers;
 } de_render_material;
 
 /** One node of a loaded model. */

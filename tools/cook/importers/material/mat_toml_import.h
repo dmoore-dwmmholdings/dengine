@@ -49,7 +49,7 @@
 DE_EXTERN_C_BEGIN
 
 /** Bump on any change of the importer's output. */
-#define DE_MAT_TOML_IMPORTER_VERSION 1u
+#define DE_MAT_TOML_IMPORTER_VERSION 2u /* 2: DENG-935 `[[layers]]` (DMAT v3) */
 
 /** The importer (de_asset_type_desc.import). */
 de_result de_mat_toml_import(de_asset_import_ctx *ctx);

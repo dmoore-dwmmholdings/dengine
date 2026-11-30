@@ -1,0 +1,7 @@
+# Project file of examples/packed_game.
+[game]
+name = "Packed Game"
+
+# No renderer draws here, so nothing waits for the display: cap the loop at 60 frames a second.
+[timing]
+frame_cap_hz = 60

@@ -10,7 +10,8 @@
  *     (screenshots, golden images).
  *   - image_count 0 means 3; Metal allows 2 or 3 drawables (maximumDrawableCount), larger values
  *     become 3, 1 becomes 2.
- *   - DE_PRESENT_VSYNC: displaySyncEnabled; DE_PRESENT_IMMEDIATE: off. Metal has no mailbox
+ *   - DE_PRESENT_VSYNC: displaySyncEnabled; DE_PRESENT_IMMEDIATE: off (macOS only; iOS
+ *     always syncs). DE_GPU_PRESENT_TRACE is macOS only. Metal has no mailbox
  *     mode: DE_PRESENT_MAILBOX uses VSYNC. allow_vrr changes nothing (macOS drives adaptive sync
  *     itself).
  *   - acquire: nextDrawable (waits up to one second for a free drawable, then DE_ERR_TIMEOUT).
@@ -28,6 +29,8 @@
 #import <QuartzCore/CATransaction.h>
 
 #include "gpu/metal/mtl_internal.h"
+
+#include <TargetConditionals.h>
 
 #include <dengine/de_platform.h>
 #include <stdio.h>
@@ -88,7 +91,12 @@ de_result de__mtl_swapchain_create(de_gpu_device *d, de__gpu_swapchain *s,
         layer.allowsNextDrawableTimeout = YES;
         ms->present =
             desc->present == DE_PRESENT_IMMEDIATE ? DE_PRESENT_IMMEDIATE : DE_PRESENT_VSYNC;
+#if TARGET_OS_OSX
         layer.displaySyncEnabled = ms->present != DE_PRESENT_IMMEDIATE;
+#else
+        /* iOS and iPadOS: CAMetalLayer always syncs to the display (ProMotion
+         * included), so DE_PRESENT_IMMEDIATE presents at the display rate (DENG-886). */
+#endif
         if (w && h)
             layer.drawableSize = CGSizeMake(w, h);
         ms->layer = (void *)CFBridgingRetain(layer);
@@ -167,6 +175,7 @@ de_result de__mtl_swapchain_present(de_gpu_device *d, de__gpu_swapchain *s) {
             r = de__gpu_fail(d, DE_ERR_DEVICE_LOST, "%s: metal: no command buffer", F);
         } else {
             cb.label = @"de present";
+#if TARGET_OS_OSX /* the iOS SDK headers have no drawableID or presented handlers */
             const char *trace_env = getenv("DE_GPU_PRESENT_TRACE");
             if (trace_env && strcmp(trace_env, "1") == 0) {
                 /* A handler may outlive this swapchain/device. Capture values only;
@@ -208,6 +217,7 @@ de_result de__mtl_swapchain_present(de_gpu_device *d, de__gpu_swapchain *s) {
                               drawable.presentedTime);
                     }];
             }
+#endif
             [cb presentDrawable:(__bridge id<CAMetalDrawable>)ms->drawable];
             de_mutex_lock(&d->submit_lock[DE_QUEUE_GRAPHICS]);
             [cb commit];

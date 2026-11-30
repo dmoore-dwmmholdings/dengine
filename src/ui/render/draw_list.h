@@ -64,6 +64,12 @@ typedef void (*de_ui_widget_draw_fn)(de_ui *ui, de_entity entity, de_vec4 physic
 void de_ui__set_widget_draw(de_ui *ui, de_ui_widget_draw_fn fn, void *user);
 void de_ui__emit_rect(de_ui_draw_emitter *emitter, de_vec4 rect, de_vec4 fill, de_vec4 border,
                       f32 border_width, f32 radius);
+/** Quad flag: a RECT quad that draws an anti-aliased segment (a capsule) from outline.xy to
+ * outline.zw (rect-local pixels) with half width params.y, instead of a rounded rect. */
+#define DE_UI_QUAD_FLAG_SEGMENT 2u
+/** An anti-aliased line segment from `a` to `b` (physical pixels), `width` pixels wide, with
+ * round caps. @return false when the quad cap dropped it. */
+bool de_ui__emit_line(de_ui_draw_emitter *emitter, de_vec2 a, de_vec2 b, f32 width, de_vec4 color);
 
 #define DE_UI_RENDER_SNAPSHOTS 4u
 #define DE_UI_RENDER_GPU_SLOTS 4u

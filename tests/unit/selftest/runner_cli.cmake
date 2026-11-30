@@ -1,8 +1,10 @@
 # Checks the runner's command line on test_selftest.
 # Usage: cmake -DEXE=<test_selftest> -P runner_cli.cmake
 
+# A cross build passes -DEMULATOR (DE_TEST_RUN_EMULATOR_ARG in DeTesting.cmake): run EXE through it.
+string(REPLACE "|" ";" emulator "${EMULATOR}")
 function(run_exe out_text)
-    execute_process(COMMAND "${EXE}" ${ARGN}
+    execute_process(COMMAND ${emulator} "${EXE}" ${ARGN}
         OUTPUT_VARIABLE text ERROR_VARIABLE err RESULT_VARIABLE rc)
     if(NOT rc EQUAL 0)
         message(FATAL_ERROR "'${EXE} ${ARGN}' exited with ${rc}\n${text}${err}")

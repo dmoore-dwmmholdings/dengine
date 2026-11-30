@@ -51,8 +51,9 @@ backend.
 ## Expected output
 
 - `triangle`: a yellow triangle (1.0, 0.8, 0.2) on a blue-grey background (0.2, 0.4, 0.6).
-- `quad`: an 8x8 orange and dark-blue checkerboard with a red top-left cell. It covers the middle
-  three quarters of the window.
+- `quad`: an 8x8 orange and dark-blue checkerboard with a red top-left cell. It is a square, three quarters
+  of the window's shorter side, in the middle; the cells stay square in any window shape or
+  orientation (DENG-890).
 
 On the console, the example prints the scene, the backend and the device, then
 `hello_triangle: done`. With `--check`, it also prints the 4 pixels it compares.
@@ -78,6 +79,9 @@ build/dev/tools/cook/de-cook cook examples/hello_triangle/assets.toml --platform
     --out build/hello_pack --pack-name hello
 build/dev/examples/hello_triangle/hello_triangle --scene quad --pack build/hello_pack/hello.dpak
 ```
+
+An iOS build cooks its pack with the host `de-cook` at build time, as `--platform ios` (device)
+or `--platform ios-simulator` (DENG-895). A pack cooked for another platform does not load.
 
 ## Tests
 

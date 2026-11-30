@@ -178,6 +178,8 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     r->caps = *caps;
     r->report = report;
     r->log = de_log_register_category("render", DE_LOG_INFO);
+    de__gpu_pipeline_stats pipes0; /* DENG-919: pipelines made by this create */
+    de__gpu_pipeline_stats_get(r->dev, &pipes0);
     u32 fif = desc->frames_in_flight != 0 ? desc->frames_in_flight : 2u;
     r->frames_in_flight = fif < 2u                                ? 2u
                           : fif > DE__RENDER_MAX_FRAMES_IN_FLIGHT ? DE__RENDER_MAX_FRAMES_IN_FLIGHT
@@ -408,9 +410,21 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
         res = DE_FAIL_WRAP(res, "de_renderer_create: fog");
         goto fail;
     }
+    de__gpu_pipeline_stats pipes1;
+    de__gpu_pipeline_stats_get(r->dev, &pipes1);
+    r->stats.create_pipelines = (u32)(pipes1.created - pipes0.created);
+    r->stats.create_pipeline_ms = (f32)((double)(pipes1.owner_ns - pipes0.owner_ns) / 1e6);
+    r->stats.create_yields = (u32)(pipes1.yields - pipes0.yields);
+    /* DENG-920: write the pipelines just compiled to the persistent cache off the main thread,
+     * so the next launch loads them even when this process never reaches device destroy (iOS). */
+    if (r->stats.create_pipelines > 0)
+        (void)de__gpu_pipeline_cache_save(r->dev, true);
     DE_INFO(r->log, "renderer: %s (%s), tier %s, %u frames in flight%s", r->caps.device_name,
             de_gpu_backend_name(r->caps.backend), r->settings.tier == DE_TIER_RT ? "rt" : "base",
             r->frames_in_flight, DE_HANDLE_VALID(r->swapchain) ? "" : ", offscreen");
+    DE_INFO(r->log, "renderer: %u pipelines created, %.1f ms on the device's thread, %u event-loop "
+                    "turns",
+            r->stats.create_pipelines, (double)r->stats.create_pipeline_ms, r->stats.create_yields);
     *out = r;
     return DE_OK;
 

@@ -45,6 +45,40 @@ static void reflect(de_ui *ui) {
     static const de_field_info tabs[] = {F(DeUiTabs, active, DE_FK_U32)};
     static const de_field_info tip[] = {F(DeUiTooltip, loc_id, DE_FK_NAME),
                                         F(DeUiTooltip, delay, DE_FK_F32)};
+    static const de_field_info color[] = {
+        F(DeUiColorPicker, rgba, DE_FK_U32),          F(DeUiColorPicker, hue, DE_FK_F32),
+        F(DeUiColorPicker, saturation, DE_FK_F32),    F(DeUiColorPicker, value, DE_FK_F32),
+        A(DeUiColorPicker, swatches, "u32", 16),      F(DeUiColorPicker, swatch_count, DE_FK_U32),
+        F(DeUiColorPicker, alpha, DE_FK_BOOL),        F(DeUiColorPicker, eyedropper, DE_FK_BOOL)};
+    static const de_field_info grid[] = {
+        F(DeUiDataGrid, row_count, DE_FK_U32),
+        F(DeUiDataGrid, row_height, DE_FK_F32),
+        F(DeUiDataGrid, header_height, DE_FK_F32),
+        A(DeUiDataGrid, column_ids, "name", DE_UI_GRID_COLUMN_MAX),
+        A(DeUiDataGrid, column_titles, "name", DE_UI_GRID_COLUMN_MAX),
+        A(DeUiDataGrid, column_widths, "f32", DE_UI_GRID_COLUMN_MAX),
+        A(DeUiDataGrid, column_flags, "u32", DE_UI_GRID_COLUMN_MAX),
+        F(DeUiDataGrid, column_count, DE_FK_U32),
+        F(DeUiDataGrid, sort_column, DE_FK_U32),
+        F(DeUiDataGrid, sort, DE_FK_U32),
+        F(DeUiDataGrid, select, DE_FK_U32),
+        F(DeUiDataGrid, read_only, DE_FK_BOOL),
+        F(DeUiDataGrid, touch_toggle, DE_FK_BOOL)};
+    static const de_field_info graph[] = {
+        F(DeUiNodeGraph, pan, DE_FK_VEC2),          F(DeUiNodeGraph, zoom, DE_FK_F32),
+        F(DeUiNodeGraph, min_zoom, DE_FK_F32),      F(DeUiNodeGraph, max_zoom, DE_FK_F32),
+        F(DeUiNodeGraph, grid_spacing, DE_FK_F32),  F(DeUiNodeGraph, flags, DE_FK_U32)};
+    static const de_field_info field[] = {F(DeUiFormField, state, DE_FK_U32),
+                                          F(DeUiFormField, message, DE_FK_NAME),
+                                          F(DeUiFormField, control, DE_FK_ENTITY)};
+    static const de_field_info menu[] = {A(DeUiContextMenu, items, "name", DE_UI_MENU_ITEM_MAX),
+                                         F(DeUiContextMenu, item_count, DE_FK_U32),
+                                         F(DeUiContextMenu, disabled, DE_FK_U32),
+                                         F(DeUiContextMenu, hold, DE_FK_F32)};
+    static const de_field_info sheet[] = {F(DeUiModalSheet, open, DE_FK_BOOL),
+                                          F(DeUiModalSheet, dismissible, DE_FK_BOOL),
+                                          F(DeUiModalSheet, scrim, DE_FK_VEC4)};
+    static const de_field_info complete[] = {F(DeUiAutocomplete, max_visible, DE_FK_U32)};
     static const de_field_info focus[] = {
         F(DeUiFocusable, tab_index, DE_FK_I32), F(DeUiFocusable, up, DE_FK_ENTITY),
         F(DeUiFocusable, down, DE_FK_ENTITY), F(DeUiFocusable, left, DE_FK_ENTITY),
@@ -57,6 +91,26 @@ static void reflect(de_ui *ui) {
     REG(list, DeUiList, list, true);
     REG(tabs, DeUiTabs, tabs, true);
     REG(tooltip, DeUiTooltip, tip, true);
+    REG(color_picker, DeUiColorPicker, color, true);
+    REG(data_grid, DeUiDataGrid, grid, true);
+    RUN(grid_state, de_ui_grid_state);
+    RUN(grid_part, de_ui_grid_part);
+    RUN(grid_row, de_ui_grid_row);
+    REG(node_graph, DeUiNodeGraph, graph, true);
+    RUN(graph_state, de_ui_graph_state);
+    RUN(graph_label, de_ui_graph_label);
+    REG(form_field, DeUiFormField, field, true);
+    RUN(field_state, de_ui_field_state);
+    RUN(field_mark, de_ui_field_mark);
+    REG(context_menu, DeUiContextMenu, menu, true);
+    RUN(menu_state, de_ui_menu_state);
+    REG(sheet, DeUiModalSheet, sheet, true);
+    RUN(sheet_state, de_ui_sheet_state);
+    REG(autocomplete, DeUiAutocomplete, complete, true);
+    RUN(complete_state, de_ui_complete_state);
+    RUN(form_part, de_ui_form_part);
+    RUN(color_state, de_ui_color_state);
+    RUN(color_part, de_ui_color_part);
     RUN(editor, de_ui_editor);
     RUN(popup, de_ui_popup_state);
     RUN(scroll_state, de_ui_scroll_state);
@@ -120,7 +174,11 @@ static void collect(const de_query_chunk *c, void *user) {
     /* Query slices share one archetype. Plain layout nodes need no widget
      * reconciliation; retain runtime owners for refresh and detach cleanup. */
     const de_component relevant[] = {a->input,   a->dropdown, a->scroll, a->list,         a->tabs,
-                                     a->tooltip, a->editor,   a->popup,  a->tooltip_state};
+                                     a->tooltip, a->editor,   a->popup,  a->tooltip_state,
+                                     a->color_picker, a->data_grid, a->node_graph,
+                                     a->form_field, a->field_state, a->context_menu,
+                                     a->menu_state, a->sheet, a->sheet_state, a->autocomplete,
+                                     a->complete_state};
     bool found = false;
     for (u32 i = 0; i < sizeof relevant / sizeof relevant[0]; ++i)
         if (relevant[i].id && de_entity_has(a->ui->world, c->entities[0], relevant[i])) {
@@ -154,12 +212,31 @@ static void prepare(de_system_ctx *ctx) {
             de_ui__tabs_prepare(ui, e);
         if (de_entity_has(ui->world, e, a->tooltip))
             de_ui__tooltip_prepare(ui, e, dt);
+        if (de_entity_has(ui->world, e, a->color_picker))
+            de_ui__color_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->data_grid))
+            de_ui__grid_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->node_graph))
+            de_ui__graph_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->form_field))
+            de_ui__field_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->context_menu))
+            de_ui__menu_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->sheet))
+            de_ui__sheet_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->complete_state))
+            de_ui__complete_prepare(ui, e);
     }
     const de_ui_event *event;
     while ((event = de_event_next(ui->world, &a->events))) {
         de_ui_event copy = *event;
         de_ui__dropdown_event(ui, &copy);
         de_ui__tabs_event(ui, &copy);
+        de_ui__color_event(ui, &copy);
+        de_ui__grid_event(ui, &copy);
+        de_ui__menu_event(ui, &copy);
+        de_ui__sheet_event(ui, &copy);
+        de_ui__complete_event(ui, &copy);
     }
     /* Structural reconciliation may move editor components; refresh borrowed display views last. */
     for (u32 i = 0; i < a->count; ++i)
@@ -172,27 +249,52 @@ static void input_frame(de_system_ctx *ctx) {
     de_ui *ui = a->ui;
     a->count = 0;
     de_query_each(ui->world, ctx->queries[0], collect, a);
+    /* Take the grid map off before an editor pushes its own map on top of it. */
+    de_ui__grid_release_map(ui);
     for (u32 i = 0; i < a->count; ++i) {
         de_entity e = a->entities[i];
         if (de_entity_has(ui->world, e, a->input))
             de_ui__input_frame(ui, e, ctx->dt);
         if (de_entity_has(ui->world, e, a->scroll))
             de_ui__scroll_frame(ui, e, ctx->dt);
+        if (de_entity_has(ui->world, e, a->data_grid))
+            de_ui__grid_frame(ui, e);
+        if (de_entity_has(ui->world, e, a->node_graph))
+            de_ui__graph_frame(ui, e);
+        if (de_entity_has(ui->world, e, a->context_menu))
+            de_ui__menu_frame(ui, e);
     }
+    de_ui__grid_release_map(ui);
     if (ui->desc.input && !a->ui->widgets->table.request_focus &&
         de_key_pressed(ui->desc.input, DE_KEY_ESCAPE))
         for (u32 i = 0; i < a->count; ++i)
             if (de_entity_has(ui->world, a->entities[i], a->dropdown))
                 de_ui__dropdown_cancel(ui, a->entities[i]);
 }
+/* One drag hook serves every draggable advanced widget: each returns false for a foreign entity. */
+static bool pointer_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase) {
+    return de_ui__color_drag(ui, e, position, phase) || de_ui__grid_drag(ui, e, position, phase) ||
+           de_ui__graph_drag(ui, e, position, phase);
+}
 static void draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em, void *user) {
     de_ui_advanced *a = user;
     if (a->base_draw)
         a->base_draw(ui, e, r, em, a->base_user);
+    /* Grid fills (an editor's background) go under the caret and selection of a text input. */
+    if (a->grid_part.id && de_entity_has(ui->world, e, a->grid_part))
+        de_ui__grid_draw(ui, e, r, em);
     if (de_entity_has(ui->world, e, a->input))
         de_ui__input_draw(ui, e, r, em);
     if (de_entity_has(ui->world, e, a->scroll))
         de_ui__scroll_draw(ui, e, r, em);
+    if (a->color_part.id && de_entity_has(ui->world, e, a->color_part))
+        de_ui__color_draw(ui, e, r, em);
+    if (a->node_graph.id && de_entity_has(ui->world, e, a->node_graph))
+        de_ui__graph_draw(ui, e, r, em);
+    if (a->field_mark.id && de_entity_has(ui->world, e, a->field_mark))
+        de_ui__field_draw(ui, e, r, em);
+    if (a->sheet_state.id && de_entity_has(ui->world, e, a->sheet_state))
+        de_ui__sheet_draw(ui, e, r, em);
 }
 de_result de_ui__advanced_init(de_ui *ui) {
     de_ui_advanced *a = DE_NEW(ui->alloc, de_ui_advanced, DE_MEM_UI);
@@ -221,6 +323,14 @@ void de_ui__advanced_detach(de_ui *ui) {
                 continue;
             if (a->popup.id && de_entity_has(ui->world, e, a->popup))
                 de_ui__dropdown_cancel(ui, e);
+            if (a->menu_state.id && de_entity_has(ui->world, e, a->menu_state))
+                de_ui_context_menu_close(ui, e);
+            if (a->complete_state.id && de_entity_has(ui->world, e, a->complete_state))
+                de_ui__complete_close(ui, e);
+            if (a->sheet_state.id && de_entity_has(ui->world, e, a->sheet_state))
+                de_ui__sheet_hide(ui, e);
+            if (a->field_state.id && de_entity_has(ui->world, e, a->field_state))
+                de_ui__field_release(ui, e);
             if (a->tooltip_state.id) {
                 de_ui_tooltip_state *s = de_entity_get(ui->world, e, a->tooltip_state);
                 if (s) {
@@ -245,6 +355,9 @@ void de_ui__advanced_detach(de_ui *ui) {
     if (a->edit_pushed && ui->desc.input)
         de_action_map_pop(ui->desc.input, a->edit_map);
     a->edit_pushed = false;
+    if (a->grid_map_owner.bits && ui->desc.input)
+        de_action_map_pop(ui->desc.input, a->grid_map);
+    a->grid_map_owner = (de_entity){0};
     if (ui->desc.input)
         de_text_input_stop(ui->desc.input);
 }
@@ -253,6 +366,8 @@ void de_ui__advanced_shutdown(de_ui *ui) {
     if (!a)
         return;
     de_ui__advanced_detach(ui);
+    if (a->graph_scratch)
+        DE_FREE(ui->alloc, a->graph_scratch, (u64)a->graph_scratch_capacity * sizeof(u32));
     if (a->entities)
         DE_FREE(ui->alloc, a->entities, (u64)ui->capacity * sizeof(de_entity));
     DE_FREE(ui->alloc, a, sizeof *a);
@@ -280,6 +395,25 @@ void de_ui__advanced_attach(de_ui *ui) {
             }
         }
         de_action_map_set_flags(ui->desc.input, a->edit_map, DE_INPUT_CONTEXT_BLOCKS_LOWER);
+        /* "ui.grid" (DENG-933): while a grid has focus, its keys do not move focus. */
+        a->grid_map = de_action_map_find(ui->desc.input, "ui.grid");
+        if (!a->grid_map.id) {
+            a->grid_map = de_action_map_create(ui->desc.input, "ui.grid");
+            static const de_key keys[] = {DE_KEY_LEFT,   DE_KEY_RIGHT,  DE_KEY_UP,
+                                          DE_KEY_DOWN,   DE_KEY_HOME,   DE_KEY_END,
+                                          DE_KEY_PAGEUP, DE_KEY_PAGEDOWN, DE_KEY_RETURN,
+                                          DE_KEY_SPACE,  DE_KEY_F2};
+            for (u32 i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+                de_binding b = {
+                    .source = DE_BIND_KEY, .code = keys[i], .composite_slot = DE_COMPOSITE_NONE};
+                de_action_add(ui->desc.input, a->grid_map,
+                              &(de_action_desc){.name = de_key_name(keys[i]),
+                                                .type = DE_ACTION_BUTTON,
+                                                .bindings = &b,
+                                                .binding_count = 1});
+            }
+        }
+        de_action_map_set_flags(ui->desc.input, a->grid_map, DE_INPUT_CONTEXT_BLOCKS_LOWER);
     }
     a->events = de_event_reader_create(ui->world, ui->event);
     de_ui_widget_table *t = de_ui__widget_table(ui);
@@ -290,6 +424,10 @@ void de_ui__advanced_attach(de_ui *ui) {
     t->entries[DE_UI_WIDGET_TABS].submit = de_ui__tabs_submit;
     t->entries[DE_UI_WIDGET_TABS].increment = de_ui__tabs_increment;
     t->entries[DE_UI_WIDGET_TABS].decrement = de_ui__tabs_decrement;
+    t->entries[DE_UI_WIDGET_COLOR_PICKER].increment = de_ui__color_increment;
+    t->entries[DE_UI_WIDGET_COLOR_PICKER].decrement = de_ui__color_decrement;
+    t->entries[DE_UI_WIDGET_DATA_GRID].submit = de_ui__grid_submit;
+    t->pointer_drag = pointer_drag;
     t->scroll_into_view = de_ui__scroll_into_view;
     t->refresh_text = de_ui__input_refresh;
     de_query_term term = {ui->ids.node, DE_READ};

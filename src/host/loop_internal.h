@@ -34,12 +34,38 @@ typedef struct de__loop_hook {
     void *user;
 } de__loop_hook;
 
+/** What a lifecycle hook is told (DENG-886). Mobile platforms send all of them; desktop
+ * platforms only DE__LIFECYCLE_LOW_MEMORY (when the OS reports it). */
+typedef enum de__lifecycle {
+    DE__LIFECYCLE_SUSPEND,    /**< the app leaves the foreground: the loop pauses after this */
+    DE__LIFECYCLE_RESUME,     /**< the app is back in the foreground: the loop runs again */
+    DE__LIFECYCLE_LOW_MEMORY, /**< the OS is low on memory: free what can be rebuilt */
+    DE__LIFECYCLE_TERMINATE   /**< the OS ends the app: the loop stops after this frame */
+} de__lifecycle;
+
+/**
+ * A lifecycle hook: host-internal code told about app suspend, resume, low memory and
+ * termination, from the event pump on the main thread. This is where a save service flushes
+ * pending writes (SUSPEND and TERMINATE must not wait for a later frame: iOS may suspend or kill
+ * the process right after). Must not block for long: iOS gives a few seconds in all.
+ */
+typedef void (*de__lifecycle_hook_fn)(struct de__host *h, de__lifecycle what, void *user);
+
+/** One registered lifecycle hook. */
+typedef struct de__lifecycle_hook {
+    de__lifecycle_hook_fn fn;
+    void *user;
+} de__lifecycle_hook;
+
 /** The hook lists, in registration order. Zeroed is empty. */
 typedef struct de__loop_hooks {
     de__loop_hook frame_begin[DE__LOOP_MAX_HOOKS];
     u32 frame_begin_count;
     de__loop_hook frame_end[DE__LOOP_MAX_HOOKS];
     u32 frame_end_count;
+    /* DENG-886: app lifecycle hooks (de__loop_add_lifecycle_hook). */
+    de__lifecycle_hook lifecycle[DE__LOOP_MAX_HOOKS];
+    u32 lifecycle_count;
 } de__loop_hooks;
 
 /** A clock in the de_time_now_ns() timebase (nanoseconds, monotonic). Tests use a fake one. */

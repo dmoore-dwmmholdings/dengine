@@ -77,9 +77,8 @@ void de__d3d12_cmd_breadcrumb(de_gpu_cmd *c, de__gpu_buffer *ring, u64 offset, u
         ID3D12GraphicsCommandList2_Release(l2);
         dc->list2 = l2;
     }
-    ID3D12Resource *res = DE__GPU_PAYLOAD(d3d12_buffer, ring)->res;
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p;
-    p.Dest = ID3D12Resource_GetGPUVirtualAddress(res) + offset;
+    p.Dest = de__d3d12_buffer_va(ring) + offset;
     p.Value = value;
     D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
     ID3D12GraphicsCommandList2_WriteBufferImmediate(dc->list2, 1, &p, &mode);
@@ -258,6 +257,31 @@ static void report_allocations(text_buf *b, const char *what,
         put(b, "  %s: %u more\n", what, n - DRED_ALLOCATIONS);
 }
 
+/* DENG-417: DRED names the block resource of a sub-allocated buffer; name the live buffers of
+ * that block whose range holds the faulting address. */
+static void report_suballocations(text_buf *b, de_gpu_device *d, u64 va) {
+    de__gpu_pool *p = &d->pools[DE__GPU_BUFFER];
+    const u32 used = de__gpu_pool_get_stats(p).used;
+    u32 n = 0;
+    for (u32 i = 0; i < used; ++i) {
+        if (!de__gpu_pool_is_live(p, i))
+            continue;
+        de__gpu_buffer *rec = de__gpu_pool_at(p, i);
+        const d3d12_buffer *db = DE__GPU_PAYLOAD(d3d12_buffer, rec);
+        if (!db->pooled || !db->res)
+            continue;
+        const u64 start = de__d3d12_buffer_va(rec);
+        if (va < start || va - start >= rec->size)
+            continue;
+        if (n++ >= DRED_ALLOCATIONS)
+            continue;
+        put(b, "  sub-allocated buffer: \"%s\" (%llu bytes at offset %llu of its block)\n",
+            db->label, (unsigned long long)rec->size, (unsigned long long)db->base);
+    }
+    if (n > DRED_ALLOCATIONS)
+        put(b, "  sub-allocated buffer: %u more\n", n - DRED_ALLOCATIONS);
+}
+
 size_t de__d3d12_device_lost_report(de_gpu_device *d, char *out, size_t cap) {
     if (!out || cap == 0)
         return 0;
@@ -302,6 +326,7 @@ size_t de__d3d12_device_lost_report(de_gpu_device *d, char *out, size_t cap) {
         hr = ID3D12DeviceRemovedExtendedData2_GetPageFaultAllocationOutput2(dred2, &pf);
         if (SUCCEEDED(hr)) {
             put(&b, "DRED page fault: VA 0x%016llx\n", (unsigned long long)pf.PageFaultVA);
+            report_suballocations(&b, d, pf.PageFaultVA);
             report_allocations(&b, "existing allocation", pf.pHeadExistingAllocationNode);
             report_allocations(&b, "recently freed allocation", pf.pHeadRecentFreedAllocationNode);
         } else {
@@ -313,6 +338,7 @@ size_t de__d3d12_device_lost_report(de_gpu_device *d, char *out, size_t cap) {
         hr = ID3D12DeviceRemovedExtendedData1_GetPageFaultAllocationOutput1(dred1, &pf);
         if (SUCCEEDED(hr)) {
             put(&b, "DRED page fault: VA 0x%016llx\n", (unsigned long long)pf.PageFaultVA);
+            report_suballocations(&b, d, pf.PageFaultVA);
             report_allocations(&b, "existing allocation", pf.pHeadExistingAllocationNode);
             report_allocations(&b, "recently freed allocation", pf.pHeadRecentFreedAllocationNode);
         }

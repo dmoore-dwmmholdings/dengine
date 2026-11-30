@@ -57,6 +57,8 @@ typedef struct de_tex_settings {
     f32 alpha_coverage;      /**< alpha-test cutoff whose coverage the mips keep; 0 = off */
     u32 max_size;            /**< longest edge after import; 0 = no limit */
     de_tex_address address;
+    u32 astc_block; /**< DENG-895: iOS cooks map BC formats to ASTC with blocks of this edge
+                         (`astc_block`: 4, 6 or 8; texture_astc.h); 0 = other platforms, BC */
 } de_tex_settings;
 
 /* ---- Decoded images (texture_decode.c, texture_ktx2.c, texture_basis.cpp) -------------------- */
@@ -214,6 +216,7 @@ typedef struct de_tex_encode_opts {
     de_tex_quality quality;
     f32 rdo_quality;       /**< > 0: lambda of the rate-distortion pass of BC1/3/4/5/7 */
     de_task_system *tasks; /**< NULL = the calling thread */
+    u32 channels; /**< ASTC (DENG-895): channels the format keeps, de_tex_astc_channels; 0 = 4 */
 } de_tex_encode_opts;
 
 /** Picks the cooked format for an image and the settings (DENG-99 adds the BC rules here). */

@@ -161,6 +161,10 @@ typedef struct de_window_desc {
      * de_window_surface). DE_WINDOW_SURFACE_NONE (zero) for D3D12 and windows nobody renders
      * to. */
     de_window_surface surface;
+    /** iOS and iPadOS (DENG-888): the orientations the game supports, a mask of
+     * DE_ORIENTATION_BIT() values (see de_window_set_orientations). 0 = every orientation the
+     * app bundle lists. Ignored on desktop. */
+    u32 orientations;
 } de_window_desc;
 
 /**
@@ -187,6 +191,90 @@ typedef struct de_window_insets {
 } de_window_insets;
 /** Zero insets for a stale handle, headless platform, or an unrestricted window. */
 DE_API de_window_insets de_window_safe_area(de_window w);
+/** The same insets in points (logical units: de_window_size_points(), touch and cursor
+ * coordinates). Zero in the same cases (DENG-888).
+ *
+ * Both calls are current after the DE_EV_WINDOW_SAFE_AREA event that a rotation, a resize
+ * (iPad Split View, Slide Over, Stage Manager), the status bar or the home indicator sends.
+ * Desktop windows have zero insets, except a fullscreen window on a Mac display with a camera
+ * housing, which reports the housing as a top inset. */
+DE_API de_window_insets de_window_safe_area_points(de_window w);
+
+/* ---------- Orientation and system UI (iOS and iPadOS, DENG-888) ----------
+ * The interface orientation uses UIKit's names: "landscape left" has the home button or home
+ * indicator on the left. Desktop windows have no orientation (DE_ORIENTATION_UNKNOWN): the
+ * setters below store their value and return DE_OK, so a game can call them on any platform.
+ * Main thread only. */
+
+typedef enum de_orientation {
+    DE_ORIENTATION_UNKNOWN,              /**< desktop, or not known yet */
+    DE_ORIENTATION_PORTRAIT,             /**< upright */
+    DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN, /**< iPad only: iPhone never rotates to it */
+    DE_ORIENTATION_LANDSCAPE_LEFT,       /**< home indicator on the left */
+    DE_ORIENTATION_LANDSCAPE_RIGHT       /**< home indicator on the right */
+} de_orientation;
+
+/** The mask bit of one orientation, for de_window_set_orientations(). */
+#define DE_ORIENTATION_BIT(o) (1u << (u32)(o))
+#define DE_ORIENTATIONS_PORTRAIT                                                                \
+    (DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT) |                                              \
+     DE_ORIENTATION_BIT(DE_ORIENTATION_PORTRAIT_UPSIDE_DOWN))
+#define DE_ORIENTATIONS_LANDSCAPE                                                               \
+    (DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_LEFT) |                                        \
+     DE_ORIENTATION_BIT(DE_ORIENTATION_LANDSCAPE_RIGHT))
+#define DE_ORIENTATIONS_ALL (DE_ORIENTATIONS_PORTRAIT | DE_ORIENTATIONS_LANDSCAPE)
+
+/** The window's current interface orientation. DE_ORIENTATION_UNKNOWN on desktop and for a
+ * stale handle. On an iPad in Split View this is the device's orientation, not the window's
+ * shape: lay out from de_window_size_points(). */
+DE_API de_orientation de_window_orientation(de_window w);
+
+/**
+ * Sets the orientations the game supports: a mask of DE_ORIENTATION_BIT() values, or 0 for
+ * every orientation the app bundle lists (Info.plist UISupportedInterfaceOrientations). The
+ * OS only uses orientations the bundle also lists; when none are common it uses the bundle's
+ * list. iPhone never uses PORTRAIT_UPSIDE_DOWN. When the current orientation is not in the
+ * new set, the app rotates to one that is (DE_EV_WINDOW_ORIENTATION follows). Clears a lock.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle, bits outside DE_ORIENTATIONS_ALL).
+ */
+DE_API de_result de_window_set_orientations(de_window w, u32 mask);
+
+/** The mask last set by de_window_create(), de_window_set_orientations() or a lock (0 = the
+ * bundle's list). 0 for a stale handle. */
+DE_API u32 de_window_get_orientations(de_window w);
+
+/**
+ * `lock` true: allows only the current orientation until unlocked (for example during a
+ * tilt-controlled level). `lock` false: restores the mask that was set before the lock.
+ * Locking twice keeps the first saved mask.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle); DE_ERR_UNSUPPORTED (lock with no
+ *         known orientation, as on desktop).
+ */
+DE_API de_result de_window_lock_orientation(de_window w, bool lock);
+
+/** True while de_window_lock_orientation() holds a lock. */
+DE_API bool de_window_orientation_locked(de_window w);
+
+/** The home indicator (the bar at the bottom of Face ID devices). */
+typedef enum de_home_indicator {
+    DE_HOME_INDICATOR_DEFAULT,       /**< the platform's choice: DEFER_GESTURES while the
+                                          status bar is hidden, SHOWN while it is visible */
+    DE_HOME_INDICATOR_SHOWN,         /**< shown; one swipe up goes home */
+    DE_HOME_INDICATOR_AUTO_HIDE,     /**< hidden after a few seconds without touches; one
+                                          swipe up goes home */
+    DE_HOME_INDICATOR_DEFER_GESTURES /**< shown; the first swipe from a screen edge only
+                                          highlights it, a second swipe goes home (for games
+                                          with edge swipes) */
+} de_home_indicator;
+
+/** Sets the home indicator behaviour. No effect on desktop.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle, bad value). */
+DE_API de_result de_window_set_home_indicator(de_window w, de_home_indicator mode);
+
+/** Shows or hides the status bar (hidden when the window opens). A visible status bar adds to
+ * the top safe-area inset; the window keeps its size. No effect on desktop.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (stale handle); DE_ERR_INTERNAL if the OS refuses. */
+DE_API de_result de_window_set_status_bar(de_window w, bool visible);
 
 /**
  * Switches between windowed, borderless fullscreen and exclusive fullscreen. Exclusive
@@ -305,9 +393,20 @@ typedef enum de_app_event_kind {
                                  `window` set for the per-window reasons */
     DE_EV_DROP_FILE,        /**< a file dropped on `window`; `path` (UTF-8) */
     DE_EV_LOW_MEMORY,       /**< the OS is low on memory: free caches */
-    DE_EV_WINDOW_CLOSE      /**< the user asked to close `window` (close button). The window
+    DE_EV_WINDOW_CLOSE,     /**< the user asked to close `window` (close button). The window
                                  stays open until de_window_destroy(). With one window open,
                                  DE_EV_QUIT follows. */
+    DE_EV_APP_BACKGROUND,   /**< iOS and iPadOS (DENG-886): `a` = 1 the app is leaving the
+                                 foreground. Stop GPU work and save now: the OS may suspend
+                                 the app without another event. `a` = 0 it is back in the
+                                 foreground. Desktop platforms never send it. */
+    DE_EV_APP_TERMINATING,  /**< iOS and iPadOS: the OS ends the app now. Save; the app may
+                                 not get another frame. */
+    DE_EV_WINDOW_SAFE_AREA, /**< `window`'s safe-area insets changed (DENG-888): query
+                                 de_window_safe_area() or de_window_safe_area_points() */
+    DE_EV_WINDOW_ORIENTATION /**< `window`'s interface orientation changed (DENG-888): `a` =
+                                  the new de_orientation, `b` = the old one. The resize and
+                                  safe-area events of the rotation come first. */
 } de_app_event_kind;
 
 /** Why a DE_EV_DISPLAY_CHANGED event was sent (its `b` field). */
@@ -344,6 +443,32 @@ typedef struct de_app_event {
  * (de_platform_file_dialog()) call their callbacks from here, after the events are polled.
  */
 DE_API u32 de_platform_pump(de_app_event *events, u32 max_events);
+
+/**
+ * Called for DE_EV_APP_BACKGROUND, DE_EV_APP_TERMINATING and DE_EV_LOW_MEMORY at the moment
+ * the OS sends them, from inside the OS callback, on the main thread (DENG-886). On iOS the OS
+ * may suspend or end the app as soon as that callback returns, before the next
+ * de_platform_pump(), so work that must finish (stop GPU work, save) belongs here. Return true
+ * when the event is handled: de_platform_pump() then does not return it as well. Return false
+ * to also get it from the pump.
+ */
+typedef bool (*de_app_event_fn)(const de_app_event *ev, void *user);
+
+/**
+ * Sets the one app event callback (NULL removes it). Without one, the events above reach
+ * de_platform_pump() only. Main thread. A no-op before de_platform_init() and when headless.
+ */
+DE_API void de_platform_set_app_event_callback(de_app_event_fn fn, void *user);
+
+/**
+ * Runs `main_fn(argc, argv)` as the program's main function and returns its result. On iOS and
+ * iPadOS it first starts UIKit (UIApplicationMain, through SDL) and calls `main_fn` from inside
+ * it; the process then ends with `main_fn`'s result and this call does not return. Elsewhere it
+ * calls `main_fn` directly. Call it from main() before anything else: the main() that
+ * de_add_game() generates does (DENG-886). de_platform_init() and the rest of the engine are
+ * then called from `main_fn`.
+ */
+DE_API int de_platform_run_main(int argc, char **argv, int (*main_fn)(int argc, char **argv));
 
 /* ==========================================================================================
  * End of the platform init, displays, windows and event pump sections (DENG-245).
@@ -387,7 +512,9 @@ typedef enum de_raw_input_kind {
     DE_RAW_PAD_TOUCHPAD, /**< `pad_touch`: a finger on a gamepad touchpad (DualShock 4, DualSense)
                           */
     DE_RAW_PAD_SENSOR,   /**< `sensor`: gyro or accelerometer sample of gamepad `device` */
-    DE_RAW_TEXT_EDIT     /**< `text`: IME composition (pre-edit) text, with the edit cursor */
+    DE_RAW_TEXT_EDIT,    /**< `text`: IME composition (pre-edit) text, with the edit cursor */
+    DE_RAW_TOUCH         /**< `touch`: a finger on a touchscreen (DENG-887); `device` is the
+                              touch device */
 } de_raw_input_kind;
 
 /** Keyboard modifier flags in de_raw_key.mods. */
@@ -473,8 +600,15 @@ typedef struct de_raw_pad_axis {
     f32 value;
 } de_raw_pad_axis;
 
-/** What a touchpad finger did. */
-typedef enum de_touch_phase { DE_TOUCH_DOWN, DE_TOUCH_MOVE, DE_TOUCH_UP } de_touch_phase;
+/** What a touchpad or touchscreen finger did. DE_TOUCH_CANCEL (touchscreens only) means the OS
+ * took the touch away (an incoming call, a system gesture): treat it as an up that must not
+ * trigger anything. */
+typedef enum de_touch_phase {
+    DE_TOUCH_DOWN,
+    DE_TOUCH_MOVE,
+    DE_TOUCH_UP,
+    DE_TOUCH_CANCEL
+} de_touch_phase;
 
 /** DE_RAW_PAD_TOUCHPAD payload. */
 typedef struct de_raw_pad_touch {
@@ -483,6 +617,23 @@ typedef struct de_raw_pad_touch {
     f32 x, y;            /**< normalized [0, 1], origin top left */
     f32 pressure;        /**< [0, 1] */
 } de_raw_pad_touch;
+
+/** DE_RAW_TOUCH payload (DENG-887): one finger on a direct touchscreen, such as an iPhone or
+ * iPad screen or a touch monitor. Trackpads (indirect touch devices) are not reported; SDL's
+ * synthetic touches from the mouse and the pen are not reported either. The window's size and
+ * pixel density at the time of the event come with it, so de_input can convert the position to
+ * points and pixels without asking the platform. */
+typedef struct de_raw_touch {
+    /** Finger id, unique among the fingers that are down on `device`. The OS may reuse it after
+     * the finger goes up. Never 0 for a real finger. */
+    u64 finger;
+    f32 x, y;       /**< position normalized to `window`, [0, 1], origin top left */
+    f32 pressure;   /**< [0, 1]; a constant for screens without pressure sensing */
+    f32 window_w;   /**< `window` width in logical points (0 when `window` is zero) */
+    f32 window_h;   /**< `window` height in logical points */
+    f32 pixel_density; /**< pixels per logical point of `window` (0 when `window` is zero) */
+    u8 phase;       /**< de_touch_phase */
+} de_raw_touch;
 
 /** Motion sensor types (gamepad and device sensors). Units: accelerometers m/s² (gravity
  * included), gyroscopes rad/s. Axes for a gamepad held level: +x right, +y up, +z towards the
@@ -530,6 +681,7 @@ typedef struct de_raw_input_event {
         de_raw_pad_axis pad_axis;
         de_raw_pad_touch pad_touch;
         de_raw_sensor sensor;
+        de_raw_touch touch;
     };
 } de_raw_input_event;
 
@@ -537,7 +689,11 @@ typedef struct de_raw_input_event {
  * Pops up to `max` raw input events, oldest first, into `out` and returns how many.
  *
  * de_platform_pump() fills the ring; call this after each pump until it returns less than
- * `max`. No allocation. Touchscreen, pen and joysticks that are not gamepads are not reported.
+ * `max`. No allocation. Direct touchscreens are reported (DE_RAW_TOUCH); pens and joysticks that
+ * are not gamepads are not. SDL's own touch-to-mouse and mouse-to-touch synthesis is turned off
+ * at init (SDL_HINT_TOUCH_MOUSE_EVENTS and SDL_HINT_MOUSE_TOUCH_EVENTS are "0"), and mouse
+ * events that SDL marks as coming from a touch are dropped, so one finger never arrives twice.
+ * Pointer emulation is de_input's job (de_touch_set_pointer_emulation()).
  * Returns 0 when the platform is not initialised or `out` is NULL.
  */
 DE_API u32 de_platform_input_events(de_raw_input_event *out, u32 max);
@@ -739,6 +895,47 @@ DE_API void de_platform_text_input_stop(de_window w);
 
 /** True while text input is on for `w`. */
 DE_API bool de_platform_text_input_active(de_window w);
+
+/** What kind of text an on-screen keyboard should offer (DENG-887). Desktop keyboards ignore it. */
+typedef enum de_platform_text_kind {
+    DE_TEXT_KIND_TEXT = 0, /**< free text */
+    DE_TEXT_KIND_NAME,     /**< a person's name */
+    DE_TEXT_KIND_EMAIL,
+    DE_TEXT_KIND_USERNAME,
+    DE_TEXT_KIND_PASSWORD, /**< hidden text */
+    DE_TEXT_KIND_NUMBER    /**< digits only */
+} de_platform_text_kind;
+
+/** How an on-screen keyboard capitalizes. */
+typedef enum de_platform_text_caps {
+    DE_TEXT_CAPS_DEFAULT = 0, /**< the platform default for `kind` */
+    DE_TEXT_CAPS_NONE,
+    DE_TEXT_CAPS_SENTENCES,
+    DE_TEXT_CAPS_WORDS,
+    DE_TEXT_CAPS_LETTERS
+} de_platform_text_caps;
+
+/** Hints for on-screen keyboards. Zero-initialized means free text with platform defaults. */
+typedef struct de_platform_text_options {
+    de_platform_text_kind kind;
+    de_platform_text_caps caps;
+    bool autocorrect_off; /**< ask the keyboard not to autocorrect */
+    bool multiline;       /**< Return inserts a line break instead of ending input */
+} de_platform_text_options;
+
+/**
+ * de_platform_text_input_start() with on-screen keyboard hints (SDL_StartTextInputWithProperties).
+ * `opts` may be NULL (same as de_platform_text_input_start()). On desktop the hints have no
+ * effect. Same errors as de_platform_text_input_start().
+ */
+DE_API de_result de_platform_text_input_start_ex(de_window w, const de_platform_text_area *area,
+                                                 const de_platform_text_options *opts);
+
+/** True if the platform has an on-screen keyboard (iOS, Android; false on desktop and headless). */
+DE_API bool de_platform_screen_keyboard_supported(void);
+
+/** True while the on-screen keyboard is shown for `w`. False on desktop, headless or stale `w`. */
+DE_API bool de_platform_screen_keyboard_shown(de_window w);
 
 /* ---------- File dialogs ---------- */
 

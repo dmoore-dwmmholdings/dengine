@@ -26,6 +26,16 @@ if(TARGET test_gpu)
     target_sources(test_gpu PRIVATE test_gpu_tlsf.c test_gpu_heap.c)
 endif()
 
+# DENG-919: pipeline-creation counters and the owner-thread yield (gpu.pipeline_*), null backend.
+if(TARGET test_gpu)
+    target_sources(test_gpu PRIVATE test_gpu_pipeline_yield.c)
+endif()
+
+# DENG-920: the pipeline-cache save trigger and its idempotence (gpu.pipeline_cache_*), null backend.
+if(TARGET test_gpu)
+    target_sources(test_gpu PRIVATE test_gpu_pipeline_cache.c)
+endif()
+
 # DENG-289: the shader pipeline. test_shader_cook.c cooks tests/unit/gpu/data/shaders/ (copied into
 # a scratch directory of the build tree, mounted as shd:/) with the shader importer
 # (de_cook_shader) through the cooker, checks SPIR-V (spirv-val from the Vulkan SDK when present),

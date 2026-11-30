@@ -6,6 +6,7 @@
 #include "host/host_internal.h"
 #include "cook/importers/model/anim_cook.h"
 #include "cook/importers/model/model_import.h"
+#include "cook/importers/texture/texture_astc.h"
 #include "cook/importers/texture/texture_import.h"
 #include "cook/importers/texture/texture_internal.h"
 #include "render/formats/de_cooked_texture.h"
@@ -105,15 +106,28 @@ TEST_F(editor_importer_schema, texture_matches_importer, schema_fx) {
     /* texture_import.c read_settings, the rt_proxy region and max_decoded_mib. */
     static const char *const keys[] = {
         "usage",       "srgb",           "mips",           "pixel_art",       "alpha_coverage",
-        "max_size",    "address",        "compression",    "quality",         "rdo_quality",
-        "rt_proxy",    "rt_proxy_u",     "rt_proxy_v",     "rt_proxy_width",  "rt_proxy_height",
-        "rt_proxy_cutoff", "max_decoded_mib"};
+        "max_size",    "address",        "compression",    "astc_block",      "quality",
+        "rdo_quality", "rt_proxy",       "rt_proxy_u",     "rt_proxy_v",      "rt_proxy_width",
+        "rt_proxy_height", "rt_proxy_cutoff", "max_decoded_mib"};
     mpack_node_t props = properties(f, "texture");
     expect_keys(props, keys, (u32)(sizeof keys / sizeof keys[0]));
     EXPECT_TRUE(num(props, "rdo_quality", "maximum") == (f64)DE_TEXTURE_RDO_QUALITY_MAX);
     EXPECT_TRUE(num(props, "max_size", "maximum") == (f64)DE_COOKED_TEXTURE_MAX_SIZE);
     EXPECT_TRUE(num(props, "max_decoded_mib", "default") == (f64)DE_TEX_MAX_DECODED_MIB_DEFAULT);
     EXPECT_TRUE(num(props, "max_decoded_mib", "maximum") == (f64)DE_TEX_MAX_DECODED_MIB_MAX);
+    /* DENG-900: astc_block takes exactly what de_tex_astc_block_parse accepts, 4x4 by default. */
+    mpack_node_t astc = mpack_node_map_cstr(props, "astc_block");
+    char def[8] = {0};
+    mpack_node_copy_cstr(mpack_node_map_cstr(astc, "default"), def, sizeof def);
+    u32 block = 0;
+    EXPECT_TRUE(de_tex_astc_block_parse(def, &block) && block == DE_TEX_ASTC_BLOCK_DEFAULT);
+    mpack_node_t values = mpack_node_map_cstr(astc, "enum");
+    ASSERT_EQ((u32)mpack_node_array_length(values), 3u);
+    for (u32 i = 0; i < 3u; ++i) {
+        char v[8] = {0};
+        mpack_node_copy_cstr(mpack_node_array_at(values, i), v, sizeof v);
+        EXPECT_TRUE(de_tex_astc_block_parse(v, &block));
+    }
     ASSERT_EQ(mpack_tree_destroy(&f->tree), mpack_ok);
 }
 
