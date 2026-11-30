@@ -6,7 +6,8 @@
  * sock_*.c      non-blocking TCP sockets and poll for POSIX and Winsock
  * db.c          SQLite wrapper and forward migrations
  * server.c      routing, tenants, connections, timeouts and request logs
- * ratelimit.c   token-bucket rate limits per IP, account and tenant (DENG-940, DBE-R35) */
+ * ratelimit.c   token-bucket rate limits per IP, account and tenant (DENG-940, DBE-R35)
+ * conformance.c the conformance suite: API, hooks and plug-ins (DENG-958, DBE-R39) */
 #ifndef DE_BACKEND_INTERNAL_H
 #define DE_BACKEND_INTERNAL_H
 
@@ -215,6 +216,16 @@ de_str de__backend_request_last_header(const de_backend_request *req, const char
  * DE_ERR_INVALID_ARGUMENT, DE_ERR_OUT_OF_MEMORY. */
 de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], const void *data,
                                   size_t len, size_t chunk, u64 now_ns, de_strbuf *out);
+
+/* ---------- Content hook reasons (content.c; read by conformance.c, DENG-958) ---------- */
+
+#define DE__HOOK_REASONS_MAX 16u
+#define DE__HOOK_REASON_LEN  200u
+
+struct de_backend_hook_reasons {
+    u32 count;
+    char text[DE__HOOK_REASONS_MAX][DE__HOOK_REASON_LEN + 1];
+};
 
 /* ---------- Admin gate and audit hooks (server.c, DENG-957, DBE-R36, DBE-R37) ---------- */
 

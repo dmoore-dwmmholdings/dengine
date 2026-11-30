@@ -29,8 +29,8 @@
 #define TYPES_MAX        32u
 #define TYPE_ID_MAX      32u
 #define TENANT_ID_MAX    32u
-#define REASONS_MAX      16u
-#define REASON_LEN       200u
+#define REASONS_MAX      DE__HOOK_REASONS_MAX
+#define REASON_LEN       DE__HOOK_REASON_LEN
 #define TITLE_MAX        120u
 #define DESCRIPTION_MAX  4000u
 #define TAGS_MAX         16u
@@ -109,11 +109,6 @@ struct de_backend_content {
     void *hook_clock_user;
     ctype types[TYPES_MAX];
     u32 type_count;
-};
-
-struct de_backend_hook_reasons {
-    u32 count;
-    char text[REASONS_MAX][REASON_LEN + 1];
 };
 
 static const de_backend_migration k_content_migrations[] = {

@@ -1,0 +1,575 @@
+/* The backend conformance suite (DENG-958, Disegno DBE-R39).
+ *
+ * DBE-R39.AC1 api_passes_for_two_tenants, hooks_pass_for_a_good_type: dev mode with two reference
+ *             tenants and one account signed in to both passes every API and hook check.
+ * DBE-R39.AC3 api_passes_for_two_tenants also checks that the run takes under 10 minutes.
+ * Negative cases: each kind of fault the suite looks for makes it fail (a leaking route, a bad
+ * error body, hooks that allow garbage, run too long, use too much memory, leak, or fail).
+ * DBE-R39.AC2 (a leaking session plug-in fails) waits for the plug-in ABI (DENG-953); the plug-in
+ * part reports skips until then. */
+#include <stdio.h>
+#include <string.h>
+
+#include "backend/backend_internal.h"
+#include "de_test.h"
+#include "platform/de_atomic.h"
+
+#include <dengine/de_platform.h>
+
+/* ---------- Report collector ---------- */
+
+#define SEEN_MAX 1024u
+
+typedef struct seen_check {
+    char part[16];
+    char name[48];
+    char target[160];
+    de_backend_conformance_status status;
+} seen_check;
+
+typedef struct collector {
+    seen_check checks[SEEN_MAX];
+    u32 count;
+    bool print_failures;
+} collector;
+
+static void collect(const de_backend_conformance_check *c, void *user) {
+    collector *col = user;
+    if (col->print_failures && c->status == DE_BACKEND_CONFORMANCE_FAIL)
+        printf("  FAIL %s %s %s: %s\n", c->part, c->name, c->target, c->detail);
+    if (col->count >= SEEN_MAX)
+        return;
+    seen_check *s = &col->checks[col->count++];
+    snprintf(s->part, sizeof s->part, "%s", c->part);
+    snprintf(s->name, sizeof s->name, "%s", c->name);
+    snprintf(s->target, sizeof s->target, "%s", c->target);
+    s->status = c->status;
+}
+
+/* True when a check named `name` (and, when not NULL, with `target_part` in its target) has
+ * status `st`. */
+static bool has(const collector *col, de_backend_conformance_status st, const char *name,
+                const char *target_part) {
+    for (u32 i = 0; i < col->count; ++i) {
+        const seen_check *s = &col->checks[i];
+        if (s->status == st && strcmp(s->name, name) == 0 &&
+            (!target_part || strstr(s->target, target_part)))
+            return true;
+    }
+    return false;
+}
+
+static collector *new_collector(bool print_failures) {
+    static collector col;
+    memset(&col, 0, sizeof col);
+    col.print_failures = print_failures;
+    return &col;
+}
+
+/* ---------- Two reference tenants in dev mode ---------- */
+
+static de_backend_hook_result level_validate(const de_backend_content_ctx *ctx,
+                                             de_backend_hook_reasons *reasons, void *user) {
+    (void)user;
+    if (ctx->data.len < 4 || memcmp(ctx->data.ptr, "LVL1", 4) != 0) {
+        de_backend_hook_reason(reasons, "a level starts with LVL1");
+        return DE_BACKEND_HOOK_DENY;
+    }
+    return DE_BACKEND_HOOK_ALLOW;
+}
+
+static de_backend_hook_result level_publish(const de_backend_content_ctx *ctx,
+                                            de_backend_hook_reasons *reasons, void *user) {
+    (void)user;
+    (void)reasons;
+    return ctx->target == DE_BACKEND_LISTING_PUBLIC ? DE_BACKEND_HOOK_REVIEW : DE_BACKEND_HOOK_ALLOW;
+}
+
+static de_backend_hook_result level_text(const de_backend_content_ctx *ctx,
+                                         de_backend_hook_reasons *reasons, void *user) {
+    (void)user;
+    /* Uses ctx->alloc the way a real filter would, and gives it all back. */
+    char *copy = NULL;
+    if (ctx->text.len) {
+        copy = DE_ALLOC(ctx->alloc, ctx->text.len, 1, 0);
+        if (!copy)
+            return DE_BACKEND_HOOK_ERROR;
+        memcpy(copy, ctx->text.ptr, ctx->text.len);
+    }
+    bool bad = false;
+    for (size_t i = 0; i + 7 <= ctx->text.len; ++i)
+        bad = bad || memcmp(copy + i, "badword", 7) == 0;
+    if (copy)
+        DE_FREE(ctx->alloc, copy, ctx->text.len);
+    if (bad) {
+        de_backend_hook_reason(reasons, "the review uses a blocked word");
+        return DE_BACKEND_HOOK_DENY;
+    }
+    return DE_BACKEND_HOOK_ALLOW;
+}
+
+static de_backend_content_type_desc level_type(void) {
+    de_backend_content_type_desc t = {0};
+    t.id = "sample.level";
+    t.validate = level_validate;
+    t.publish = level_publish;
+    t.text_filter = level_text;
+    t.max_version_bytes = 65536;
+    return t;
+}
+
+typedef struct env {
+    de_backend_dev *dev;
+    de_backend_server *srv;
+    de_backend_conformance_server ex;
+    char token_a[1024];
+    char token_b[1024];
+} env;
+
+static de_result add_tenant(de_backend_dev *dev, const char *toml) {
+    de_backend_game_config cfg;
+    DE_TRY(de_backend_game_config_parse(toml, strlen(toml), "game.toml", &cfg));
+    cfg.dev = true;
+    cfg.providers |= DE_BACKEND_AUTH_DEV;
+    de_backend_jw *jw = NULL, *errs = NULL;
+    DE_TRY(de_backend_jw_create(NULL, &jw));
+    de_result r = de_backend_jw_create(NULL, &errs);
+    de_str text = {NULL, 0};
+    if (r == DE_OK)
+        r = de_backend_game_config_write_tenant(&cfg, jw);
+    if (r == DE_OK)
+        r = de_backend_jw_text(jw, &text);
+    if (r == DE_OK)
+        r = de_backend_tenancy_apply(de_backend_dev_tenancy(dev), text, false, errs);
+    de_backend_jw_destroy(errs);
+    de_backend_jw_destroy(jw);
+    return r;
+}
+
+static bool env_up(env *e) {
+    memset(e, 0, sizeof *e);
+    de_backend_game_config g;
+    static const char k_a[] = "[backend]\ntenant = \"alpha\"\nproviders = [\"device\"]\n";
+    if (de_backend_game_config_parse(k_a, strlen(k_a), "alpha/game.toml", &g) != DE_OK)
+        return false;
+    static de_backend_content_type_desc type;
+    type = level_type();
+    de_backend_dev_desc d = {0};
+    d.game = &g;
+    d.types = &type;
+    d.type_count = 1;
+    if (de_backend_dev_create(&d, &e->dev) != DE_OK)
+        return false;
+    e->srv = de_backend_dev_server(e->dev);
+    e->ex.server = e->srv;
+    if (add_tenant(e->dev, "[backend]\ntenant = \"bravo\"\nproviders = [\"device\"]\n") != DE_OK)
+        return false;
+    /* The same user name in both tenants: one dev account, signed in to two tenants. */
+    return de_backend_conformance_dev_sign_in(de_backend_conformance_server_exchange, &e->ex,
+                                              "alpha", "conformance", e->token_a,
+                                              sizeof e->token_a) == DE_OK &&
+           de_backend_conformance_dev_sign_in(de_backend_conformance_server_exchange, &e->ex,
+                                              "bravo", "conformance", e->token_b,
+                                              sizeof e->token_b) == DE_OK;
+}
+
+static void env_down(env *e) {
+    if (e->dev)
+        de_backend_dev_destroy(e->dev);
+    de_error_clear();
+}
+
+static const de_backend_conformance_probe k_probes[] = {
+    {DE_BACKEND_POST, "items", "{\"type\":\"sample.level\",\"title\":\"{marker} one\"}", 201},
+    {DE_BACKEND_POST, "items", "{\"type\":\"sample.level\",\"title\":\"{marker} two\"}", 201},
+    {DE_BACKEND_GET, "items/{id}", NULL, 200},
+};
+
+static de_backend_conformance_api_desc api_desc(env *e, collector *col) {
+    de_backend_conformance_api_desc d;
+    memset(&d, 0, sizeof d);
+    d.exchange = de_backend_conformance_server_exchange;
+    d.exchange_user = &e->ex;
+    d.tenant_a = "alpha";
+    d.tenant_b = "bravo";
+    d.token_a = e->token_a;
+    d.token_b = e->token_b;
+    d.probes = k_probes;
+    d.probe_count = (u32)(sizeof k_probes / sizeof k_probes[0]);
+    d.report = collect;
+    d.report_user = col;
+    return d;
+}
+
+/* DBE-R39.AC1, AC3: the whole API part passes for both reference tenants, in under 10 minutes. */
+TEST(backend_conformance, api_passes_for_two_tenants) {
+    env e;
+    ASSERT_TRUE(env_up(&e));
+    collector *col = new_collector(true);
+    de_backend_conformance_api_desc d = api_desc(&e, col);
+    d.check_rate_limits = true;
+    de_backend_conformance_totals t = {0};
+    const u64 t0 = de_time_now_ns();
+    ASSERT_EQ(de_backend_conformance_api(&d, &t), DE_OK);
+    const u64 secs = (de_time_now_ns() - t0) / 1000000000ull;
+    printf("  api: %u passed, %u failed, %u skipped in %llu s\n", t.passed, t.failed, t.skipped,
+           (unsigned long long)secs);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_GT(t.passed, 100u);
+    EXPECT_LT(secs, 600u);
+    /* Every family of checks ran. */
+    static const char *const families[] = {
+        "spec.openapi",        "spec.operations",       "auth.unauthenticated",
+        "auth.tenant_mismatch", "auth.admin_refused",   "limits.body_size",
+        "errors.method_not_allowed", "errors.not_found", "errors.tenant_not_found",
+        "errors.invalid_json", "errors.media_type",     "errors.body",
+        "probe.status",        "idempotency.replay",    "idempotency.mismatch",
+        "idempotency.reused",  "idempotency.invalid_key", "isolation.control",
+        "isolation.tenant_b",  "pagination.invalid_limit", "pagination.invalid_cursor",
+        "pagination.walk",     "limits.rate_limited",   "limits.retry_after",
+    };
+    for (u32 i = 0; i < sizeof families / sizeof families[0]; ++i) {
+        if (!has(col, DE_BACKEND_CONFORMANCE_PASS, families[i], NULL))
+            printf("  missing pass: %s\n", families[i]);
+        EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, families[i], NULL));
+    }
+    /* No report carries a token. */
+    for (u32 i = 0; i < col->count; ++i)
+        EXPECT_TRUE(strstr(col->checks[i].target, e.token_a) == NULL);
+    env_down(&e);
+}
+
+/* ---------- Faulty routes ---------- */
+
+static char g_notes[8][256];
+static u32 g_note_count;
+
+/* Stores notes for every tenant in one list: the cross-tenant leak the suite must find. */
+static void leaky_post(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)user;
+    const de_backend_json *body = NULL;
+    if (de_backend_request_json(req, resp, &body) != DE_OK)
+        return;
+    const de_str s = de_backend_json_string(de_backend_json_get(body, "text"));
+    if (g_note_count < 8)
+        snprintf(g_notes[g_note_count++], sizeof g_notes[0], "%.*s", (int)s.len,
+                 s.ptr ? s.ptr : "");
+    de_backend_respond_json(resp, 201, DE_STR("{\"id\":1}"));
+}
+
+static void leaky_get(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)req;
+    (void)user;
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("notes"));
+    de_backend_jw_array_begin(w);
+    for (u32 i = 0; i < g_note_count; ++i)
+        de_backend_jw_string(w, de_str_from_cstr(g_notes[i]));
+    de_backend_jw_array_end(w);
+    de_backend_jw_object_end(w);
+}
+
+static void bad_error(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)req;
+    (void)user;
+    de_backend_respond_json(resp, 400, DE_STR("{\"oops\":true}"));
+}
+
+static de_result add(de_backend_server *srv, de_backend_method m, const char *pattern,
+                     de_backend_handler_fn fn) {
+    de_backend_route_desc r;
+    memset(&r, 0, sizeof r);
+    r.method = m;
+    r.scope = DE_BACKEND_SCOPE_TENANT;
+    r.pattern = pattern;
+    r.handler = fn;
+    return de_backend_server_add_route(srv, &r);
+}
+
+/* A route that shows tenant A's data in tenant B fails isolation.tenant_b. */
+TEST(backend_conformance, leaking_route_fails_isolation) {
+    env e;
+    ASSERT_TRUE(env_up(&e));
+    g_note_count = 0;
+    ASSERT_EQ(add(e.srv, DE_BACKEND_POST, "conf-notes", leaky_post), DE_OK);
+    ASSERT_EQ(add(e.srv, DE_BACKEND_GET, "conf-notes", leaky_get), DE_OK);
+    collector *col = new_collector(false);
+    de_backend_conformance_api_desc d = api_desc(&e, col);
+    static const de_backend_conformance_probe probes[] = {
+        {DE_BACKEND_POST, "conf-notes", "{\"text\":\"{marker}\"}", 201},
+    };
+    d.probes = probes;
+    d.probe_count = 1;
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_api(&d, &t), DE_OK);
+    EXPECT_GT(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, "isolation.control", NULL));
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "isolation.tenant_b", "conf-notes"));
+    env_down(&e);
+}
+
+/* An error that is not the DBE error body fails errors.body. */
+TEST(backend_conformance, bad_error_body_fails) {
+    env e;
+    ASSERT_TRUE(env_up(&e));
+    ASSERT_EQ(add(e.srv, DE_BACKEND_GET, "conf-broken", bad_error), DE_OK);
+    collector *col = new_collector(false);
+    de_backend_conformance_api_desc d = api_desc(&e, col);
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_api(&d, &t), DE_OK);
+    EXPECT_GT(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "errors.body", "conf-broken"));
+    env_down(&e);
+}
+
+/* No spec and no exchange answer: the suite reports, it does not crash. */
+TEST(backend_conformance, unreachable_target_fails_cleanly) {
+    de_backend_conformance_tcp tcp = {"127.0.0.1", 1, 500};
+    collector *col = new_collector(false);
+    de_backend_conformance_api_desc d;
+    memset(&d, 0, sizeof d);
+    d.exchange = de_backend_conformance_tcp_exchange;
+    d.exchange_user = &tcp;
+    d.tenant_a = "alpha";
+    d.tenant_b = "bravo";
+    d.token_a = "x";
+    d.token_b = "y";
+    d.report = collect;
+    d.report_user = col;
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_api(&d, &t), DE_OK);
+    EXPECT_GT(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "spec", NULL));
+    /* Bad arguments. */
+    d.tenant_b = "alpha";
+    EXPECT_EQ(de_backend_conformance_api(&d, &t), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+}
+
+/* ---------- Over TCP ---------- */
+
+typedef struct poller {
+    de_backend_server *srv;
+    de_atomic_u32 stop;
+} poller;
+
+static i32 poll_loop(void *user) {
+    poller *p = user;
+    while (!de_atomic_load_u32(&p->stop, DE_ATOMIC_ACQUIRE))
+        (void)de_backend_server_poll(p->srv, 10);
+    return 0;
+}
+
+/* The TCP transport (the CLI's) against a dev server polled on its own thread. */
+TEST(backend_conformance, tcp_transport_signs_in_and_checks) {
+    de_backend_game_config g;
+    static const char k_a[] = "[backend]\ntenant = \"alpha\"\nproviders = [\"device\"]\n";
+    ASSERT_EQ(de_backend_game_config_parse(k_a, strlen(k_a), "alpha/game.toml", &g), DE_OK);
+    de_backend_dev_desc dd = {0};
+    dd.game = &g;
+    de_backend_dev *dev = NULL;
+    ASSERT_EQ(de_backend_dev_create(&dd, &dev), DE_OK);
+    ASSERT_EQ(add_tenant(dev, "[backend]\ntenant = \"bravo\"\nproviders = [\"device\"]\n"), DE_OK);
+    poller p;
+    p.srv = de_backend_dev_server(dev);
+    de_atomic_init_u32(&p.stop, 0);
+    de_thread *th = NULL;
+    ASSERT_EQ(de_thread_create(poll_loop, &p, "conformance-poll", DE_THREAD_NORMAL, 0, &th), DE_OK);
+    de_backend_conformance_tcp tcp = {"127.0.0.1", de_backend_server_port(p.srv), 10000};
+    char ta[1024], tb[1024];
+    EXPECT_EQ(de_backend_conformance_dev_sign_in(de_backend_conformance_tcp_exchange, &tcp,
+                                                 "alpha", "conformance", ta, sizeof ta),
+              DE_OK);
+    EXPECT_EQ(de_backend_conformance_dev_sign_in(de_backend_conformance_tcp_exchange, &tcp,
+                                                 "bravo", "conformance", tb, sizeof tb),
+              DE_OK);
+    /* A bad user name never reaches the server. */
+    char tx[64];
+    EXPECT_EQ(de_backend_conformance_dev_sign_in(de_backend_conformance_tcp_exchange, &tcp,
+                                                 "alpha", "a b", tx, sizeof tx),
+              DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    /* The spec over TCP and the global error checks. */
+    collector *col = new_collector(true);
+    de_backend_conformance_api_desc d;
+    memset(&d, 0, sizeof d);
+    d.exchange = de_backend_conformance_tcp_exchange;
+    d.exchange_user = &tcp;
+    d.tenant_a = "alpha";
+    d.tenant_b = "bravo";
+    d.token_a = ta;
+    d.token_b = tb;
+    d.report = collect;
+    d.report_user = col;
+    de_backend_conformance_totals t = {0};
+    EXPECT_EQ(de_backend_conformance_api(&d, &t), DE_OK);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, "spec.operations", NULL));
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, "auth.tenant_mismatch", NULL));
+    de_atomic_store_u32(&p.stop, 1, DE_ATOMIC_RELEASE);
+    (void)de_thread_join(th);
+    de_backend_dev_destroy(dev);
+}
+
+/* ---------- Hooks ---------- */
+
+static const de_backend_conformance_sample k_valid[] = {
+    {DE_STR("LVL1 grass grass rock"), DE_STR("{}")},
+    {DE_STR("LVL1"), DE_STR("{}")},
+};
+static const de_backend_conformance_sample k_invalid[] = {
+    {DE_STR("LVL0 old format"), DE_STR("{}")},
+    {DE_STR(""), DE_STR("{}")},
+};
+static const de_str k_good[] = {DE_STR("Great level"), DE_STR("Fun, short.")};
+static const de_str k_bad[] = {DE_STR("this is a badword review")};
+
+static de_backend_conformance_hooks_desc hooks_desc(const de_backend_content_type_desc *type,
+                                                    collector *col) {
+    de_backend_conformance_hooks_desc d;
+    memset(&d, 0, sizeof d);
+    d.type = type;
+    d.valid = k_valid;
+    d.valid_count = 2;
+    d.invalid = k_invalid;
+    d.invalid_count = 2;
+    d.good_texts = k_good;
+    d.good_text_count = 2;
+    d.bad_texts = k_bad;
+    d.bad_text_count = 1;
+    d.timeout_ms = 1000;
+    d.memory_bytes = 1u << 20;
+    d.seed = 42;
+    d.report = collect;
+    d.report_user = col;
+    return d;
+}
+
+TEST(backend_conformance, hooks_pass_for_a_good_type) {
+    const de_backend_content_type_desc type = level_type();
+    collector *col = new_collector(true);
+    de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_hooks(&d, &t), DE_OK);
+    EXPECT_EQ(t.failed, 0u);
+    static const char *const names[] = {"validate.valid",   "validate.invalid",
+                                        "validate.malformed", "validate.limit_sized",
+                                        "publish.valid",    "text_filter.good",
+                                        "text_filter.bad",  "text_filter.malformed"};
+    for (u32 i = 0; i < sizeof names / sizeof names[0]; ++i)
+        EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, names[i], NULL));
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "rate_eligible", NULL));
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", NULL));
+    /* Bad arguments. */
+    d.valid_count = 0;
+    EXPECT_EQ(de_backend_conformance_hooks(&d, &t), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+}
+
+static de_backend_hook_result allow_all(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                        void *u) {
+    (void)c, (void)r, (void)u;
+    return DE_BACKEND_HOOK_ALLOW;
+}
+
+static de_backend_hook_result deny_silent(const de_backend_content_ctx *c,
+                                          de_backend_hook_reasons *r, void *u) {
+    (void)r, (void)u;
+    return c->data.len >= 4 && memcmp(c->data.ptr, "LVL1", 4) == 0 ? DE_BACKEND_HOOK_ALLOW
+                                                                   : DE_BACKEND_HOOK_DENY;
+}
+
+static de_backend_hook_result slow(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                   void *u) {
+    (void)u;
+    de_sleep_ns((u64)(c->timeout_ms + 5u) * 1000000ull);
+    return level_validate(c, r, NULL);
+}
+
+static de_backend_hook_result greedy(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                     void *u) {
+    (void)u;
+    void *p = DE_ALLOC(c->alloc, (size_t)c->memory_bytes + 1u, 16, 0);
+    if (p)
+        DE_FREE(c->alloc, p, (size_t)c->memory_bytes + 1u);
+    return level_validate(c, r, NULL);
+}
+
+static de_backend_hook_result leaky(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                    void *u) {
+    (void)u;
+    (void)DE_ALLOC(c->alloc, 64, 16, 0); /* kept on purpose: the suite must see it */
+    return level_validate(c, r, NULL);
+}
+
+static de_backend_hook_result failing(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                      void *u) {
+    (void)u;
+    if (c->data.len > 0 && c->data.len < 4)
+        return DE_BACKEND_HOOK_ERROR;
+    return level_validate(c, r, NULL);
+}
+
+static u32 g_flip;
+static de_backend_hook_result flaky(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                    void *u) {
+    (void)u;
+    if (c->data.len >= 4 && memcmp(c->data.ptr, "LVL1", 4) == 0)
+        return DE_BACKEND_HOOK_ALLOW;
+    de_backend_hook_reason(r, (g_flip++ & 1u) ? "reason one" : "reason two");
+    return DE_BACKEND_HOOK_DENY;
+}
+
+static de_backend_hook_result garbage_result(const de_backend_content_ctx *c,
+                                             de_backend_hook_reasons *r, void *u) {
+    (void)c, (void)r, (void)u;
+    return (de_backend_hook_result)7;
+}
+
+/* Runs the hook part with `validate` swapped in; true when `check` failed. */
+static bool validator_fails(de_backend_content_hook_fn validate, const char *check) {
+    de_backend_content_type_desc type = level_type();
+    type.validate = validate;
+    collector *col = new_collector(false);
+    de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    d.timeout_ms = 20;
+    d.mutations = 14;
+    de_backend_conformance_totals t = {0};
+    if (de_backend_conformance_hooks(&d, &t) != DE_OK) {
+        de_error_clear();
+        return false;
+    }
+    return t.failed > 0 && has(col, DE_BACKEND_CONFORMANCE_FAIL, check, NULL);
+}
+
+TEST(backend_conformance, faulty_hooks_fail) {
+    EXPECT_TRUE(validator_fails(allow_all, "validate.invalid"));
+    EXPECT_TRUE(validator_fails(deny_silent, "validate.invalid"));
+    EXPECT_TRUE(validator_fails(slow, "validate.valid"));
+    EXPECT_TRUE(validator_fails(greedy, "validate.valid"));
+    EXPECT_TRUE(validator_fails(leaky, "validate.valid"));
+    EXPECT_TRUE(validator_fails(failing, "validate.malformed"));
+    EXPECT_TRUE(validator_fails(flaky, "validate.invalid"));
+    EXPECT_TRUE(validator_fails(garbage_result, "validate.valid"));
+    /* A text filter that lets the bad text through. */
+    de_backend_content_type_desc type = level_type();
+    type.text_filter = allow_all;
+    collector *col = new_collector(false);
+    de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_hooks(&d, &t), DE_OK);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "text_filter.bad", NULL));
+}
+
+/* DBE-R39.AC2 waits for the plug-in ABI: every plug-in check is a skip, never a pass. */
+TEST(backend_conformance, plugin_part_reports_skips) {
+    collector *col = new_collector(false);
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_plugins(collect, col, &t), DE_OK);
+    EXPECT_EQ(t.passed, 0u);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_EQ(t.skipped, 5u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "hidden_data_leak", NULL));
+    EXPECT_STREQ(de_backend_conformance_status_name(DE_BACKEND_CONFORMANCE_FAIL), "fail");
+}
