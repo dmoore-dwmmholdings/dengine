@@ -55,7 +55,12 @@ enum {
     DE__MATERIAL_FLAG_UNLIT = 4u,
     /** a DeSprite's block: subsurface holds the atlas uv offset and signed scale (DENG-763; an
      * unlit sprite has the Unlit model, so the model id alone does not say it) */
-    DE__MATERIAL_FLAG_SPRITE = 8u
+    DE__MATERIAL_FLAG_SPRITE = 8u,
+    /** a layered material's block (DENG-935): rows specular..iridescence hold the packed layers,
+     * subsurface the tilt and layer count, texture slots 5..13 the mask, layer and pattern
+     * textures (render/materials/layered_material.h). Every reader but the layered resolve sees
+     * the Standard view of the block (de_material_standard_view in material_params.slang). */
+    DE__MATERIAL_FLAG_LAYERED = 16u
 };
 /** Texture slots of a block (DE_GPU_MATERIAL_TEXTURES = DE_COOKED_TEX_COUNT). */
 #define DE__MATERIAL_TEXTURES 19u

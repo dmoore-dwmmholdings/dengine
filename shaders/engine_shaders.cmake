@@ -36,6 +36,9 @@ de_engine_shader(lighting_deferred  lighting/deferred_lighting.slang)
 de_engine_shader(post_output_basic  post/output_basic.slang
                  PERMUTATIONS "DE_VIS_RESOLVE_INLINE=1")
 de_engine_shader(forward_transparent forward/forward_transparent.slang)
+# DENG-935: the resolve of the engine's "layered" material model (registered on first use).
+de_engine_shader(material_layered   materials/layered/layered_resolve.slang
+                 PERMUTATIONS "DE_VIS_RESOLVE_INLINE=1")
 # DENG-306: screen-space separable subsurface scattering (Burley profile; burley_profile.slang).
 de_engine_shader(sss_separable      sss/sss_separable.slang)
 

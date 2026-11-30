@@ -25,6 +25,10 @@ public static const uint DE_GPU_MATERIAL_READY = 1; // the material is loaded
 public static const uint DE_GPU_MATERIAL_DOUBLE_SIDED = 2;
 public static const uint DE_GPU_MATERIAL_UNLIT = 4;
 public static const uint DE_GPU_MATERIAL_SPRITE = 8; // a DeSprite's block (atlas uv in subsurface)
+// a layered material's block (DENG-935): rows specular..subsurface and texture slots 5..18 hold
+// the layer stack (materials/layered/layered.slang); readers other than the layered resolve use
+// de_material_standard_view
+public static const uint DE_GPU_MATERIAL_LAYERED = 16;
 
 /// DeGpuMaterial.alpha_mode (de_cooked_alpha_mode)
 public static const uint DE_GPU_MATERIAL_ALPHA_OPAQUE = 0;
@@ -77,4 +81,28 @@ public float3 de_material_diffuse_transmission_color(DeGpuMaterial m)
     uint p = m.textures[4].w;
     return 1.0 - float3(float(p & 1023u), float((p >> 10) & 1023u), float((p >> 20) & 1023u)) /
                      1023.0;
+}
+
+/// The Standard view of `m`: `m` itself, except that a layered block (DE_GPU_MATERIAL_LAYERED,
+/// DENG-935) has its layer rows and layer texture slots reset to the Standard defaults, so a
+/// reader that shades it with the Standard model (deferred lighting, SSS, forward, ray tracing)
+/// sees a plain dielectric/metal with the block's base, emissive and pbr rows and slots 0..4.
+public DeGpuMaterial de_material_standard_view(DeGpuMaterial m)
+{
+    if ((m.flags & DE_GPU_MATERIAL_LAYERED) == 0u)
+        return m;
+    m.specular = float4(1.0, 1.0, 1.0, 1.0);
+    m.clearcoat = float4(0.0, 0.0, 1.5, 0.0);
+    m.sheen = float4(0.0);
+    m.volume = float4(1.0, 1.0, 1.0, 1e30);
+    m.extra = float4(0.0);
+    m.iridescence = float4(0.0, 1.3, 100.0, 400.0);
+    m.subsurface = float4(0.0);
+    m.textures[1].y = 0u; // slot 5
+    m.textures[1].z = 0u;
+    m.textures[1].w = 0u;
+    m.textures[2] = uint4(0u);
+    m.textures[3] = uint4(0u);
+    m.textures[4] = uint4(0u); // slots 16..18 and the dt colour word (0 = white)
+    return m;
 }

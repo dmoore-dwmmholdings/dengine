@@ -122,7 +122,9 @@ bool pixel_material(uint2 p, DeSceneConstants sc, LightingParams pc, out uint id
     uint slot = de_vis_instance_material(inst, de_vis_meshlet_info(mesh, vm.meshlet).submesh);
     if (slot == DE_GPU_NONE || slot >= sc.material_count)
         return false;
-    m = de_robuffer<DeGpuMaterial>(sc.materials)[slot];
+    // DENG-935: a layered block's layer rows are not Standard parameters; lighting shades what
+    // the layered resolve wrote to the G-buffer with the Standard view of the block.
+    m = de_material_standard_view(de_robuffer<DeGpuMaterial>(sc.materials)[slot]);
     return (m.flags & DE_GPU_MATERIAL_READY) != 0u;
 }
 

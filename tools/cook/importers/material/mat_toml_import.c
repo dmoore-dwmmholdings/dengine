@@ -92,6 +92,8 @@ static const char *const k_slots[DE_COOKED_TEX_COUNT] = {"base_color",
 
 static const char *const k_alpha_modes[3] = {"opaque", "mask", "blend"};
 
+#define DE__MAT_TOML_LAYERED "layered" /* the engine's layered model (DENG-935) */
+
 /* ---- Import ---------------------------------------------------------------------------------- */
 
 typedef struct mt_state {
@@ -103,6 +105,12 @@ typedef struct mt_state {
     bool unlit_key, unlit;
     const char *tex[DE_COOKED_TEX_COUNT];
     u32 texcoord[DE_COOKED_TEX_COUNT];
+    /* DENG-935: which slots a layer key (`mask_tex`, `layer<i>_tex`, `pattern<i>_tex`) or a
+     * Standard key set, and the layer section (`[[layers]]`, `tilt`, `view_weight`). */
+    bool tex_layer[DE_COOKED_TEX_COUNT], tex_standard[DE_COOKED_TEX_COUNT];
+    bool layered;
+    int layers_line;
+    de_cooked_material_layered layers;
     char unknown[512];
     u32 unknown_count;
 } mt_state;
@@ -154,37 +162,166 @@ static bool param_key(mt_state *m, const char *key, const toml_datum_t *v, de_re
     return false;
 }
 
-/* A texture key (`<slot>_tex`, `<slot>_texcoord`); false when `key` is not one. */
+/* DENG-935: the layer texture names, slots 5 to 13 of a layered material. */
+static const char *const k_layer_slots[DE_COOKED_TEX_LAYER_PATTERN0 + DE_COOKED_MATERIAL_MAX_LAYERS -
+                                       DE_COOKED_TEX_LAYER_MASK] = {
+    "mask",   "layer0",   "layer1",   "layer2",  "layer3",
+    "pattern0", "pattern1", "pattern2", "pattern3"};
+
+/* `rest` of a texture key of slot `s`; false when it is neither `_tex` nor `_texcoord`. */
+static bool texture_rest(mt_state *m, const char *key, u32 s, const char *rest, bool layer,
+                         const toml_datum_t *v, de_result *r) {
+    if (strcmp(rest, "_tex") != 0 && strcmp(rest, "_texcoord") != 0)
+        return false;
+    if (layer)
+        m->tex_layer[s] = true;
+    else
+        m->tex_standard[s] = true;
+    if (strcmp(rest, "_tex") == 0) {
+        if (v->type != TOML_STRING) {
+            *r = bad_value(m, key, v->lineno, "a texture asset ID (a string)");
+            return true;
+        }
+        de_error_clear();
+        if (de_asset_id_from(v->u.s).hash == 0) {
+            *r = de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                      "%s:%d: `%s`: \"%s\" is not a valid asset ID", m->source,
+                                      v->lineno, key, v->u.s);
+            return true;
+        }
+        m->tex[s] = v->u.s;
+        return true;
+    }
+    if (strcmp(rest, "_texcoord") == 0) {
+        if (v->type != TOML_INT64 || v->u.int64 < 0 || v->u.int64 > 1) {
+            *r = bad_value(m, key, v->lineno, "0 or 1");
+            return true;
+        }
+        m->texcoord[s] = (u32)v->u.int64;
+        return true;
+    }
+    return false;
+}
+
+/* A texture key (`<slot>_tex`, `<slot>_texcoord`, or a layer one); false when `key` is not one. */
 static bool texture_key(mt_state *m, const char *key, const toml_datum_t *v, de_result *r) {
     const size_t n = strlen(key);
+    for (u32 i = 0; i < sizeof k_layer_slots / sizeof k_layer_slots[0]; ++i) {
+        const size_t sl = strlen(k_layer_slots[i]);
+        if (n > sl && strncmp(key, k_layer_slots[i], sl) == 0 &&
+            texture_rest(m, key, DE_COOKED_TEX_LAYER_MASK + i, key + sl, true, v, r))
+            return true;
+    }
     for (u32 s = 0; s < DE_COOKED_TEX_COUNT; ++s) {
         const size_t sl = strlen(k_slots[s]);
-        if (n <= sl || strncmp(key, k_slots[s], sl) != 0)
+        if (n > sl && strncmp(key, k_slots[s], sl) == 0 &&
+            texture_rest(m, key, s, key + sl, false, v, r))
+            return true;
+    }
+    return false;
+}
+
+/* ---- DENG-935: the layer section -------------------------------------------------------------- */
+
+static const char *const k_blends[DE_COOKED_LAYER_BLEND_COUNT] = {"mix", "multiply", "add",
+                                                                   "screen"};
+
+typedef struct mt_layer_param {
+    const char *key;
+    size_t offset;
+} mt_layer_param;
+#define LP(field) {#field, offsetof(de_cooked_material_layer, field)}
+static const mt_layer_param k_layer_params[] = {
+    LP(roughness), LP(metallic),        LP(specular),      LP(coat),
+    LP(coat_roughness), LP(opacity),    LP(iridescence),   LP(iridescence_ior),
+    LP(thickness_min),  LP(thickness_max), LP(pattern_scale)};
+#undef LP
+
+/* A `[[layers]]` table into `l`. */
+static de_result layer_table(mt_state *m, u32 index, const toml_datum_t *t,
+                             de_cooked_material_layer *l) {
+    for (int32_t k = 0; k < t->u.tab.size; ++k) {
+        const char *key = t->u.tab.key[k];
+        const toml_datum_t *v = &t->u.tab.value[k];
+        bool known = false;
+        for (size_t i = 0; i < sizeof k_layer_params / sizeof k_layer_params[0]; ++i) {
+            if (strcmp(key, k_layer_params[i].key) != 0)
+                continue;
+            if (!is_number(v))
+                return bad_value(m, key, v->lineno, "a number");
+            *(f32 *)(void *)((u8 *)l + k_layer_params[i].offset) = number(v);
+            known = true;
+            break;
+        }
+        if (known)
             continue;
-        const char *rest = key + sl;
-        if (strcmp(rest, "_tex") == 0) {
-            if (v->type != TOML_STRING) {
-                *r = bad_value(m, key, v->lineno, "a texture asset ID (a string)");
-                return true;
-            }
-            de_error_clear();
-            if (de_asset_id_from(v->u.s).hash == 0) {
-                *r = de_asset_import_fail(m->ctx, DE_ERR_PARSE,
-                                          "%s:%d: `%s`: \"%s\" is not a valid asset ID", m->source,
-                                          v->lineno, key, v->u.s);
-                return true;
-            }
-            m->tex[s] = v->u.s;
+        if (strcmp(key, "color") == 0) {
+            const bool ok = v->type == TOML_ARRAY && (v->u.arr.size == 3 || v->u.arr.size == 4);
+            for (int32_t i = 0; ok && i < v->u.arr.size; ++i)
+                if (!is_number(&v->u.arr.elem[i]))
+                    return bad_value(m, key, v->lineno, "an array of 3 or 4 numbers");
+            if (!ok)
+                return bad_value(m, key, v->lineno, "an array of 3 or 4 numbers");
+            for (int32_t i = 0; i < v->u.arr.size; ++i)
+                l->color[i] = number(&v->u.arr.elem[i]);
+            continue;
+        }
+        if (strcmp(key, "blend") == 0) {
+            for (u32 i = 0; v->type == TOML_STRING && i < DE_COOKED_LAYER_BLEND_COUNT; ++i)
+                if (strcmp(v->u.s, k_blends[i]) == 0) {
+                    l->blend = i;
+                    known = true;
+                }
+            if (!known)
+                return bad_value(m, key, v->lineno,
+                                 "\"mix\", \"multiply\", \"add\" or \"screen\"");
+            continue;
+        }
+        return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                    "%s:%d: unknown key `%s` in layer %u (keys are the "
+                                    "de_material_layer fields)",
+                                    m->source, v->lineno, key, index);
+    }
+    return DE_OK;
+}
+
+/* The layer keys: `layers`, `tilt`, `view_weight`; false when `key` is not one. */
+static bool layer_key(mt_state *m, const char *key, const toml_datum_t *v, de_result *r) {
+    if (strcmp(key, "layers") == 0) {
+        if (v->type != TOML_ARRAY || v->u.arr.size < 1 ||
+            v->u.arr.size > (int32_t)DE_COOKED_MATERIAL_MAX_LAYERS) {
+            *r = bad_value(m, key, v->lineno, "1 to 4 `[[layers]]` tables");
             return true;
         }
-        if (strcmp(rest, "_texcoord") == 0) {
-            if (v->type != TOML_INT64 || v->u.int64 < 0 || v->u.int64 > 1) {
-                *r = bad_value(m, key, v->lineno, "0 or 1");
-                return true;
-            }
-            m->texcoord[s] = (u32)v->u.int64;
+        m->layered = true;
+        m->layers_line = v->lineno;
+        m->layers.layer_count = (u32)v->u.arr.size;
+        for (int32_t i = 0; i < v->u.arr.size && *r == DE_OK; ++i) {
+            const toml_datum_t *t = &v->u.arr.elem[i];
+            if (t->type != TOML_TABLE)
+                *r = bad_value(m, key, v->lineno, "1 to 4 `[[layers]]` tables");
+            else
+                *r = layer_table(m, (u32)i, t, &m->layers.layers[i]);
+        }
+        return true;
+    }
+    if (strcmp(key, "tilt") == 0) {
+        if (v->type != TOML_ARRAY || v->u.arr.size != 2 || !is_number(&v->u.arr.elem[0]) ||
+            !is_number(&v->u.arr.elem[1])) {
+            *r = bad_value(m, key, v->lineno, "an array of 2 numbers");
             return true;
         }
+        m->layers.tilt[0] = number(&v->u.arr.elem[0]);
+        m->layers.tilt[1] = number(&v->u.arr.elem[1]);
+        return true;
+    }
+    if (strcmp(key, "view_weight") == 0) {
+        if (!is_number(v)) {
+            *r = bad_value(m, key, v->lineno, "a number");
+            return true;
+        }
+        m->layers.view_weight = number(v);
+        return true;
     }
     return false;
 }
@@ -254,6 +391,7 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
     m.ctx = ctx;
     m.source = de_asset_import_source_path(ctx);
     m.params = de_cooked_material_params_default();
+    m.layers = de_cooked_material_layered_default();
     u64 len = 0;
     const char *src = (const char *)de_asset_import_source(ctx, &len);
     if (len >= 4u && memcmp(src, DE_COOKED_MATERIAL_MAGIC, 4) == 0)
@@ -273,7 +411,8 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
     for (int32_t k = 0; k < top->u.tab.size && r == DE_OK; ++k) {
         const char *key = top->u.tab.key[k];
         const toml_datum_t *v = &top->u.tab.value[k];
-        if (param_key(&m, key, v, &r) || texture_key(&m, key, v, &r) || other_key(&m, key, v, &r))
+        if (param_key(&m, key, v, &r) || texture_key(&m, key, v, &r) ||
+            other_key(&m, key, v, &r) || layer_key(&m, key, v, &r))
             continue;
         /* Unknown: collected, so the error names them all. */
         const size_t used = strlen(m.unknown);
@@ -284,8 +423,37 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
     if (r == DE_OK && m.unknown_count != 0)
         r = de_asset_import_fail(ctx, DE_ERR_PARSE,
                                  "%s: unknown key%s %s (keys are the de_standard_material fields, "
-                                 "`model`, `<slot>_tex` and `<slot>_texcoord`)",
+                                 "`model`, `<slot>_tex`, `<slot>_texcoord` and the layer keys)",
                                  m.source, m.unknown_count == 1 ? "" : "s", m.unknown);
+
+    /* DENG-935: a layered material is the "layered" model; slots 5 to 13 are its textures. */
+    if (r == DE_OK && m.layered) {
+        char why[160];
+        if (m.model != NULL && strcmp(m.model, DE__MAT_TOML_LAYERED) != 0)
+            r = de_asset_import_fail(ctx, DE_ERR_PARSE,
+                                     "%s:%d: `[[layers]]` with `model = \"%s\"` (layers are the "
+                                     "\"layered\" model)",
+                                     m.source, m.layers_line, m.model);
+        else if (m.unlit_key && m.unlit)
+            r = de_asset_import_fail(ctx, DE_ERR_PARSE, "%s: `unlit = true` with `[[layers]]`",
+                                     m.source);
+        else if (!de_cooked_material_layered_check(&m.layers, why, sizeof why))
+            r = de_asset_import_fail(ctx, DE_ERR_PARSE, "%s:%d: %s", m.source, m.layers_line, why);
+        for (u32 s = DE_COOKED_TEX_LAYER_MASK;
+             r == DE_OK && s < DE_COOKED_TEX_LAYER_PATTERN0 + DE_COOKED_MATERIAL_MAX_LAYERS; ++s)
+            if (m.tex_standard[s])
+                r = de_asset_import_fail(ctx, DE_ERR_PARSE,
+                                         "%s: `%s_tex` on a layered material (slot %u is `%s_tex` "
+                                         "there)",
+                                         m.source, k_slots[s], s,
+                                         k_layer_slots[s - DE_COOKED_TEX_LAYER_MASK]);
+        m.model = DE__MAT_TOML_LAYERED;
+        m.flags |= DE_COOKED_MAT_LAYERED;
+    }
+    for (u32 s = 0; r == DE_OK && !m.layered && s < DE_COOKED_TEX_COUNT; ++s)
+        if (m.tex_layer[s])
+            r = de_asset_import_fail(ctx, DE_ERR_PARSE, "%s: `%s_tex` needs `[[layers]]`",
+                                     m.source, k_layer_slots[s - DE_COOKED_TEX_LAYER_MASK]);
 
     /* The model: "standard" and "unlit" by the flags (readable by every DMAT reader), the others
      * by name hash, resolved at run time against the registered models. */
@@ -321,10 +489,12 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
     }
     if (r == DE_OK) {
         const u32 total = DE_COOKED_MATERIAL_HEADER_SIZE + DE_COOKED_MATERIAL_PARAMS_SIZE +
-                          tex_count * DE_COOKED_MATERIAL_TEX_SIZE;
+                          tex_count * DE_COOKED_MATERIAL_TEX_SIZE +
+                          (m.layered ? DE_COOKED_MATERIAL_LAYERED_SIZE : 0u);
         u8 head[DE_COOKED_MATERIAL_HEADER_SIZE];
         memcpy(head, DE_COOKED_MATERIAL_MAGIC, 4);
-        put_u32(head + 4, DE_COOKED_MATERIAL_VERSION);
+        put_u32(head + 4, m.layered ? DE_COOKED_MATERIAL_VERSION_LAYERED
+                                    : DE_COOKED_MATERIAL_VERSION);
         put_u32(head + 8, m.flags);
         put_u32(head + 12, m.alpha_mode);
         put_u32(head + 16, DE_COOKED_MATERIAL_PARAMS_SIZE);
@@ -347,6 +517,11 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
             put_u32(t + 4, m.texcoord[s]);
             de_cooked_put_u64(t + 8, de_asset_id_from(m.tex[s]).hash);
             r = de_asset_import_write(ctx, t, sizeof t);
+        }
+        if (r == DE_OK && m.layered) { /* DENG-935: the layer section, after the textures */
+            u8 lb[DE_COOKED_MATERIAL_LAYERED_SIZE];
+            de_cooked_material_layered_put(lb, &m.layers);
+            r = de_asset_import_write(ctx, lb, sizeof lb);
         }
         if (r != DE_OK)
             r = de_asset_import_fail(ctx, r, "%s: writing the cooked material", m.source);

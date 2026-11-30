@@ -351,12 +351,15 @@ endif()
 # materials/material_params.h and shaders/materials/material_params.slang, the feature bits and
 # resolve permutations, the runtime instance pool, de_material_set_params and friends). The GPU
 # scene packs each referenced material's block (scene/gpu_scene.c); the `.mat.toml` importer is
-# cooker code (tools/cook/importers/material/).
+# cooker code (tools/cook/importers/material/). DENG-935: the engine's "layered" model
+# (materials/layered_material.c; shaders/materials/layered/).
 if(TARGET de_render)
     target_sources(de_render PRIVATE
         materials/material_params.h
         materials/material_instances.h
-        materials/material_instances.c)
+        materials/material_instances.c
+        materials/layered_material.h
+        materials/layered_material.c)
 endif()
 
 # DENG-305: the forward transparent pass (passes/forward/: forward.h the internal API;

@@ -1,6 +1,6 @@
 /*
- * de_cooked_material.h: the cooked standard material format DMAT, version 2 (SPEC
- * §12.6; DENG-101, DENG-302).
+ * de_cooked_material.h: the cooked standard material format DMAT, versions 1 to 3 (SPEC
+ * §12.6; DENG-101, DENG-302, DENG-935).
  * Internal; include as "render/formats/de_cooked_material.h".
  *
  * A `material` asset holding the parameters of de_standard_material (de_render.h) with texture
@@ -8,7 +8,9 @@
  * (`<model>#material:<name>`), the `.mat.toml` importer one per file (DENG-302); the runtime
  * material loader (DENG-105) turns the IDs into handles. Version 1 covers glTF 2.0
  * metallic-roughness and the KHR_materials_* extensions of SPEC §12.6; version 2 (DENG-302) adds
- * the subsurface parameters and the material model.
+ * the subsurface parameters and the material model; version 3 (DENG-935) adds the layer stack of
+ * a layered material (DE_COOKED_MAT_LAYERED). Writers write version 2 unless the material has
+ * layers, so a material without them stays readable by version 2 readers.
  *
  * Every field is little-endian (de_cooked_le.h). Layout:
  *
@@ -31,13 +33,24 @@
  *   textures    T x 16: u32 slot (de_cooked_tex_slot), u32 texcoord set (0 or 1), u64 texture
  *               asset ID (never 0). Sorted by slot, each slot once.
  *
- *   trailer     optional, version 2 only (DENG-774): u64 model asset ID, 8 bytes after the textures
- *               (the blob is then 8 bytes longer than 32 + P + 16 T). It names the `material_graph`
- *               asset that registers the model; the loader makes it a runtime dependency, so the
- *               model exists before the material is READY. Never 0 when present.
+ *   layers      version 3 with DE_COOKED_MAT_LAYERED only (DENG-935):
+ *               DE_COOKED_MATERIAL_LAYERED_SIZE (272) bytes after the textures:
+ *                 0  u32   layer count (0 to DE_COOKED_MATERIAL_MAX_LAYERS)
+ *                 4  f32   tilt x, tilt y (-1 to 1)
+ *                12  f32   view weight (0 to 1)
+ *                16  4 x 64 bytes, one record per layer (unused records zero): the 16 words of
+ *                    de_cooked_material_layer in declaration order (f32, the last u32 blend)
+ *               The layers use texture slots 5 (mask), 6..9 (layer colour) and 10..13 (pattern)
+ *               under their Standard names (DE_COOKED_TEX_LAYER_*).
  *
- * Bump DE_COOKED_MATERIAL_VERSION on any change that old parsers must refuse. The parser reads
- * versions 1 and 2.
+ *   trailer     optional, version 2 and 3 (DENG-774): u64 model asset ID, 8 bytes after the
+ *               textures (and the layers): the blob is then 8 bytes longer. It names the
+ *               `material_graph` asset that registers the model; the loader makes it a runtime
+ *               dependency, so the model exists before the material is READY. Never 0 when
+ *               present.
+ *
+ * Bump DE_COOKED_MATERIAL_VERSION_MAX on any change that old parsers must refuse. The parser
+ * reads versions 1 to 3.
  */
 #ifndef DE_RENDER_FORMATS_COOKED_MATERIAL_H
 #define DE_RENDER_FORMATS_COOKED_MATERIAL_H
@@ -47,11 +60,14 @@
 #include <dengine/de_base.h>
 
 #include <math.h>
+#include <stdio.h>
 
 DE_EXTERN_C_BEGIN
 
 #define DE_COOKED_MATERIAL_MAGIC       "DMAT"
-#define DE_COOKED_MATERIAL_VERSION     2u
+#define DE_COOKED_MATERIAL_VERSION     2u /**< what a writer writes for a material without layers */
+#define DE_COOKED_MATERIAL_VERSION_LAYERED 3u /**< what it writes with DE_COOKED_MAT_LAYERED */
+#define DE_COOKED_MATERIAL_VERSION_MAX     3u /**< the newest version the parser reads */
 #define DE_COOKED_MATERIAL_HEADER_SIZE 32u
 #define DE_COOKED_MATERIAL_TEX_SIZE    16u
 #define DE_COOKED_MATERIAL_TRAILER_SIZE 8u /**< the optional model asset ID (DENG-774) */
@@ -60,6 +76,8 @@ DE_EXTERN_C_BEGIN
 enum {
     DE_COOKED_MAT_DOUBLE_SIDED = 1u << 0,
     DE_COOKED_MAT_UNLIT = 1u << 1, /**< KHR_materials_unlit */
+    /** version 3: the layer section follows the textures (DENG-935) */
+    DE_COOKED_MAT_LAYERED = 1u << 2,
     DE_COOKED_MAT_EMISSIVE_STRENGTH = 1u << 8,
     DE_COOKED_MAT_IOR = 1u << 9,
     DE_COOKED_MAT_SPECULAR = 1u << 10,
@@ -183,6 +201,181 @@ static inline u32 de_cooked_material_model_hash(const char *name) {
     return v != 0 ? v : 1u;
 }
 
+/* ---- Layers (version 3, DENG-935) ---------------------------------------------------------- */
+
+#define DE_COOKED_MATERIAL_MAX_LAYERS 4u
+/** The texture slots a layered material uses (aliases of Standard slots it does not use). */
+#define DE_COOKED_TEX_LAYER_MASK    5u  /**< linear: channel i is the coverage of layer i */
+#define DE_COOKED_TEX_LAYER_COLOR0  6u  /**< + i: layer i's colour (sRGB), x its colour */
+#define DE_COOKED_TEX_LAYER_PATTERN0 10u /**< + i: layer i's pattern: R film strength, G thickness */
+/** The colour blends of a layer over what is below it (de_layer_blend in de_render.h). */
+enum {
+    DE_COOKED_LAYER_BLEND_MIX = 0,
+    DE_COOKED_LAYER_BLEND_MULTIPLY = 1,
+    DE_COOKED_LAYER_BLEND_ADD = 2,
+    DE_COOKED_LAYER_BLEND_SCREEN = 3,
+    DE_COOKED_LAYER_BLEND_COUNT = 4
+};
+/** The largest finite colour channel and film thickness (nm) a layer may have (the GPU block
+ * stores them as half floats). */
+#define DE_COOKED_LAYER_COLOR_MAX     65504.0f
+#define DE_COOKED_LAYER_THICKNESS_MAX 2000.0f
+#define DE_COOKED_LAYER_PATTERN_SCALE_MAX 1024.0f
+
+/** One layer: 16 four-byte words (the cooked record, and the fields of de_material_layer). */
+typedef struct de_cooked_material_layer {
+    f32 color[4]; /**< linear RGB (0 .. DE_COOKED_LAYER_COLOR_MAX), A coverage 0..1 */
+    f32 roughness, metallic, specular; /**< 0..1 */
+    f32 coat, coat_roughness;          /**< 0..1: a clear coat over the layer */
+    f32 opacity;                       /**< 0..1: scales the layer's coverage */
+    f32 iridescence;                   /**< 0..1: the thin film's strength */
+    f32 iridescence_ior;               /**< 1..3: the film's index of refraction */
+    f32 thickness_min, thickness_max;  /**< nm, 0 <= min <= max <= DE_COOKED_LAYER_THICKNESS_MAX */
+    f32 pattern_scale;                 /**< > 0 .. DE_COOKED_LAYER_PATTERN_SCALE_MAX: pattern UV x */
+    u32 blend;                         /**< DE_COOKED_LAYER_BLEND_* */
+} de_cooked_material_layer;
+/** The layer section. */
+typedef struct de_cooked_material_layered {
+    u32 layer_count;
+    f32 tilt[2];     /**< -1..1: the app's tilt, added to the view in the tangent frame */
+    f32 view_weight; /**< 0..1: how much the real view direction counts (0 = tilt only) */
+    de_cooked_material_layer layers[DE_COOKED_MATERIAL_MAX_LAYERS];
+} de_cooked_material_layered;
+#define DE_COOKED_MATERIAL_LAYER_SIZE   64u
+#define DE_COOKED_MATERIAL_LAYERED_SIZE (16u + DE_COOKED_MATERIAL_MAX_LAYERS * 64u)
+DE_STATIC_ASSERT(sizeof(de_cooked_material_layer) == DE_COOKED_MATERIAL_LAYER_SIZE &&
+                     sizeof(de_cooked_material_layered) == DE_COOKED_MATERIAL_LAYERED_SIZE,
+                 "de_cooked_material_layered must be packed 4-byte fields");
+
+/** A layer with no effect but its colour: white, roughness 0.5, dielectric, full coverage, no
+ * coat or film, the KHR film defaults (IOR 1.3, 100 to 400 nm), pattern scale 1, MIX. */
+static inline de_cooked_material_layer de_cooked_material_layer_default(void) {
+    de_cooked_material_layer l;
+    memset(&l, 0, sizeof l);
+    for (u32 i = 0; i < 4; ++i)
+        l.color[i] = 1.0f;
+    l.roughness = 0.5f;
+    l.specular = 1.0f;
+    l.opacity = 1.0f;
+    l.iridescence_ior = 1.3f;
+    l.thickness_min = 100.0f;
+    l.thickness_max = 400.0f;
+    l.pattern_scale = 1.0f;
+    l.blend = DE_COOKED_LAYER_BLEND_MIX;
+    return l;
+}
+
+/** No layers, no tilt, view weight 1; every record a default layer. */
+static inline de_cooked_material_layered de_cooked_material_layered_default(void) {
+    de_cooked_material_layered d;
+    memset(&d, 0, sizeof d);
+    d.view_weight = 1.0f;
+    for (u32 i = 0; i < DE_COOKED_MATERIAL_MAX_LAYERS; ++i)
+        d.layers[i] = de_cooked_material_layer_default();
+    return d;
+}
+
+static inline bool de_cooked__in(f32 v, f32 lo, f32 hi) {
+    return v >= lo && v <= hi; /* false for NaN */
+}
+
+/**
+ * Checks a layer section: the count, every field of the first `layer_count` layers, the tilt and
+ * the view weight (ranges as documented on the fields; NaN and infinities fail). False with the
+ * first problem in `why` (`cap` bytes, nullable): "layer 2: roughness 1.5 is not in [0, 1]".
+ * Pure, allocation-free.
+ */
+static inline bool de_cooked_material_layered_check(const de_cooked_material_layered *d, char *why,
+                                                    size_t cap) {
+#define DE_COOKED__LFAIL(...)                                                                      \
+    do {                                                                                           \
+        if (why != NULL && cap > 0)                                                                \
+            snprintf(why, cap, __VA_ARGS__);                                                       \
+        return false;                                                                              \
+    } while (0)
+    if (d == NULL)
+        DE_COOKED__LFAIL("no layers");
+    if (d->layer_count > DE_COOKED_MATERIAL_MAX_LAYERS)
+        DE_COOKED__LFAIL("%u layers (at most %u)", d->layer_count, DE_COOKED_MATERIAL_MAX_LAYERS);
+    for (u32 i = 0; i < 2; ++i)
+        if (!de_cooked__in(d->tilt[i], -1.0f, 1.0f))
+            DE_COOKED__LFAIL("tilt %c %g is not in [-1, 1]", i == 0 ? 'x' : 'y', (double)d->tilt[i]);
+    if (!de_cooked__in(d->view_weight, 0.0f, 1.0f))
+        DE_COOKED__LFAIL("view_weight %g is not in [0, 1]", (double)d->view_weight);
+    for (u32 i = 0; i < d->layer_count; ++i) {
+        const de_cooked_material_layer *l = &d->layers[i];
+        for (u32 c = 0; c < 3; ++c)
+            if (!de_cooked__in(l->color[c], 0.0f, DE_COOKED_LAYER_COLOR_MAX))
+                DE_COOKED__LFAIL("layer %u: color[%u] %g is not in [0, %g]", i, c,
+                                 (double)l->color[c], (double)DE_COOKED_LAYER_COLOR_MAX);
+        if (!de_cooked__in(l->color[3], 0.0f, 1.0f))
+            DE_COOKED__LFAIL("layer %u: color alpha %g is not in [0, 1]", i, (double)l->color[3]);
+        const struct {
+            const char *name;
+            f32 v;
+        } unit[] = {{"roughness", l->roughness},   {"metallic", l->metallic},
+                    {"specular", l->specular},     {"coat", l->coat},
+                    {"coat_roughness", l->coat_roughness}, {"opacity", l->opacity},
+                    {"iridescence", l->iridescence}};
+        for (u32 k = 0; k < sizeof unit / sizeof unit[0]; ++k)
+            if (!de_cooked__in(unit[k].v, 0.0f, 1.0f))
+                DE_COOKED__LFAIL("layer %u: %s %g is not in [0, 1]", i, unit[k].name,
+                                 (double)unit[k].v);
+        if (!de_cooked__in(l->iridescence_ior, 1.0f, 3.0f))
+            DE_COOKED__LFAIL("layer %u: iridescence_ior %g is not in [1, 3]", i,
+                             (double)l->iridescence_ior);
+        if (!de_cooked__in(l->thickness_min, 0.0f, DE_COOKED_LAYER_THICKNESS_MAX) ||
+            !de_cooked__in(l->thickness_max, l->thickness_min, DE_COOKED_LAYER_THICKNESS_MAX))
+            DE_COOKED__LFAIL("layer %u: thickness %g..%g nm is not 0 <= min <= max <= %g", i,
+                             (double)l->thickness_min, (double)l->thickness_max,
+                             (double)DE_COOKED_LAYER_THICKNESS_MAX);
+        if (!(l->pattern_scale > 0.0f) || !(l->pattern_scale <= DE_COOKED_LAYER_PATTERN_SCALE_MAX))
+            DE_COOKED__LFAIL("layer %u: pattern_scale %g is not in (0, %g]", i,
+                             (double)l->pattern_scale, (double)DE_COOKED_LAYER_PATTERN_SCALE_MAX);
+        if (l->blend >= DE_COOKED_LAYER_BLEND_COUNT)
+            DE_COOKED__LFAIL("layer %u: blend %u (0 mix, 1 multiply, 2 add, 3 screen)", i, l->blend);
+    }
+    return true;
+#undef DE_COOKED__LFAIL
+}
+
+/** Writes section `d` (DE_COOKED_MATERIAL_LAYERED_SIZE bytes, little-endian) to `p`. */
+static inline void de_cooked_material_layered_put(u8 *p, const de_cooked_material_layered *d) {
+    de_cooked_put_u32(p, d->layer_count);
+    de_cooked_put_f32(p + 4, d->tilt[0]);
+    de_cooked_put_f32(p + 8, d->tilt[1]);
+    de_cooked_put_f32(p + 12, d->view_weight);
+    for (u32 i = 0; i < DE_COOKED_MATERIAL_MAX_LAYERS; ++i) {
+        u8 *q = p + 16u + i * DE_COOKED_MATERIAL_LAYER_SIZE;
+        if (i >= d->layer_count) {
+            memset(q, 0, DE_COOKED_MATERIAL_LAYER_SIZE);
+            continue;
+        }
+        f32 f[15];
+        memcpy(f, &d->layers[i], sizeof f);
+        for (u32 k = 0; k < 15u; ++k)
+            de_cooked_put_f32(q + 4u * k, f[k]);
+        de_cooked_put_u32(q + 60, d->layers[i].blend);
+    }
+}
+
+/** Reads a section from `p` (unused records become default layers). */
+static inline void de_cooked_material_layered_get(const u8 *p, de_cooked_material_layered *d) {
+    *d = de_cooked_material_layered_default();
+    d->layer_count = de_cooked_get_u32(p);
+    d->tilt[0] = de_cooked_get_f32(p + 4);
+    d->tilt[1] = de_cooked_get_f32(p + 8);
+    d->view_weight = de_cooked_get_f32(p + 12);
+    for (u32 i = 0; i < DE_COOKED_MATERIAL_MAX_LAYERS && i < d->layer_count; ++i) {
+        const u8 *q = p + 16u + i * DE_COOKED_MATERIAL_LAYER_SIZE;
+        f32 f[15];
+        for (u32 k = 0; k < 15u; ++k)
+            f[k] = de_cooked_get_f32(q + 4u * k);
+        memcpy(&d->layers[i], f, sizeof f);
+        d->layers[i].blend = de_cooked_get_u32(q + 60);
+    }
+}
+
 /** One texture reference of a material. */
 typedef struct de_cooked_material_tex {
     u32 slot;     /**< de_cooked_tex_slot */
@@ -192,7 +385,7 @@ typedef struct de_cooked_material_tex {
 
 /** A checked, decoded DMAT blob. */
 typedef struct de_cooked_material_view {
-    u32 version; /**< 1 or 2 */
+    u32 version; /**< 1 to 3 */
     u32 flags;
     u32 alpha_mode;
     u32 model_hash; /**< header word 28: 0, or de_cooked_material_model_hash of the model name */
@@ -200,11 +393,14 @@ typedef struct de_cooked_material_view {
     u32 texture_count;
     de_cooked_material_tex textures[DE_COOKED_TEX_COUNT];
     u64 model_asset; /**< the trailer: the asset that registers the model, or 0 (DENG-774) */
+    /** The layer section when flags has DE_COOKED_MAT_LAYERED (version 3), else the default. */
+    de_cooked_material_layered layered;
 } de_cooked_material_view;
 
 /**
  * Checks and decodes a DMAT blob: magic, version, sizes, alpha mode, texture slots (known,
- * sorted, unique), texcoord sets, IDs. Allocation-free. False on any error, with a short reason in
+ * sorted, unique), texcoord sets, IDs, the layer section (de_cooked_material_layered_check).
+ * Allocation-free. False on any error, with a short reason in
  * `*why` (nullable).
  */
 static inline bool de_cooked_material_parse(const void *data, u64 size,
@@ -221,7 +417,7 @@ static inline bool de_cooked_material_parse(const void *data, u64 size,
         goto fail;
     }
     out->version = de_cooked_get_u32(p + 4);
-    if (out->version != 1u && out->version != DE_COOKED_MATERIAL_VERSION) {
+    if (out->version < 1u || out->version > DE_COOKED_MATERIAL_VERSION_MAX) {
         w = "unsupported format version";
         goto fail;
     }
@@ -233,14 +429,29 @@ static inline bool de_cooked_material_parse(const void *data, u64 size,
     u32 psize = de_cooked_get_u32(p + 16);
     out->texture_count = de_cooked_get_u32(p + 20);
     u32 total = de_cooked_get_u32(p + 24);
-    const u64 base = (u64)DE_COOKED_MATERIAL_HEADER_SIZE + psize +
-                     (u64)out->texture_count * DE_COOKED_MATERIAL_TEX_SIZE;
+    if ((out->flags & DE_COOKED_MAT_LAYERED) != 0u && out->version < 3u) {
+        w = "layers in a version 1 or 2 material";
+        goto fail;
+    }
+    const u64 layers_at = (u64)DE_COOKED_MATERIAL_HEADER_SIZE + psize +
+                          (u64)out->texture_count * DE_COOKED_MATERIAL_TEX_SIZE;
+    const u64 base = layers_at + ((out->flags & DE_COOKED_MAT_LAYERED) != 0u
+                                      ? (u64)DE_COOKED_MATERIAL_LAYERED_SIZE
+                                      : 0u);
     const bool trailer = out->version != 1u && (u64)total == base + DE_COOKED_MATERIAL_TRAILER_SIZE;
     if (out->alpha_mode > DE_COOKED_ALPHA_BLEND || psize != nfloats * 4u ||
         out->texture_count > DE_COOKED_TEX_COUNT || ((u64)total != base && !trailer) ||
         (u64)total != size) {
         w = "bad sizes or alpha mode";
         goto fail;
+    }
+    out->layered = de_cooked_material_layered_default();
+    if ((out->flags & DE_COOKED_MAT_LAYERED) != 0u) {
+        de_cooked_material_layered_get(p + layers_at, &out->layered);
+        if (!de_cooked_material_layered_check(&out->layered, NULL, 0)) {
+            w = "bad layer section";
+            goto fail;
+        }
     }
     if (trailer) {
         out->model_asset = de_cooked_get_u64(p + base);

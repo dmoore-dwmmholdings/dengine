@@ -800,6 +800,19 @@ if(TARGET test_render_material_instances)
         "$<$<AND:$<CONFIG:Debug,Dev>,$<TARGET_EXISTS:de_cooker>>:de_cooker>")
 endif()
 
+# DENG-935: the layered material's CPU side (src/render/materials/layered_material.c, the DMAT v3
+# layer section), executable test_render_layered; CTest names render_layered.layered.<test>:
+# validation, the half and unorm packing, pack / unpack, NaN- and denormal-free words, the
+# Standard fallback, the cooked section round trip. Pure: no device.
+de_add_test(NAME render_layered
+    SOURCES test_layered_material.c
+    LIBS de_render
+    LABELS unit render
+    TIMEOUT 60)
+if(TARGET test_render_layered)
+    target_include_directories(test_render_layered PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-770: the runtime `material_graph` asset type (src/render/loaders/material_graph_loader.c),
 # executable test_render_material_graph; CTest names render_material_graph.material_graph.<test>.
 # A null-backend renderer with a SOURCE-mode asset system cooks a graph in-process: the model
