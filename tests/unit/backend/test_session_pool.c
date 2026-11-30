@@ -1,11 +1,15 @@
 /* de_session_pool: online session hosts as a per-tenant pool behind de_backend (DENG-1087, Disegno
  * DBE-R16). Lobbies, tickets and leaderboards run over a loopback socket as in test_play.c; game
  * clients reach the pool through the in-process session loopback. The game is count21
- * (tests/unit/session/count21_plugin.c, linked statically).
+ * (tests/unit/session/count21_plugin.c, linked statically), or count21 with a crash on one action
+ * (tests/conformance/backend/crashing_plugin.c). Workers are child processes (the POSIX default)
+ * unless a test asks for in-process workers.
  *
  * DBE-R16.AC1 bad_or_used_ticket_is_disconnected_silently
+ * DBE-R17.AC3 crashing_worker_aborts_only_its_sessions_and_restarts (DENG-1099)
  * also: backend ticket admits to the lobby seat, finished game feeds the leaderboard and closes
- * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports. */
+ * the lobby, per-tenant pool size and full pool, join timeout, fallback hook, destroy reports,
+ * in-process workers. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +27,11 @@
 #define PLAYERS 3
 
 const de_session_plugin_api *count21_plugin_entry(void);
+const de_session_plugin_api *crashing_plugin_entry(void);
+
+/* The game and the worker isolation of the next env_open(). */
+static de_session_plugin_entry_fn g_entry = count21_plugin_entry;
+static de_session_pool_isolation g_isolation = DE_SESSION_POOL_ISOLATION_DEFAULT;
 
 static i64 g_now;
 
@@ -52,6 +61,7 @@ typedef struct seen {
     i64 accounts[4];
     i32 scores[4];
     u32 submitted;
+    bool crashed;
 } seen;
 
 static seen g_seen;
@@ -69,6 +79,7 @@ static void on_result(void *user, const de_session_pool_result *r) {
         g_seen.scores[i] = r->report->scores ? r->report->scores[i] : 0;
     }
     g_seen.submitted = r->scores_submitted;
+    g_seen.crashed = r->worker_crashed;
 }
 
 static u32 g_fallback_calls;
@@ -151,6 +162,7 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     pd.on_result = on_result;
     pd.assign_host = fallback;
     pd.join_timeout_ms = join_timeout_ms;
+    pd.isolation = g_isolation;
     ASSERT_EQ(de_session_pool_create(&pd, &e->pool), DE_OK);
 
     de_backend_server_desc d = {0};
@@ -190,7 +202,7 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     ASSERT_EQ(apply_config(e, k_alpha_cfg), DE_OK);
     de_session_pool_set_backend(e->pool, e->lob, e->lb);
 
-    ASSERT_EQ(de_session_plugin_from_entry(count21_plugin_entry, NULL, &e->plugin), DE_OK);
+    ASSERT_EQ(de_session_plugin_from_entry(g_entry, NULL, &e->plugin), DE_OK);
     de_session_pool_tenant_desc tdsc = {0};
     tdsc.tenant = "alpha";
     tdsc.plugin = e->plugin;
@@ -484,3 +496,100 @@ TEST(session_pool, other_tenants_use_the_fallback_hook) {
     EXPECT_EQ(de_session_pool_assign_host("beta", 7, accounts, 2, NULL), 0);
     env_close(&e);
 }
+
+TEST(session_pool, in_process_workers_play_a_game) {
+    g_isolation = DE_SESSION_POOL_ISOLATION_IN_PROCESS;
+    env e;
+    env_open(&e, 1, 0, 0);
+    g_isolation = DE_SESSION_POOL_ISOLATION_DEFAULT;
+    const i64 id = started_lobby(&e);
+    char t0[64], t1[64];
+    ticket_of(&e, 0, id, t0);
+    ticket_of(&e, 1, id, t1);
+    const u64 c0 = join(&e, t0);
+    const u64 c1 = join(&e, t1);
+    EXPECT_EQ(drain(&e, c0, NULL), 0x82);
+    EXPECT_EQ(drain(&e, c1, NULL), 0x82);
+    for (u32 i = 0; i < 7; ++i)
+        act(&e, i % 2 ? c1 : c0, i, 3);
+    EXPECT_EQ(drain(&e, c0, NULL), 0x84);
+    ASSERT_EQ(g_seen.count, 1u);
+    EXPECT_EQ((int)g_seen.reason, (int)DE_SESSION_END_FINISHED);
+    EXPECT_FALSE(g_seen.crashed);
+    env_close(&e);
+}
+
+#if !defined(_WIN32)
+/* DBE-R17.AC3 (DENG-1099): a plug-in crash kills only its worker process. The pool reports that
+ * worker's session as aborted (worker_crashed), closes its lobby, disconnects its clients and
+ * starts the worker again; the session on the other worker keeps running, and the restarted
+ * worker plays a new game to the end. */
+TEST(session_pool, crashing_worker_aborts_only_its_sessions_and_restarts) {
+    g_entry = crashing_plugin_entry;
+    env e;
+    env_open(&e, 2, 1, 0);
+    g_entry = count21_plugin_entry;
+    const i64 id = started_lobby(&e);
+    u32 crashed_worker = 99;
+    ASSERT_EQ(de_session_pool_find(e.pool, "alpha", id, &crashed_worker, NULL), DE_OK);
+    const i64 accounts[2] = {e.acc[0], e.acc[1]};
+    EXPECT_EQ(de_session_pool_assign_host("alpha", 1002, accounts, 2, e.pool), 0);
+    u32 other_worker = 99;
+    ASSERT_EQ(de_session_pool_find(e.pool, "alpha", 1002, &other_worker, NULL), DE_OK);
+    EXPECT_TRUE(other_worker != crashed_worker);
+    char t0[64], t1[64];
+    ticket_of(&e, 0, id, t0);
+    ticket_of(&e, 1, id, t1);
+    const u64 c0 = join(&e, t0);
+    const u64 c1 = join(&e, t1);
+    EXPECT_EQ(drain(&e, c0, NULL), 0x82);
+    EXPECT_EQ(drain(&e, c1, NULL), 0x82);
+    act(&e, c0, 0, 3);
+    act(&e, c1, 1, 3);
+    EXPECT_EQ(g_seen.count, 0u);
+    act(&e, c0, 2, 0xFF); /* CRASHING_PLUGIN_TRIGGER */
+    ASSERT_EQ(g_seen.count, 1u);
+    EXPECT_EQ(g_seen.lobby_id, id);
+    EXPECT_EQ(g_seen.worker, crashed_worker);
+    EXPECT_EQ((int)g_seen.reason, (int)DE_SESSION_END_ABORTED);
+    EXPECT_TRUE(g_seen.crashed);
+    EXPECT_EQ(g_seen.submitted, 0u);
+    EXPECT_FALSE(de_session_loopback_is_open(e.loop, c0));
+    EXPECT_FALSE(de_session_loopback_is_open(e.loop, c1));
+    EXPECT_EQ(reqf(&e, 0, "GET", "lobbies/%lld", id), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"state\":\"closed\"") != NULL);
+    de_session_pool_stats st;
+    ASSERT_EQ(de_session_pool_get_stats(e.pool, "alpha", &st), DE_OK);
+    EXPECT_EQ(st.crashes, 1u);
+    EXPECT_EQ(st.restarts, 1u);
+    EXPECT_EQ(st.sessions, 1u);
+    EXPECT_EQ(st.connections, 0u);
+    EXPECT_EQ(de_session_pool_find(e.pool, "alpha", 1002, NULL, NULL), DE_OK);
+    /* The restarted worker (the other one is full) plays a new game to the end. */
+    const i64 id2 = started_lobby(&e);
+    u32 w2 = 99;
+    ASSERT_EQ(de_session_pool_find(e.pool, "alpha", id2, &w2, NULL), DE_OK);
+    EXPECT_EQ(w2, crashed_worker);
+    ticket_of(&e, 0, id2, t0);
+    ticket_of(&e, 1, id2, t1);
+    const u64 d0 = join(&e, t0);
+    const u64 d1 = join(&e, t1);
+    EXPECT_EQ(drain(&e, d0, NULL), 0x82);
+    EXPECT_EQ(drain(&e, d1, NULL), 0x82);
+    for (u32 i = 0; i < 7; ++i)
+        act(&e, i % 2 ? d1 : d0, i, 3);
+    EXPECT_EQ(drain(&e, d0, NULL), 0x84);
+    ASSERT_EQ(g_seen.count, 2u);
+    EXPECT_EQ(g_seen.lobby_id, id2);
+    EXPECT_EQ((int)g_seen.reason, (int)DE_SESSION_END_FINISHED);
+    EXPECT_FALSE(g_seen.crashed);
+    EXPECT_EQ(g_seen.submitted, 2u);
+    /* Destroy closes the other worker's session normally. */
+    de_session_pool_destroy(e.pool);
+    e.pool = NULL;
+    EXPECT_EQ(g_seen.count, 3u);
+    EXPECT_EQ(g_seen.lobby_id, 1002);
+    EXPECT_FALSE(g_seen.crashed);
+    env_close(&e);
+}
+#endif

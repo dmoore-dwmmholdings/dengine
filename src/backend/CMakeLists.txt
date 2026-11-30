@@ -60,7 +60,10 @@
 # Online mode (DENG-1087, DBE-R16): session_pool.c runs the online hosts as a per-tenant pool
 # behind de_backend (include/dengine/de_session_pool.h): it is the lobbies' assign_host hook,
 # redeems de_backend join tickets at JOIN, and sends each report back as leaderboard scores, a
-# lobby close and an on_result callback.
+# lobby close and an on_result callback. Its workers run in sandboxed child processes (DENG-1099,
+# DBE-R17.AC3): session_worker.c forks each worker and talks to it over a socket pair, so a crashing
+# plug-in ends only its worker, whose sessions the pool reports as aborted before restarting it.
+# POSIX only; on Windows the workers stay in the pool's process.
 #
 # Network transport (DENG-1086, DBE-R16): session_udp.c carries session messages over de_net's
 # encrypted UDP connection layer and reliable-ordered channel (include/dengine/de_session_net.h),
@@ -127,6 +130,7 @@ de_add_module(
         session_log.c
         session_loopback.c
         session_pool.c
+        session_worker.c
         session_udp.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect

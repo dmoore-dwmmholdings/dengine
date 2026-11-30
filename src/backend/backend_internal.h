@@ -505,6 +505,62 @@ de_result de__secret_keychain_read(const char *keychain_path, const char *name, 
                                    u32 *len);
 #endif
 
+/* ---------- Session pool worker processes (session_worker.c, DENG-1099) ----------
+ *
+ * One sandboxed child process running an ONLINE de_session_host for the session pool. Calls are
+ * synchronous request/reply; the events a request causes come back through de__sw_events before
+ * the call returns (sends and disconnects at once, reports after the reply). A call returns
+ * DE_ERR_IO when the child died or did not answer within timeout_ms (it is killed); the caller
+ * then reads why with de__sw_signal()/de__sw_exit_code() and frees it. POSIX only. */
+#include <dengine/de_session.h>
+
+typedef struct de__sw de__sw;
+
+typedef struct de__sw_events {
+    de_result (*send)(void *user, u64 conn, const void *data, u32 size);
+    void (*disconnect)(void *user, u64 conn);
+    void (*report)(void *user, const de_session_report *report);
+    void *user;
+} de__sw_events;
+
+typedef struct de__sw_desc {
+    const de_allocator *alloc;
+    /* Host settings: limits, grace, bots. Transport, tickets, report, log and clock are the
+     * child's own. */
+    de_session_host_desc host;
+    /* Template for every session: plug-in, config, content version (and a test seed). Its
+     * pointers must stay valid while the worker runs (the child gets a copy at fork). */
+    de_session_desc session;
+    const char *log_dir; /* NULL = no input logs */
+    const char *log_prefix;
+    bool forward_clock;  /* log timestamps from each call's `now` instead of the system clock */
+    u32 timeout_ms;      /* 0 = 10000 */
+    u32 max_files;       /* the child's open-file cap */
+} de__sw_desc;
+
+de_result de__sw_start(const de__sw_desc *desc, const de__sw_events *ev, de__sw **out);
+de_result de__sw_create(de__sw *w, u32 seats, i64 now, u32 *out_id);
+/* Issues a host ticket for `seat`, connects `conn` and joins it with that ticket. */
+de_result de__sw_admit(de__sw *w, u32 session_id, u32 seat, u64 conn, i64 now);
+de_result de__sw_message(de__sw *w, u64 conn, const void *data, u32 size, i64 now);
+de_result de__sw_disconnect(de__sw *w, u64 conn, i64 now);
+de_result de__sw_close(de__sw *w, u32 session_id, i64 now);
+de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now);
+bool de__sw_alive(const de__sw *w);
+int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 */
+int de__sw_exit_code(const de__sw *w); /* its exit code, or -1 */
+void de__sw_stop(de__sw *w);           /* asks the child to quit, waits, frees */
+void de__sw_free(de__sw *w);           /* kills a live child, frees */
+
+/* Session pool test hooks (session_pool.c): a ticket redeemer used instead of de_backend's
+ * lobbies, and a fixed session seed. Set them before de_session_pool_add_tenant(). Conformance
+ * and tests only. */
+struct de_session_pool;
+typedef de_result (*de__session_pool_redeem_fn)(void *user, const char *tenant, const char *ticket,
+                                                i64 *out_lobby_id, i64 *out_account_id);
+void de__session_pool_set_test_hooks(struct de_session_pool *p, de__session_pool_redeem_fn redeem,
+                                     void *redeem_user, const u8 *seed);
+
 /* conformance_crash.c: the crash_isolation check (DENG-1093). Returns a DE_BACKEND_CRASH_* value
  * and, for FAIL and SKIP, a reason in `detail`. */
 enum { DE_BACKEND_CRASH_PASS = 0, DE_BACKEND_CRASH_FAIL = 1, DE_BACKEND_CRASH_SKIP = 2 };

@@ -2211,10 +2211,12 @@ typedef struct de_backend_conformance_plugins_desc {
  *   timeouts           the default action of a seat given a turn timer is accepted (DBE-R21)
  *   rejected_unchanged a rejected action (random bytes) leaves the snapshot unchanged
  *   seed_in_view       no view contains the session seed (DBE-R19)
- *   crash_isolation    a crash ends only its own session (DBE-R17.AC3): the crasher runs a
- *                      session in a child process and crashes; another session in another process
- *                      and this process are unaffected, and the crashed session's input log keeps
- *                      every action accepted before the crash and replays (no END: aborted)
+ *   crash_isolation    a crash ends only its own session (DBE-R17.AC3): the crasher runs in a
+ *                      de_session_pool with worker processes (DENG-1099), one session on each of
+ *                      two workers, and crashes one. The pool reports that session as aborted
+ *                      (worker_crashed), the other session and this process are unaffected, the
+ *                      pool restarts the worker, and the crashed session's input log keeps every
+ *                      action accepted before the crash and replays (no END: aborted)
  * The plug-in under test runs in this process: one that crashes stops the suite. Only the
  * crasher runs in child processes.
  */
