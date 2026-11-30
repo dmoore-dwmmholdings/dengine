@@ -41,6 +41,9 @@ static de_session_pool_isolation g_isolation = DE_SESSION_POOL_ISOLATION_DEFAULT
 /* The next env_open() serves game clients over UDP on 127.0.0.1 with connect tokens, and the
  * clocks run on real time (the transport checks token expiry against the real clock). */
 static bool g_udp;
+/* Optional overrides of the next env_open()'s lobby assign_host and session address callback. */
+static de_backend_assign_host_fn g_test_assign;
+static de_backend_session_address_fn g_test_addr_fn;
 
 /* Test-only server key for connect tokens. Never a real key. */
 static const u8 k_test_only_connect_key[32] = {
@@ -223,6 +226,11 @@ static void env_open(env *e, u32 pool_size, u32 per_worker, u32 join_timeout_ms)
     ld.tenancy = e->tc;
     ld.assign_host = de_session_pool_assign_host;
     ld.assign_host_user = e->pool;
+    if (g_test_assign) {
+        ld.assign_host = g_test_assign;
+        ld.assign_host_user = NULL;
+    }
+    ld.session_address_fn = g_test_addr_fn;
     ld.clock = fake_clock;
     if (g_udp) {
         ld.connect_key = k_test_only_connect_key;
@@ -830,6 +838,73 @@ TEST(session_pool, connect_token_settings_are_checked_and_off_by_default) {
     EXPECT_NE(de_backend_tenant_token_user("alpha"), de_backend_tenant_token_user("beta"));
     EXPECT_NE(de_backend_tenant_token_user(""), 0ull);
     env_close(&e);
+}
+
+/* DENG-1104: the ticket carries the address of the lobby's own session host. */
+static const char k_addr_a[] = "127.0.0.1:41001";
+static const char k_addr_b[] = "[::1]:41002";
+static i64 g_pick_calls;
+static bool g_addr_none;
+static env *g_addr_env;
+
+/* The first lobby picks seat 0 as its session host, the second picks seat 1, and so on. */
+static i64 pick_alternating(const char *tenant, i64 lobby_id, const i64 *accounts, u32 count,
+                            void *user) {
+    (void)tenant, (void)lobby_id, (void)user;
+    return accounts[(u32)(g_pick_calls++) % count];
+}
+
+static size_t addr_of_host(const char *tenant, i64 lobby_id, i64 host, char *out, size_t cap,
+                           void *user) {
+    (void)tenant, (void)lobby_id, (void)user;
+    if (g_addr_none)
+        return 0;
+    const char *a = host == g_addr_env->acc[0]   ? k_addr_a
+                    : host == g_addr_env->acc[1] ? k_addr_b
+                                                 : NULL;
+    if (!a || strlen(a) + 1 > cap)
+        return 0;
+    memcpy(out, a, strlen(a) + 1);
+    return strlen(a);
+}
+
+TEST(session_pool, ticket_address_follows_the_lobbys_session_host) {
+    g_udp = true;
+    g_pick_calls = 0;
+    g_addr_none = false;
+    env e;
+    g_addr_env = &e;
+    g_test_assign = pick_alternating;
+    g_test_addr_fn = addr_of_host;
+    env_open(&e, 1, 0, 0);
+    char addr[80];
+    /* Lobby 1: session host = account 0 -> address A. */
+    const i64 l1 = started_lobby(&e);
+    ASSERT_EQ(reqf(&e, 0, "POST", "lobbies/%lld/ticket", l1), 201);
+    ASSERT_TRUE(at_str(e.r.body, "session_address", addr, sizeof addr) != NULL);
+    EXPECT_STREQ(addr, k_addr_a);
+    EXPECT_EQ(at_int(e.r.body, "session_host"), e.acc[0]);
+    EXPECT_EQ(de_backend_lobbies_close(e.lob, "alpha", l1), DE_OK);
+    /* Lobby 2: session host = account 1 -> address B, for either seated player. */
+    const i64 l2 = started_lobby(&e);
+    ASSERT_EQ(reqf(&e, 0, "POST", "lobbies/%lld/ticket", l2), 201);
+    ASSERT_TRUE(at_str(e.r.body, "session_address", addr, sizeof addr) != NULL);
+    EXPECT_STREQ(addr, k_addr_b);
+    ASSERT_EQ(reqf(&e, 1, "POST", "lobbies/%lld/ticket", l2), 201);
+    ASSERT_TRUE(at_str(e.r.body, "session_address", addr, sizeof addr) != NULL);
+    EXPECT_STREQ(addr, k_addr_b);
+    EXPECT_EQ(de_backend_lobbies_close(e.lob, "alpha", l2), DE_OK);
+    /* A host the callback has no address for uses the single session_address. */
+    g_addr_none = true;
+    const i64 l3 = started_lobby(&e);
+    ASSERT_EQ(reqf(&e, 0, "POST", "lobbies/%lld/ticket", l3), 201);
+    ASSERT_TRUE(at_str(e.r.body, "session_address", addr, sizeof addr) != NULL);
+    EXPECT_STREQ(addr, e.address);
+    env_close(&e);
+    g_test_assign = NULL;
+    g_test_addr_fn = NULL;
+    g_addr_none = false;
+    g_udp = false;
 }
 
 #endif
