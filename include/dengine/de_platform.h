@@ -404,9 +404,12 @@ typedef enum de_app_event_kind {
                                  not get another frame. */
     DE_EV_WINDOW_SAFE_AREA, /**< `window`'s safe-area insets changed (DENG-888): query
                                  de_window_safe_area() or de_window_safe_area_points() */
-    DE_EV_WINDOW_ORIENTATION /**< `window`'s interface orientation changed (DENG-888): `a` =
-                                  the new de_orientation, `b` = the old one. The resize and
-                                  safe-area events of the rotation come first. */
+    DE_EV_WINDOW_ORIENTATION, /**< `window`'s interface orientation changed (DENG-888): `a` =
+                                   the new de_orientation, `b` = the old one. The resize and
+                                   safe-area events of the rotation come first. */
+    DE_EV_NOTIFICATION_OPENED /**< the user tapped a local notification and the app opened,
+                                   from the background or a cold start (DENG-982, de_notify.h):
+                                   `path` = the notification's id. iOS and iPadOS only. */
 } de_app_event_kind;
 
 /** Why a DE_EV_DISPLAY_CHANGED event was sent (its `b` field). */
@@ -426,8 +429,9 @@ typedef struct de_app_event {
     de_app_event_kind kind;
     de_window window; /**< zero for app-wide and display-wide events */
     u32 a, b;
-    /** DE_EV_DROP_FILE only: copied into a per-pump arena, valid until the next
-     * de_platform_pump() or de_platform_shutdown(). NULL otherwise. */
+    /** DE_EV_DROP_FILE: the file path; DE_EV_NOTIFICATION_OPENED: the notification id. Copied
+     * into a per-pump arena, valid until the next de_platform_pump() or de_platform_shutdown().
+     * NULL for the other events. */
     const char *path;
 } de_app_event;
 

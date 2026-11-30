@@ -141,6 +141,25 @@ if(TARGET de_platform AND NOT DE_HEADLESS)
     endif()
 endif()
 
+# ---- Local notifications (DENG-982) ----
+# notify_common.c (argument checks, permission cache, the opened-id queue the pump drains) on every
+# platform. The backend is notify_uikit.m (UNUserNotificationCenter) on iOS and iPadOS, and
+# notify_stub.c (DE_ERR_UNSUPPORTED after the same checks) everywhere else, headless included.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE notify_internal.h notify_common.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE notify_uikit.m)
+        set_source_files_properties(notify_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_notify_frameworks
+            "$<LINK_LIBRARY:FRAMEWORK,UserNotifications>" "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
+            "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_notify_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_notify_frameworks})
+    else()
+        target_sources(de_platform PRIVATE notify_stub.c)
+    endif()
+endif()
+
 # ---- File watching (DENG-248) ----
 # watch_common.c (pending table, debounce, delivery) plus one backend per OS. Only Debug and
 # Dev builds watch; the sources compile to stubs (DE_ERR_UNSUPPORTED) in Release and Shipping.

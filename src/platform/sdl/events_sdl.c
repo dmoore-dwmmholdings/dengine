@@ -2,6 +2,8 @@
  * input layer (SPEC §6, §17; DENG-245). */
 #include "platform/sdl/sdl_internal.h"
 
+#include "platform/notify_internal.h"
+
 #include <string.h>
 
 /* ---------- Input routing ---------- */
@@ -250,6 +252,9 @@ u32 de_platform_pump(de_app_event *events, u32 max_events) {
     /* Orientation changes (DENG-888), after the resize and safe-area events of the rotation. */
     n += de__platform_sdl_orientation_events(st, events ? events + n : NULL,
                                              max_events ? max_events - n : 0, max_events == 0);
+    /* Notification taps (DENG-982): UIKit reported them while SDL pumped the run loop above. */
+    n += de__notify_take_opened(events ? events + n : NULL, max_events ? max_events - n : 0,
+                                max_events == 0, st->paths);
     /* File dialogs that finished since the last pump (DENG-246, dialog_sdl.c). */
     de__platform_sdl_dialogs_dispatch();
     return n;

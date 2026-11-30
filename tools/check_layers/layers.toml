@@ -41,7 +41,7 @@ headers = ["de_base.h", "de_memory.h", "de_math.h", "de_debug.h"]
 name = "platform"
 band = "foundation"
 paths = ["src/platform"]
-headers = ["de_platform.h"]
+headers = ["de_platform.h", "de_notify.h"]  # DENG-982: local notifications
 
 # ---------------------------------------------------------------- runtime
 

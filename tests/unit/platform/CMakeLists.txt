@@ -75,6 +75,13 @@ if(TARGET test_crash)
     target_compile_definitions(test_crash PRIVATE "DE_TEST_BUILD_ID=\"${DE_BUILD_ID_VALUE}\"")
 endif()
 
+# Local notifications (DENG-982): argument checks, the stub backend and the opened-id queue.
+# Headless; uses the internal header src/platform/notify_internal.h.
+de_add_test(NAME notify SOURCES test_notify.c LIBS de_platform)
+if(TARGET test_notify)
+    target_include_directories(test_notify PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # Raw input devices (DENG-246): raw events, virtual gamepads, sensors, clipboard, cursor, text
 # input and file dialogs. Its own executable, labelled `window` too (needs video for most tests,
 # which skip without a driver). Uses the internal header to push SDL events and drive SDL virtual
