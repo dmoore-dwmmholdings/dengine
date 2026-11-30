@@ -23,11 +23,19 @@
  * note), the cell scene gets "0x0" (null) in its place, and the reference goes, with its world
  * scene IDs, into the reference table of the source's cell ("xref_<cx>_<cy>", format in
  * streaming_internal.h); the target's cell gets a table too, listing the target as an anchor.
- * The world partition resolves the references at runtime. The match is by value: the cook has
- * no type registry, so a string field that happens to hold another cell's scene ID is taken for
- * a reference (with 64-bit IDs that does not happen by chance). DENG-874: a reference nested in an
- * array or an inline table is recorded too, with its path ("targets[2]", "slots[1].who"); an
- * integer scene ID is not detected (that needs the reflected registry, which the cook lacks).
+ * The world partition resolves the references at runtime. DENG-874: a reference nested in an
+ * array or an inline table is recorded too, with its path ("targets[2]", "slots[1].who").
+ * Without --registry the match is by value: a string field that holds another cell's scene ID
+ * ("0x..") is taken for a reference (with 64-bit IDs that does not happen by chance), and an
+ * integer scene ID is not detected.
+ *
+ * DENG-875: with --registry <dump> (the game's reflected registry, written by
+ * `<game> --dump-registry`, docs/formats/registry_dump.md) the match is by type: wc_typed_component
+ * follows each component's fields through the dump and takes every DE_FK_ENTITY value, also in
+ * nested structs and fixed arrays, whether it is written as "0x.." or as an integer. A component
+ * or field the dump does not know, or an engine type whose schema hash differs from this cook's,
+ * means the dump is stale: that is an error. The cell scene gets "0x0" or 0 in place of each
+ * reference (run->refs holds the values to null, for both kinds of match).
  */
 #include "world_cells.h"
 #include "world_proxy.h"
@@ -39,8 +47,13 @@
 #include "reflect/ser_internal.h"
 #include "world/streaming/streaming_internal.h"
 
+#include <dengine/de_ecs.h>
 #include <dengine/de_memory.h>
 #include <dengine/de_platform.h>
+#include <dengine/de_reflect.h>
+#if DE_HAS_RENDER
+#include <dengine/de_render.h>
+#endif
 
 #include <math.h>
 #include <stdarg.h>
@@ -52,6 +65,8 @@
 #define WC_IN_PREFIX  "wcook:/"
 #define WC_OUT_ROOT   "wcout"
 #define WC_OUT_PREFIX "wcout:/"
+#define WC_REG_ROOT   "wcreg"
+#define WC_REG_PREFIX "wcreg:/"
 
 typedef struct wc_ent {
     u64 id;
@@ -77,6 +92,9 @@ typedef struct wc_run {
     u32 errors, warnings;
     /* scenes */
     toml_result_t *docs;
+    /* The scene paths: an entity's source points into this, so it must live as long as docs
+     * (messages after the read name the scene; DENG-875). */
+    char (*doc_paths)[DE_FS_PATH_MAX];
     u32 doc_count, doc_cap;
     wc_ent *ents;
     u32 ent_count, ent_cap;
@@ -92,6 +110,11 @@ typedef struct wc_run {
     /* cross-cell references (DENG-858), sorted by source cell, source, component, field */
     struct wc_xref *xrefs;
     u32 xref_count, xref_cap;
+    /* DENG-875: --registry, and the scene values that are cross-cell references (sorted) */
+    const char *registry_arg;
+    de_type_registry *reg;
+    const toml_datum_t **refs;
+    u32 ref_count, ref_cap;
 } wc_run;
 
 /* ---- Output helpers ------------------------------------------------------------------------ */
@@ -137,9 +160,11 @@ static int wc_fatal(wc_run *run, const char *what, const char *arg) {
 
 static int wc_usage(wc_run *run) {
     wc_put(run, DE_COOK_STDERR,
-           "usage: de-cook world <assets.toml> --world <name> [--out <dir>]\n"
+           "usage: de-cook world <assets.toml> --world <name> [--out <dir>] [--registry <file>]\n"
            "  Splits the scenes of [worlds.<name>] into 256 m cells and writes\n"
-           "  cell_<x>_<y>.scene.toml and cells.toml (default: <asset_root>/<cells_dir>).\n");
+           "  cell_<x>_<y>.scene.toml and cells.toml (default: <asset_root>/<cells_dir>).\n"
+           "  --registry: the game's registry dump (<game> --dump-registry <file>); cross-cell\n"
+           "  entity references are then found by field type, integer scene IDs included.\n");
     return DE_COOK_EXIT_USAGE;
 }
 
@@ -153,6 +178,8 @@ static int wc_args(wc_run *run, int argc, const char *const *argv, const char **
             run->world_name = argv[++i];
         } else if (strcmp(s, "--out") == 0 && i + 1 < argc) {
             run->out_arg = argv[++i];
+        } else if (strcmp(s, "--registry") == 0 && i + 1 < argc) {
+            run->registry_arg = argv[++i];
         } else if (strcmp(s, "--help") == 0 || strcmp(s, "-h") == 0) {
             return wc_usage(run);
         } else if (s[0] == '-' && s[1] != '\0') {
@@ -355,10 +382,12 @@ static bool wc_entity(wc_run *run, const char *src, const toml_datum_t *t, const
 
 static bool wc_read_scene(wc_run *run, const de__manifest *m, const de__manifest_asset *as,
                           u32 doc) {
-    char vpath[DE_FS_PATH_MAX], raw[DE_FS_PATH_MAX];
+    char raw[DE_FS_PATH_MAX];
+    char *vpath = run->doc_paths[doc];
     const char *ar = m->asset_root != NULL ? m->asset_root : "";
     int n = snprintf(raw, sizeof raw, "%s%s%s%s", WC_IN_PREFIX, ar, ar[0] ? "/" : "", as->source);
-    if (n < 0 || (size_t)n >= sizeof raw || de_path_normalize(raw, vpath, sizeof vpath) != DE_OK) {
+    if (n < 0 || (size_t)n >= sizeof raw ||
+        de_path_normalize(raw, vpath, DE_FS_PATH_MAX) != DE_OK) {
         wc_msg(run, "error", as->file, (int)as->line, "bad scene source path `%s`", as->source);
         return true;
     }
@@ -577,6 +606,9 @@ static void wc_free_order(wc_run *run, u32 *o, const toml_datum_t *t) {
 static u32 wc_xref_target(const wc_run *run, const wc_ent *e, const toml_datum_t *v);
 /* `e` (may be NULL): the entity whose value this is; a cross-cell reference in it is written as
  * "0x0" (DENG-858, DENG-874: also inside arrays and tables). */
+/* True when `v` is a cross-cell reference that wc_xrefs_collect recorded (DENG-875). */
+static bool wc_is_ref(const wc_run *run, const toml_datum_t *v);
+
 static bool wc_value_e(wc_run *run, de_strbuf *b, const toml_datum_t *v, const char *src,
                        const wc_ent *e);
 
@@ -602,10 +634,12 @@ static bool wc_value_e(wc_run *run, de_strbuf *b, const toml_datum_t *v, const c
                        const wc_ent *e) {
     switch (v->type) {
     case TOML_STRING:
-        if (wc_xref_target(run, e, v) != UINT32_MAX)
+        if (e != NULL && wc_is_ref(run, v))
             return de_strbuf_append_cstr(b, "\"0x0\"") == DE_OK;
         return wc_str(b, v->u.str.ptr, (size_t)v->u.str.len);
     case TOML_INT64:
+        if (e != NULL && wc_is_ref(run, v))
+            return de_strbuf_append_char(b, '0') == DE_OK;
         return de_strbuf_appendf(b, "%lld", (long long)v->u.int64) == DE_OK;
     case TOML_FP64:
         return wc_f64(b, v->u.fp64);
@@ -1370,14 +1404,10 @@ typedef struct wc_xref {
     char path[DE__XREF_PATH]; /* field, "field[2]", "field[1].key" */
 } wc_xref;
 
-/* The index of the entity that `v` references when it is a "0x.." string naming a placed entity
- * of a cell other than e's; UINT32_MAX otherwise. */
-static u32 wc_xref_target(const wc_run *run, const wc_ent *e, const toml_datum_t *v) {
-    if (e == NULL || v->type != TOML_STRING || v->u.str.len < 3 || v->u.str.ptr[0] != '0' ||
-        (v->u.str.ptr[1] != 'x' && v->u.str.ptr[1] != 'X'))
-        return UINT32_MAX;
-    const u64 id = wc_scene_id_str(v->u.str.ptr);
-    if (id == 0 || id == e->id)
+/* The index of the entity that scene ID `id` names when it is a placed entity of a cell other
+ * than e's; UINT32_MAX otherwise. */
+static u32 wc_xref_target_id(const wc_run *run, const wc_ent *e, u64 id) {
+    if (e == NULL || id == 0 || id == e->id)
         return UINT32_MAX;
     const u32 j = wc_find(run, id);
     if (j == UINT32_MAX || !run->ents[j].placed ||
@@ -1386,14 +1416,60 @@ static u32 wc_xref_target(const wc_run *run, const wc_ent *e, const toml_datum_t
     return j;
 }
 
+/* By value (no --registry): `v` is a "0x.." string naming a placed entity of another cell. */
+static u32 wc_xref_target(const wc_run *run, const wc_ent *e, const toml_datum_t *v) {
+    if (v->type != TOML_STRING || v->u.str.len < 3 || v->u.str.ptr[0] != '0' ||
+        (v->u.str.ptr[1] != 'x' && v->u.str.ptr[1] != 'X'))
+        return UINT32_MAX;
+    return wc_xref_target_id(run, e, wc_scene_id_str(v->u.str.ptr));
+}
+
+/* By type (DENG-875): `v` is the value of an entity field, "0x..", a decimal string or an
+ * integer, naming a placed entity of another cell. */
+static u32 wc_xref_target_typed(const wc_run *run, const wc_ent *e, const toml_datum_t *v) {
+    if (v->type == TOML_STRING)
+        return wc_xref_target_id(run, e, wc_scene_id_str(v->u.str.ptr));
+    if (v->type == TOML_INT64 && v->u.int64 > 0)
+        return wc_xref_target_id(run, e, (u64)v->u.int64);
+    return UINT32_MAX;
+}
+
 static bool wc_push_xref(wc_run *run, const wc_xref *x);
+
+static int wc_ptr_cmp(const void *pa, const void *pb) {
+    const uintptr_t a = (uintptr_t)*(const toml_datum_t *const *)pa;
+    const uintptr_t b = (uintptr_t)*(const toml_datum_t *const *)pb;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+static bool wc_is_ref(const wc_run *run, const toml_datum_t *v) {
+    return run->ref_count > 0 &&
+           bsearch(&v, run->refs, run->ref_count, sizeof *run->refs, wc_ptr_cmp) != NULL;
+}
+
+static bool wc_push_ref(wc_run *run, const toml_datum_t *v) {
+    if (run->ref_count == run->ref_cap) {
+        u32 cap = run->ref_cap ? run->ref_cap * 2u : 16u;
+        const toml_datum_t **n = (const toml_datum_t **)wc_alloc(run, sizeof *n * cap);
+        if (n == NULL)
+            return false;
+        if (run->refs != NULL) {
+            memcpy(n, run->refs, sizeof *n * run->ref_count);
+            DE_FREE(run->a, run->refs, sizeof *n * run->ref_cap);
+        }
+        run->refs = n;
+        run->ref_cap = cap;
+    }
+    run->refs[run->ref_count++] = v;
+    return true;
+}
 
 /* Records the reference `v` (when it is one) at `path`, which is the field name of a top-level
  * field or, below an array or inline table, "field[2]" or "field.key". Out of memory: false. A
  * path or component name too long for the table is an error. */
 static bool wc_xref_value(wc_run *run, const wc_ent *e, const char *comp, const char *path,
                           const toml_datum_t *v) {
-    const u32 j = wc_xref_target(run, e, v);
+    const u32 j = run->reg != NULL ? wc_xref_target_typed(run, e, v) : wc_xref_target(run, e, v);
     if (j == UINT32_MAX)
         return true;
     const wc_ent *d = &run->ents[j];
@@ -1418,7 +1494,7 @@ static bool wc_xref_value(wc_run *run, const wc_ent *e, const char *comp, const 
     x.tcy = d->cy;
     x.comp = comp;
     memcpy(x.path, path, strlen(path));
-    return wc_push_xref(run, &x);
+    return wc_push_ref(run, v) && wc_push_xref(run, &x);
 }
 
 /* The references at or below `v`, whose path is `path` (a buffer of DE__XREF_PATH bytes, with
@@ -1446,6 +1522,131 @@ static bool wc_xref_walk(wc_run *run, const wc_ent *e, const char *comp, char *p
             return false;
     }
     return true;
+}
+
+/* ---- By type (DENG-875) -------------------------------------------------------------------- */
+
+#define WC_STALE                                                                                   \
+    "the registry dump is stale or from another game: regenerate it (<game> --dump-registry)"
+
+/* True when a value of field `f` (of struct type `owner`, index `fi`) can hold an entity. */
+static bool wc_field_has_entity(const de_type_registry *r, de_type_id owner, u32 fi,
+                                const de_field_info *f, u32 depth);
+
+static bool wc_type_has_entity(const de_type_registry *r, de_type_id type, u32 depth) {
+    u32 n = 0;
+    const de_field_info *fs = de_type_fields(r, type, &n);
+    for (u32 i = 0; depth < 32u && i < n; ++i)
+        if (wc_field_has_entity(r, type, i, &fs[i], depth))
+            return true;
+    return false;
+}
+
+static bool wc_field_has_entity(const de_type_registry *r, de_type_id owner, u32 fi,
+                                const de_field_info *f, u32 depth) {
+    if (f->kind == DE_FK_ENTITY)
+        return true;
+    if (f->kind == DE_FK_STRUCT)
+        return wc_type_has_entity(r, de_type_find(r, f->attrs.nested_type), depth + 1u);
+    if (f->kind == DE_FK_FIXED_ARRAY) {
+        const de_field_info *el = de_type_array_element(r, owner, fi);
+        return el != NULL && wc_field_has_entity(r, owner, fi, el, depth + 1u);
+    }
+    return false;
+}
+
+static bool wc_typed_table(wc_run *run, const wc_ent *e, const char *comp, char *path, size_t len,
+                           de_type_id type, const toml_datum_t *t);
+
+/* The value `v` of field `f` (index `fi` of struct type `owner`, or its array element), at
+ * `path`. Out of memory: false. */
+static bool wc_typed_value(wc_run *run, const wc_ent *e, const char *comp, char *path, size_t len,
+                           de_type_id owner, u32 fi, const de_field_info *f,
+                           const toml_datum_t *v) {
+    if (f->kind == DE_FK_ENTITY)
+        return wc_xref_value(run, e, comp, path, v);
+    if (f->kind == DE_FK_STRUCT && v->type == TOML_TABLE)
+        return wc_typed_table(run, e, comp, path, len, de_type_find(run->reg, f->attrs.nested_type),
+                              v);
+    if (f->kind != DE_FK_FIXED_ARRAY || v->type != TOML_ARRAY)
+        return true;
+    const de_field_info *el = de_type_array_element(run->reg, owner, fi);
+    if (el == NULL || el->kind == DE_FK_FIXED_ARRAY)
+        return true;
+    for (int32_t i = 0; i < v->u.arr.size; ++i) {
+        const toml_datum_t *c = &v->u.arr.elem[i];
+        int w = snprintf(path + len, DE__XREF_PATH - len, "[%d]", (int)i);
+        if (w < 0 || (size_t)w >= DE__XREF_PATH - len) {
+            path[len] = 0;
+            wc_msg(run, "error", e->source, c->lineno,
+                   "%s.%s: a path in this value is longer than %u bytes; a cross-cell reference "
+                   "inside it cannot be recorded",
+                   comp, path, (unsigned)DE__XREF_PATH - 1u);
+            return true;
+        }
+        const bool ok = wc_typed_value(run, e, comp, path, len + (size_t)w, owner, fi, el, c);
+        path[len] = 0;
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/* The fields of `t`, a value of struct type `type` (from the dump), at `path` ("" for a
+ * component table). A key that is not a field of the type is an error: the dump is stale. */
+static bool wc_typed_table(wc_run *run, const wc_ent *e, const char *comp, char *path, size_t len,
+                           de_type_id type, const toml_datum_t *t) {
+    const de_type_desc *d = de_type_get(run->reg, type);
+    if (d == NULL)
+        return true;
+    for (int32_t k = 0; k < t->u.tab.size; ++k) {
+        const char *key = t->u.tab.key[k];
+        const toml_datum_t *v = &t->u.tab.value[k];
+        u32 fi = 0;
+        while (fi < d->field_count && strcmp(d->fields[fi].name, key) != 0)
+            ++fi;
+        if (fi == d->field_count) {
+            wc_msg(run, "error", e->source, v->lineno,
+                   "%s%s%s: the registry dump's type %s has no field `%s`; " WC_STALE, comp,
+                   len ? "." : "", path, d->name, key);
+            continue;
+        }
+        const de_field_info *f = &d->fields[fi];
+        if (!wc_field_has_entity(run->reg, type, fi, f, 0))
+            continue;
+        int w = snprintf(path + len, DE__XREF_PATH - len, "%s%s", len ? "." : "", key);
+        if (w < 0 || (size_t)w >= DE__XREF_PATH - len) {
+            path[len] = 0;
+            wc_msg(run, "error", e->source, v->lineno,
+                   "%s.%s%s%s: the path is longer than %u bytes; a cross-cell reference inside "
+                   "it cannot be recorded",
+                   comp, path, len ? "." : "", key, (unsigned)DE__XREF_PATH - 1u);
+            continue;
+        }
+        const bool ok = wc_typed_value(run, e, comp, path, len + (size_t)w, type, fi, f, v);
+        path[len] = 0;
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/* The component table `t` called `comp`, by type. A component the dump does not know is an
+ * error (the importer would skip it, so the dump is stale). */
+static bool wc_typed_component(wc_run *run, const wc_ent *e, const char *comp,
+                               const toml_datum_t *t) {
+    if (strcmp(comp, "DeChildOf") == 0 || strcmp(comp, "DeChildren") == 0)
+        return true; /* the importer skips them; the hierarchy comes from `parent` */
+    de_type_id id = de_type_find(run->reg, comp);
+    if (de_type_get(run->reg, id) == NULL) {
+        wc_msg(run, "error", e->source, t->lineno,
+               "component `%s` of entity 0x%016llx is not a type of the registry dump; " WC_STALE,
+               comp, (unsigned long long)e->id);
+        return true;
+    }
+    char path[DE__XREF_PATH];
+    path[0] = 0;
+    return wc_typed_table(run, e, comp, path, 0, id, t);
 }
 
 static int wc_xref_cmp(const void *pa, const void *pb) {
@@ -1489,6 +1690,11 @@ static bool wc_xrefs_collect(wc_run *run) {
             const char *comp = e->tab->u.tab.key[c];
             if (t->type != TOML_TABLE)
                 continue;
+            if (run->reg != NULL) {
+                if (!wc_typed_component(run, e, comp, t))
+                    return false;
+                continue;
+            }
             for (int32_t f = 0; f < t->u.tab.size; ++f) {
                 char path[DE__XREF_PATH];
                 const char *field = t->u.tab.key[f];
@@ -1507,6 +1713,8 @@ static bool wc_xrefs_collect(wc_run *run) {
     }
     if (run->xref_count > 1)
         qsort(run->xrefs, run->xref_count, sizeof *run->xrefs, wc_xref_cmp);
+    if (run->ref_count > 1)
+        qsort(run->refs, run->ref_count, sizeof *run->refs, wc_ptr_cmp);
     return true;
 }
 
@@ -1604,6 +1812,10 @@ static int wc_cook(wc_run *run, const de__manifest *m, const de__manifest_world 
     if (run->docs == NULL)
         return wc_fatal(run, "out of memory", NULL);
     memset(run->docs, 0, sizeof *run->docs * (w->scene_count + 1u));
+    run->doc_paths = wc_alloc(run, sizeof *run->doc_paths * (w->scene_count + 1u));
+    if (run->doc_paths == NULL)
+        return wc_fatal(run, "out of memory", NULL);
+    memset(run->doc_paths, 0, sizeof *run->doc_paths * (w->scene_count + 1u));
     run->doc_cap = w->scene_count;
     run->doc_count = w->scene_count;
     for (u32 i = 0; i < w->scene_count; ++i) {
@@ -1805,6 +2017,124 @@ static void wc_report(wc_run *run, const de__manifest_issue *is, u32 n) {
     }
 }
 
+/* ---- Registry dump (DENG-875) -------------------------------------------------------------- */
+
+static void wc_reg_error(wc_run *run, const char *fmt, ...) DE_PRINTF_FMT(2, 3);
+static void wc_reg_error(wc_run *run, const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    wc_put(run, DE_COOK_STDOUT, run->registry_arg);
+    wc_put(run, DE_COOK_STDOUT, ": error: ");
+    wc_put(run, DE_COOK_STDOUT, msg);
+    wc_put(run, DE_COOK_STDOUT, "\n");
+    run->errors++;
+}
+
+/* Reads the native file `arg` through a temporary read-only mount of its directory. */
+static bool wc_read_native(wc_run *run, const char *arg, void **data, u64 *size) {
+    size_t len = strlen(arg), sep = len;
+    for (size_t i = len; i > 0; --i)
+        if (arg[i - 1] == '/' || arg[i - 1] == '\\') {
+            sep = i - 1;
+            break;
+        }
+    char dir[DE_FS_PATH_MAX], vpath[DE_FS_PATH_MAX];
+    const char *name = arg;
+    if (sep == len) {
+        (void)snprintf(dir, sizeof dir, ".");
+    } else {
+        size_t dl = (sep == 0 || (sep == 2 && arg[1] == ':')) ? sep + 1 : sep;
+        if (dl >= sizeof dir)
+            return false;
+        memcpy(dir, arg, dl);
+        dir[dl] = '\0';
+        name = arg + sep + 1;
+    }
+    int n = snprintf(vpath, sizeof vpath, "%s%s", WC_REG_PREFIX, name);
+    if (name[0] == '\0' || n < 0 || (size_t)n >= sizeof vpath)
+        return false;
+    if (de_fs_mount(WC_REG_ROOT, dir, DE_MOUNT_READ_ONLY, 0) != DE_OK)
+        return false;
+    const bool ok = de_file_read_all(vpath, run->a, data, size) == DE_OK;
+    (void)de_fs_unmount(WC_REG_ROOT, dir);
+    return ok;
+}
+
+/* The schema hash of every engine type this cook registers (ECS built-ins, render components)
+ * against the dump: a type of the same name with another hash means the dump is stale. */
+static void wc_registry_check_engine(wc_run *run) {
+    de_type_registry *eng = NULL;
+    de_world *world = NULL;
+    de_world_desc wd;
+    memset(&wd, 0, sizeof wd);
+    wd.allocator = run->a;
+    if (de_type_registry_create(run->a, &eng) != DE_OK) {
+        wc_reg_error(run, "out of memory");
+        return;
+    }
+    wd.types = eng;
+    if (de_world_create(&wd, &world) != DE_OK) {
+        de_type_registry_destroy(eng);
+        wc_reg_error(run, "cannot create the ECS world to check the engine types");
+        return;
+    }
+    (void)de_builtin_components(world);
+#if DE_HAS_RENDER
+    (void)de_render_register_components(world);
+#endif
+    for (u32 i = 0; i < de_type_registry_count(eng); ++i) {
+        const de_type_id id = de_type_registry_at(eng, i);
+        const de_type_desc *d = de_type_get(eng, id);
+        const de_enum_info *en = de_enum_get(eng, id);
+        const char *name = d != NULL ? d->name : (en != NULL ? en->name : NULL);
+        const de_type_id other = de_type_find(run->reg, name);
+        if (name == NULL || other.id == 0)
+            continue;
+        const u64 mine = de_type_schema_hash(eng, id),
+                  theirs = de_type_schema_hash(run->reg, other);
+        if (mine != theirs) {
+            char a[DE__SER_NUM_CAP], b[DE__SER_NUM_CAP];
+            (void)de__ser_format_hex64(theirs, a);
+            (void)de__ser_format_hex64(mine, b);
+            wc_reg_error(
+                run,
+                "engine type %s has schema hash %s in the dump but %s in this engine; " WC_STALE,
+                name, a, b);
+        }
+    }
+    de_world_destroy(world);
+    de_type_registry_destroy(eng);
+}
+
+/* --registry: loads the dump into run->reg and checks it. -1 to go on, else the exit code. */
+static int wc_registry_load(wc_run *run) {
+    void *data = NULL;
+    u64 size = 0;
+    if (!wc_read_native(run, run->registry_arg, &data, &size))
+        return wc_fatal(run, "cannot read the registry dump", run->registry_arg);
+    if (de_type_registry_create(run->a, &run->reg) != DE_OK) {
+        DE_FREE(run->a, data, (size_t)size + 1u);
+        return wc_fatal(run, "out of memory", NULL);
+    }
+    de_error_clear();
+    const de_result r =
+        de_type_registry_load_dump(run->reg, (const char *)data, (size_t)size, NULL);
+    DE_FREE(run->a, data, (size_t)size + 1u);
+    if (r != DE_OK) {
+        const de_error *err = de_error_last();
+        const de_error *cause = err != NULL ? err->cause : NULL;
+        wc_reg_error(run, "%s%s%s%s", err != NULL ? err->message : de_result_str(r),
+                     cause != NULL ? " (" : "", cause != NULL ? cause->message : "",
+                     cause != NULL ? ")" : "");
+        return DE_COOK_EXIT_ERRORS;
+    }
+    wc_registry_check_engine(run);
+    return run->errors > 0 ? DE_COOK_EXIT_ERRORS : -1;
+}
+
 int de_cook_world_main(int argc, const char *const *argv, const de_cook_io *io) {
     wc_run run;
     memset(&run, 0, sizeof run);
@@ -1842,6 +2172,8 @@ int de_cook_world_main(int argc, const char *const *argv, const de_cook_io *io) 
         rc = wc_fatal(&run, "the manifest declares no world", run.world_name);
         goto done;
     }
+    if (run.registry_arg != NULL && (rc = wc_registry_load(&run)) >= 0)
+        goto done;
     rc = wc_cook(&run, m, w);
 
 done:
@@ -1850,10 +2182,15 @@ done:
             de__toml_free(run.docs[i]);
     if (run.docs != NULL)
         DE_FREE(run.a, run.docs, sizeof *run.docs * (run.doc_cap + 1u));
+    if (run.doc_paths != NULL)
+        DE_FREE(run.a, run.doc_paths, sizeof *run.doc_paths * (run.doc_cap + 1u));
     if (run.ents != NULL)
         DE_FREE(run.a, run.ents, sizeof *run.ents * run.ent_cap);
     if (run.xrefs != NULL) /* an early return from wc_cook */
         DE_FREE(run.a, run.xrefs, sizeof *run.xrefs * run.xref_cap);
+    if (run.refs != NULL)
+        DE_FREE(run.a, run.refs, sizeof *run.refs * run.ref_cap);
+    de_type_registry_destroy(run.reg);
     de__resolved_destroy(res);
     de__manifest_destroy(m);
     if (run.out_mounted)

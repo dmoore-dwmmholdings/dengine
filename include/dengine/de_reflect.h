@@ -642,5 +642,54 @@ DE_API void de_mem_reader_init(de_mem_reader *mr, const void *data, size_t size)
 /** The de_reader that reads `mr` from `pos`; at the end it reports 0 bytes read. */
 DE_API de_reader de_reader_from_mem(de_mem_reader *mr);
 
+/* ---------- Registry dump (DENG-875) ----------
+ * A text (TOML) file that describes every struct type and enum of a registry: names, versions,
+ * sizes, fields with kinds, offsets, flags, nested types and attributes, and each schema hash.
+ * Tools that do not link the game's code (de-cook world, DIDE) read it to know the game's
+ * component layouts. Format: docs/formats/registry_dump.md. */
+
+/** The format_version that de_type_registry_dump writes and de_type_registry_load_dump reads. */
+#define DE_REGISTRY_DUMP_VERSION 1u
+
+/** Number of entries (struct types and enums) in the registry. 0 for NULL. */
+DE_API u32 de_type_registry_count(const de_type_registry *r);
+/** The id of entry `index` (0 .. count - 1, registration order), or an invalid id. */
+DE_API de_type_id de_type_registry_at(const de_type_registry *r, u32 index);
+
+/**
+ * One hash for the whole registry: entries sorted by name (byte order), then h = de_hash64(rec,
+ * len, h) per entry from h = 0, where rec is the name, one NUL byte and the entry's schema hash
+ * as 8 little-endian bytes. Equal registries give equal values on every platform. 0 for NULL.
+ */
+DE_API u64 de_type_registry_hash(const de_type_registry *r);
+
+/**
+ * Writes the registry dump of `r` to `w`: enums sorted by name, then struct types in dependency
+ * order (a nested type before its users, else by name). The output is deterministic.
+ * @return DE_OK, DE_ERR_INVALID_ARGUMENT, DE_ERR_OUT_OF_MEMORY or the writer's error.
+ */
+DE_API de_result de_type_registry_dump(const de_type_registry *r, de_writer *w);
+
+/** What de_type_registry_load_dump read. */
+typedef struct de_registry_dump_info {
+    u32 format_version;
+    u32 type_count, enum_count;
+    u64 registry_hash; /**< the dump's registry_hash, equal to de_type_registry_hash afterwards */
+} de_registry_dump_info;
+
+/**
+ * Registers the enums and struct types of a registry dump (`len` bytes of `text`) in `r`, which
+ * should be empty (an entry of the same name is replaced). Types get no hooks. Every recomputed
+ * schema hash must equal the hash stored in the dump, and the registry hash its registry_hash, so
+ * an edited or corrupt dump fails. On failure the error context names the entry, and `r` may
+ * hold the entries registered so far.
+ * @param out_info may be NULL.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT; DE_ERR_PARSE (not TOML, or a missing or wrong key);
+ *         DE_ERR_UNSUPPORTED (another format or format_version); DE_ERR_VERSION_MISMATCH (a hash
+ *         differs); or a registration error.
+ */
+DE_API de_result de_type_registry_load_dump(de_type_registry *r, const char *text, size_t len,
+                                            de_registry_dump_info *out_info);
+
 DE_EXTERN_C_END
 #endif

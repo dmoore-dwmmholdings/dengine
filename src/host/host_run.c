@@ -19,6 +19,9 @@
  * Cvar precedence, lowest first: cvar defaults, game.toml [cvars], user:/config.toml, `+name
  * value` on the command line. All are startup values, so DE_CVAR_READONLY cvars take them.
  */
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS /* fopen: --dump-registry (DENG-875) */
+#endif
 #include "host/splash.h"
 #include "host/host_internal.h"
 #include "host/host_crash.h" /* DENG-96 */
@@ -30,7 +33,9 @@
 #if DE_HAS_RENDER
 #include "render/world/render_world.h"
 #endif
+#include "world/streaming/partition_editor.h" /* DENG-875: --dump-registry */
 
+#include <stdio.h>
 #include <string.h>
 
 #define HOST_CONFIG_TOML "user:/config.toml"
@@ -128,6 +133,47 @@ static de_result host_load_config(de__host *h) {
     return DE_OK;
 }
 
+/*
+ * DENG-875: `--dump-registry <native file>` writes the reflected type registry (the game's types
+ * and components, and the engine's: ECS built-ins, render, streaming, physics) as a registry
+ * dump (docs/formats/registry_dump.md) and ends the run before the main loop. `de-cook world
+ * --registry <file>` reads it to find entity references by type. The option implies --headless.
+ */
+static de_result host_dump_registry(de_engine *e, const char *path) {
+    (void)de_builtin_components(e->world);
+    de_result r = DE_OK;
+#if DE_HAS_RENDER
+    r = de_render_register_components(e->world);
+    if (r != DE_OK)
+        return DE_FAIL_WRAP(r, "--dump-registry: render components");
+#endif
+    r = de__wp_register_components(e->world, NULL, NULL, NULL);
+    if (r != DE_OK)
+        return DE_FAIL_WRAP(r, "--dump-registry: streaming components");
+    if (de__engine_attach_physics(e) != DE_OK) /* no physics build: no physics types */
+        de_error_clear();
+
+    de_mem_writer mw;
+    de_mem_writer_init(&mw, NULL);
+    de_writer w = de_writer_from_mem(&mw);
+    r = de_type_registry_dump(e->types, &w);
+    if (r != DE_OK) {
+        de_mem_writer_free(&mw);
+        return DE_FAIL_WRAP(r, "--dump-registry: writing the dump");
+    }
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        de_mem_writer_free(&mw);
+        return DE_FAIL(DE_ERR_IO, "--dump-registry: cannot open '%s' for writing", path);
+    }
+    const bool ok = fwrite(mw.data, 1, mw.size, f) == mw.size;
+    const bool closed = fclose(f) == 0;
+    de_mem_writer_free(&mw);
+    if (!ok || !closed)
+        return DE_FAIL(DE_ERR_IO, "--dump-registry: cannot write '%s'", path);
+    return DE_OK;
+}
+
 /* Engine through shutdown. Returns DE_OK or the first failure (already wrapped). */
 static de_result host_run_game(de__host *h) {
     de__engine_desc ed;
@@ -219,6 +265,17 @@ static de_result host_run_game(de__host *h) {
         api->register_systems(e, e->world);
     de__world_set_system_owner(e->world, DE__SYSTEM_OWNER_ENGINE); /* DENG-93 */
 
+    /* DENG-875: --dump-registry writes the registry and skips the main loop. */
+    const char *dump_path = NULL;
+    r = host_arg_value(h->desc.argc, h->desc.argv, "--dump-registry", &dump_path);
+    if (r == DE_OK && dump_path != NULL)
+        r = host_dump_registry(e, dump_path);
+    if (r != DE_OK || dump_path != NULL) {
+        if (r == DE_OK)
+            DE_INFO(h->log, "registry dump written to %s", dump_path);
+        goto shutdown;
+    }
+
     /* DENG-835: an editor session can author colliders (inspector, nav bake) in any game. A game
      * that attached a physics world of its own keeps it. A failure only costs the session its
      * physics components: logged, and the game runs. */
@@ -236,6 +293,7 @@ static de_result host_run_game(de__host *h) {
 #else
     r = de__loop_run(h);
 #endif
+shutdown:
     /* The previous handlers again: a second signal during shutdown is not swallowed. */
     de__headless_end(h);
 
@@ -266,6 +324,9 @@ int de_host_run(const de_host_desc *desc) {
         if (h.desc.argv[i] != NULL && strcmp(h.desc.argv[i], "--offscreen") == 0)
             h.desc.offscreen = true;
         if (h.desc.argv[i] != NULL && strcmp(h.desc.argv[i], "--headless") == 0)
+            h.desc.headless = true;
+        /* DENG-875: a registry dump needs no window, GPU or audio. */
+        if (h.desc.argv[i] != NULL && strncmp(h.desc.argv[i], "--dump-registry", 15) == 0)
             h.desc.headless = true;
     }
 #if defined(DE_HEADLESS)

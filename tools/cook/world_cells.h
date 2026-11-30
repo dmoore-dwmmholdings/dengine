@@ -2,7 +2,7 @@
  * world_cells.h: `de-cook world` (DENG-271). Splits the scenes of one [worlds.<name>] world into
  * 256 m streaming cells.
  *
- *   de-cook world <assets.toml> --world <name> [--out <dir>]
+ *   de-cook world <assets.toml> --world <name> [--out <dir>] [--registry <file>]
  *
  * Reads the manifest (and its includes), then every scene the world lists, in the scene TOML
  * source format (keyed `[entity.0x..]` or `[[entity]]` layout). Each root entity goes to the
@@ -29,7 +29,15 @@
  * is a cross-cell reference: the cook reports it (a note), writes "0x0" in the cell scene and
  * records it, with the world scene IDs of both entities, in the source cell's reference table, a
  * blob asset "world/<name>/xref_<cx>_<cy>" in the cell's bundle. The world partition resolves it
- * while both cells are loaded. A reference nested in an array or table is warned and dropped.
+ * while both cells are loaded. A reference nested in an array or inline table is recorded with its
+ * path ("targets[2]", "slots[1].who"; DENG-874).
+ *
+ * Without --registry the match is by value: only "0x.." strings are found. With `--registry
+ * <file>` (DENG-875), a registry dump the game wrote with `<game> --dump-registry <file>`
+ * (docs/formats/registry_dump.md), the match is by type: every DE_FK_ENTITY field, nested ones
+ * too, whether written as "0x.." or as an integer, and nothing else. A dump that is corrupt, of
+ * another format version, or stale (a component or field it does not know, or an engine type
+ * whose schema hash differs from this cook's) is an error: regenerate it.
  *
  * A cell that a terrain tile overlaps but no entity is in gets an empty scene. A malformed
  * DeTerrain (resolution not 33, arrays of the wrong length or range) is an error; a tile wider

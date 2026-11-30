@@ -101,3 +101,6 @@ if(TARGET de_debugger_fixture)
         target_compile_options(de_debugger_fixture PRIVATE -g)
     endif()
 endif()
+
+# DENG-875: the registry dump (docs/formats/registry_dump.md).
+de_add_test(NAME regdump SOURCES test_registry_dump.c LIBS de_reflect)
