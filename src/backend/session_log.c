@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { LOG_HEADER = 1, LOG_ACTION = 2, LOG_TICK = 3, LOG_END = 4 };
+enum { LOG_HEADER = 1, LOG_ACTION = 2, LOG_TICK = 3, LOG_END = 4, LOG_CLOCK = 5 };
 
 static u16 get_u16(const u8 *p) {
     return (u16)(p[0] | (p[1] << 8));
@@ -307,6 +307,15 @@ static de_result replay_records(replay_ctx *c, const de_session_plugin_api *api,
             if (res.status == DE_SESSION_APPLY_ACCEPTED)
                 ++version;
             ++out->ticks;
+            finished = res.ended;
+            break;
+        case LOG_CLOCK:
+            if (n != 9u || !api->clock || finished)
+                return DE_FAIL(DE_ERR_PARSE, "malformed clock record");
+            api->clock(state, &res);
+            if (res.status == DE_SESSION_APPLY_ACCEPTED)
+                ++version;
+            ++out->clocks;
             finished = res.ended;
             break;
         case LOG_END: {

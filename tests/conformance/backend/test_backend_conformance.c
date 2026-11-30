@@ -646,6 +646,8 @@ static const de_backend_conformance_crash_step k_no_crash_script[] = {
 static const de_backend_conformance_crash_step *g_script = k_crash_script;
 static u32 g_script_count = 3;
 static bool g_use_crasher = true;
+static u8 g_clock_cfg = 1;       /* count21 config: a session clock (DENG-1091) */
+static bool g_use_clock = false;
 
 /* Runs the plug-in part on `api`; returns the totals and leaves the checks in `col`. */
 static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api *api,
@@ -662,6 +664,8 @@ static de_backend_conformance_totals run_plugin_part(const de_session_plugin_api
                                              .crash_steps = g_script,
                                              .crash_step_count = g_script_count,.plugin = p,
                                              .seats = 2,
+                                             .config = g_use_clock ? &g_clock_cfg : NULL,
+                                             .config_size = g_use_clock ? 1u : 0u,
                                              .hidden = &pair,
                                              .hidden_count = 1,
                                              .seed = 953,
@@ -711,6 +715,20 @@ TEST(backend_conformance, leaking_plugin_fails) {
     api = *count21_plugin_entry();
     api.apply = sloppy_apply;
     EXPECT_TRUE(variant_fails(api, "rejected_unchanged"));
+}
+
+/* DBE-R21 (DENG-1091): a plug-in that runs a session clock passes the timeouts check; one that
+ * sets the clock without a clock function fails it. */
+TEST(backend_conformance, session_clock_checked) {
+    g_use_clock = true;
+    collector *col = new_collector(true);
+    de_backend_conformance_totals t = run_plugin_part(count21_plugin_entry(), col);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, "timeouts", "count21"));
+    de_session_plugin_api api = *count21_plugin_entry();
+    api.clock = NULL;
+    EXPECT_TRUE(variant_fails(api, "timeouts"));
+    g_use_clock = false;
 }
 
 /* DBE-R17.AC3: the crashing plug-in ends only its own session (crash_isolation passes on the

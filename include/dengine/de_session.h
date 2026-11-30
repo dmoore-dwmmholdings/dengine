@@ -38,7 +38,7 @@
  * view seen.
  *
  * Host services (DENG-953): the seed commitment and reveal (DBE-R19), the append-only input log and
- * replay (DBE-R20), per-seat turn timers with default_action, and bot hand-over after the grace
+ * replay (DBE-R20), per-seat turn timers with default_action, a per-session clock (DENG-1091), and bot hand-over after the grace
  * period (DBE-R21). The view-function guarantee (DBE-R18) holds because the only state-derived
  * bytes the host sends are view() output; the backend conformance suite checks a plug-in's view
  * function (de_backend_conformance_plugins). Online, de_session_pool (de_session_pool.h,
@@ -56,9 +56,11 @@ struct de_allocator; /* de_memory.h */
 /* ---------- Plug-in ABI (DBE-R17) ---------- */
 
 /** ABI version of de_session_plugin_api. A plug-in with another major version is refused. A
- * plug-in with a lower minor version loads; fields added by later minors are then absent. */
+ * plug-in with a lower minor version loads; fields added by later minors are then absent.
+ * Minor 1 added the session clock: de_session_plugin_result.clock_ms and
+ * de_session_plugin_api.clock (DENG-1091). */
 #define DE_SESSION_PLUGIN_ABI_MAJOR 1u
-#define DE_SESSION_PLUGIN_ABI_MINOR 0u
+#define DE_SESSION_PLUGIN_ABI_MINOR 1u
 
 /** The symbol a plug-in shared library exports: a de_session_plugin_entry_fn. */
 #define DE_SESSION_PLUGIN_ENTRY_SYMBOL "de_session_plugin_entry"
@@ -118,7 +120,15 @@ typedef struct de_session_plugin_result {
      * seat's timer before the result is read. */
     u32 timer_ms;
     i32 scores[DE_SESSION_SEATS_MAX]; /**< per seat, read when `ended` is set */
+    /** Session clock request (ABI 1.1, DENG-1091, DBE-R21): a timer of the whole session, not
+     * tied to a seat (a round clock). 0 = leave the clock as it is, DE_SESSION_CLOCK_CLEAR =
+     * stop it, any other value starts it (or restarts it) for that many ms. When it expires the
+     * host calls de_session_plugin_api.clock() once. A plug-in without clock() must not set it. */
+    u32 clock_ms;
 } de_session_plugin_result;
+
+/** de_session_plugin_result.clock_ms: stop the session clock. */
+#define DE_SESSION_CLOCK_CLEAR 0xffffffffu
 
 #define DE_SESSION_NO_SEAT 0xffffffffu
 
@@ -163,6 +173,10 @@ typedef struct de_session_plugin_api {
     u32 (*bot_action)(const void *state, u32 seat, u32 level, u8 *out, u32 cap);
     /** Frees a state from create() or restore(). */
     void (*destroy)(void *state);
+    /** The session clock expired (ABI 1.1, DENG-1091). Optional (NULL). Reports like tick():
+     * status ACCEPTED when the state changed, `ended`, and it may start the clock again. The
+     * host logs the expiry before this call, so replay calls it at the same point. */
+    void (*clock)(void *state, de_session_plugin_result *out);
 } de_session_plugin_api;
 
 /** The exported entry point: returns the plug-in's table, which lives as long as the image. */
@@ -287,7 +301,8 @@ typedef void (*de_session_report_fn)(void *user, const de_session_report *report
  *   ACTION 2: u8 source (de_session_action_source), u16 seat, u32 state_version (before),
  *             u64 session_ms, i64 unix_ms, action bytes               (every accepted action)
  *   TICK   3: u32 dt_ms, u64 session_ms                              (every tick() call)
- *   END    4: u32 reason, u8 seed[32], u8 final_state_hash[32], u16 seats, i32 score[seats]
+ *   CLOCK  5: u64 session_ms                                         (every session clock expiry)
+   END    4: u32 reason, u8 seed[32], u8 final_state_hash[32], u16 seats, i32 score[seats]
  * The seed is in the log only in END. With the seed, the records reproduce the session through the
  * plug-in (de_session_replay). A log cut short by a crash stays readable up to its last whole
  * record. */
@@ -338,6 +353,7 @@ typedef struct de_session_replay_result {
     u32 seats;
     u32 actions;  /**< ACTION records applied */
     u32 ticks;    /**< TICK records applied */
+    u32 clocks;   /**< CLOCK records applied (DENG-1091) */
     u8 commitment[DE_SESSION_HASH_BYTES];
     /** SHA-256 of snapshot() after the last record applied. */
     u8 final_state_hash[DE_SESSION_HASH_BYTES];
@@ -447,7 +463,7 @@ DE_API void de_session_host_on_disconnect(de_session_host *h, u64 conn);
 /**
  * Advances host time by `dt_ms`. In order, per session: a disconnected seat that outlived the grace
  * period ends the session or goes to a bot (grace_policy); expired turn timers apply
- * default_action once each; bot seats act; tick() runs for tick-based games. Host-issued tickets
+ * default_action once each; an expired session clock calls clock() once; bot seats act; tick() runs for tick-based games. Host-issued tickets
  * expire. A headless host calls it once per loop iteration.
  *
  * A bot seat acts when legal_moves() reports moves for it, or, for a plug-in without
@@ -464,6 +480,7 @@ typedef struct de_session_info {
     u32 state_version; /**< increases with each accepted action or state-changing tick */
     u32 bots;          /**< seats a bot plays */
     u32 timers;        /**< seats with a running turn timer */
+    u32 clock_ms;      /**< session clock left (DENG-1091); 0 = not running */
     u64 time_ms;       /**< session time: the sum of update() steps since it started */
 } de_session_info;
 
