@@ -82,6 +82,12 @@ if(TARGET test_notify)
     target_include_directories(test_notify PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# Device haptics (DENG-983): argument checks and the stub backend. Headless.
+de_add_test(NAME device_haptics SOURCES test_device_haptics.c LIBS de_platform)
+if(TARGET test_device_haptics)
+    target_include_directories(test_device_haptics PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # Raw input devices (DENG-246): raw events, virtual gamepads, sensors, clipboard, cursor, text
 # input and file dialogs. Its own executable, labelled `window` too (needs video for most tests,
 # which skip without a driver). Uses the internal header to push SDL events and drive SDL virtual
