@@ -1,0 +1,1495 @@
+/* auth.c: de_backend authentication (DENG-939, Disegno DBE-R2, with DBE-R40, DBE-R42 and the
+ * token model of DBE-R29 / DBE §8).
+ *
+ * Providers: Sign in with Apple (an RS256 identity token checked against Apple's JWKS), Steam (a
+ * session ticket checked server-side through the Steam Web API AuthenticateUserTicket call) and
+ * device keys (a Monocypher EdDSA signature over a single-use server challenge). Each verified
+ * credential (provider, subject) belongs to exactly one deployment account; a first sign-in makes
+ * the account. The server then issues its own tokens:
+ *
+ *   access  "dea1.<kid>.<base64url(payload)>.<base64url(HMAC-SHA-256)>"; the payload holds the
+ *           deployment id, account, tenant, token family, iat and exp (15 min by default).
+ *   refresh "der1_<base64url(32 random bytes)>"; only its SHA-256 is stored. It rotates on every
+ *           use; a second use of a rotated token revokes the whole family (DBE-R29.AC1). The
+ *           auth hook checks the family on every request, so logout and reuse revocation stop
+ *           the family's access tokens at once too.
+ *
+ * The service has no TLS client: the deployment passes a fetch function for the two outbound
+ * HTTPS calls (Apple's JWKS and the Steam Web API). It runs on the poll thread. */
+#include "backend_internal.h"
+
+#include <monocypher.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define KEYS_MAX            8u
+#define KID_MAX             32u
+#define TENANT_ID_MAX       32u
+#define SUBJECT_MAX         255u
+#define ACCESS_PREFIX       "dea1."
+#define REFRESH_PREFIX      "der1_"
+#define CHALLENGE_TTL_S     120
+#define CLOCK_SKEW_S        300
+#define APPLE_RETRY_S       60
+#define STEAM_TICKET_MAX    4096u
+#define APPLE_TOKEN_MAX     16384u
+#define ACCESS_TOKEN_MAX    2048u
+
+/* ---------- Types ---------- */
+
+typedef struct auth_key {
+    char kid[KID_MAX + 1];
+    u8 secret[64];
+    u32 len;
+} auth_key;
+
+typedef struct auth_tenant {
+    char id[TENANT_ID_MAX + 1];
+    u32 providers;
+    char **aud;
+    u32 aud_count;
+    u32 steam_app_id;
+    char *steam_identity;
+} auth_tenant;
+
+struct de_backend_auth {
+    de_backend_server *srv;
+    de_backend_db *db;
+    const de_allocator *alloc;
+    u32 tag;
+    auth_key keys[KEYS_MAX];
+    u32 key_count;
+    u32 access_ttl;
+    u32 refresh_ttl;
+    de_backend_clock_fn clock;
+    void *clock_user;
+    de_backend_fetch_fn fetch;
+    void *fetch_user;
+    char *jwks_url;
+    u32 apple_ttl;
+    char *steam_key;
+    char *steam_base;
+    char deployment[33];
+    de__apple_key apple[DE__APPLE_KEYS_MAX];
+    u32 apple_count;
+    i64 apple_fetched_at;
+    i64 apple_last_try;
+    bool apple_tried;
+    auth_tenant *tenants;
+    u32 tenant_count;
+    u32 tenant_cap;
+    char *fetch_buf; /* DE_BACKEND_FETCH_MAX + 1 */
+};
+
+typedef struct principal_box {
+    de_backend_principal p;
+    char tenant[TENANT_ID_MAX + 1];
+} principal_box;
+
+typedef struct verified {
+    const char *provider;
+    char subject[SUBJECT_MAX + 1];
+} verified;
+
+/* ---------- Schema (component "auth") ---------- */
+
+static const de_backend_migration k_auth_migrations[] = {
+    {1, "CREATE TABLE auth_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE account(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL,"
+        " deleted_at INTEGER);"
+        "CREATE TABLE account_credential(id INTEGER PRIMARY KEY,"
+        " account_id INTEGER NOT NULL REFERENCES account(id), provider TEXT NOT NULL,"
+        " subject TEXT NOT NULL, linked_at INTEGER NOT NULL, UNIQUE(provider, subject));"
+        "CREATE INDEX account_credential_by_account ON account_credential(account_id);"
+        "CREATE TABLE account_tenant(account_id INTEGER NOT NULL REFERENCES account(id),"
+        " tenant TEXT NOT NULL, first_seen INTEGER NOT NULL, PRIMARY KEY(account_id, tenant));"
+        "CREATE TABLE auth_family(id INTEGER PRIMARY KEY,"
+        " account_id INTEGER NOT NULL REFERENCES account(id), tenant TEXT NOT NULL,"
+        " created_at INTEGER NOT NULL, revoked_at INTEGER);"
+        "CREATE INDEX auth_family_by_account ON auth_family(account_id);"
+        "CREATE TABLE auth_refresh(hash BLOB PRIMARY KEY,"
+        " family_id INTEGER NOT NULL REFERENCES auth_family(id), expires_at INTEGER NOT NULL,"
+        " used_at INTEGER);"
+        "CREATE TABLE auth_challenge(challenge TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
+        "CREATE TABLE auth_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, account_id INTEGER,"
+        " event TEXT NOT NULL, provider TEXT);"},
+};
+
+/* ---------- Small helpers ---------- */
+
+static i64 now_s(const de_backend_auth *a) {
+    return a->clock ? a->clock(a->clock_user) : (i64)time(NULL);
+}
+
+static char *dup_cstr(const de_backend_auth *a, const char *s) {
+    if (!s)
+        return NULL;
+    const size_t n = strlen(s) + 1;
+    char *p = (char *)DE_ALLOC(a->alloc, n, 1, a->tag);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
+static void free_cstr(const de_backend_auth *a, char *s) {
+    if (s) {
+        const size_t n = strlen(s) + 1;
+        memset(s, 0, n);
+        DE_FREE(a->alloc, s, n);
+    }
+}
+
+static bool str_is(de_str s, const char *lit) {
+    const size_t n = strlen(lit);
+    return s.ptr && s.len == n && memcmp(s.ptr, lit, n) == 0;
+}
+
+static de_str json_str(const de_backend_json *obj, const char *key) {
+    return de_backend_json_string(de_backend_json_get(obj, key));
+}
+
+static bool valid_kid(const char *k) {
+    const size_t n = strlen(k);
+    if (n == 0 || n > KID_MAX)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = k[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+static const char *provider_name(u32 p) {
+    switch (p) {
+    case DE_BACKEND_AUTH_APPLE: return "apple";
+    case DE_BACKEND_AUTH_STEAM: return "steam";
+    case DE_BACKEND_AUTH_DEVICE: return "device";
+    default: return "";
+    }
+}
+
+static u32 provider_from(de_str s) {
+    if (str_is(s, "apple"))
+        return DE_BACKEND_AUTH_APPLE;
+    if (str_is(s, "steam"))
+        return DE_BACKEND_AUTH_STEAM;
+    if (str_is(s, "device"))
+        return DE_BACKEND_AUTH_DEVICE;
+    return 0;
+}
+
+static void fail(de_backend_response *resp, u16 status, const char *code, const char *msg) {
+    de_backend_respond_error(resp, status, code, msg, (de_str){NULL, 0});
+}
+
+static void fail_db(de_backend_auth *a, de_backend_response *resp, bool in_tx) {
+    if (in_tx)
+        (void)de_backend_db_rollback(a->db);
+    de_error_clear();
+    fail(resp, 500, "internal_error", "storage error");
+}
+
+static const auth_tenant *find_tenant(const de_backend_auth *a, de_str id) {
+    for (u32 i = 0; i < a->tenant_count; ++i) {
+        if (strlen(a->tenants[i].id) == id.len && memcmp(a->tenants[i].id, id.ptr, id.len) == 0)
+            return &a->tenants[i];
+    }
+    return NULL;
+}
+
+/* ---------- Tiny query runner ---------- */
+
+typedef enum arg_type { A_I64, A_TEXT, A_BLOB, A_NULL } arg_type;
+
+typedef struct arg {
+    arg_type t;
+    i64 i;
+    de_str s;
+} arg;
+
+#define AI(v)  ((arg){A_I64, (i64)(v), {NULL, 0}})
+#define AS(v)  ((arg){A_TEXT, 0, (v)})
+#define AC(v)  ((arg){A_TEXT, 0, de_str_from_cstr(v)})
+#define AB(p, n) ((arg){A_BLOB, 0, (de_str){(const char *)(p), (n)}})
+
+static de_result bind_args(de_backend_stmt *st, const arg *args, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        de_result r = DE_OK;
+        switch (args[i].t) {
+        case A_I64: r = de_backend_stmt_bind_i64(st, i + 1, args[i].i); break;
+        case A_TEXT: r = de_backend_stmt_bind_text(st, i + 1, args[i].s); break;
+        case A_BLOB:
+            r = de_backend_stmt_bind_blob(st, i + 1, args[i].s.ptr, args[i].s.len);
+            break;
+        case A_NULL: r = de_backend_stmt_bind_null(st, i + 1); break;
+        }
+        if (r != DE_OK)
+            return r;
+    }
+    return DE_OK;
+}
+
+/* Runs `sql`; when `out` is given, reads up to `out_n` i64 columns of the first row (a NULL
+ * column reads as INT64_MIN). `*found` tells whether a row came back. */
+static de_result q(de_backend_db *db, const char *sql, const arg *args, u32 n, i64 *out,
+                   u32 out_n, bool *found) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(db, sql, &st));
+    de_result r = bind_args(st, args, n);
+    bool row = false;
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row && out) {
+        for (u32 c = 0; c < out_n; ++c)
+            out[c] = de_backend_stmt_column_is_null(st, c) ? INT64_MIN
+                                                           : de_backend_stmt_column_i64(st, c);
+    }
+    de_backend_stmt_finalize(st);
+    if (found)
+        *found = row;
+    return r;
+}
+
+static de_result audit(de_backend_auth *a, i64 account, const char *event, const char *provider) {
+    const arg args[] = {AI(now_s(a)), account > 0 ? AI(account) : (arg){A_NULL, 0, {NULL, 0}},
+                        AC(event), provider ? AC(provider) : (arg){A_NULL, 0, {NULL, 0}}};
+    return q(a->db, "INSERT INTO auth_audit(at, account_id, event, provider) VALUES(?,?,?,?)",
+             args, 4, NULL, 0, NULL);
+}
+
+/* ---------- Parsers (exposed for tests and fuzzing) ---------- */
+
+static bool b64_into_arena(de__barena *arena, de_str in, size_t cap, de_str *out) {
+    if (in.len > cap * 2u)
+        return false;
+    const size_t room = in.len; /* decoded is always shorter */
+    u8 *buf = (u8 *)de__barena_push(arena, room + 1u, 1);
+    size_t n = 0;
+    if (!buf || !de__b64url_decode(in, buf, room, &n) || n > cap)
+        return false;
+    buf[n] = 0;
+    *out = (de_str){(const char *)buf, n};
+    return true;
+}
+
+de_result de__auth_parse_jwks(de__barena *arena, de_str jwks, de__apple_key *keys, u32 cap,
+                              u32 *count) {
+    *count = 0;
+    de_backend_json *root = NULL;
+    de_backend_json_error err;
+    if (de__json_parse(arena, jwks, 8, &root, &err) != DE_OK)
+        return DE_ERR_PARSE;
+    const de_backend_json *list = de_backend_json_get(root, "keys");
+    if (de_backend_json_type_of(root) != DE_BACKEND_JSON_OBJECT ||
+        de_backend_json_type_of(list) != DE_BACKEND_JSON_ARRAY)
+        return DE_ERR_PARSE;
+    for (u32 i = 0; i < de_backend_json_count(list) && *count < cap; ++i) {
+        const de_backend_json *k = de_backend_json_at(list, i);
+        const de_str kty = json_str(k, "kty"), use = json_str(k, "use"), alg = json_str(k, "alg");
+        const de_str kid = json_str(k, "kid");
+        if (!str_is(kty, "RSA") || (use.ptr && !str_is(use, "sig")) ||
+            (alg.ptr && !str_is(alg, "RS256")) || !kid.ptr || kid.len == 0 || kid.len >= 64)
+            continue;
+        de_str n, e;
+        if (!b64_into_arena(arena, json_str(k, "n"), DE__RSA_MAX_BYTES + 1u, &n) ||
+            !b64_into_arena(arena, json_str(k, "e"), 8, &e) || e.len == 0)
+            continue;
+        while (n.len > 0 && n.ptr[0] == 0) {
+            n.ptr++;
+            n.len--;
+        }
+        if (n.len < DE__RSA_MIN_BYTES || n.len > DE__RSA_MAX_BYTES || (n.ptr[n.len - 1] & 1) == 0)
+            continue;
+        de__apple_key *out = &keys[(*count)++];
+        memset(out, 0, sizeof *out);
+        memcpy(out->kid, kid.ptr, kid.len);
+        memcpy(out->n, n.ptr, n.len);
+        out->n_len = (u32)n.len;
+        memcpy(out->e, e.ptr, e.len);
+        out->e_len = (u32)e.len;
+    }
+    return DE_OK;
+}
+
+static bool aud_matches(const de_backend_json *aud, const de__apple_check *chk) {
+    for (u32 i = 0; i < chk->audience_count; ++i) {
+        if (de_backend_json_type_of(aud) == DE_BACKEND_JSON_STRING) {
+            if (str_is(de_backend_json_string(aud), chk->audiences[i]))
+                return true;
+        } else if (de_backend_json_type_of(aud) == DE_BACKEND_JSON_ARRAY) {
+            for (u32 j = 0; j < de_backend_json_count(aud); ++j) {
+                if (str_is(de_backend_json_string(de_backend_json_at(aud, j)), chk->audiences[i]))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+const char *de__auth_verify_apple(de__barena *arena, de_str token, const de__apple_check *chk,
+                                  de__apple_claims *out) {
+    memset(out, 0, sizeof *out);
+    if (!token.ptr || token.len == 0 || token.len > APPLE_TOKEN_MAX)
+        return "malformed";
+    size_t d1 = 0, d2 = 0;
+    u32 dots = 0;
+    for (size_t i = 0; i < token.len; ++i) {
+        if (token.ptr[i] == '.') {
+            if (dots == 0)
+                d1 = i;
+            else
+                d2 = i;
+            dots++;
+        }
+    }
+    if (dots != 2)
+        return "malformed";
+    const de_str h = {token.ptr, d1};
+    const de_str p = {token.ptr + d1 + 1, d2 - d1 - 1};
+    const de_str s = {token.ptr + d2 + 1, token.len - d2 - 1};
+    de_str hj, pj, sig;
+    de_backend_json *hdr = NULL, *pl = NULL;
+    de_backend_json_error err;
+    if (!b64_into_arena(arena, h, 2048, &hj) || de__json_parse(arena, hj, 8, &hdr, &err) != DE_OK ||
+        de_backend_json_type_of(hdr) != DE_BACKEND_JSON_OBJECT)
+        return "malformed";
+    if (!str_is(json_str(hdr, "alg"), "RS256"))
+        return "bad_algorithm";
+    const de_str kid = json_str(hdr, "kid");
+    if (!kid.ptr)
+        return "malformed";
+    const de__apple_key *key = NULL;
+    for (u32 i = 0; i < chk->key_count; ++i) {
+        if (str_is(kid, chk->keys[i].kid))
+            key = &chk->keys[i];
+    }
+    if (!key) {
+        out->unknown_kid = true;
+        return "unknown_key";
+    }
+    if (!b64_into_arena(arena, s, DE__RSA_MAX_BYTES, &sig))
+        return "bad_signature";
+    u8 hash[32];
+    de__sha256(token.ptr, d2, hash);
+    if (!de__rsa_pkcs1_sha256_verify(key->n, key->n_len, key->e, key->e_len, (const u8 *)sig.ptr,
+                                     sig.len, hash))
+        return "bad_signature";
+    /* Only a signed payload is read. */
+    if (!b64_into_arena(arena, p, 8192, &pj) || de__json_parse(arena, pj, 8, &pl, &err) != DE_OK ||
+        de_backend_json_type_of(pl) != DE_BACKEND_JSON_OBJECT)
+        return "malformed";
+    if (!str_is(json_str(pl, "iss"), "https://appleid.apple.com"))
+        return "wrong_issuer";
+    if (!aud_matches(de_backend_json_get(pl, "aud"), chk))
+        return "wrong_audience";
+    i64 exp = 0, iat = 0;
+    if (!de_backend_json_i64(de_backend_json_get(pl, "exp"), &exp))
+        return "malformed";
+    if (exp <= chk->now)
+        return "expired";
+    if (de_backend_json_get(pl, "iat") && (!de_backend_json_i64(de_backend_json_get(pl, "iat"), &iat) ||
+                                           iat > chk->now + CLOCK_SKEW_S))
+        return "not_yet_valid";
+    const de_str sub = json_str(pl, "sub");
+    if (!sub.ptr || sub.len == 0 || sub.len > SUBJECT_MAX || memchr(sub.ptr, 0, sub.len))
+        return "malformed";
+    if (chk->nonce.ptr) {
+        const de_str nonce = json_str(pl, "nonce");
+        if (!nonce.ptr || nonce.len != chk->nonce.len ||
+            memcmp(nonce.ptr, chk->nonce.ptr, nonce.len) != 0)
+            return "nonce_mismatch";
+    }
+    out->sub = sub;
+    out->exp = exp;
+    return NULL;
+}
+
+const char *de__auth_parse_steam_reply(de__barena *arena, de_str body, char steamid[24],
+                                       bool *banned) {
+    steamid[0] = 0;
+    *banned = false;
+    de_backend_json *root = NULL;
+    de_backend_json_error err;
+    if (de__json_parse(arena, body, 8, &root, &err) != DE_OK)
+        return "malformed";
+    const de_backend_json *resp = de_backend_json_get(root, "response");
+    if (de_backend_json_get(resp, "error"))
+        return "rejected";
+    const de_backend_json *params = de_backend_json_get(resp, "params");
+    if (de_backend_json_type_of(params) != DE_BACKEND_JSON_OBJECT)
+        return "malformed";
+    if (!str_is(json_str(params, "result"), "OK"))
+        return "rejected";
+    const de_str id = json_str(params, "steamid");
+    if (!id.ptr || id.len == 0 || id.len > 20)
+        return "malformed";
+    for (size_t i = 0; i < id.len; ++i) {
+        if (id.ptr[i] < '0' || id.ptr[i] > '9')
+            return "malformed";
+    }
+    memcpy(steamid, id.ptr, id.len);
+    steamid[id.len] = 0;
+    *banned = de_backend_json_bool(de_backend_json_get(params, "publisherbanned"));
+    return NULL;
+}
+
+/* ---------- Server tokens ---------- */
+
+static de_result make_access(de_backend_auth *a, i64 account, de_str tenant, i64 family, i64 now,
+                             char *out, size_t cap) {
+    de_backend_jw *jw = NULL;
+    DE_TRY(de_backend_jw_create(a->alloc, &jw));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("dep"));
+    de_backend_jw_cstr(jw, a->deployment);
+    de_backend_jw_key(jw, DE_STR("acc"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("ten"));
+    de_backend_jw_string(jw, tenant);
+    de_backend_jw_key(jw, DE_STR("fam"));
+    de_backend_jw_i64(jw, family);
+    de_backend_jw_key(jw, DE_STR("iat"));
+    de_backend_jw_i64(jw, now);
+    de_backend_jw_key(jw, DE_STR("exp"));
+    de_backend_jw_i64(jw, now + (i64)a->access_ttl);
+    de_backend_jw_object_end(jw);
+    de_str text;
+    de_result r = de_backend_jw_text(jw, &text);
+    if (r == DE_OK) {
+        const auth_key *k = &a->keys[0];
+        const size_t kl = strlen(k->kid);
+        const size_t need = 5 + kl + 1 + de__b64url_encoded_len(text.len) + 1 + 43 + 1;
+        if (need > cap) {
+            r = DE_FAIL(DE_ERR_INTERNAL, "auth: access token too long");
+        } else {
+            size_t o = 0;
+            memcpy(out, ACCESS_PREFIX, 5);
+            o = 5;
+            memcpy(out + o, k->kid, kl);
+            o += kl;
+            out[o++] = '.';
+            o += de__b64url_encode(text.ptr, text.len, out + o);
+            u8 mac[32];
+            de__hmac_sha256(k->secret, k->len, out, o, mac);
+            out[o++] = '.';
+            o += de__b64url_encode(mac, 32, out + o);
+        }
+    }
+    de_backend_jw_destroy(jw);
+    return r;
+}
+
+/* Checks an access token. Returns NULL and fills `p` (tenant in `tenant_buf`), or the error code
+ * to answer with. */
+static const char *check_access(de_backend_auth *a, de__barena *arena, de_str tok,
+                                de_backend_principal *p, char tenant_buf[TENANT_ID_MAX + 1]) {
+    if (tok.len < 6 || tok.len > ACCESS_TOKEN_MAX || memcmp(tok.ptr, ACCESS_PREFIX, 5) != 0)
+        return "invalid_access_token";
+    const char *kid0 = tok.ptr + 5;
+    const char *end = tok.ptr + tok.len;
+    const char *d1 = memchr(kid0, '.', (size_t)(end - kid0));
+    if (!d1)
+        return "invalid_access_token";
+    const char *d2 = memchr(d1 + 1, '.', (size_t)(end - d1 - 1));
+    if (!d2 || memchr(d2 + 1, '.', (size_t)(end - d2 - 1)))
+        return "invalid_access_token";
+    const de_str kid = {kid0, (size_t)(d1 - kid0)};
+    const auth_key *key = NULL;
+    for (u32 i = 0; i < a->key_count; ++i) {
+        if (str_is(kid, a->keys[i].kid))
+            key = &a->keys[i];
+    }
+    if (!key)
+        return "invalid_access_token";
+    u8 mac[32], got[33];
+    size_t got_len = 0;
+    de__hmac_sha256(key->secret, key->len, tok.ptr, (size_t)(d2 - tok.ptr), mac);
+    if (!de__b64url_decode((de_str){d2 + 1, (size_t)(end - d2 - 1)}, got, sizeof got, &got_len) ||
+        got_len != 32 || !de__ct_equal(mac, got, 32))
+        return "invalid_access_token";
+    de_str pj;
+    de_backend_json *pl = NULL;
+    de_backend_json_error err;
+    if (!b64_into_arena(arena, (de_str){d1 + 1, (size_t)(d2 - d1 - 1)}, 1024, &pj) ||
+        de__json_parse(arena, pj, 4, &pl, &err) != DE_OK)
+        return "invalid_access_token";
+    i64 acc = 0, fam = 0, exp = 0;
+    const de_str ten = json_str(pl, "ten");
+    if (!str_is(json_str(pl, "dep"), a->deployment) ||
+        !de_backend_json_i64(de_backend_json_get(pl, "acc"), &acc) ||
+        !de_backend_json_i64(de_backend_json_get(pl, "fam"), &fam) ||
+        !de_backend_json_i64(de_backend_json_get(pl, "exp"), &exp) || !ten.ptr ||
+        ten.len > TENANT_ID_MAX)
+        return "invalid_access_token";
+    if (exp <= now_s(a))
+        return "token_expired";
+    memcpy(tenant_buf, ten.ptr, ten.len);
+    tenant_buf[ten.len] = 0;
+    p->account_id = acc;
+    p->family_id = fam;
+    p->expires_at = exp;
+    p->tenant = (de_str){tenant_buf, ten.len};
+    return NULL;
+}
+
+/* Family still live and the account not deleted. */
+static de_result family_live(de_backend_auth *a, i64 family, i64 account, bool *live) {
+    i64 cols[2];
+    bool found = false;
+    const arg args[] = {AI(family), AI(account)};
+    DE_TRY(q(a->db,
+             "SELECT f.revoked_at, a.deleted_at FROM auth_family f JOIN account a"
+             " ON a.id = f.account_id WHERE f.id = ? AND f.account_id = ?",
+             args, 2, cols, 2, &found));
+    *live = found && cols[0] == INT64_MIN && cols[1] == INT64_MIN;
+    return DE_OK;
+}
+
+/* A new refresh token in `family`; `out` holds 5 + 43 + 1 bytes. */
+static de_result make_refresh(de_backend_auth *a, i64 family, i64 now, char out[64]) {
+    u8 raw[32], hash[32];
+    DE_TRY(de__backend_random(raw, sizeof raw));
+    memcpy(out, REFRESH_PREFIX, 5);
+    const size_t n = 5 + de__b64url_encode(raw, sizeof raw, out + 5);
+    memset(raw, 0, sizeof raw);
+    de__sha256(out, n, hash);
+    const arg args[] = {AB(hash, 32), AI(family), AI(now + (i64)a->refresh_ttl)};
+    return q(a->db, "INSERT INTO auth_refresh(hash, family_id, expires_at) VALUES(?,?,?)", args, 3,
+             NULL, 0, NULL);
+}
+
+static void respond_tokens(de_backend_auth *a, de_backend_response *resp, i64 account,
+                           bool created, const char *access, const char *refresh) {
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("account_id"));
+    de_backend_jw_i64(w, account);
+    de_backend_jw_key(w, DE_STR("created"));
+    de_backend_jw_bool(w, created);
+    de_backend_jw_key(w, DE_STR("access_token"));
+    de_backend_jw_cstr(w, access);
+    de_backend_jw_key(w, DE_STR("token_type"));
+    de_backend_jw_cstr(w, "Bearer");
+    de_backend_jw_key(w, DE_STR("expires_in"));
+    de_backend_jw_i64(w, (i64)a->access_ttl);
+    de_backend_jw_key(w, DE_STR("refresh_token"));
+    de_backend_jw_cstr(w, refresh);
+    de_backend_jw_key(w, DE_STR("refresh_expires_in"));
+    de_backend_jw_i64(w, (i64)a->refresh_ttl);
+    de_backend_jw_object_end(w);
+    (void)de_backend_response_header(resp, "Cache-Control", "no-store");
+}
+
+/* ---------- Provider verification ---------- */
+
+static bool apple_fetch_keys(de_backend_auth *a, i64 now) {
+    if (!a->fetch || (a->apple_tried && now - a->apple_last_try < APPLE_RETRY_S))
+        return false;
+    a->apple_tried = true;
+    a->apple_last_try = now;
+    size_t len = 0;
+    u16 status = 0;
+    if (a->fetch(a->jwks_url, a->fetch_buf, DE_BACKEND_FETCH_MAX, &len, &status, a->fetch_user) !=
+            DE_OK ||
+        status != 200 || len > DE_BACKEND_FETCH_MAX) {
+        de_error_clear();
+        return false;
+    }
+    de__barena ar;
+    de__barena_init(&ar, a->alloc, (size_t)8 * 1024 * 1024, a->tag);
+    de__apple_key *tmp = (de__apple_key *)de__barena_push(&ar, sizeof a->apple, 16);
+    u32 count = 0;
+    bool ok = tmp && de__auth_parse_jwks(&ar, (de_str){a->fetch_buf, len}, tmp,
+                                         DE__APPLE_KEYS_MAX, &count) == DE_OK &&
+              count > 0;
+    if (ok) {
+        memcpy(a->apple, tmp, sizeof(de__apple_key) * count);
+        a->apple_count = count;
+        a->apple_fetched_at = now;
+    }
+    de__barena_reset(&ar);
+    return ok;
+}
+
+static void pct_append(de_strbuf *b, const char *s, bool *ok) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (; *s; ++s) {
+        const unsigned char c = (unsigned char)*s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            *ok &= de_strbuf_append_char(b, (char)c) == DE_OK;
+        } else {
+            *ok &= de_strbuf_append_char(b, '%') == DE_OK;
+            *ok &= de_strbuf_append_char(b, hex[c >> 4]) == DE_OK;
+            *ok &= de_strbuf_append_char(b, hex[c & 15]) == DE_OK;
+        }
+    }
+}
+
+static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
+                         const auth_tenant *t, const de_backend_json *body, verified *v) {
+    const de_str token = json_str(body, "identity_token");
+    const de_backend_json *nj = de_backend_json_get(body, "nonce");
+    if (!token.ptr || (nj && de_backend_json_type_of(nj) != DE_BACKEND_JSON_STRING)) {
+        fail(resp, 400, "invalid_request", "identity_token (string) is required");
+        return false;
+    }
+    const i64 now = now_s(a);
+    if (a->apple_count == 0 || now - a->apple_fetched_at > (i64)a->apple_ttl)
+        (void)apple_fetch_keys(a, now);
+    if (a->apple_count == 0) {
+        fail(resp, 503, "provider_unavailable", "Apple's signing keys are not available");
+        return false;
+    }
+    de__apple_check chk = {a->apple,      a->apple_count, (const char *const *)t->aud,
+                           t->aud_count,  now,           nj ? de_backend_json_string(nj)
+                                                            : (de_str){NULL, 0}};
+    de__apple_claims claims;
+    de__barena *ar = de__backend_request_arena(req);
+    const char *why = de__auth_verify_apple(ar, token, &chk, &claims);
+    if (why && claims.unknown_kid && apple_fetch_keys(a, now)) {
+        chk.keys = a->apple;
+        chk.key_count = a->apple_count;
+        why = de__auth_verify_apple(ar, token, &chk, &claims);
+    }
+    if (why) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "the Apple identity token was refused (%s)", why);
+        fail(resp, 401, "invalid_credential", msg);
+        return false;
+    }
+    v->provider = "apple";
+    memcpy(v->subject, claims.sub.ptr, claims.sub.len);
+    v->subject[claims.sub.len] = 0;
+    return true;
+}
+
+static bool verify_steam(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
+                         const auth_tenant *t, const de_backend_json *body, verified *v) {
+    const de_str ticket = json_str(body, "ticket");
+    bool hex_ok = ticket.ptr && ticket.len >= 2 && ticket.len <= STEAM_TICKET_MAX &&
+                  ticket.len % 2 == 0;
+    for (size_t i = 0; hex_ok && i < ticket.len; ++i) {
+        const char c = ticket.ptr[i];
+        hex_ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+    if (!hex_ok) {
+        fail(resp, 400, "invalid_request", "ticket (hex string) is required");
+        return false;
+    }
+    if (!a->fetch || !a->steam_key || t->steam_app_id == 0) {
+        fail(resp, 503, "provider_unavailable", "Steam verification is not configured");
+        return false;
+    }
+    de_strbuf url;
+    de_strbuf_init(&url, a->alloc);
+    bool ok = de_strbuf_append_cstr(&url, a->steam_base) == DE_OK &&
+              de_strbuf_append_cstr(&url, "/ISteamUserAuth/AuthenticateUserTicket/v1/?key=") ==
+                  DE_OK;
+    pct_append(&url, a->steam_key, &ok);
+    ok &= de_strbuf_appendf(&url, "&appid=%u&ticket=", (unsigned)t->steam_app_id) == DE_OK;
+    ok &= de_strbuf_append(&url, ticket) == DE_OK;
+    if (t->steam_identity) {
+        ok &= de_strbuf_append_cstr(&url, "&identity=") == DE_OK;
+        pct_append(&url, t->steam_identity, &ok);
+    }
+    size_t len = 0;
+    u16 status = 0;
+    de_result fr = DE_ERR_OUT_OF_MEMORY;
+    if (ok)
+        fr = a->fetch(de_strbuf_cstr(&url), a->fetch_buf, DE_BACKEND_FETCH_MAX, &len, &status,
+                      a->fetch_user);
+    /* The URL holds the publisher key. */
+    if (url.ptr)
+        memset(url.ptr, 0, url.len);
+    de_strbuf_free(&url);
+    if (fr != DE_OK || status != 200 || len > DE_BACKEND_FETCH_MAX) {
+        de_error_clear();
+        fail(resp, 503, "provider_unavailable", "the Steam Web API did not answer");
+        return false;
+    }
+    char steamid[24];
+    bool banned = false;
+    const char *why = de__auth_parse_steam_reply(de__backend_request_arena(req),
+                                                 (de_str){a->fetch_buf, len}, steamid, &banned);
+    if (why) {
+        fail(resp, 401, "invalid_credential", "the Steam ticket was refused");
+        return false;
+    }
+    if (banned) {
+        fail(resp, 403, "provider_banned", "the Steam account is banned by the publisher");
+        return false;
+    }
+    v->provider = "steam";
+    snprintf(v->subject, sizeof v->subject, "%s", steamid);
+    return true;
+}
+
+static bool verify_device(de_backend_auth *a, de_backend_response *resp,
+                          const de_backend_json *body, verified *v) {
+    const de_str pk = json_str(body, "public_key"), ch = json_str(body, "challenge"),
+                 sg = json_str(body, "signature");
+    u8 pkb[33], sgb[65];
+    size_t pkn = 0, sgn = 0;
+    if (!pk.ptr || !ch.ptr || !sg.ptr || ch.len == 0 || ch.len > 64 ||
+        !de__b64url_decode(pk, pkb, sizeof pkb, &pkn) || pkn != 32 ||
+        !de__b64url_decode(sg, sgb, sizeof sgb, &sgn) || sgn != 64) {
+        fail(resp, 400, "invalid_request",
+             "public_key (32 bytes), challenge and signature (64 bytes) are required");
+        return false;
+    }
+    char msg[sizeof DE_BACKEND_DEVICE_SIGN_PREFIX + 64];
+    const size_t pl = sizeof DE_BACKEND_DEVICE_SIGN_PREFIX - 1;
+    memcpy(msg, DE_BACKEND_DEVICE_SIGN_PREFIX, pl);
+    memcpy(msg + pl, ch.ptr, ch.len);
+    if (crypto_eddsa_check(sgb, pkb, (const u8 *)msg, pl + ch.len) != 0) {
+        fail(resp, 401, "invalid_credential", "the device signature does not verify");
+        return false;
+    }
+    /* Single use: the challenge is consumed by the first good signature. */
+    const arg args[] = {AS(ch), AI(now_s(a))};
+    if (q(a->db, "DELETE FROM auth_challenge WHERE challenge = ? AND expires_at > ?", args, 2,
+          NULL, 0, NULL) != DE_OK) {
+        fail_db(a, resp, false);
+        return false;
+    }
+    if (de_backend_db_changes(a->db) != 1) {
+        fail(resp, 401, "invalid_credential", "unknown, used or expired challenge");
+        return false;
+    }
+    v->provider = "device";
+    de__b64url_encode(pkb, 32, v->subject);
+    return true;
+}
+
+/* Verifies the credential in `body` for `provider` under tenant config `t`; writes the error. */
+static bool verify_credential(de_backend_auth *a, de_backend_request *req,
+                              de_backend_response *resp, const auth_tenant *t, u32 provider,
+                              const de_backend_json *body, verified *v) {
+    memset(v, 0, sizeof *v);
+    if (!t || (t->providers & provider) == 0) {
+        char details[64];
+        snprintf(details, sizeof details, "{\"provider\":\"%s\"}", provider_name(provider));
+        de_backend_respond_error(resp, 403, "provider_disabled",
+                                 "this sign-in provider is not enabled for the tenant",
+                                 de_str_from_cstr(details));
+        return false;
+    }
+    switch (provider) {
+    case DE_BACKEND_AUTH_APPLE: return verify_apple(a, req, resp, t, body, v);
+    case DE_BACKEND_AUTH_STEAM: return verify_steam(a, req, resp, t, body, v);
+    default: return verify_device(a, resp, body, v);
+    }
+}
+
+/* ---------- Handlers ---------- */
+
+static bool read_body(de_backend_request *req, de_backend_response *resp,
+                      const de_backend_json **body) {
+    if (de_backend_request_json(req, resp, body) != DE_OK) {
+        de_error_clear();
+        return false;
+    }
+    if (de_backend_json_type_of(*body) != DE_BACKEND_JSON_OBJECT) {
+        fail(resp, 400, "invalid_request", "the body must be a JSON object");
+        return false;
+    }
+    return true;
+}
+
+static void sign_in(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
+                    u32 provider) {
+    const de_backend_json *body = NULL;
+    if (!read_body(req, resp, &body))
+        return;
+    const de_str tenant = de_backend_request_tenant(req);
+    verified v;
+    if (!verify_credential(a, req, resp, find_tenant(a, tenant), provider, body, &v))
+        return;
+    const i64 now = now_s(a);
+    if (de_backend_db_begin(a->db) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    i64 account = 0;
+    bool found = false, created = false;
+    const arg cred[] = {AC(v.provider), AC(v.subject)};
+    if (q(a->db, "SELECT account_id FROM account_credential WHERE provider = ? AND subject = ?",
+          cred, 2, &account, 1, &found) != DE_OK)
+        goto db_error;
+    if (!found) {
+        const arg acc[] = {AI(now)};
+        if (q(a->db, "INSERT INTO account(created_at) VALUES(?)", acc, 1, NULL, 0, NULL) != DE_OK)
+            goto db_error;
+        account = de_backend_db_last_insert_id(a->db);
+        const arg link[] = {AI(account), AC(v.provider), AC(v.subject), AI(now)};
+        if (q(a->db,
+              "INSERT INTO account_credential(account_id, provider, subject, linked_at)"
+              " VALUES(?,?,?,?)",
+              link, 4, NULL, 0, NULL) != DE_OK ||
+            audit(a, account, "account_created", v.provider) != DE_OK)
+            goto db_error;
+        created = true;
+    }
+    const arg mem[] = {AI(account), AS(tenant), AI(now)};
+    if (q(a->db,
+          "INSERT OR IGNORE INTO account_tenant(account_id, tenant, first_seen) VALUES(?,?,?)",
+          mem, 3, NULL, 0, NULL) != DE_OK)
+        goto db_error;
+    const arg fam[] = {AI(account), AS(tenant), AI(now)};
+    if (q(a->db, "INSERT INTO auth_family(account_id, tenant, created_at) VALUES(?,?,?)", fam, 3,
+          NULL, 0, NULL) != DE_OK)
+        goto db_error;
+    const i64 family = de_backend_db_last_insert_id(a->db);
+    char refresh[64], access[ACCESS_TOKEN_MAX];
+    if (make_refresh(a, family, now, refresh) != DE_OK ||
+        audit(a, account, "sign_in", v.provider) != DE_OK ||
+        make_access(a, account, tenant, family, now, access, sizeof access) != DE_OK ||
+        de_backend_db_commit(a->db) != DE_OK)
+        goto db_error;
+    respond_tokens(a, resp, account, created, access, refresh);
+    memset(refresh, 0, sizeof refresh);
+    return;
+db_error:
+    fail_db(a, resp, true);
+}
+
+static void h_apple(de_backend_request *req, de_backend_response *resp, void *user) {
+    sign_in(user, req, resp, DE_BACKEND_AUTH_APPLE);
+}
+static void h_steam(de_backend_request *req, de_backend_response *resp, void *user) {
+    sign_in(user, req, resp, DE_BACKEND_AUTH_STEAM);
+}
+static void h_device(de_backend_request *req, de_backend_response *resp, void *user) {
+    sign_in(user, req, resp, DE_BACKEND_AUTH_DEVICE);
+}
+
+static void h_device_challenge(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    const auth_tenant *t = find_tenant(a, de_backend_request_tenant(req));
+    if (!t || (t->providers & DE_BACKEND_AUTH_DEVICE) == 0) {
+        de_backend_respond_error(resp, 403, "provider_disabled",
+                                 "this sign-in provider is not enabled for the tenant",
+                                 DE_STR("{\"provider\":\"device\"}"));
+        return;
+    }
+    u8 raw[32];
+    char ch[48];
+    if (de__backend_random(raw, sizeof raw) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    de__b64url_encode(raw, sizeof raw, ch);
+    const i64 now = now_s(a);
+    const arg old[] = {AI(now)};
+    const arg ins[] = {AC(ch), AI(now + CHALLENGE_TTL_S)};
+    if (q(a->db, "DELETE FROM auth_challenge WHERE expires_at <= ?", old, 1, NULL, 0, NULL) !=
+            DE_OK ||
+        q(a->db, "INSERT INTO auth_challenge(challenge, expires_at) VALUES(?,?)", ins, 2, NULL, 0,
+          NULL) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("challenge"));
+    de_backend_jw_cstr(w, ch);
+    de_backend_jw_key(w, DE_STR("expires_in"));
+    de_backend_jw_i64(w, CHALLENGE_TTL_S);
+    de_backend_jw_object_end(w);
+}
+
+static void h_refresh(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    const de_backend_json *body = NULL;
+    if (!read_body(req, resp, &body))
+        return;
+    const de_str tok = json_str(body, "refresh_token");
+    if (!tok.ptr || tok.len > 128) {
+        fail(resp, 400, "invalid_request", "refresh_token (string) is required");
+        return;
+    }
+    u8 hash[32];
+    de__sha256(tok.ptr, tok.len, hash);
+    const de_str tenant = de_backend_request_tenant(req);
+    const i64 now = now_s(a);
+    if (de_backend_db_begin(a->db) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    de_backend_stmt *st = NULL;
+    if (de_backend_db_prepare(a->db,
+                              "SELECT r.family_id, r.expires_at, r.used_at, f.account_id,"
+                              " f.revoked_at, a.deleted_at, f.tenant FROM auth_refresh r"
+                              " JOIN auth_family f ON f.id = r.family_id"
+                              " JOIN account a ON a.id = f.account_id WHERE r.hash = ?",
+                              &st) != DE_OK)
+        goto db_error;
+    bool row = false;
+    if (de_backend_stmt_bind_blob(st, 1, hash, 32) != DE_OK ||
+        de_backend_stmt_step(st, &row) != DE_OK) {
+        de_backend_stmt_finalize(st);
+        goto db_error;
+    }
+    i64 family = 0, expires = 0, account = 0;
+    bool used = false, revoked = false, same_tenant = false;
+    if (row) {
+        family = de_backend_stmt_column_i64(st, 0);
+        expires = de_backend_stmt_column_i64(st, 1);
+        used = !de_backend_stmt_column_is_null(st, 2);
+        account = de_backend_stmt_column_i64(st, 3);
+        revoked = !de_backend_stmt_column_is_null(st, 4) || !de_backend_stmt_column_is_null(st, 5);
+        const de_str ft = de_backend_stmt_column_text(st, 6);
+        same_tenant = ft.len == tenant.len && memcmp(ft.ptr, tenant.ptr, ft.len) == 0;
+    }
+    de_backend_stmt_finalize(st);
+    const char *code = NULL, *msg = NULL;
+    if (!row) {
+        code = "invalid_refresh_token";
+        msg = "unknown refresh token";
+    } else if (!same_tenant) {
+        code = "tenant_mismatch";
+        msg = "the refresh token belongs to another tenant";
+    } else if (revoked) {
+        code = "token_revoked";
+        msg = "the token family was revoked";
+    } else if (used) {
+        /* Reuse of a rotated token: someone else may hold the family (DBE-R29.AC1). */
+        const arg rv[] = {AI(now), AI(family)};
+        if (q(a->db, "UPDATE auth_family SET revoked_at = ? WHERE id = ?", rv, 2, NULL, 0,
+              NULL) != DE_OK ||
+            audit(a, account, "refresh_reuse_revoked", NULL) != DE_OK ||
+            de_backend_db_commit(a->db) != DE_OK)
+            goto db_error;
+        fail(resp, 401, "refresh_token_reused",
+             "the refresh token was already used; its token family is revoked");
+        return;
+    } else if (expires <= now) {
+        code = "invalid_refresh_token";
+        msg = "the refresh token expired";
+    }
+    if (code) {
+        (void)de_backend_db_rollback(a->db);
+        fail(resp, 401, code, msg);
+        return;
+    }
+    const arg use[] = {AI(now), AB(hash, 32)};
+    if (q(a->db, "UPDATE auth_refresh SET used_at = ? WHERE hash = ? AND used_at IS NULL", use, 2,
+          NULL, 0, NULL) != DE_OK)
+        goto db_error;
+    char refresh[64], access[ACCESS_TOKEN_MAX];
+    if (make_refresh(a, family, now, refresh) != DE_OK ||
+        make_access(a, account, tenant, family, now, access, sizeof access) != DE_OK ||
+        de_backend_db_commit(a->db) != DE_OK)
+        goto db_error;
+    respond_tokens(a, resp, account, false, access, refresh);
+    memset(refresh, 0, sizeof refresh);
+    return;
+db_error:
+    fail_db(a, resp, true);
+}
+
+static void h_logout(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p)) {
+        fail(resp, 401, "unauthenticated", "authentication is required");
+        return;
+    }
+    const arg args[] = {AI(now_s(a)), AI(p.family_id)};
+    if (q(a->db, "UPDATE auth_family SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", args,
+          2, NULL, 0, NULL) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    de_backend_respond_empty(resp, 204);
+}
+
+static void h_session(de_backend_request *req, de_backend_response *resp, void *user) {
+    (void)user;
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p)) {
+        fail(resp, 401, "unauthenticated", "authentication is required");
+        return;
+    }
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("account_id"));
+    de_backend_jw_i64(w, p.account_id);
+    de_backend_jw_key(w, DE_STR("tenant"));
+    de_backend_jw_string(w, p.tenant);
+    de_backend_jw_key(w, DE_STR("expires_at"));
+    de_backend_jw_i64(w, p.expires_at);
+    de_backend_jw_object_end(w);
+}
+
+static void h_cred_list(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p)) {
+        fail(resp, 401, "unauthenticated", "authentication is required");
+        return;
+    }
+    de_backend_stmt *st = NULL;
+    if (de_backend_db_prepare(a->db,
+                              "SELECT id, provider, linked_at FROM account_credential"
+                              " WHERE account_id = ? ORDER BY id",
+                              &st) != DE_OK ||
+        de_backend_stmt_bind_i64(st, 1, p.account_id) != DE_OK) {
+        de_backend_stmt_finalize(st);
+        fail_db(a, resp, false);
+        return;
+    }
+    de_backend_jw *w = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("account_id"));
+    de_backend_jw_i64(w, p.account_id);
+    de_backend_jw_key(w, DE_STR("credentials"));
+    de_backend_jw_array_begin(w);
+    bool row = false;
+    while (de_backend_stmt_step(st, &row) == DE_OK && row) {
+        de_backend_jw_object_begin(w);
+        de_backend_jw_key(w, DE_STR("id"));
+        de_backend_jw_i64(w, de_backend_stmt_column_i64(st, 0));
+        de_backend_jw_key(w, DE_STR("provider"));
+        de_backend_jw_string(w, de_backend_stmt_column_text(st, 1));
+        de_backend_jw_key(w, DE_STR("linked_at"));
+        de_backend_jw_i64(w, de_backend_stmt_column_i64(st, 2));
+        de_backend_jw_object_end(w);
+    }
+    de_backend_stmt_finalize(st);
+    de_backend_jw_array_end(w);
+    de_backend_jw_object_end(w);
+}
+
+static void h_cred_link(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p)) {
+        fail(resp, 401, "unauthenticated", "authentication is required");
+        return;
+    }
+    const de_backend_json *body = NULL;
+    if (!read_body(req, resp, &body))
+        return;
+    const u32 provider = provider_from(json_str(body, "provider"));
+    if (!provider) {
+        fail(resp, 400, "invalid_request", "provider must be apple, steam or device");
+        return;
+    }
+    /* The token's tenant decides which providers and audiences apply. */
+    verified v;
+    if (!verify_credential(a, req, resp, find_tenant(a, p.tenant), provider, body, &v))
+        return;
+    const i64 now = now_s(a);
+    if (de_backend_db_begin(a->db) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    i64 cols[3];
+    bool found = false;
+    const arg cred[] = {AC(v.provider), AC(v.subject)};
+    if (q(a->db,
+          "SELECT account_id, id, linked_at FROM account_credential"
+          " WHERE provider = ? AND subject = ?",
+          cred, 2, cols, 3, &found) != DE_OK)
+        goto db_error;
+    if (found && cols[0] != p.account_id) {
+        /* Merging two accounts needs proof of both and a confirmation (DBE-R42); not here. */
+        (void)de_backend_db_rollback(a->db);
+        fail(resp, 409, "credential_in_use", "the credential belongs to another account");
+        return;
+    }
+    i64 id = found ? cols[1] : 0, linked_at = found ? cols[2] : now;
+    if (!found) {
+        const arg link[] = {AI(p.account_id), AC(v.provider), AC(v.subject), AI(now)};
+        if (q(a->db,
+              "INSERT INTO account_credential(account_id, provider, subject, linked_at)"
+              " VALUES(?,?,?,?)",
+              link, 4, NULL, 0, NULL) != DE_OK)
+            goto db_error;
+        id = de_backend_db_last_insert_id(a->db);
+        if (audit(a, p.account_id, "link", v.provider) != DE_OK)
+            goto db_error;
+    }
+    if (de_backend_db_commit(a->db) != DE_OK)
+        goto db_error;
+    de_backend_jw *w = de_backend_respond_writer(resp, found ? 200 : 201);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("id"));
+    de_backend_jw_i64(w, id);
+    de_backend_jw_key(w, DE_STR("provider"));
+    de_backend_jw_cstr(w, v.provider);
+    de_backend_jw_key(w, DE_STR("linked_at"));
+    de_backend_jw_i64(w, linked_at);
+    de_backend_jw_object_end(w);
+    return;
+db_error:
+    fail_db(a, resp, true);
+}
+
+static void h_cred_unlink(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    de_backend_principal p;
+    if (!de_backend_auth_principal(req, &p)) {
+        fail(resp, 401, "unauthenticated", "authentication is required");
+        return;
+    }
+    const de_str ids = de_backend_request_param(req, "id");
+    i64 id = 0;
+    if (!ids.ptr || de_str_to_i64(ids, &id) != DE_OK || id <= 0) {
+        de_error_clear();
+        fail(resp, 404, "not_found", "no such credential");
+        return;
+    }
+    if (de_backend_db_begin(a->db) != DE_OK) {
+        fail_db(a, resp, false);
+        return;
+    }
+    i64 count = 0;
+    bool found = false, any = false;
+    i64 owner = 0;
+    const arg one[] = {AI(id), AI(p.account_id)};
+    const arg acc[] = {AI(p.account_id)};
+    if (q(a->db, "SELECT account_id FROM account_credential WHERE id = ? AND account_id = ?", one,
+          2, &owner, 1, &found) != DE_OK ||
+        q(a->db, "SELECT COUNT(*) FROM account_credential WHERE account_id = ?", acc, 1, &count, 1,
+          &any) != DE_OK)
+        goto db_error;
+    if (!found) {
+        (void)de_backend_db_rollback(a->db);
+        fail(resp, 404, "not_found", "no such credential");
+        return;
+    }
+    if (count <= 1) {
+        (void)de_backend_db_rollback(a->db);
+        fail(resp, 409, "last_credential", "an account keeps at least one credential");
+        return;
+    }
+    char provider[16] = {0};
+    {
+        de_backend_stmt *st = NULL;
+        bool row = false;
+        if (de_backend_db_prepare(a->db, "SELECT provider FROM account_credential WHERE id = ?",
+                                  &st) == DE_OK &&
+            de_backend_stmt_bind_i64(st, 1, id) == DE_OK &&
+            de_backend_stmt_step(st, &row) == DE_OK && row) {
+            const de_str pv = de_backend_stmt_column_text(st, 0);
+            if (pv.len < sizeof provider)
+                memcpy(provider, pv.ptr, pv.len);
+        }
+        de_backend_stmt_finalize(st);
+    }
+    if (q(a->db, "DELETE FROM account_credential WHERE id = ?", one, 1, NULL, 0, NULL) != DE_OK ||
+        audit(a, p.account_id, "unlink", provider) != DE_OK || de_backend_db_commit(a->db) != DE_OK)
+        goto db_error;
+    de_backend_respond_empty(resp, 204);
+    return;
+db_error:
+    fail_db(a, resp, true);
+}
+
+/* ---------- Auth hook ---------- */
+
+static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_backend_scope scope,
+                      void *user) {
+    de_backend_auth *a = user;
+    if (scope == DE_BACKEND_SCOPE_ADMIN) {
+        fail(resp, 403, "forbidden", "operator roles are not set up");
+        return false;
+    }
+    const de_str h = de_backend_request_header(req, "Authorization");
+    if (!h.ptr || h.len < 8 || !(h.ptr[0] == 'B' || h.ptr[0] == 'b') ||
+        strncmp(h.ptr + 1, "earer ", 6) != 0) {
+        (void)de_backend_response_header(resp, "WWW-Authenticate", "Bearer");
+        fail(resp, 401, "unauthenticated", "a Bearer access token is required");
+        return false;
+    }
+    de_str tok = {h.ptr + 7, h.len - 7};
+    while (tok.len && tok.ptr[0] == ' ') {
+        tok.ptr++;
+        tok.len--;
+    }
+    principal_box *box = (principal_box *)de_backend_request_alloc(req, sizeof *box);
+    if (!box) {
+        fail(resp, 500, "internal_error", "out of memory");
+        return false;
+    }
+    const char *code =
+        check_access(a, de__backend_request_arena(req), tok, &box->p, box->tenant);
+    if (!code && scope == DE_BACKEND_SCOPE_TENANT) {
+        const de_str rt = de_backend_request_tenant(req);
+        if (rt.len != box->p.tenant.len || memcmp(rt.ptr, box->p.tenant.ptr, rt.len) != 0)
+            code = "tenant_mismatch";
+    }
+    if (!code) {
+        bool live = false;
+        if (family_live(a, box->p.family_id, box->p.account_id, &live) != DE_OK) {
+            fail_db(a, resp, false);
+            return false;
+        }
+        if (!live)
+            code = "token_revoked";
+    }
+    if (code) {
+        const char *msg = strcmp(code, "token_expired") == 0     ? "the access token expired"
+                          : strcmp(code, "tenant_mismatch") == 0 ? "the token is for another tenant"
+                          : strcmp(code, "token_revoked") == 0   ? "the token was revoked"
+                                                                 : "the access token is invalid";
+        (void)de_backend_response_header(resp, "WWW-Authenticate", "Bearer error=\"invalid_token\"");
+        fail(resp, 401, code, msg);
+        return false;
+    }
+    de__backend_request_set_auth(req, box);
+    return true;
+}
+
+bool de_backend_auth_principal(const de_backend_request *req, de_backend_principal *out) {
+    const principal_box *box = (const principal_box *)de__backend_request_auth(req);
+    if (!box)
+        return false;
+    if (out)
+        *out = box->p;
+    return true;
+}
+
+/* ---------- Lifetime ---------- */
+
+static void free_tenant(de_backend_auth *a, auth_tenant *t) {
+    for (u32 i = 0; i < t->aud_count; ++i)
+        free_cstr(a, t->aud[i]);
+    if (t->aud)
+        DE_FREE(a->alloc, t->aud, sizeof(char *) * t->aud_count);
+    free_cstr(a, t->steam_identity);
+    memset(t, 0, sizeof *t);
+}
+
+void de_backend_auth_destroy(de_backend_auth *a) {
+    if (!a)
+        return;
+    if (a->srv)
+        (void)de_backend_server_set_auth(a->srv, NULL, NULL);
+    for (u32 i = 0; i < a->tenant_count; ++i)
+        free_tenant(a, &a->tenants[i]);
+    if (a->tenants)
+        DE_FREE(a->alloc, a->tenants, sizeof(auth_tenant) * a->tenant_cap);
+    free_cstr(a, a->jwks_url);
+    free_cstr(a, a->steam_key);
+    free_cstr(a, a->steam_base);
+    if (a->fetch_buf)
+        DE_FREE(a->alloc, a->fetch_buf, DE_BACKEND_FETCH_MAX + 1u);
+    const de_allocator *alloc = a->alloc;
+    crypto_wipe(a, sizeof *a);
+    DE_FREE(alloc, a, sizeof *a);
+}
+
+static de_result load_deployment_id(de_backend_auth *a) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(a->db, "SELECT value FROM auth_meta WHERE key = 'deployment_id'",
+                                 &st));
+    bool row = false;
+    de_result r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row) {
+        const de_str v = de_backend_stmt_column_text(st, 0);
+        if (v.len != 32) {
+            r = DE_FAIL(DE_ERR_INTERNAL, "auth: bad stored deployment id");
+        } else {
+            memcpy(a->deployment, v.ptr, 32);
+            a->deployment[32] = 0;
+        }
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK || row)
+        return r;
+    u8 raw[16];
+    DE_TRY(de__backend_random(raw, sizeof raw));
+    static const char hex[] = "0123456789abcdef";
+    for (u32 i = 0; i < 16; ++i) {
+        a->deployment[2 * i] = hex[raw[i] >> 4];
+        a->deployment[2 * i + 1] = hex[raw[i] & 15];
+    }
+    a->deployment[32] = 0;
+    const arg args[] = {AC(a->deployment)};
+    return q(a->db, "INSERT INTO auth_meta(key, value) VALUES('deployment_id', ?)", args, 1, NULL,
+             0, NULL);
+}
+
+de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_desc *desc,
+                                 de_backend_auth **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_create: NULL out");
+    *out = NULL;
+    if (!srv || !desc || desc->key_count == 0 || desc->key_count > KEYS_MAX || !desc->keys)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_backend_auth_create: a server and 1 to 8 signing keys are required");
+    for (u32 i = 0; i < desc->key_count; ++i) {
+        const de_backend_signing_key *k = &desc->keys[i];
+        if (!k->kid || !valid_kid(k->kid) || !k->secret || k->secret_len < 32 ||
+            k->secret_len > 64)
+            return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                           "de_backend_auth_create: signing key %u needs a kid and a 32 to 64 "
+                           "byte secret",
+                           (unsigned)i);
+    }
+    const de_allocator *alloc = de__backend_server_alloc(srv);
+    const u32 tag = de__backend_tag();
+    de_backend_auth *a = DE_NEW(alloc, de_backend_auth, tag);
+    if (!a)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_create: no memory");
+    memset(a, 0, sizeof *a);
+    a->alloc = alloc;
+    a->tag = tag;
+    a->db = de_backend_server_db(srv);
+    for (u32 i = 0; i < desc->key_count; ++i) {
+        snprintf(a->keys[i].kid, sizeof a->keys[i].kid, "%s", desc->keys[i].kid);
+        memcpy(a->keys[i].secret, desc->keys[i].secret, desc->keys[i].secret_len);
+        a->keys[i].len = desc->keys[i].secret_len;
+    }
+    a->key_count = desc->key_count;
+    a->access_ttl = desc->access_ttl_s ? desc->access_ttl_s : 900u;
+    a->refresh_ttl = desc->refresh_ttl_s ? desc->refresh_ttl_s : 2592000u;
+    a->clock = desc->clock;
+    a->clock_user = desc->clock_user;
+    a->fetch = desc->fetch;
+    a->fetch_user = desc->fetch_user;
+    a->apple_ttl = desc->apple_keys_ttl_s ? desc->apple_keys_ttl_s : 86400u;
+    a->jwks_url = dup_cstr(a, desc->apple_jwks_url ? desc->apple_jwks_url
+                                                   : "https://appleid.apple.com/auth/keys");
+    a->steam_base = dup_cstr(a, desc->steam_api_base ? desc->steam_api_base
+                                                     : "https://partner.steam-api.com");
+    a->steam_key = desc->steam_web_api_key ? dup_cstr(a, desc->steam_web_api_key) : NULL;
+    a->fetch_buf = (char *)DE_ALLOC(alloc, DE_BACKEND_FETCH_MAX + 1u, 1, tag);
+    de_result r = DE_OK;
+    if (!a->jwks_url || !a->steam_base || (desc->steam_web_api_key && !a->steam_key) ||
+        !a->fetch_buf)
+        r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_create: no memory");
+    if (r == DE_OK)
+        r = de_backend_db_migrate(a->db, "auth", k_auth_migrations,
+                                  (u32)(sizeof k_auth_migrations / sizeof k_auth_migrations[0]));
+    if (r == DE_OK)
+        r = load_deployment_id(a);
+    if (r == DE_OK) {
+        r = de_backend_server_set_auth(srv, auth_hook, a);
+        if (r == DE_OK)
+            a->srv = srv;
+    }
+    const struct {
+        de_backend_method m;
+        de_backend_scope s;
+        const char *pattern;
+        de_backend_handler_fn fn;
+        bool open;
+    } routes[] = {
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/apple", h_apple, true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/steam", h_steam, true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device/challenge", h_device_challenge,
+         true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/device", h_device, true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/refresh", h_refresh, true},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/logout", h_logout, false},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "auth/session", h_session, false},
+        {DE_BACKEND_GET, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_list, false},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_link, false},
+        {DE_BACKEND_DELETE, DE_BACKEND_SCOPE_ACCOUNT, "credentials/{id}", h_cred_unlink, false},
+    };
+    for (u32 i = 0; r == DE_OK && i < sizeof routes / sizeof routes[0]; ++i) {
+        de_backend_route_desc rd = {0};
+        rd.method = routes[i].m;
+        rd.scope = routes[i].s;
+        rd.pattern = routes[i].pattern;
+        rd.handler = routes[i].fn;
+        rd.user = a;
+        rd.skip_auth = routes[i].open;
+        rd.max_body_bytes = 32768;
+        r = de_backend_server_add_route(srv, &rd);
+    }
+    if (r != DE_OK) {
+        de_backend_auth_destroy(a);
+        return r;
+    }
+    *out = a;
+    return DE_OK;
+}
+
+de_result de_backend_auth_set_tenant(de_backend_auth *a, const de_backend_auth_tenant_desc *d) {
+    if (!a || !d || !d->tenant || strlen(d->tenant) == 0 || strlen(d->tenant) > TENANT_ID_MAX ||
+        (d->apple_audience_count && !d->apple_audiences) || d->apple_audience_count > 16 ||
+        (d->providers & ~(u32)(DE_BACKEND_AUTH_APPLE | DE_BACKEND_AUTH_STEAM |
+                               DE_BACKEND_AUTH_DEVICE)) != 0)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_set_tenant: bad config");
+    auth_tenant t;
+    memset(&t, 0, sizeof t);
+    snprintf(t.id, sizeof t.id, "%s", d->tenant);
+    t.providers = d->providers;
+    t.steam_app_id = d->steam_app_id;
+    bool ok = true;
+    if (d->apple_audience_count) {
+        t.aud = (char **)DE_ALLOC(a->alloc, sizeof(char *) * d->apple_audience_count,
+                                  DE_ALIGNOF(char *), a->tag);
+        ok = t.aud != NULL;
+        for (u32 i = 0; ok && i < d->apple_audience_count; ++i) {
+            t.aud[i] = dup_cstr(a, d->apple_audiences[i] ? d->apple_audiences[i] : "");
+            ok = t.aud[i] != NULL;
+            t.aud_count = i + 1;
+        }
+    }
+    if (ok && d->steam_identity) {
+        t.steam_identity = dup_cstr(a, d->steam_identity);
+        ok = t.steam_identity != NULL;
+    }
+    if (!ok) {
+        free_tenant(a, &t);
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_set_tenant: no memory");
+    }
+    for (u32 i = 0; i < a->tenant_count; ++i) {
+        if (strcmp(a->tenants[i].id, t.id) == 0) {
+            free_tenant(a, &a->tenants[i]);
+            a->tenants[i] = t;
+            return DE_OK;
+        }
+    }
+    if (a->tenant_count == a->tenant_cap) {
+        const u32 nc = a->tenant_cap ? a->tenant_cap * 2 : 4;
+        auth_tenant *nt = (auth_tenant *)DE_REALLOC(a->alloc, a->tenants,
+                                                    sizeof(auth_tenant) * a->tenant_cap,
+                                                    sizeof(auth_tenant) * nc, 16, a->tag);
+        if (!nt) {
+            free_tenant(a, &t);
+            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_set_tenant: no memory");
+        }
+        a->tenants = nt;
+        a->tenant_cap = nc;
+    }
+    a->tenants[a->tenant_count++] = t;
+    return DE_OK;
+}
+
+de_result de_backend_auth_set_apple_keys(de_backend_auth *a, de_str jwks_json) {
+    if (!a || !jwks_json.ptr)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_set_apple_keys: NULL argument");
+    de__barena ar;
+    de__barena_init(&ar, a->alloc, (size_t)8 * 1024 * 1024, a->tag);
+    de__apple_key *tmp = (de__apple_key *)de__barena_push(&ar, sizeof a->apple, 16);
+    u32 count = 0;
+    de_result r = tmp ? de__auth_parse_jwks(&ar, jwks_json, tmp, DE__APPLE_KEYS_MAX, &count)
+                      : DE_ERR_OUT_OF_MEMORY;
+    if (r == DE_OK && count == 0)
+        r = DE_ERR_PARSE;
+    if (r == DE_OK) {
+        memcpy(a->apple, tmp, sizeof(de__apple_key) * count);
+        a->apple_count = count;
+        a->apple_fetched_at = now_s(a);
+    }
+    de__barena_reset(&ar);
+    if (r != DE_OK)
+        return DE_FAIL(r, "de_backend_auth_set_apple_keys: no usable RS256 key in the JWKS");
+    return DE_OK;
+}
+
+const char *de_backend_auth_deployment_id(const de_backend_auth *a) {
+    return a ? a->deployment : "";
+}

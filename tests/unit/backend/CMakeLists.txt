@@ -1,13 +1,17 @@
-# Unit tests of the backend service core (src/backend/, DENG-938, Disegno DBE-R1). One executable,
-# so CTest names are backend.<test>. The HTTP and server tests use the internal header
+# Unit tests of the backend service core (src/backend/, DENG-938, Disegno DBE-R1) and its
+# authentication (DENG-939, DBE-R2, DBE-R29, DBE-R40). One executable, so CTest names are
+# backend.<test>. The HTTP, server and auth tests use the internal header
 # src/backend/backend_internal.h; the server tests talk to a loopback socket from the same thread.
-# Skipped with the module (DE_WITH_BACKEND=OFF).
+# The auth tests sign Apple tokens with a test-only RSA key (auth_test_key.h) and device
+# challenges with Monocypher. Skipped with the module (DE_WITH_BACKEND=OFF).
 if(TARGET de_backend)
     de_add_test(NAME backend
-        SOURCES test_json.c test_http.c test_db.c test_server.c backend_test_client.c backend_test_client.h
+        SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
+                backend_test_client.c backend_test_client.h
+                auth_test_support.c auth_test_support.h auth_test_key.h
         LIBS de_backend de_test_support)
     if(TARGET test_backend)
         target_include_directories(test_backend PRIVATE "${DE_ROOT_DIR}/src")
-        target_link_libraries(test_backend PRIVATE de_tp_sqlite)
+        target_link_libraries(test_backend PRIVATE de_tp_sqlite de_tp_monocypher)
     endif()
 endif()

@@ -1,0 +1,840 @@
+/* de_backend authentication over a loopback socket (DENG-939, Disegno DBE-R2, DBE-R29, DBE-R40,
+ * DBE-R42). Apple tokens are signed at run time with a test RSA key (auth_test_key.h); the Apple
+ * JWKS and the Steam Web API are a fake fetch function; the clock is fixed.
+ *
+ * DBE-R2.AC1 apple_rejects_*        DBE-R2.AC2 steam_*            DBE-R2.AC4 device_linked_to_apple_*
+ * DBE-R2.AC5 provider_disabled_*    DBE-R2.AC6 same_credential_two_tenants_*
+ * DBE-R29.AC1 refresh_*             DBE-R40.AC3 token_of_another_deployment_* */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <monocypher.h>
+
+#include "auth_test_support.h"
+#include "de_test.h"
+
+#define T0 1700000100
+
+/* ---------- fakes ---------- */
+
+typedef struct fake_net {
+    i64 now;
+    u32 calls;
+    char last_url[8192];
+    u16 status;
+    char body[8192];
+    bool fail;
+} fake_net;
+
+static fake_net g_net;
+
+static i64 fake_clock(void *user) {
+    (void)user;
+    return g_net.now;
+}
+
+static de_result fake_fetch(const char *url, char *body, size_t cap, size_t *len, u16 *status,
+                            void *user) {
+    (void)user;
+    g_net.calls++;
+    snprintf(g_net.last_url, sizeof g_net.last_url, "%s", url);
+    if (g_net.fail)
+        return DE_FAIL(DE_ERR_NETWORK, "fake fetch: down");
+    const size_t n = strlen(g_net.body);
+    if (n > cap)
+        return DE_FAIL(DE_ERR_NETWORK, "fake fetch: too big");
+    memcpy(body, g_net.body, n);
+    *len = n;
+    *status = g_net.status;
+    return DE_OK;
+}
+
+static const u8 k_secret[32] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+static const char *const k_aud[] = {"com.example.game", "com.example.game.web"};
+
+typedef struct env {
+    de_backend_server *srv;
+    de_backend_auth *auth;
+    bt_resp r;
+} env;
+
+static void env_open(env *e, bool steam_key) {
+    memset(&g_net, 0, sizeof g_net);
+    g_net.now = T0;
+    g_net.status = 200;
+    de_backend_server_desc d = {0};
+    ASSERT_EQ(de_backend_server_create(&d, &e->srv), DE_OK);
+    de_backend_tenant_desc t = {0};
+    t.id = "cards";
+    ASSERT_EQ(de_backend_server_add_tenant(e->srv, &t), DE_OK);
+    t.id = "racer";
+    ASSERT_EQ(de_backend_server_add_tenant(e->srv, &t), DE_OK);
+    t.id = "quiet";
+    ASSERT_EQ(de_backend_server_add_tenant(e->srv, &t), DE_OK);
+    const de_backend_signing_key key = {"k1", k_secret, sizeof k_secret};
+    de_backend_auth_desc ad = {0};
+    ad.keys = &key;
+    ad.key_count = 1;
+    ad.clock = fake_clock;
+    ad.fetch = fake_fetch;
+    ad.steam_web_api_key = steam_key ? "SECRET KEY/1" : NULL;
+    ad.steam_api_base = "https://steam.test";
+    ad.apple_jwks_url = "https://apple.test/auth/keys";
+    ASSERT_EQ(de_backend_auth_create(e->srv, &ad, &e->auth), DE_OK);
+    const u32 all = DE_BACKEND_AUTH_APPLE | DE_BACKEND_AUTH_STEAM | DE_BACKEND_AUTH_DEVICE;
+    de_backend_auth_tenant_desc td = {0};
+    td.tenant = "cards";
+    td.providers = all;
+    td.apple_audiences = k_aud;
+    td.apple_audience_count = 2;
+    td.steam_app_id = 480;
+    td.steam_identity = "cards-backend";
+    ASSERT_EQ(de_backend_auth_set_tenant(e->auth, &td), DE_OK);
+    td.tenant = "racer";
+    td.apple_audience_count = 1;
+    td.steam_app_id = 0;
+    td.steam_identity = NULL;
+    ASSERT_EQ(de_backend_auth_set_tenant(e->auth, &td), DE_OK);
+    td.tenant = "quiet"; /* device only */
+    td.providers = DE_BACKEND_AUTH_DEVICE;
+    td.apple_audience_count = 0;
+    td.apple_audiences = NULL;
+    ASSERT_EQ(de_backend_auth_set_tenant(e->auth, &td), DE_OK);
+    ASSERT_EQ(de_backend_server_listen(e->srv), DE_OK);
+}
+
+static void env_close(env *e) {
+    de_backend_auth_destroy(e->auth);
+    de_backend_server_destroy(e->srv);
+    e->auth = NULL;
+    e->srv = NULL;
+}
+
+static void set_keys(env *e, const char *kid) {
+    char jwks[2048];
+    at_jwks(kid, jwks, sizeof jwks);
+    ASSERT_EQ(de_backend_auth_set_apple_keys(e->auth, de_str_from_cstr(jwks)), DE_OK);
+}
+
+static void apple_token(const char *kid, const char *alg, const char *aud, i64 exp,
+                        const char *sub, char *out, size_t cap) {
+    char hdr[128], pl[512];
+    snprintf(hdr, sizeof hdr, "{\"alg\":\"%s\",\"kid\":\"%s\"}", alg, kid);
+    snprintf(pl, sizeof pl,
+             "{\"iss\":\"https://appleid.apple.com\",\"aud\":\"%s\",\"exp\":%lld,\"iat\":%lld,"
+             "\"sub\":\"%s\",\"email_verified\":true}",
+             aud, (long long)exp, (long long)(T0 - 10), sub);
+    ASSERT_TRUE(at_make_jwt(hdr, pl, out, cap));
+}
+
+static void apple_body(const char *token, char *out, size_t cap) {
+    snprintf(out, cap, "{\"identity_token\":\"%s\"}", token);
+}
+
+/* Signs in with Apple; returns the status, the tokens in `access` / `refresh` (when given). */
+static int apple_sign_in(env *e, const char *tenant, const char *sub, char *access,
+                         char *refresh) {
+    char tok[2048], body[2200], path[64];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, sub, tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    snprintf(path, sizeof path, "/v1/%s/auth/apple", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, body, &e->r));
+    if (access)
+        at_str(e->r.body, "access_token", access, 512);
+    if (refresh)
+        at_str(e->r.body, "refresh_token", refresh, 128);
+    return e->r.status;
+}
+
+typedef struct device {
+    u8 sk[64];
+    u8 pk[32];
+} device;
+
+static void device_make(device *d, u8 seed_byte) {
+    u8 seed[32];
+    memset(seed, seed_byte, sizeof seed);
+    crypto_eddsa_key_pair(d->sk, d->pk, seed);
+}
+
+/* Challenge + signed device sign-in body (optionally with a bad signature). */
+static void device_body(env *e, const char *tenant, const device *d, bool corrupt, char *out,
+                        size_t cap, char challenge[64]) {
+    char path[64];
+    snprintf(path, sizeof path, "/v1/%s/auth/device/challenge", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, "{}", &e->r));
+    ASSERT_EQ(e->r.status, 200);
+    at_str(e->r.body, "challenge", challenge, 64);
+    ASSERT_GT(strlen(challenge), (size_t)0);
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s%s", DE_BACKEND_DEVICE_SIGN_PREFIX, challenge);
+    u8 sig[64];
+    crypto_eddsa_sign(sig, d->sk, (const u8 *)msg, strlen(msg));
+    if (corrupt)
+        sig[5] ^= 1;
+    char pk64[64], sig64[96];
+    de__b64url_encode(d->pk, 32, pk64);
+    de__b64url_encode(sig, 64, sig64);
+    snprintf(out, cap, "{\"public_key\":\"%s\",\"challenge\":\"%s\",\"signature\":\"%s\"}", pk64,
+             challenge, sig64);
+}
+
+static int device_sign_in(env *e, const char *tenant, const device *d, char *access,
+                          char *refresh) {
+    char body[512], ch[64], path[64];
+    device_body(e, tenant, d, false, body, sizeof body, ch);
+    snprintf(path, sizeof path, "/v1/%s/auth/device", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, body, &e->r));
+    if (access)
+        at_str(e->r.body, "access_token", access, 512);
+    if (refresh)
+        at_str(e->r.body, "refresh_token", refresh, 128);
+    return e->r.status;
+}
+
+static const char *code_of(const bt_resp *r, char *buf) {
+    return at_str(r->body, "code", buf, 64);
+}
+
+/* ---------- Apple (DBE-R2.AC1) ---------- */
+
+TEST(backend_auth, apple_sign_in_and_session) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    /* The openssl-signed token from auth_test_key.h (an independent signer). */
+    char body[2200];
+    apple_body(BT_OPENSSL_JWT, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    ASSERT_EQ(e.r.status, 200);
+    const i64 acc = at_int(e.r.body, "account_id");
+    EXPECT_GT(acc, (i64)0);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":true") != NULL);
+    EXPECT_EQ(at_int(e.r.body, "expires_in"), (i64)900);
+    EXPECT_EQ(at_int(e.r.body, "refresh_expires_in"), (i64)2592000);
+    char access[512], buf[64];
+    at_str(e.r.body, "access_token", access, sizeof access);
+    EXPECT_EQ(strncmp(access, "dea1.k1.", 8), 0);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    EXPECT_STREQ(at_str(e.r.body, "tenant", buf, sizeof buf), "cards");
+    /* Same Apple subject again: same account, not created. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":false") != NULL);
+    EXPECT_EQ(g_net.calls, 0u);
+    env_close(&e);
+}
+
+static void expect_apple_refused(env *e, const char *token, const char *reason) {
+    char body[4096], buf[64];
+    apple_body(token, body, sizeof body);
+    ASSERT_TRUE(at_request(e->srv, "POST", "/v1/cards/auth/apple", NULL, body, &e->r));
+    EXPECT_EQ(e->r.status, 401);
+    EXPECT_STREQ(code_of(&e->r, buf), "invalid_credential");
+    EXPECT_TRUE(strstr(e->r.body, reason) != NULL);
+    EXPECT_TRUE(strstr(e->r.body, "access_token") == NULL);
+}
+
+TEST(backend_auth, apple_rejects_expired_wrong_audience_and_tampered) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char tok[2048];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0, "sub.1", tok, sizeof tok);
+    expect_apple_refused(&e, tok, "expired");
+    apple_token("TESTKID1", "RS256", "com.other.app", T0 + 600, "sub.1", tok, sizeof tok);
+    expect_apple_refused(&e, tok, "wrong_audience");
+
+    /* A second audience of the tenant is accepted. */
+    apple_token("TESTKID1", "RS256", "com.example.game.web", T0 + 600, "sub.1", tok, sizeof tok);
+    char body[2200];
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    /* ...but not in racer, which lists only the first. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+
+    /* Tampered payload: swap in another subject and keep the signature. */
+    char other[2048];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "sub.2", other, sizeof other);
+    char *d1 = strchr(tok, '.'), *d2 = strrchr(tok, '.');
+    char *o1 = strchr(other, '.'), *o2 = strrchr(other, '.');
+    char mixed[4096];
+    snprintf(mixed, sizeof mixed, "%.*s%.*s%s", (int)(d1 - tok), tok, (int)(o2 - o1), o1, d2);
+    expect_apple_refused(&e, mixed, "bad_signature");
+
+    /* Tampered signature. */
+    char *sig = strrchr(tok, '.') + 10;
+    *sig = *sig == 'A' ? 'B' : 'A';
+    expect_apple_refused(&e, tok, "bad_signature");
+
+    /* alg none and HS256 are refused before any key use. */
+    apple_token("TESTKID1", "none", "com.example.game", T0 + 600, "sub.1", tok, sizeof tok);
+    expect_apple_refused(&e, tok, "bad_algorithm");
+    apple_token("TESTKID1", "HS256", "com.example.game", T0 + 600, "sub.1", tok, sizeof tok);
+    expect_apple_refused(&e, tok, "bad_algorithm");
+    expect_apple_refused(&e, "abc.def", "malformed");
+    expect_apple_refused(&e, "a.b.c.d", "malformed");
+
+    /* Wrong issuer. */
+    char hdr[] = "{\"alg\":\"RS256\",\"kid\":\"TESTKID1\"}";
+    char pl[256];
+    snprintf(pl, sizeof pl,
+             "{\"iss\":\"https://evil.test\",\"aud\":\"com.example.game\",\"exp\":%lld,"
+             "\"sub\":\"x\"}",
+             (long long)(T0 + 600));
+    ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
+    expect_apple_refused(&e, tok, "wrong_issuer");
+    /* aud as an array works. */
+    snprintf(pl, sizeof pl,
+             "{\"iss\":\"https://appleid.apple.com\",\"aud\":[\"x\",\"com.example.game\"],"
+             "\"exp\":%lld,\"sub\":\"arr\"}",
+             (long long)(T0 + 600));
+    ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
+TEST(backend_auth, apple_nonce_must_match) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char hdr[] = "{\"alg\":\"RS256\",\"kid\":\"TESTKID1\"}", pl[256], tok[2048], body[2400];
+    snprintf(pl, sizeof pl,
+             "{\"iss\":\"https://appleid.apple.com\",\"aud\":\"com.example.game\",\"exp\":%lld,"
+             "\"sub\":\"n1\",\"nonce\":\"abc\"}",
+             (long long)(T0 + 600));
+    ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"abd\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_TRUE(strstr(e.r.body, "nonce_mismatch") != NULL);
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"abc\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
+TEST(backend_auth, apple_fetches_keys_and_refetches_unknown_kid) {
+    env e = {0};
+    env_open(&e, true);
+    /* No keys yet and the fetch is down: 503. */
+    g_net.fail = true;
+    char tok[2048], body[2200], buf[64];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "s", tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_unavailable");
+    EXPECT_EQ(g_net.calls, 1u);
+
+    /* A minute later the fetch works and returns the key. */
+    g_net.fail = false;
+    g_net.now += 61;
+    at_jwks("TESTKID1", g_net.body, sizeof g_net.body);
+    apple_token("TESTKID1", "RS256", "com.example.game", g_net.now + 600, "s", tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_EQ(g_net.calls, 2u);
+    EXPECT_STREQ(g_net.last_url, "https://apple.test/auth/keys");
+
+    /* Apple rotates: a token with a new kid triggers one refetch, then succeeds. */
+    g_net.now += 61;
+    at_jwks("ROTATED2", g_net.body, sizeof g_net.body);
+    apple_token("ROTATED2", "RS256", "com.example.game", g_net.now + 600, "s", tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_EQ(g_net.calls, 3u);
+
+    /* An unknown kid right after is not refetched again (throttled) and is refused. */
+    apple_token("NOPE", "RS256", "com.example.game", g_net.now + 600, "s", tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_TRUE(strstr(e.r.body, "unknown_key") != NULL);
+    EXPECT_EQ(g_net.calls, 3u);
+    env_close(&e);
+}
+
+/* ---------- Steam (DBE-R2.AC2) ---------- */
+
+TEST(backend_auth, steam_ticket_is_verified_before_a_token) {
+    env e = {0};
+    env_open(&e, true);
+    snprintf(g_net.body, sizeof g_net.body,
+             "{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":\"76561197960287930\","
+             "\"ownersteamid\":\"76561197960287930\",\"vacbanned\":false,"
+             "\"publisherbanned\":false}}}");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL,
+                           "{\"ticket\":\"14000000ABCDEF\"}", &e.r));
+    ASSERT_EQ(e.r.status, 200);
+    EXPECT_EQ(g_net.calls, 1u);
+    EXPECT_STREQ(g_net.last_url,
+                 "https://steam.test/ISteamUserAuth/AuthenticateUserTicket/v1/"
+                 "?key=SECRET%20KEY%2F1&appid=480&ticket=14000000ABCDEF&identity=cards-backend");
+    const i64 acc = at_int(e.r.body, "account_id");
+    EXPECT_GT(acc, (i64)0);
+    /* The Web API key is never in a response. */
+    EXPECT_TRUE(strstr(e.r.body, "SECRET") == NULL);
+    env_close(&e);
+}
+
+TEST(backend_auth, steam_refusals) {
+    env e = {0};
+    env_open(&e, true);
+    char buf[64];
+    const char *req = "{\"ticket\":\"00ff\"}";
+    snprintf(g_net.body, sizeof g_net.body,
+             "{\"response\":{\"error\":{\"errorcode\":101,\"errordesc\":\"Invalid ticket\"}}}");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, req, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+
+    snprintf(g_net.body, sizeof g_net.body,
+             "{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":\"1\","
+             "\"publisherbanned\":true}}}");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, req, &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_banned");
+
+    g_net.status = 500;
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, req, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_unavailable");
+    g_net.status = 200;
+    g_net.fail = true;
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, req, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    g_net.fail = false;
+
+    /* Bad tickets never reach the network. */
+    const u32 calls = g_net.calls;
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, "{\"ticket\":\"abc\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL,
+                           "{\"ticket\":\"zz&key=x\"}", &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    EXPECT_EQ(g_net.calls, calls);
+
+    /* racer has Steam on but no app id: not configured. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/steam", NULL, req, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    env_close(&e);
+}
+
+TEST(backend_auth, steam_without_web_api_key_is_unavailable) {
+    env e = {0};
+    env_open(&e, false);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, "{\"ticket\":\"00ff\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_EQ(g_net.calls, 0u);
+    env_close(&e);
+}
+
+/* ---------- Device ---------- */
+
+TEST(backend_auth, device_challenge_is_single_use) {
+    env e = {0};
+    env_open(&e, true);
+    device d;
+    device_make(&d, 7);
+    char body[512], ch[64], buf[64];
+    device_body(&e, "cards", &d, true, body, sizeof body, ch);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+
+    device_body(&e, "cards", &d, false, body, sizeof body, ch);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401); /* replay */
+
+    /* An expired challenge is refused. */
+    device_body(&e, "cards", &d, false, body, sizeof body, ch);
+    g_net.now += 121;
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, "{\"public_key\":1}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    env_close(&e);
+}
+
+/* ---------- Tenants and accounts (DBE-R2.AC5, AC6, AC4; DBE-R40; DBE-R42) ---------- */
+
+TEST(backend_auth, provider_disabled_in_tenant_is_typed_error) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char buf[64];
+    EXPECT_EQ(apple_sign_in(&e, "quiet", "q", NULL, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_disabled");
+    EXPECT_TRUE(strstr(e.r.body, "\"details\":{\"provider\":\"apple\"}") != NULL);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/quiet/auth/steam", NULL, "{\"ticket\":\"00\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    EXPECT_TRUE(strstr(e.r.body, "\"provider\":\"steam\"") != NULL);
+    EXPECT_EQ(g_net.calls, 0u);
+    /* Turning a provider off later takes effect at once. */
+    de_backend_auth_tenant_desc td = {0};
+    td.tenant = "cards";
+    td.providers = DE_BACKEND_AUTH_STEAM;
+    ASSERT_EQ(de_backend_auth_set_tenant(e.auth, &td), DE_OK);
+    device d;
+    device_make(&d, 3);
+    char ch[64];
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device/challenge", NULL, "{}", &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    (void)ch;
+    env_close(&e);
+}
+
+TEST(backend_auth, same_credential_two_tenants_same_account) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    device d;
+    device_make(&d, 9);
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, NULL, NULL), 200);
+    const i64 a1 = at_int(e.r.body, "account_id");
+    ASSERT_EQ(device_sign_in(&e, "quiet", &d, NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), a1);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":false") != NULL);
+    ASSERT_EQ(apple_sign_in(&e, "cards", "apple.1", NULL, NULL), 200);
+    const i64 a2 = at_int(e.r.body, "account_id");
+    ASSERT_EQ(apple_sign_in(&e, "racer", "apple.1", NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), a2);
+    EXPECT_NE(a1, a2);
+
+    /* The account is recorded in both tenants. */
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e.srv),
+                                    "SELECT COUNT(*) FROM account_tenant WHERE account_id = ?",
+                                    &st),
+              DE_OK);
+    ASSERT_EQ(de_backend_stmt_bind_i64(st, 1, a2), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    EXPECT_EQ(de_backend_stmt_column_i64(st, 0), (i64)2);
+    de_backend_stmt_finalize(st);
+    env_close(&e);
+}
+
+TEST(backend_auth, device_linked_to_apple_keeps_account_everywhere) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    device d;
+    device_make(&d, 11);
+    char access[512], buf[64];
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, NULL), 200);
+    const i64 acc = at_int(e.r.body, "account_id");
+
+    /* Link Apple to the device account (account scope; cards' Apple config applies). */
+    char tok[2048], body[2400];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.link", tok, sizeof tok);
+    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
+    EXPECT_EQ(e.r.status, 201);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
+    EXPECT_EQ(e.r.status, 200); /* already linked */
+
+    /* Apple sign-in in another tenant reaches the same account: its profile and history, which
+     * hang off the account id, follow it. */
+    ASSERT_EQ(apple_sign_in(&e, "racer", "apple.link", NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":false") != NULL);
+    ASSERT_EQ(device_sign_in(&e, "quiet", &d, NULL, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
+
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"provider\":\"device\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"provider\":\"apple\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "apple.link") == NULL); /* subjects are not listed */
+
+    /* Another account cannot take the Apple credential (merge is DBE-R42 work). */
+    device other;
+    device_make(&other, 12);
+    char access2[512];
+    ASSERT_EQ(device_sign_in(&e, "cards", &other, access2, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access2, body, &e.r));
+    EXPECT_EQ(e.r.status, 409);
+    EXPECT_STREQ(code_of(&e.r, buf), "credential_in_use");
+    env_close(&e);
+}
+
+TEST(backend_auth, unlink_keeps_the_last_credential) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    device d;
+    device_make(&d, 21);
+    char access[512], buf[64], path[64];
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", access, NULL, &e.r));
+    const i64 dev_id = at_int(e.r.body, "id");
+    snprintf(path, sizeof path, "/v1/account/credentials/%lld", (long long)dev_id);
+    ASSERT_TRUE(at_request(e.srv, "DELETE", path, access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 409);
+    EXPECT_STREQ(code_of(&e.r, buf), "last_credential");
+
+    char tok[2048], body[2400];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.u", tok, sizeof tok);
+    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
+    ASSERT_EQ(e.r.status, 201);
+    ASSERT_TRUE(at_request(e.srv, "DELETE", path, access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 204);
+    ASSERT_TRUE(at_request(e.srv, "DELETE", path, access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    ASSERT_TRUE(at_request(e.srv, "DELETE", "/v1/account/credentials/abc", access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    /* The device key now makes a new account. */
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, NULL, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"created\":true") != NULL);
+    env_close(&e);
+}
+
+/* ---------- Tokens (DBE-R29, DBE §8) ---------- */
+
+TEST(backend_auth, refresh_rotates_and_reuse_revokes_family) {
+    env e = {0};
+    env_open(&e, true);
+    device d;
+    device_make(&d, 31);
+    char access[512], refresh[128], body[256], buf[64];
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, refresh), 200);
+    EXPECT_EQ(strncmp(refresh, "der1_", 5), 0);
+
+    snprintf(body, sizeof body, "{\"refresh_token\":\"%s\"}", refresh);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/refresh", NULL, body, &e.r));
+    ASSERT_EQ(e.r.status, 200);
+    char access2[512], refresh2[128];
+    at_str(e.r.body, "access_token", access2, sizeof access2);
+    at_str(e.r.body, "refresh_token", refresh2, sizeof refresh2);
+    EXPECT_FALSE(strcmp(refresh, refresh2) == 0);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access2, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+
+    /* The old refresh token again: reuse, the family is revoked. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/refresh", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "refresh_token_reused");
+    snprintf(body, sizeof body, "{\"refresh_token\":\"%s\"}", refresh2);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/refresh", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "token_revoked");
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access2, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "token_revoked");
+
+    /* A fresh sign-in still works (a new family). */
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, refresh), 200);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/refresh", NULL,
+                           "{\"refresh_token\":\"der1_unknown\"}", &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_refresh_token");
+    /* A refresh token is bound to its tenant. */
+    snprintf(body, sizeof body, "{\"refresh_token\":\"%s\"}", refresh);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/refresh", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "tenant_mismatch");
+    /* After 30 days it is expired. */
+    g_net.now += 2592000;
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/refresh", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_refresh_token");
+    env_close(&e);
+}
+
+TEST(backend_auth, access_token_scope_expiry_and_logout) {
+    env e = {0};
+    env_open(&e, true);
+    device d;
+    device_make(&d, 41);
+    char access[512], buf[64];
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, NULL), 200);
+
+    /* One tenant per access token; account routes accept any tenant's token. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/racer/auth/session", access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "tenant_mismatch");
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/account/credentials", access, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+
+    /* Missing, malformed and tampered tokens. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", NULL, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "unauthenticated");
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", "dea1.k1.x.y", NULL, &e.r));
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_access_token");
+    char bad[512];
+    snprintf(bad, sizeof bad, "%s", access);
+    char *p = strchr(bad + 8, '.') - 3;
+    *p = *p == 'A' ? 'B' : 'A';
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", bad, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_access_token");
+
+    /* Admin routes stay closed. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_admin/anything", access, NULL, &e.r));
+    EXPECT_NE(e.r.status, 200);
+
+    /* Expiry after 15 minutes. */
+    g_net.now += 900;
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access, NULL, &e.r));
+    EXPECT_STREQ(code_of(&e.r, buf), "token_expired");
+
+    /* Logout revokes the family. */
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, NULL), 200);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/logout", access, "{}", &e.r));
+    EXPECT_EQ(e.r.status, 204);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/cards/auth/session", access, NULL, &e.r));
+    EXPECT_STREQ(code_of(&e.r, buf), "token_revoked");
+    env_close(&e);
+}
+
+TEST(backend_auth, token_of_another_deployment_is_refused) {
+    env a = {0}, b = {0};
+    env_open(&a, true);
+    device d;
+    device_make(&d, 51);
+    char access[512], buf[64];
+    ASSERT_EQ(device_sign_in(&a, "cards", &d, access, NULL), 200);
+    const char *dep_a = de_backend_auth_deployment_id(a.auth);
+    EXPECT_EQ(strlen(dep_a), (size_t)32);
+    /* Same signing key, different deployment database. */
+    de_backend_server *srv_a = a.srv;
+    de_backend_auth *auth_a = a.auth;
+    env_open(&b, true);
+    EXPECT_FALSE(strcmp(dep_a, de_backend_auth_deployment_id(b.auth)) == 0);
+    ASSERT_TRUE(at_request(b.srv, "GET", "/v1/cards/auth/session", access, NULL, &b.r));
+    EXPECT_EQ(b.r.status, 401);
+    EXPECT_STREQ(code_of(&b.r, buf), "invalid_access_token");
+    env_close(&b);
+    a.srv = srv_a;
+    a.auth = auth_a;
+    env_close(&a);
+}
+
+TEST(backend_auth, deployment_id_survives_restart) {
+    /* In the working directory (the build tree under CTest); removed at both ends. */
+    const char *path = "de_backend_auth_restart_test.db";
+    remove(path);
+    char first[40] = {0};
+    for (int round = 0; round < 2; ++round) {
+        de_backend_server_desc d = {0};
+        d.db_path = path;
+        de_backend_server *srv = NULL;
+        ASSERT_EQ(de_backend_server_create(&d, &srv), DE_OK);
+        const de_backend_signing_key key = {"k1", k_secret, sizeof k_secret};
+        de_backend_auth_desc ad = {0};
+        ad.keys = &key;
+        ad.key_count = 1;
+        de_backend_auth *auth = NULL;
+        ASSERT_EQ(de_backend_auth_create(srv, &ad, &auth), DE_OK);
+        if (round == 0)
+            snprintf(first, sizeof first, "%s", de_backend_auth_deployment_id(auth));
+        else
+            EXPECT_STREQ(de_backend_auth_deployment_id(auth), first);
+        de_backend_auth_destroy(auth);
+        de_backend_server_destroy(srv);
+    }
+    remove(path);
+}
+
+TEST(backend_auth, create_validates) {
+    de_backend_server_desc d = {0};
+    de_backend_server *srv = NULL;
+    ASSERT_EQ(de_backend_server_create(&d, &srv), DE_OK);
+    de_backend_auth *auth = NULL;
+    de_backend_auth_desc ad = {0};
+    EXPECT_EQ(de_backend_auth_create(srv, &ad, &auth), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    const u8 short_secret[16] = {0};
+    de_backend_signing_key key = {"k1", short_secret, sizeof short_secret};
+    ad.keys = &key;
+    ad.key_count = 1;
+    EXPECT_EQ(de_backend_auth_create(srv, &ad, &auth), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    key.secret = k_secret;
+    key.secret_len = sizeof k_secret;
+    key.kid = "bad kid";
+    EXPECT_EQ(de_backend_auth_create(srv, &ad, &auth), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    key.kid = "k1";
+    ASSERT_EQ(de_backend_auth_create(srv, &ad, &auth), DE_OK);
+    de_backend_auth *second = NULL;
+    EXPECT_NE(de_backend_auth_create(srv, &ad, &second), DE_OK); /* one hook per server */
+    de_error_clear();
+    EXPECT_EQ(de_backend_auth_set_apple_keys(auth, DE_STR("{\"keys\":[]}")), DE_ERR_PARSE);
+    de_error_clear();
+    de_backend_auth_tenant_desc td = {0};
+    td.tenant = "cards";
+    td.providers = 1u << 7;
+    EXPECT_EQ(de_backend_auth_set_tenant(auth, &td), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    de_backend_auth_destroy(auth);
+    de_backend_server_destroy(srv);
+}
+
+/* ---------- Parsers ---------- */
+
+TEST(backend_auth, jwks_parser_keeps_only_rs256_signing_keys) {
+    de__barena ar;
+    de__barena_init(&ar, de_heap_allocator(), 1u << 20, de__backend_tag());
+    static de__apple_key keys[DE__APPLE_KEYS_MAX];
+    char jwks[4096];
+    snprintf(jwks, sizeof jwks,
+             "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"e\",\"crv\":\"P-256\"},"
+             "{\"kty\":\"RSA\",\"kid\":\"enc\",\"use\":\"enc\",\"n\":\"%s\",\"e\":\"AQAB\"},"
+             "{\"kty\":\"RSA\",\"kid\":\"small\",\"n\":\"AQAB\",\"e\":\"AQAB\"},"
+             "{\"kty\":\"RSA\",\"kid\":\"ps\",\"alg\":\"PS256\",\"n\":\"%s\",\"e\":\"AQAB\"},"
+             "{\"kty\":\"RSA\",\"kid\":\"good\",\"n\":\"%s\",\"e\":\"AQAB\"}]}",
+             BT_RSA_N_B64, BT_RSA_N_B64, BT_RSA_N_B64);
+    u32 count = 0;
+    ASSERT_EQ(de__auth_parse_jwks(&ar, de_str_from_cstr(jwks), keys, DE__APPLE_KEYS_MAX, &count),
+              DE_OK);
+    ASSERT_EQ(count, 1u);
+    EXPECT_STREQ(keys[0].kid, "good");
+    EXPECT_EQ(keys[0].n_len, 256u);
+    EXPECT_MEMEQ(keys[0].n, at_rsa_key()->n, 256);
+    EXPECT_EQ(de__auth_parse_jwks(&ar, DE_STR("[]"), keys, 4, &count), DE_ERR_PARSE);
+    EXPECT_EQ(de__auth_parse_jwks(&ar, DE_STR("{\"keys\":1"), keys, 4, &count), DE_ERR_PARSE);
+    de__barena_reset(&ar);
+}
+
+TEST(backend_auth, steam_reply_parser) {
+    de__barena ar;
+    de__barena_init(&ar, de_heap_allocator(), 1u << 20, de__backend_tag());
+    char id[24];
+    bool banned = true;
+    EXPECT_TRUE(de__auth_parse_steam_reply(
+                    &ar,
+                    DE_STR("{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":"
+                           "\"76561197960287930\",\"publisherbanned\":false}}}"),
+                    id, &banned) == NULL);
+    EXPECT_STREQ(id, "76561197960287930");
+    EXPECT_FALSE(banned);
+    EXPECT_TRUE(de__auth_parse_steam_reply(
+                    &ar, DE_STR("{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":\"7a\"}}}"),
+                    id, &banned) != NULL);
+    EXPECT_TRUE(de__auth_parse_steam_reply(
+                    &ar, DE_STR("{\"response\":{\"params\":{\"result\":\"NO\",\"steamid\":\"7\"}}}"),
+                    id, &banned) != NULL);
+    EXPECT_TRUE(de__auth_parse_steam_reply(&ar, DE_STR("nope"), id, &banned) != NULL);
+    de__barena_reset(&ar);
+}

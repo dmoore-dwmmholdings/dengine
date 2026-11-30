@@ -283,6 +283,9 @@ typedef struct de_backend_route_desc {
     /** Tenant scope only: the one tenant this route serves; NULL = every tenant. A tenant's own
      * route wins over a shared route of the same shape. */
     const char *tenant;
+    /** Run the handler without calling the auth hook (sign-in and refresh routes). Not for the
+     * admin scope. */
+    bool skip_auth;
 } de_backend_route_desc;
 
 /** Adds a route. A second route with the same method, scope, tenant and shape is
@@ -295,6 +298,13 @@ typedef struct de_backend_tenant_desc {
     u32 max_body_bytes; /**< default body limit of this tenant's routes; 0 = the server's */
     void *user;         /**< returned by de_backend_request_tenant_user() */
 } de_backend_tenant_desc;
+
+/**
+ * Sets (or with `fn` NULL clears) the auth hook after creation; de_backend_auth_create() uses it.
+ * DE_ERR_ALREADY_EXISTS when a hook is already set.
+ */
+DE_API de_result de_backend_server_set_auth(de_backend_server *srv, de_backend_auth_fn fn,
+                                            void *user);
 
 /** Registers a tenant (and records it in the de_tenant table). Unknown tenants get 404. */
 DE_API de_result de_backend_server_add_tenant(de_backend_server *srv,
@@ -360,6 +370,126 @@ DE_API void de_backend_respond_error(de_backend_response *resp, u16 status, cons
  */
 DE_API de_result de_backend_response_header(de_backend_response *resp, const char *name,
                                             const char *value);
+
+/* ---------- Authentication (DENG-939, Disegno DBE-R2) ---------- */
+
+/*
+ * de_backend_auth adds sign-in to a server: Sign in with Apple identity tokens, Steam session
+ * tickets and device keys, each linked to one deployment account (DBE-R40), with the server's
+ * own tokens (DBE §8): a 15-minute access token scoped to one tenant and one account, and a
+ * 30-day refresh token that rotates on use. Reusing a rotated refresh token revokes its whole
+ * family (DBE-R29.AC1).
+ *
+ * Routes (tenant routes exist for every tenant; a tenant's auth config chooses its providers):
+ *   POST /v1/{tenant}/auth/apple             {"identity_token", "nonce"?}       no token needed
+ *   POST /v1/{tenant}/auth/steam             {"ticket"}  (hex)                  no token needed
+ *   POST /v1/{tenant}/auth/device/challenge  {}  -> {"challenge","expires_in"}  no token needed
+ *   POST /v1/{tenant}/auth/device            {"public_key","challenge","signature"}
+ *   POST /v1/{tenant}/auth/refresh           {"refresh_token"}                  no token needed
+ *   POST /v1/{tenant}/auth/logout            revokes the caller's token family
+ *   GET  /v1/{tenant}/auth/session           {"account_id","tenant","expires_at"}
+ *   GET  /v1/account/credentials             the account's linked providers
+ *   POST /v1/account/credentials             {"provider", ...that provider's sign-in fields}
+ *   DELETE /v1/account/credentials/{id}      unlinks one (never the last)
+ * A sign-in answers 200 {"account_id","created","access_token","token_type":"Bearer",
+ * "expires_in","refresh_token","refresh_expires_in"}.
+ *
+ * Every other non-public route then needs `Authorization: Bearer <access token>` for the request's
+ * tenant (account routes take a token of any tenant). Admin routes get 403 until operator roles
+ * exist. Error codes: invalid_request, provider_disabled (403), invalid_credential (401),
+ * provider_unavailable (503), provider_banned (403), unauthenticated, invalid_access_token,
+ * token_expired, tenant_mismatch, token_revoked, invalid_refresh_token, refresh_token_reused (all
+ * 401), credential_in_use and last_credential (409).
+ *
+ * Device keys are Monocypher EdDSA keys (BLAKE2b, crypto_eddsa_*). The device signs the bytes
+ * DE_BACKEND_DEVICE_SIGN_PREFIX followed by the challenge string.
+ */
+
+typedef struct de_backend_auth de_backend_auth;
+
+typedef enum de_backend_auth_provider {
+    DE_BACKEND_AUTH_APPLE = 1u << 0,
+    DE_BACKEND_AUTH_STEAM = 1u << 1,
+    DE_BACKEND_AUTH_DEVICE = 1u << 2
+} de_backend_auth_provider;
+
+#define DE_BACKEND_DEVICE_SIGN_PREFIX "de_backend-device-v1:"
+/** Largest reply body a fetch function may return. */
+#define DE_BACKEND_FETCH_MAX 65536u
+
+/**
+ * An HTTPS GET done by the deployment (the service has no TLS client of its own). Writes up to
+ * `cap` bytes of the reply body to `body`, its length to `*body_len` and the HTTP status to
+ * `*status`. Returns DE_OK when a reply arrived (any status), an error when none did. The Steam URL
+ * holds the publisher Web API key in its query: never log the URL. Called on the poll thread.
+ */
+typedef de_result (*de_backend_fetch_fn)(const char *url, char *body, size_t cap,
+                                         size_t *body_len, u16 *status, void *user);
+
+/** Wall clock in Unix seconds. */
+typedef i64 (*de_backend_clock_fn)(void *user);
+
+/** A token signing key. The first key of the list signs; every key verifies, so a new key goes
+ * first and the old one stays until its tokens expire (rotation without downtime, DBE-R29). */
+typedef struct de_backend_signing_key {
+    const char *kid;   /**< `^[A-Za-z0-9_-]{1,32}$` */
+    const u8 *secret;  /**< 32 to 64 random bytes; copied, never logged */
+    u32 secret_len;
+} de_backend_signing_key;
+
+typedef struct de_backend_auth_desc {
+    const de_backend_signing_key *keys; /**< at least one; at most 8 */
+    u32 key_count;
+    u32 access_ttl_s;  /**< 0 = 900 (15 minutes) */
+    u32 refresh_ttl_s; /**< 0 = 2592000 (30 days) */
+    de_backend_clock_fn clock; /**< NULL = time() */
+    void *clock_user;
+    de_backend_fetch_fn fetch; /**< NULL: Apple needs preloaded keys and Steam is unavailable */
+    void *fetch_user;
+    const char *apple_jwks_url;    /**< NULL = "https://appleid.apple.com/auth/keys" */
+    u32 apple_keys_ttl_s;          /**< refetch the JWKS after this; 0 = 86400 */
+    const char *steam_web_api_key; /**< the publisher key; NULL = Steam is unavailable */
+    const char *steam_api_base;    /**< NULL = "https://partner.steam-api.com" */
+} de_backend_auth_desc;
+
+/**
+ * Adds authentication to `srv`: applies the "auth" schema, registers the routes above and sets the
+ * server's auth hook (DE_ERR_ALREADY_EXISTS when one is set). Destroy it before the server.
+ */
+DE_API de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_desc *desc,
+                                        de_backend_auth **out);
+DE_API void de_backend_auth_destroy(de_backend_auth *auth);
+
+/** One tenant's sign-in config (DBE-R2.AC5). A tenant with no config accepts no provider. */
+typedef struct de_backend_auth_tenant_desc {
+    const char *tenant;                  /**< a tenant added with de_backend_server_add_tenant */
+    u32 providers;                       /**< de_backend_auth_provider bits */
+    const char *const *apple_audiences;  /**< accepted `aud` values (bundle or services ids) */
+    u32 apple_audience_count;
+    u32 steam_app_id;
+    const char *steam_identity; /**< the ticket's identity string, or NULL when none was set */
+} de_backend_auth_tenant_desc;
+
+/** Sets (or replaces) a tenant's config. */
+DE_API de_result de_backend_auth_set_tenant(de_backend_auth *auth,
+                                            const de_backend_auth_tenant_desc *desc);
+
+/** Loads Apple's public keys from a JWKS document (instead of, or before, fetching them). */
+DE_API de_result de_backend_auth_set_apple_keys(de_backend_auth *auth, de_str jwks_json);
+
+/** The deployment id that every token carries (32 hex digits, made on first start). */
+DE_API const char *de_backend_auth_deployment_id(const de_backend_auth *auth);
+
+/** Who made an authenticated request. */
+typedef struct de_backend_principal {
+    i64 account_id;
+    de_str tenant;   /**< the token's tenant */
+    i64 family_id;   /**< the refresh-token family the access token belongs to */
+    i64 expires_at;  /**< Unix seconds */
+} de_backend_principal;
+
+/** True and `*out` filled when the request carried a valid access token. */
+DE_API bool de_backend_auth_principal(const de_backend_request *req, de_backend_principal *out);
 
 DE_EXTERN_C_END
 #endif /* DE_BACKEND_H */

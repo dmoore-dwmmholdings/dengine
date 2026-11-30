@@ -148,6 +148,90 @@ int de__bs_poll(de__bpoll *fds, u32 count, int timeout_ms);
 /* Blocking connect to a numeric address (tests); the socket is non-blocking afterwards. */
 de_result de__bs_connect(const char *addr, u16 port, de__bsock *out);
 
+/* ---------- Crypto (crypto.c, DENG-939) ---------- */
+
+typedef struct de__sha256_ctx {
+    u32 h[8];
+    u64 total;
+    u8 buf[64];
+    u32 fill;
+} de__sha256_ctx;
+
+void de__sha256_init(de__sha256_ctx *s);
+void de__sha256_update(de__sha256_ctx *s, const void *data, size_t n);
+void de__sha256_final(de__sha256_ctx *s, u8 out[32]);
+void de__sha256(const void *data, size_t n, u8 out[32]);
+void de__hmac_sha256(const void *key, size_t key_len, const void *msg, size_t msg_len,
+                     u8 out[32]);
+bool de__ct_equal(const void *a, const void *b, size_t n);
+/* base64url without padding. encode writes a NUL after the text; `out` holds
+ * de__b64url_encoded_len(n) + 1 bytes. decode refuses padding, other alphabets and non-zero
+ * trailing bits. */
+size_t de__b64url_encoded_len(size_t n);
+size_t de__b64url_encode(const void *data, size_t n, char *out);
+bool de__b64url_decode(de_str in, u8 *out, size_t cap, size_t *out_len);
+de_result de__backend_random(void *out, size_t bytes);
+
+#define DE__RSA_MIN_BYTES 256u /* 2048-bit keys at least */
+#define DE__RSA_MAX_BYTES 512u /* 4096-bit keys at most */
+/* out = base^exp mod mod, all big-endian; base and out are mod_len bytes. False on a bad modulus
+ * (even, zero top byte, too long) or base >= mod. */
+bool de__rsa_modexp(const u8 *mod, size_t mod_len, const u8 *exp, size_t exp_len, const u8 *base,
+                    u8 *out);
+/* RSASSA-PKCS1-v1_5 with SHA-256 (RS256). */
+bool de__rsa_pkcs1_sha256_verify(const u8 *mod, size_t mod_len, const u8 *exp, size_t exp_len,
+                                 const u8 *sig, size_t sig_len, const u8 hash[32]);
+
+/* ---------- Server hooks for auth (server.c) ---------- */
+
+/* Per-request slot for the auth module's principal; cleared before every request. */
+void de__backend_request_set_auth(de_backend_request *req, void *principal);
+void *de__backend_request_auth(const de_backend_request *req);
+de__barena *de__backend_request_arena(de_backend_request *req);
+const de_allocator *de__backend_server_alloc(const de_backend_server *srv);
+
+/* ---------- Auth parsers (auth.c), exposed for unit tests and the fuzz target ---------- */
+
+typedef struct de__apple_key {
+    char kid[64];
+    u8 n[DE__RSA_MAX_BYTES];
+    u32 n_len;
+    u8 e[8];
+    u32 e_len;
+} de__apple_key;
+
+#define DE__APPLE_KEYS_MAX 16u
+
+/* Parses a JWKS document; keeps RSA "sig" keys with alg RS256 (or no alg). Returns the number
+ * kept in `*count`; DE_ERR_PARSE when the document is not a JWKS. */
+de_result de__auth_parse_jwks(de__barena *arena, de_str jwks, de__apple_key *keys, u32 cap,
+                              u32 *count);
+
+typedef struct de__apple_check {
+    const de__apple_key *keys;
+    u32 key_count;
+    const char *const *audiences;
+    u32 audience_count;
+    i64 now;
+    de_str nonce; /* {NULL,0}: not checked */
+} de__apple_check;
+
+typedef struct de__apple_claims {
+    de_str sub;
+    i64 exp;
+    bool unknown_kid; /* the signature's key id is not in `keys` (refetch the JWKS) */
+} de__apple_claims;
+
+/* Verifies an Apple identity token. On failure returns a static reason such as "expired",
+ * "bad_signature", "wrong_audience"; NULL on success with `out` filled (strings in `arena`). */
+const char *de__auth_verify_apple(de__barena *arena, de_str token, const de__apple_check *chk,
+                                  de__apple_claims *out);
+
+/* Parses a Steam Web API AuthenticateUserTicket reply. Returns NULL and the steamid (17 digits
+ * at most, NUL-terminated) on result OK; else a static reason. `*banned` tells publisher bans. */
+const char *de__auth_parse_steam_reply(de__barena *arena, de_str body, char steamid[24],
+                                       bool *banned);
+
 /* ---------- Database ---------- */
 
 /* Core schema of the server (component "core"). */
