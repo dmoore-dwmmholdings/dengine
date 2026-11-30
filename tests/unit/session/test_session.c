@@ -6,8 +6,18 @@
  * DBE-R16.AC3 idle_sessions_memory_budget
  * DBE-R17.AC1 abi_major_mismatch_refused, shared_bad_abi_refused
  * DBE-R17.AC2 snapshot_restore_same_views
+ * Host services (DENG-953):
+ * DBE-R18.AC1 capture_has_no_state_or_seed
+ * DBE-R19.AC1 commitment_matches_revealed_seed
+ * DBE-R19.AC2 log_replays_to_final_hash
+ * DBE-R20.AC2 crash_cut_log_replays_to_last_action, file_log_survives_without_end
+ * DBE-R21.AC1 reconnect_in_grace_resumes_same_view, bot_hands_seat_back
+ * DBE-R21.AC2 expired_timer_applies_default_once
  * also: single-use and expiring tickets, rule rejections, seat cap, hidden views, reconnects,
  * abandonment, the finished-game report and LAN mode. */
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS /* fopen: reads back the file-sink log */
+#endif
 #include <string.h>
 
 #include <dengine/de_memory.h>
@@ -48,28 +58,72 @@ typedef struct reported {
     i32 scores[DE_SESSION_SEATS_MAX];
 } reported;
 
+typedef struct reported_hashes {
+    u8 seed[DE_SESSION_SEED_BYTES], commitment[DE_SESSION_HASH_BYTES];
+    u8 final_hash[DE_SESSION_HASH_BYTES];
+} reported_hashes;
+
+/* An in-memory input log: every record of every session, in order. */
+typedef struct mem_log {
+    u8 data[16384];
+    u32 size, records;
+    u32 fail_at; /* refuse record number fail_at (1-based); 0 = never */
+} mem_log;
+
 typedef struct fx {
     de_session_host *host;
     de_session_loopback *lb;
     de_session_plugin *plugin;
     reported rep;
+    reported_hashes hashes;
+    mem_log log;
 } fx;
+
+static u8 g_commitment[DE_SESSION_HASH_BYTES]; /* from the last WELCOME */
+
+static de_result mem_log_write(void *user, u32 session_id, const void *record, u32 size) {
+    mem_log *l = (mem_log *)user;
+    (void)session_id;
+    if (++l->records == l->fail_at || l->size + size > sizeof l->data)
+        return DE_ERR_IO;
+    memcpy(l->data + l->size, record, size);
+    l->size += size;
+    return DE_OK;
+}
+
+static i64 fixed_clock(void *user) {
+    (void)user;
+    return 1700000000000;
+}
 
 static const u8 k_seed[DE_SESSION_SEED_BYTES] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
                                                  12, 13, 14, 15, 16, 17};
 
 static void on_report(void *user, const de_session_report *r) {
-    reported *rep = (reported *)user;
+    fx *f = (fx *)user;
+    reported *rep = &f->rep;
     rep->count++;
     rep->session_id = r->session_id;
     rep->seats = r->seats;
     rep->actions = r->actions;
     rep->reason = r->reason;
+    reported_hashes *h = &f->hashes;
+    memcpy(h->seed, r->seed, sizeof h->seed);
+    memcpy(h->commitment, r->commitment, sizeof h->commitment);
+    memcpy(h->final_hash, r->final_state_hash, sizeof h->final_hash);
     for (u32 i = 0; i < r->seats && i < DE_SESSION_SEATS_MAX; ++i)
         rep->scores[i] = r->scores[i];
 }
 
-static void fx_open(fx *f, de_session_mode mode, u32 max_seats, const de_allocator *alloc) {
+/* Host options of the DENG-953 services; zero = the plain host. */
+typedef struct fx_opts {
+    bool log;
+    de_session_grace_policy grace;
+    u32 bot_level;
+} fx_opts;
+
+static void fx_open_with(fx *f, de_session_mode mode, u32 max_seats, const de_allocator *alloc,
+                         const fx_opts *o) {
     memset(f, 0, sizeof *f);
     de_session_transport t;
     ASSERT_EQ(de_session_loopback_create(alloc, &f->lb, &t), DE_OK);
@@ -77,13 +131,24 @@ static void fx_open(fx *f, de_session_mode mode, u32 max_seats, const de_allocat
                               .mode = mode,
                               .transport = t,
                               .report = on_report,
-                              .report_user = &f->rep,
+                              .report_user = f,
                               .max_seats = max_seats,
                               .grace_ms = 5000,
                               .ticket_ttl_ms = 1000};
+    if (o) {
+        d.log = o->log ? mem_log_write : NULL;
+        d.log_user = &f->log;
+        d.grace_policy = o->grace;
+        d.bot_level = o->bot_level;
+        d.clock = fixed_clock;
+    }
     ASSERT_EQ(de_session_host_create(&d, &f->host), DE_OK);
     de_session_loopback_bind(f->lb, f->host);
     ASSERT_EQ(de_session_plugin_from_entry(count21_plugin_entry, alloc, &f->plugin), DE_OK);
+}
+
+static void fx_open(fx *f, de_session_mode mode, u32 max_seats, const de_allocator *alloc) {
+    fx_open_with(f, mode, max_seats, alloc, NULL);
 }
 
 static void fx_close(fx *f) {
@@ -109,11 +174,12 @@ static u64 join(fx *f, u32 sid, u32 seat, u8 *view) {
     ASSERT_EQ(de_session_loopback_send(f->lb, c, msg, join_msg(msg, ticket, sizeof ticket)),
               DE_OK);
     u32 n = de_session_loopback_recv(f->lb, c, msg, sizeof msg);
-    ASSERT_EQ(n, 10u);
+    ASSERT_EQ(n, 42u);
     ASSERT_EQ(msg[0], 0x81);
     ASSERT_EQ(msg[1], DE_SESSION_PROTOCOL_VERSION);
     ASSERT_EQ((u32)(msg[2] | (msg[3] << 8)), seat);
     ASSERT_EQ(rd32(msg + 6), sid);
+    memcpy(g_commitment, msg + 10, sizeof g_commitment);
     n = de_session_loopback_recv(f->lb, c, msg, sizeof msg);
     ASSERT_EQ(n, 25u);
     ASSERT_EQ(msg[0], 0x82);
@@ -293,7 +359,7 @@ TEST(session, finished_game_reports_scores) {
     for (u32 i = 0; i < 2; ++i) {
         ASSERT_EQ(next(&f, c[i], m, sizeof m), 25u);
         EXPECT_EQ(rd32(m + 21), 1u); /* ended */
-        ASSERT_EQ(next(&f, c[i], m, sizeof m), 15u);
+        ASSERT_EQ(next(&f, c[i], m, sizeof m), 47u);
         EXPECT_EQ(m[0], 0x84);
         EXPECT_EQ(rd32(m + 1), (u32)DE_SESSION_END_FINISHED);
         EXPECT_EQ((i32)rd32(m + 7 + 4 * seat), -1);
@@ -369,7 +435,7 @@ TEST(session, grace_expiry_abandons) {
     EXPECT_EQ(f.rep.count, 1u);
     EXPECT_EQ(f.rep.reason, DE_SESSION_END_ABANDONED);
     u8 m[64];
-    ASSERT_EQ(next(&f, c0, m, sizeof m), 15u);
+    ASSERT_EQ(next(&f, c0, m, sizeof m), 47u);
     EXPECT_EQ(m[0], 0x84);
     EXPECT_EQ(rd32(m + 1), (u32)DE_SESSION_END_ABANDONED);
     EXPECT_FALSE(de_session_loopback_is_open(f.lb, c0));
@@ -559,3 +625,348 @@ TEST(session, online_needs_ticket_check) {
     EXPECT_TRUE(h == NULL);
     de_session_loopback_destroy(lb);
 }
+
+/* ---- DENG-953 host services ---- */
+
+/* Everything the clients received, for the capture checks. */
+typedef struct capture {
+    u8 data[8192];
+    u32 size;
+} capture;
+
+/* Pops every pending message of `c` into `cap` (when given); returns how many. */
+static u32 drain(fx *f, u64 c, capture *cap) {
+    u8 m[128];
+    u32 count = 0, n;
+    while ((n = next(f, c, m, sizeof m)) != 0) {
+        if (cap && cap->size + n <= sizeof cap->data) {
+            memcpy(cap->data + cap->size, m, n);
+            cap->size += n;
+        }
+        ++count;
+    }
+    return count;
+}
+
+static bool contains(const u8 *hay, u32 n, const u8 *needle, u32 k) {
+    for (u32 i = 0; i + k <= n; ++i)
+        if (memcmp(hay + i, needle, k) == 0)
+            return true;
+    return false;
+}
+
+/* Two seats play 3 each turn until seat 0 reaches 21 (7 actions). */
+static void play_out(fx *f, u64 c[2], capture *cap) {
+    u32 seat = 0, seq = 1, counter = 0;
+    while (counter < 21) {
+        act(f, c[seat], seq++, 3);
+        counter += 3;
+        if (counter < 21) {
+            drain(f, c[0], cap);
+            drain(f, c[1], cap);
+            seat ^= 1u;
+        }
+    }
+}
+
+TEST(session, commitment_matches_revealed_seed) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    u32 sid = start(&f, NULL, 2);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    u8 commitment[DE_SESSION_HASH_BYTES];
+    memcpy(commitment, g_commitment, sizeof commitment); /* sent before any action */
+    play_out(&f, c, NULL);
+    u8 m[128];
+    ASSERT_EQ(next(&f, c[0], m, sizeof m), 25u);
+    ASSERT_EQ(next(&f, c[0], m, sizeof m), 47u);
+    ASSERT_EQ(m[0], 0x84);
+    const u8 *seed = m + 7 + 4 * 2;
+    EXPECT_MEMEQ(seed, k_seed, DE_SESSION_SEED_BYTES);
+    u8 check[DE_SESSION_HASH_BYTES];
+    de_session_seed_commitment(seed, check);
+    EXPECT_MEMEQ(check, commitment, DE_SESSION_HASH_BYTES);
+    EXPECT_MEMEQ(f.hashes.commitment, commitment, DE_SESSION_HASH_BYTES);
+    EXPECT_MEMEQ(f.hashes.seed, k_seed, DE_SESSION_SEED_BYTES);
+    /* another seed gives another commitment */
+    u8 other[DE_SESSION_SEED_BYTES] = {9};
+    de_session_seed_commitment(other, check);
+    EXPECT_FALSE(memcmp(check, commitment, DE_SESSION_HASH_BYTES) == 0);
+    fx_close(&f);
+}
+
+TEST(session, capture_has_no_state_or_seed) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    u32 sid = start(&f, NULL, 2);
+    capture cap = {0};
+    u8 v[20];
+    u64 c[2] = {join(&f, sid, 0, v), join(&f, sid, 1, NULL)};
+    u8 snap[64];
+    const de_session_plugin_api *api = de_session_plugin_get_api(f.plugin);
+    de_session_plugin_config cfg = {.seats = 2};
+    void *st = api->create(&cfg, k_seed);
+    ASSERT_TRUE(st != NULL);
+    u32 sn = api->snapshot(st, snap, sizeof snap);
+    api->destroy(st);
+    act(&f, c[0], 1, 2);
+    drain(&f, c[0], &cap);
+    drain(&f, c[1], &cap);
+    act(&f, c[1], 1, 1);
+    drain(&f, c[0], &cap);
+    drain(&f, c[1], &cap);
+    ASSERT_GT(cap.size, 0u);
+    EXPECT_FALSE(contains(cap.data, cap.size, k_seed, DE_SESSION_SEED_BYTES));
+    EXPECT_FALSE(contains(cap.data, cap.size, snap, sn));
+    EXPECT_FALSE(contains(cap.data, cap.size, snap + 16, 8)); /* both secrets together */
+    fx_close(&f);
+}
+
+TEST(session, log_replays_to_final_hash) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    u32 sid = start(&f, NULL, 2);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    act(&f, c[0], 1, 2);
+    de_session_host_update(f.host, 30000); /* seat 1 times out: default action 1 */
+    drain(&f, c[0], NULL);
+    drain(&f, c[1], NULL);
+    u32 seq = 2, counter = 3, seat = 0;
+    while (counter < 21) {
+        act(&f, c[seat], seq++, 3);
+        counter += 3;
+        drain(&f, c[0], NULL);
+        drain(&f, c[1], NULL);
+        seat ^= 1u;
+    }
+    ASSERT_EQ(f.rep.count, 1u);
+    EXPECT_EQ(f.rep.actions, 8u);
+    ASSERT_GT(f.log.size, 0u);
+
+    de_session_replay_result r;
+    ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, NULL, &r), DE_OK);
+    EXPECT_TRUE(r.ended);
+    EXPECT_FALSE(r.truncated);
+    EXPECT_EQ(r.session_id, sid);
+    EXPECT_EQ(r.seats, 2u);
+    EXPECT_EQ(r.actions, 8u);
+    EXPECT_EQ(r.reason, DE_SESSION_END_FINISHED);
+    EXPECT_MEMEQ(r.final_state_hash, f.hashes.final_hash, DE_SESSION_HASH_BYTES);
+    EXPECT_MEMEQ(r.commitment, f.hashes.commitment, DE_SESSION_HASH_BYTES);
+    ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, k_seed, &r), DE_OK);
+
+    /* the seed must match the commitment */
+    u8 wrong[DE_SESSION_SEED_BYTES] = {7};
+    EXPECT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, wrong, &r),
+              DE_ERR_VERSION_MISMATCH);
+    /* a changed action no longer replays */
+    static u8 bad[sizeof f.log.data];
+    memcpy(bad, f.log.data, f.log.size);
+    u32 first = rd32(bad); /* the header record */
+    ASSERT_EQ(bad[4 + first + 4], 2u); /* the first ACTION */
+    bad[4 + first + 4 + 24] = 9;
+    EXPECT_EQ(de_session_replay(f.plugin, bad, f.log.size, NULL, &r), DE_ERR_INTERNAL);
+    /* another plug-in version is refused */
+    g_wide = *count21_plugin_entry();
+    g_wide.version = "2.0.0";
+    de_session_plugin *v2 = NULL;
+    ASSERT_EQ(de_session_plugin_from_entry(wide_entry, NULL, &v2), DE_OK);
+    EXPECT_EQ(de_session_replay(v2, f.log.data, f.log.size, NULL, &r), DE_ERR_VERSION_MISMATCH);
+    de_session_plugin_unload(v2);
+    fx_close(&f);
+}
+
+TEST(session, crash_cut_log_replays_to_last_action) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    u32 sid = start(&f, NULL, 2);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    act(&f, c[0], 1, 1);
+    act(&f, c[1], 1, 2);
+    act(&f, c[0], 2, 3);
+    u8 live[DE_SESSION_HASH_BYTES];
+    ASSERT_EQ(de_session_get_state_hash(f.host, sid, live), DE_OK);
+    /* "crash": the host is gone, only the log and the seed (kept by the operator) remain */
+    de_session_replay_result r;
+    ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, k_seed, &r), DE_OK);
+    EXPECT_FALSE(r.ended);
+    EXPECT_FALSE(r.truncated);
+    EXPECT_EQ(r.actions, 3u);
+    EXPECT_MEMEQ(r.final_state_hash, live, DE_SESSION_HASH_BYTES);
+    /* without END there is no revealed seed */
+    EXPECT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, NULL, &r),
+              DE_ERR_INVALID_ARGUMENT);
+    /* a record cut in half by the crash: everything before it still replays */
+    for (u32 cut = 1; cut < 4 + 25; ++cut) {
+        ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size - cut, k_seed, &r), DE_OK);
+        EXPECT_TRUE(r.truncated);
+        EXPECT_EQ(r.actions, 2u);
+    }
+    fx_close(&f);
+}
+
+TEST(session, log_failure_aborts_session) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    f.log.fail_at = 1;
+    de_session_desc d = {.plugin = f.plugin, .seats = 2, .seed = k_seed};
+    u32 id = 0;
+    EXPECT_EQ(de_session_create(f.host, &d, &id), DE_ERR_IO); /* no header, no session */
+    EXPECT_EQ(de_session_host_count(f.host), 0u);
+    f.log.fail_at = 3; /* header 2, then the first action fails */
+    u32 sid = start(&f, NULL, 2);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    act(&f, c[0], 1, 1);
+    EXPECT_EQ(f.rep.count, 1u);
+    EXPECT_EQ(f.rep.reason, DE_SESSION_END_ABORTED);
+    u8 m[128];
+    ASSERT_EQ(next(&f, c[1], m, sizeof m), 47u); /* END, and no view of the unlogged action */
+    EXPECT_EQ(m[0], 0x84);
+    fx_close(&f);
+}
+
+TEST(session, expired_timer_applies_default_once) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    u32 sid = start(&f, NULL, 2);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    de_session_info info;
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 0u);
+    act(&f, c[0], 1, 2); /* seat 1 now has 30 s */
+    EXPECT_EQ(drain(&f, c[1], NULL), 1u);
+    drain(&f, c[0], NULL);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 1u);
+    de_session_host_update(f.host, 29999);
+    EXPECT_EQ(drain(&f, c[1], NULL), 0u);
+    de_session_host_update(f.host, 1); /* expires: default action (1) for seat 1 */
+    u8 m[128];
+    ASSERT_EQ(next(&f, c[1], m, sizeof m), 25u);
+    EXPECT_EQ(rd32(m + 5), 3u); /* counter 2 + 1 */
+    EXPECT_EQ(rd32(m + 9), 0u); /* seat 0 to move */
+    EXPECT_EQ(drain(&f, c[1], NULL), 0u);
+    drain(&f, c[0], NULL);
+    de_session_host_update(f.host, 0);
+    de_session_host_update(f.host, 1000);
+    EXPECT_EQ(drain(&f, c[1], NULL), 0u); /* applied once only */
+    /* a seat that acts in time stops its own timer: seat 0's timer started at the expiry */
+    act(&f, c[0], 2, 1);
+    drain(&f, c[0], NULL);
+    drain(&f, c[1], NULL);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 1u); /* only seat 1's new one */
+    EXPECT_EQ(info.actions, 3u);
+    EXPECT_EQ(info.time_ms, 31000u);
+    /* the log tells the timer's action from the players' */
+    u32 at = rd32(f.log.data) + 4u, sources[3], k = 0;
+    while (at < f.log.size && k < 3) {
+        if (f.log.data[at + 4] == 2u)
+            sources[k++] = f.log.data[at + 5];
+        at += rd32(f.log.data + at) + 4u;
+    }
+    ASSERT_EQ(k, 3u);
+    EXPECT_EQ(sources[0], (u32)DE_SESSION_SOURCE_PLAYER);
+    EXPECT_EQ(sources[1], (u32)DE_SESSION_SOURCE_TIMER);
+    EXPECT_EQ(sources[2], (u32)DE_SESSION_SOURCE_PLAYER);
+    fx_close(&f);
+}
+
+TEST(session, bot_hands_seat_back) {
+    fx f;
+    fx_opts o = {.log = true, .grace = DE_SESSION_GRACE_BOT, .bot_level = 1};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    u32 sid = start(&f, NULL, 2);
+    u64 c0 = join(&f, sid, 0, NULL);
+    u64 c1 = join(&f, sid, 1, NULL);
+    de_session_loopback_close(f.lb, c1);
+    act(&f, c0, 1, 2); /* seat 1 (away) to move */
+    drain(&f, c0, NULL);
+    de_session_host_update(f.host, 4999);
+    EXPECT_EQ(drain(&f, c0, NULL), 0u); /* still in grace */
+    de_session_host_update(f.host, 1);  /* grace over: the bot takes seat 1 and plays */
+    u8 m[128];
+    ASSERT_EQ(next(&f, c0, m, sizeof m), 25u);
+    EXPECT_EQ(rd32(m + 9), 0u); /* back to seat 0 */
+    de_session_info info;
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.bots, 1u);
+    EXPECT_EQ(f.rep.count, 0u);
+    /* the player comes back: the seat is theirs again, with the current view */
+    u8 v[20];
+    u64 c1b = join(&f, sid, 1, v);
+    EXPECT_EQ(rd32(v), rd32(m + 5));
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.bots, 0u);
+    act(&f, c0, 2, 1);
+    drain(&f, c0, NULL);
+    drain(&f, c1b, NULL);
+    de_session_host_update(f.host, 100);
+    EXPECT_EQ(drain(&f, c1b, NULL), 0u); /* no bot move for a seat with a player */
+    /* with only bots left the session ends */
+    de_session_loopback_close(f.lb, c0);
+    de_session_loopback_close(f.lb, c1b);
+    de_session_host_update(f.host, 5000);
+    EXPECT_EQ(f.rep.count, 1u);
+    EXPECT_EQ(f.rep.reason, DE_SESSION_END_ABANDONED);
+    de_session_replay_result r;
+    EXPECT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, NULL, &r), DE_OK);
+    EXPECT_TRUE(r.ended);
+    fx_close(&f);
+}
+
+#ifdef DE_SESSION_TEST_TMP
+#include <stdio.h>
+
+TEST(session, file_log_survives_without_end) {
+    const char *path = DE_SESSION_TEST_TMP "/t953-1.delog";
+    remove(path);
+    de_session_log_files *sink = NULL;
+    de_session_log_fn fn = NULL;
+    void *user = NULL;
+    de_session_log_files_desc fd = {.dir = DE_SESSION_TEST_TMP, .prefix = "t953"};
+    ASSERT_EQ(de_session_log_files_create(&fd, &sink, &fn, &user), DE_OK);
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    de_session_host_destroy(f.host);
+    de_session_transport t;
+    de_session_loopback_destroy(f.lb);
+    ASSERT_EQ(de_session_loopback_create(NULL, &f.lb, &t), DE_OK);
+    de_session_host_desc d = {.transport = t, .grace_ms = 5000, .ticket_ttl_ms = 1000,
+                              .log = fn, .log_user = user};
+    ASSERT_EQ(de_session_host_create(&d, &f.host), DE_OK);
+    de_session_loopback_bind(f.lb, f.host);
+    u32 sid = start(&f, NULL, 2);
+    ASSERT_EQ(sid, 1u);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    act(&f, c[0], 1, 3);
+    act(&f, c[1], 1, 3);
+    u8 live[DE_SESSION_HASH_BYTES];
+    ASSERT_EQ(de_session_get_state_hash(f.host, sid, live), DE_OK);
+    /* read the file while the session still runs, as after a host crash */
+    static u8 buf[4096];
+    FILE *in = fopen(path, "rb");
+    ASSERT_TRUE(in != NULL);
+    size_t n = fread(buf, 1, sizeof buf, in);
+    fclose(in);
+    de_session_replay_result r;
+    ASSERT_EQ(de_session_replay(f.plugin, buf, n, k_seed, &r), DE_OK);
+    EXPECT_EQ(r.actions, 2u);
+    EXPECT_MEMEQ(r.final_state_hash, live, DE_SESSION_HASH_BYTES);
+    /* a second sink with the same prefix never writes over the file: session create fails */
+    de_session_log_files *sink2 = NULL;
+    de_session_log_fn fn2 = NULL;
+    void *user2 = NULL;
+    ASSERT_EQ(de_session_log_files_create(&fd, &sink2, &fn2, &user2), DE_OK);
+    u8 rec[8] = {4, 0, 0, 0, 1, 0, 0, 0};
+    EXPECT_EQ(fn2(user2, 1, rec, sizeof rec), DE_ERR_IO);
+    de_session_log_files_destroy(sink2);
+    fx_close(&f);
+    de_session_log_files_destroy(sink);
+    EXPECT_EQ(remove(path), 0);
+}
+#endif

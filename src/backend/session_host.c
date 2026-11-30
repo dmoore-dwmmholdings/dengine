@@ -8,8 +8,14 @@
  * own view, and only when they changed: raw state never leaves the host (DBE-R18).
  *
  * A seat whose connection drops is held for the grace period; a new ticket for that seat resumes
- * it with the current view (DBE-R21.AC1). Past the grace period the session ends as abandoned
- * (bot hand-over is DENG-953).
+ * it with the current view (DBE-R21.AC1). Past the grace period the session ends as abandoned or
+ * a bot plays the seat, as the tenant's grace policy says (DBE-R21).
+ *
+ * Host services (DENG-953): WELCOME carries SHA-256 of the seed before any action and END reveals
+ * the seed (DBE-R19). Every accepted action, whoever chose it (player, expired turn timer, bot),
+ * goes through apply_action(), which writes it to the append-only input log before any view of it
+ * leaves the host (DBE-R20); a log write that fails aborts the session. Per-seat turn timers come
+ * from the plug-in's result and apply default_action exactly once when they expire (DBE-R21.AC2).
  *
  * Tickets the host issues are 32 bytes from the OS CSPRNG; only their SHA-256 is kept. */
 #include "backend_internal.h"
@@ -17,6 +23,7 @@
 #include <dengine/de_session.h>
 
 #include <string.h>
+#include <time.h>
 
 #define MSG_JOIN    1u
 #define MSG_ACTION  2u
@@ -26,6 +33,12 @@
 #define MSG_END     0x84u
 
 #define VIEW_HEADER 5u /* type + state_version */
+#define WELCOME_SIZE (1u + 1u + 2u + 2u + 4u + DE_SESSION_HASH_BYTES)
+
+#define LOG_HEADER 1u
+#define LOG_ACTION 2u
+#define LOG_TICK   3u
+#define LOG_END    4u
 
 typedef struct sh_seat {
     u64 conn;          /* 0 = no live connection */
@@ -34,6 +47,8 @@ typedef struct sh_seat {
     u8 *view;          /* last view sent to this seat */
     u32 view_size, view_cap;
     bool view_sent;
+    bool bot;          /* a bot plays this seat (grace policy BOT) */
+    u32 timer_ms;      /* turn timer left; 0 = none */
 } sh_seat;
 
 typedef struct sh_session {
@@ -44,7 +59,10 @@ typedef struct sh_session {
     sh_seat *seat;
     u32 actions;
     u32 version;
+    u64 time_ms; /* session time */
+    bool log_failed;
     u8 seed[DE_SESSION_SEED_BYTES];
+    u8 commitment[DE_SESSION_HASH_BYTES];
 } sh_session;
 
 typedef struct sh_conn {
@@ -71,6 +89,9 @@ struct de_session_host {
     u32 ticket_count, ticket_cap;
     u8 *buf; /* outgoing message scratch */
     u32 buf_cap;
+    u8 *rec; /* log record scratch */
+    u32 rec_cap;
+    u8 act[DE_SESSION_ACTION_MAX]; /* host-chosen action scratch (timers, bots) */
 };
 
 /* ---------- small helpers ---------- */
@@ -84,6 +105,10 @@ static void put_u32(u8 *p, u32 v) {
     p[1] = (u8)(v >> 8);
     p[2] = (u8)(v >> 16);
     p[3] = (u8)(v >> 24);
+}
+static void put_u64(u8 *p, u64 v) {
+    put_u32(p, (u32)v);
+    put_u32(p + 4, (u32)(v >> 32));
 }
 static u32 get_u32(const u8 *p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
@@ -192,6 +217,128 @@ static void broadcast_views(de_session_host *h, sh_session *s) {
         send_view(h, s, i, false);
 }
 
+/* ---------- state hash and input log (DBE-R19, DBE-R20) ---------- */
+
+static i64 now_unix_ms(const de_session_host *h) {
+    return h->desc.clock ? h->desc.clock(h->desc.clock_user) : (i64)time(NULL) * 1000;
+}
+
+/* SHA-256 of snapshot(), using the log scratch. All zero when the snapshot cannot be taken. */
+static void state_hash(de_session_host *h, const sh_session *s, u8 out[DE_SESSION_HASH_BYTES]) {
+    memset(out, 0, DE_SESSION_HASH_BYTES);
+    for (;;) {
+        u32 n = s->api->snapshot(s->state, h->rec, h->rec_cap);
+        if (n <= h->rec_cap) {
+            de__sha256(h->rec, n, out);
+            return;
+        }
+        if (n > 0x7fffffffu || !grow(h->alloc, (void **)&h->rec, &h->rec_cap, n, 1))
+            return;
+    }
+}
+
+/* Starts a record of `body` bytes in the log scratch; returns its body, or NULL on no memory. */
+static u8 *log_begin(de_session_host *h, u32 body) {
+    if (body > DE_SESSION_LOG_RECORD_MAX ||
+        !grow(h->alloc, (void **)&h->rec, &h->rec_cap, body + 4u, 1))
+        return NULL;
+    put_u32(h->rec, body);
+    return h->rec + 4;
+}
+
+/* Hands the record to the sink. A failure marks the session: it must end. */
+static bool log_commit(de_session_host *h, sh_session *s, u32 body) {
+    if (h->desc.log(h->desc.log_user, s->id, h->rec, body + 4u) == DE_OK)
+        return true;
+    s->log_failed = true;
+    return false;
+}
+
+static u32 put_str8(u8 *p, const char *str) {
+    u32 n = str ? (u32)strlen(str) : 0u;
+    p[0] = (u8)n;
+    if (n)
+        memcpy(p + 1, str, n);
+    return 1u + n;
+}
+
+static de_result log_header(de_session_host *h, sh_session *s, const de_session_desc *d) {
+    const char *cv = d->content_version ? d->content_version : "";
+    u32 cfg = d->config ? d->config_size : 0u;
+    u32 body = 1u + 1u + 4u + 2u + DE_SESSION_HASH_BYTES + 8u + 3u + (u32)strlen(s->api->name) +
+               (u32)strlen(s->api->version) + (u32)strlen(cv) + 4u;
+    if (cfg > DE_SESSION_LOG_RECORD_MAX - body)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "config of %u bytes is too large to log", cfg);
+    body += cfg;
+    u8 *b = log_begin(h, body);
+    if (!b)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "log header");
+    b[0] = (u8)LOG_HEADER;
+    b[1] = 1u;
+    put_u32(b + 2, s->id);
+    put_u16(b + 6, s->seats);
+    memcpy(b + 8, s->commitment, DE_SESSION_HASH_BYTES);
+    put_u64(b + 8 + DE_SESSION_HASH_BYTES, (u64)now_unix_ms(h));
+    u32 at = 16u + DE_SESSION_HASH_BYTES;
+    at += put_str8(b + at, s->api->name);
+    at += put_str8(b + at, s->api->version);
+    at += put_str8(b + at, cv);
+    put_u32(b + at, cfg);
+    if (cfg)
+        memcpy(b + at + 4, d->config, cfg);
+    if (!log_commit(h, s, body))
+        return DE_FAIL(DE_ERR_IO, "the input log refused session %u", s->id);
+    return DE_OK;
+}
+
+static bool log_action(de_session_host *h, sh_session *s, de_session_action_source src, u32 seat,
+                       const u8 *action, u32 n) {
+    u32 body = 24u + n;
+    u8 *b = log_begin(h, body);
+    if (!b) {
+        s->log_failed = true;
+        return false;
+    }
+    b[0] = (u8)LOG_ACTION;
+    b[1] = (u8)src;
+    put_u16(b + 2, seat);
+    put_u32(b + 4, s->version);
+    put_u64(b + 8, s->time_ms);
+    put_u64(b + 16, (u64)now_unix_ms(h));
+    if (n)
+        memcpy(b + 24, action, n);
+    return log_commit(h, s, body);
+}
+
+static bool log_tick(de_session_host *h, sh_session *s, u32 dt_ms) {
+    u8 *b = log_begin(h, 13u);
+    if (!b) {
+        s->log_failed = true;
+        return false;
+    }
+    b[0] = (u8)LOG_TICK;
+    put_u32(b + 1, dt_ms);
+    put_u64(b + 5, s->time_ms);
+    return log_commit(h, s, 13u);
+}
+
+static void log_end(de_session_host *h, sh_session *s, de_session_end_reason reason,
+                    const i32 *scores, const u8 *hash) {
+    u32 body = 1u + 4u + DE_SESSION_SEED_BYTES + DE_SESSION_HASH_BYTES + 2u + 4u * s->seats;
+    u8 *b = log_begin(h, body);
+    if (!b)
+        return;
+    b[0] = (u8)LOG_END;
+    put_u32(b + 1, (u32)reason);
+    memcpy(b + 5, s->seed, DE_SESSION_SEED_BYTES);
+    memcpy(b + 5 + DE_SESSION_SEED_BYTES, hash, DE_SESSION_HASH_BYTES);
+    u32 at = 5u + DE_SESSION_SEED_BYTES + DE_SESSION_HASH_BYTES;
+    put_u16(b + at, s->seats);
+    for (u32 i = 0; i < s->seats; ++i)
+        put_u32(b + at + 2 + 4 * i, (u32)scores[i]);
+    (void)log_commit(h, s, body);
+}
+
 static void free_session(de_session_host *h, sh_session *s) {
     if (s->state)
         s->api->destroy(s->state);
@@ -209,13 +356,19 @@ static void end_session(de_session_host *h, sh_session *s, de_session_end_reason
     i32 zero[DE_SESSION_SEATS_MAX] = {0};
     if (!scores)
         scores = zero;
-    u32 size = 1u + 4u + 2u + 4u * s->seats;
+    u8 hash[DE_SESSION_HASH_BYTES];
+    state_hash(h, s, hash);
+    if (h->desc.log && !s->log_failed)
+        log_end(h, s, reason, scores, hash);
+    u32 size = 1u + 4u + 2u + 4u * s->seats + DE_SESSION_SEED_BYTES;
     if (grow(h->alloc, (void **)&h->buf, &h->buf_cap, size, 1)) {
         h->buf[0] = (u8)MSG_END;
         put_u32(h->buf + 1, (u32)reason);
         put_u16(h->buf + 5, s->seats);
         for (u32 i = 0; i < s->seats; ++i)
             put_u32(h->buf + 7 + 4 * i, (u32)scores[i]);
+        /* The game is over: reveal the seed so clients can check the commitment (DBE-R19). */
+        memcpy(h->buf + 7 + 4 * s->seats, s->seed, DE_SESSION_SEED_BYTES);
         for (u32 i = 0; i < s->seats; ++i)
             if (s->seat[i].conn)
                 send_msg(h, s->seat[i].conn, h->buf, size);
@@ -231,7 +384,8 @@ static void end_session(de_session_host *h, sh_session *s, de_session_end_reason
     }
     if (h->desc.report) {
         de_session_report rep = {.session_id = s->id, .reason = reason, .seats = s->seats,
-                                 .scores = scores, .actions = s->actions};
+                                 .scores = scores, .actions = s->actions, .seed = s->seed,
+                                 .commitment = s->commitment, .final_state_hash = hash};
         h->desc.report(h->desc.report_user, &rep);
     }
     for (u32 i = 0; i < h->ticket_count;)
@@ -301,6 +455,8 @@ void de_session_host_destroy(de_session_host *h) {
     }
     if (h->buf)
         DE_FREE(a, h->buf, h->buf_cap);
+    if (h->rec)
+        DE_FREE(a, h->rec, h->rec_cap);
     DE_FREE(a, h, sizeof *h);
 }
 
@@ -318,6 +474,10 @@ de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32
                        api->name, api->min_seats, api->max_seats, h->desc.max_seats);
     if (h->session_count >= h->desc.max_sessions)
         return DE_FAIL(DE_ERR_BUSY, "host runs %u sessions already", h->session_count);
+    if (strlen(api->name) > 255u || strlen(api->version) > 255u ||
+        (desc->content_version && strlen(desc->content_version) > 255u))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "plug-in name, plug-in version or content version over 255 bytes");
     sh_session *s = DE_NEW(h->alloc, sh_session, DE_MEM_NET);
     if (!s)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "session");
@@ -341,13 +501,18 @@ de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32
         if (!s->state)
             r = DE_FAIL(DE_ERR_INTERNAL, "plug-in '%s' create() failed", api->name);
     }
+    if (r == DE_OK) {
+        de_session_seed_commitment(s->seed, s->commitment);
+        s->id = h->next_id++;
+        if (!h->next_id)
+            h->next_id = 1;
+        if (h->desc.log)
+            r = log_header(h, s, desc);
+    }
     if (r != DE_OK) {
         free_session(h, s);
         return r;
     }
-    s->id = h->next_id++;
-    if (!h->next_id)
-        h->next_id = 1;
     for (u32 i = 0; i < h->desc.max_sessions; ++i)
         if (!h->sessions[i]) {
             h->sessions[i] = s;
@@ -445,15 +610,52 @@ static void on_join(de_session_host *h, sh_conn *c, const u8 *m, u32 size) {
     st->conn = conn;
     st->held = true;
     st->away_ms = 0;
-    u8 w[1 + 1 + 2 + 2 + 4];
+    st->bot = false; /* the player takes the seat back from the bot */
+    u8 w[WELCOME_SIZE];
     w[0] = (u8)MSG_WELCOME;
     w[1] = (u8)DE_SESSION_PROTOCOL_VERSION;
     put_u16(w + 2, info.seat);
     put_u16(w + 4, s->seats);
     put_u32(w + 6, s->id);
+    /* The commitment comes before any view, so before any action can be seen (DBE-R19). */
+    memcpy(w + 10, s->commitment, DE_SESSION_HASH_BYTES);
     send_msg(h, conn, w, sizeof w);
     if (st->conn == conn)
         send_view(h, s, info.seat, true);
+}
+
+typedef enum applied { APPLIED_REJECTED, APPLIED_OK, APPLIED_ENDED } applied;
+
+static void take_timer(sh_session *s, const de_session_plugin_result *res) {
+    if (res->timer_seat < s->seats)
+        s->seat[res->timer_seat].timer_ms = res->timer_ms;
+}
+
+/*
+ * The one path by which an action changes a session, whoever chose it. The action is logged
+ * before any view of it is sent; a log failure aborts the session. APPLIED_ENDED means `s` is freed.
+ */
+static applied apply_action(de_session_host *h, sh_session *s, u32 seat, const u8 *action, u32 n,
+                            de_session_action_source src, de_session_plugin_result *res) {
+    memset(res, 0, sizeof *res);
+    res->timer_seat = DE_SESSION_NO_SEAT;
+    s->api->apply(s->state, seat, action, n, res);
+    if (res->status != DE_SESSION_APPLY_ACCEPTED)
+        return APPLIED_REJECTED;
+    if (h->desc.log && !log_action(h, s, src, seat, action, n)) {
+        end_session(h, s, DE_SESSION_END_ABORTED, NULL);
+        return APPLIED_ENDED;
+    }
+    ++s->actions;
+    ++s->version;
+    s->seat[seat].timer_ms = 0;
+    take_timer(s, res);
+    broadcast_views(h, s);
+    if (res->ended) {
+        end_session(h, s, DE_SESSION_END_FINISHED, res->scores);
+        return APPLIED_ENDED;
+    }
+    return APPLIED_OK;
 }
 
 static void reject(de_session_host *h, u64 conn, u32 seq, de_session_reject why, u32 game) {
@@ -483,18 +685,9 @@ static void on_action(de_session_host *h, sh_conn *c, const u8 *m, u32 size) {
         return;
     }
     de_session_plugin_result res;
-    memset(&res, 0, sizeof res);
-    res.timer_seat = DE_SESSION_NO_SEAT;
-    s->api->apply(s->state, c->seat, m + 5, n, &res);
-    if (res.status != DE_SESSION_APPLY_ACCEPTED) {
+    if (apply_action(h, s, c->seat, m + 5, n, DE_SESSION_SOURCE_PLAYER, &res) ==
+        APPLIED_REJECTED)
         reject(h, conn, seq, DE_SESSION_REJECT_RULES, res.reason);
-        return;
-    }
-    ++s->actions;
-    ++s->version;
-    broadcast_views(h, s);
-    if (res.ended)
-        end_session(h, s, DE_SESSION_END_FINISHED, res.scores);
 }
 
 void de_session_host_on_message(de_session_host *h, u64 conn, const void *data, u32 size) {
@@ -537,12 +730,98 @@ void de_session_host_on_disconnect(de_session_host *h, u64 conn) {
 
 /* ---------- time ---------- */
 
+static u32 add_sat(u32 a, u32 b) {
+    return a + b < a ? 0xffffffffu : a + b;
+}
+
+/* Grace period: true when the session ended. */
+static bool run_grace(de_session_host *h, sh_session *s, u32 dt_ms) {
+    bool abandoned = false, human = false, bots = false;
+    for (u32 k = 0; k < s->seats; ++k) {
+        sh_seat *st = &s->seat[k];
+        if (!st->held)
+            continue;
+        if (!st->conn && !st->bot) {
+            st->away_ms = add_sat(st->away_ms, dt_ms);
+            if (st->away_ms >= h->desc.grace_ms) {
+                if (h->desc.grace_policy == DE_SESSION_GRACE_BOT)
+                    st->bot = true;
+                else
+                    abandoned = true;
+            }
+        }
+        if (st->bot)
+            bots = true;
+        else
+            human = true; /* connected, or still within the grace period */
+    }
+    if (abandoned || (bots && !human)) {
+        end_session(h, s, DE_SESSION_END_ABANDONED, NULL);
+        return true;
+    }
+    return false;
+}
+
+/* Turn timers (DBE-R21.AC2): true when the session ended. A timer that expires applies
+ * default_action once. Expiries are found first and applied after, so a timer that an earlier
+ * default action sets, clears or restarts in this step is neither run down nor fired by it. */
+static bool run_timers(de_session_host *h, sh_session *s, u32 dt_ms) {
+    u8 due[DE_SESSION_SEATS_MAX];
+    u32 due_count = 0;
+    for (u32 k = 0; k < s->seats; ++k) {
+        sh_seat *st = &s->seat[k];
+        if (!st->timer_ms)
+            continue;
+        if (st->timer_ms > dt_ms) {
+            st->timer_ms -= dt_ms;
+            continue;
+        }
+        st->timer_ms = 0;
+        due[due_count++] = (u8)k;
+    }
+    for (u32 i = 0; i < due_count; ++i) {
+        u32 k = due[i];
+        if (s->seat[k].timer_ms)
+            continue; /* an earlier default action gave this seat a new timer */
+        u32 n = s->api->default_action(s->state, k, h->act, (u32)sizeof h->act);
+        if (n > sizeof h->act)
+            continue;
+        de_session_plugin_result res;
+        if (apply_action(h, s, k, h->act, n, DE_SESSION_SOURCE_TIMER, &res) == APPLIED_ENDED)
+            return true;
+    }
+    return false;
+}
+
+/* Bot seats (DBE-R21): true when the session ended. */
+static bool run_bots(de_session_host *h, sh_session *s) {
+    for (u32 k = 0; k < s->seats; ++k) {
+        sh_seat *st = &s->seat[k];
+        if (!st->bot)
+            continue;
+        bool turn = s->api->legal_moves ? s->api->legal_moves(s->state, k, h->act, 0) > 0
+                                        : st->timer_ms > 0;
+        if (!turn)
+            continue;
+        u32 cap = (u32)sizeof h->act;
+        u32 n = s->api->bot_action
+                    ? s->api->bot_action(s->state, k, h->desc.bot_level, h->act, cap)
+                    : s->api->default_action(s->state, k, h->act, cap);
+        if (n > cap)
+            continue;
+        de_session_plugin_result res;
+        if (apply_action(h, s, k, h->act, n, DE_SESSION_SOURCE_BOT, &res) == APPLIED_ENDED)
+            return true;
+    }
+    return false;
+}
+
 void de_session_host_update(de_session_host *h, u32 dt_ms) {
     if (!h)
         return;
     for (u32 i = 0; i < h->ticket_count;) {
         sh_ticket *t = &h->tickets[i];
-        t->age_ms = t->age_ms + dt_ms < t->age_ms ? 0xffffffffu : t->age_ms + dt_ms;
+        t->age_ms = add_sat(t->age_ms, dt_ms);
         if (t->age_ms >= h->desc.ticket_ttl_ms)
             h->tickets[i] = h->tickets[--h->ticket_count];
         else
@@ -552,24 +831,19 @@ void de_session_host_update(de_session_host *h, u32 dt_ms) {
         sh_session *s = h->sessions[i];
         if (!s)
             continue;
-        bool abandoned = false;
-        for (u32 k = 0; k < s->seats; ++k) {
-            sh_seat *st = &s->seat[k];
-            if (!st->held || st->conn)
-                continue;
-            st->away_ms = st->away_ms + dt_ms < st->away_ms ? 0xffffffffu : st->away_ms + dt_ms;
-            if (st->away_ms >= h->desc.grace_ms)
-                abandoned = true;
-        }
-        if (abandoned) {
-            end_session(h, s, DE_SESSION_END_ABANDONED, NULL);
+        s->time_ms += dt_ms;
+        if (run_grace(h, s, dt_ms) || run_timers(h, s, dt_ms) || run_bots(h, s))
             continue;
-        }
         if (s->api->tick && dt_ms) {
+            if (h->desc.log && !log_tick(h, s, dt_ms)) {
+                end_session(h, s, DE_SESSION_END_ABORTED, NULL);
+                continue;
+            }
             de_session_plugin_result res;
             memset(&res, 0, sizeof res);
             res.timer_seat = DE_SESSION_NO_SEAT;
             s->api->tick(s->state, dt_ms, &res);
+            take_timer(s, &res);
             if (res.status == DE_SESSION_APPLY_ACCEPTED) {
                 ++s->version;
                 broadcast_views(h, s);
@@ -590,11 +864,36 @@ de_result de_session_get_info(const de_session_host *h, u32 session_id, de_sessi
         return DE_FAIL(DE_ERR_NOT_FOUND, "no session %u", session_id);
     *out = (de_session_info){.seats = s->seats, .actions = s->actions,
                              .state_version = s->version};
-    for (u32 i = 0; i < s->seats; ++i)
+    out->time_ms = s->time_ms;
+    for (u32 i = 0; i < s->seats; ++i) {
         out->connected += s->seat[i].conn ? 1u : 0u;
+        out->bots += s->seat[i].bot ? 1u : 0u;
+        out->timers += s->seat[i].timer_ms ? 1u : 0u;
+    }
+    return DE_OK;
+}
+
+de_result de_session_get_state_hash(const de_session_host *h, u32 session_id,
+                                    u8 out[DE_SESSION_HASH_BYTES]) {
+    if (!h || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL host or out");
+    const sh_session *s = find_session(h, session_id);
+    if (!s)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "no session %u", session_id);
+    state_hash((de_session_host *)h, s, out);
     return DE_OK;
 }
 
 u32 de_session_host_count(const de_session_host *h) {
     return h ? h->session_count : 0;
+}
+
+void de_session_seed_commitment(const u8 seed[DE_SESSION_SEED_BYTES],
+                                u8 out[DE_SESSION_HASH_BYTES]) {
+    static const char tag[] = "dengine.session.seed.v1";
+    de__sha256_ctx c;
+    de__sha256_init(&c);
+    de__sha256_update(&c, tag, sizeof tag - 1);
+    de__sha256_update(&c, seed, DE_SESSION_SEED_BYTES);
+    de__sha256_final(&c, out);
 }

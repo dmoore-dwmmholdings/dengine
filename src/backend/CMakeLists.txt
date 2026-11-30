@@ -53,7 +53,8 @@
 # Session host (DENG-942, DBE-R16, DBE-R17): session_plugin.c loads and checks game plug-ins (the
 # versioned C ABI in include/dengine/de_session.h), session_host.c is the generic headless
 # authoritative host (seats, join tickets, view broadcast, reconnects) used online, as a LAN host
-# and in tests, and session_loopback.c is its in-process transport. It reuses crypto.c's SHA-256
+# and in tests, session_log.c is the input log file sink and replay (DENG-953), and
+# session_loopback.c is its in-process transport. It reuses crypto.c's SHA-256
 # and CSPRNG, which is why it lives in this module.
 set(_de_backend_secret_defs "")
 if(WIN32)
@@ -112,6 +113,7 @@ de_add_module(
         service.c
         session_plugin.c
         session_host.c
+        session_log.c
         session_loopback.c
         sock_${_de_backend_os}.c
     DEPS core platform task reflect
