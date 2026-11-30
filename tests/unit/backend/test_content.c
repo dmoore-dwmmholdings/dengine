@@ -6,7 +6,9 @@
  * DBE-R6.AC3 deny_returns_reasons             DBE-R8.AC1 one_rating_per_account
  * DBE-R8.AC2 report_creates_queue_entry       DBE-R9.AC1 takedown_answers_451_at_once
  * DBE-R9.AC2 queue_needs_moderator_of_tenant  DBE-R9.AC3 every_action_is_audited
- * DBE-R9.AC4 tenant_ban_is_scoped             also: route audit, tenant isolation, config. */
+ * DBE-R9.AC4 tenant_ban_is_scoped             also: route audit, tenant isolation, config.
+ * DBE-R4.AC1 upload_resumes_after_interrupt   DBE-R4.AC2 limits_reject_before_storage
+ * DBE-R4.AC3 validator_gates_upload           DBE-R4 blobs_are_content_addressed (DENG-991). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -737,5 +739,233 @@ TEST(backend_content, config_is_validated_and_applied) {
     /* Dropping the section restores the defaults. */
     ASSERT_EQ(apply_config(&e, "alpha", 3, NULL, NULL, 0), DE_OK);
     EXPECT_EQ(publish(&e, id, "public"), 200);
+    env_close(&e);
+}
+
+/* ---------- DBE-R4: uploads, storage and limits ---------- */
+
+static void hex_of(const char *data, size_t len, char hex[65]) {
+    u8 d[32];
+    de__sha256(data, len, d);
+    for (u32 i = 0; i < 32; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", d[i]);
+}
+
+/* Starts an upload of `data` in `chunk`-byte chunks; returns the status. */
+static int up_start(env *e, i64 id, const char *data, i64 chunk) {
+    char hex[65], body[256];
+    hex_of(data, strlen(data), hex);
+    snprintf(body, sizeof body, "{\"size\":%zu,\"sha256\":\"%s\",\"chunk_size\":%lld}",
+             strlen(data), hex, (long long)chunk);
+    return reqf(e, "POST", e->owner, body, "items/%lld/uploads", id, 0);
+}
+
+static int up_chunk(env *e, i64 id, i64 up, i64 n, const char *data, size_t len) {
+    char path[160];
+    snprintf(path, sizeof path, "/v1/alpha/items/%lld/uploads/%lld/chunks/%lld", (long long)id,
+             (long long)up, (long long)n);
+    ASSERT_TRUE(at_request_raw(e->srv, "PUT", path, e->owner, "application/octet-stream", data,
+                               len, &e->r));
+    return e->r.status;
+}
+
+static int up_complete(env *e, i64 id, i64 up) {
+    return reqf(e, "POST", e->owner, "{}", "items/%lld/uploads/%lld/complete", id, up);
+}
+
+/* Sends every chunk of `data` and completes; returns complete's status. */
+static int up_all(env *e, i64 id, i64 up, const char *data, i64 chunk) {
+    const size_t len = strlen(data);
+    for (i64 n = 0; (size_t)(n * chunk) < len; ++n) {
+        const size_t at = (size_t)(n * chunk);
+        const size_t part = len - at < (size_t)chunk ? len - at : (size_t)chunk;
+        ASSERT_EQ(up_chunk(e, id, up, n, data + at, part), 200);
+    }
+    return up_complete(e, id, up);
+}
+
+static i64 count_rows(env *e, const char *sql) {
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e->srv), sql, &st), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    const i64 n = row ? de_backend_stmt_column_i64(st, 0) : -1;
+    de_backend_stmt_finalize(st);
+    return n;
+}
+
+/* DBE-R4.AC1: an interrupted upload resumes from the last chunk the server stored. */
+TEST(backend_content, upload_resumes_after_interrupt) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, NULL, 0);
+    char code[64];
+    ASSERT_EQ(up_start(&e, id, "abcdefghij", 4), 201);
+    const i64 up = at_int(e.r.body, "upload");
+    EXPECT_EQ(at_int(e.r.body, "chunks"), 3);
+    EXPECT_EQ(at_int(e.r.body, "received"), 0);
+    EXPECT_EQ(at_int(e.r.body, "expires_at"), T0 + 86400);
+    /* Chunk 0 arrives, then the connection drops. */
+    EXPECT_EQ(up_chunk(&e, id, up, 0, "abcd", 4), 200);
+    EXPECT_EQ(at_int(e.r.body, "received"), 1);
+    /* The client asks where to resume. */
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/uploads/%lld", id, up), 200);
+    EXPECT_EQ(at_int(e.r.body, "received"), 1);
+    /* A chunk sent again is not stored twice; a chunk ahead of "received" is refused. */
+    EXPECT_EQ(up_chunk(&e, id, up, 0, "abcd", 4), 200);
+    EXPECT_EQ(at_int(e.r.body, "received"), 1);
+    EXPECT_EQ(up_chunk(&e, id, up, 2, "ij", 2), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "chunk_out_of_order");
+    EXPECT_EQ(at_int(e.r.body, "received"), 1);
+    EXPECT_EQ(up_complete(&e, id, up), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "upload_incomplete");
+    /* Wrong size, wrong number, wrong media type, someone else's upload. */
+    EXPECT_EQ(up_chunk(&e, id, up, 1, "efg", 3), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_chunk");
+    EXPECT_EQ(up_chunk(&e, id, up, 3, "x", 1), 400);
+    EXPECT_EQ(reqf(&e, "PUT", e.owner, "{}", "items/%lld/uploads/%lld/chunks/1", id, up), 415);
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/uploads/%lld", id, up), 403);
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/uploads/%lld", id, up + 99), 404);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_upload_chunk"), 1);
+    /* The rest goes from chunk 1. */
+    EXPECT_EQ(up_chunk(&e, id, up, 1, "efgh", 4), 200);
+    EXPECT_EQ(up_chunk(&e, id, up, 2, "ij", 2), 200);
+    EXPECT_EQ(at_int(e.r.body, "received"), 3);
+    ASSERT_EQ(up_complete(&e, id, up), 201);
+    EXPECT_EQ(at_int(e.r.body, "version"), 1);
+    EXPECT_EQ(at_int(e.r.body, "size"), 10);
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/1", id, 0), 200);
+    char data[64];
+    EXPECT_STREQ(at_str(e.r.body, "data", data, sizeof data), "YWJjZGVmZ2hpag");
+    /* The upload and its chunks are gone once accepted. */
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/uploads/%lld", id, up), 404);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_upload_chunk"), 0);
+    /* An upload past 24 h answers 410 and is deleted. */
+    ASSERT_EQ(up_start(&e, id, "abc", 4), 201);
+    const i64 old = at_int(e.r.body, "upload");
+    g_now = T0 + 86400 + 1;
+    ASSERT_EQ(sign_in(&e, "alpha", &e.owner_dev, e.owner, NULL), 200);
+    EXPECT_EQ(up_chunk(&e, id, old, 0, "abc", 3), 410);
+    EXPECT_STREQ(code_of(&e.r, code), "upload_expired");
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_upload"), 0);
+    env_close(&e);
+}
+
+/* DBE-R4.AC2: an item over its type's blob, item or account limit is refused before storage. */
+TEST(backend_content, limits_reject_before_storage) {
+    env e;
+    env_open(&e);
+    ASSERT_EQ(apply_config(&e, "alpha", 2,
+                           "{\"types\":{\"pf.level\":{\"max_item_bytes\":12,"
+                           "\"max_account_bytes\":20}}}",
+                           NULL, 0),
+              DE_OK);
+    const i64 a = make_item(&e, NULL, 0);
+    char code[64], big[80];
+    memset(big, 'x', 65);
+    big[65] = '\0';
+    EXPECT_EQ(up_start(&e, a, big, 16), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "version_too_large");
+    ASSERT_EQ(up_start(&e, a, "abcdefghij", 4), 201);
+    const i64 up = at_int(e.r.body, "upload");
+    /* The open upload counts: 10 + 10 > 12. */
+    EXPECT_EQ(up_start(&e, a, "0123456789", 4), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "item_limit_exceeded");
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":12") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"used\":10") != NULL);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_upload"), 1);
+    /* Inline versions have the same limit. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWJj\"}", "items/%lld/versions", a, 0), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "item_limit_exceeded");
+    ASSERT_EQ(up_all(&e, a, up, "abcdefghij", 4), 201);
+    /* Account: 10 kept on item a; item b takes 8 more, then 3 more is over 20. */
+    const i64 b = make_item(&e, NULL, 0);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWJjZGVmZ2g\"}", "items/%lld/versions", b, 0),
+              201);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWJj\"}", "items/%lld/versions", b, 0), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "account_limit_exceeded");
+    EXPECT_TRUE(strstr(e.r.body, "\"used\":18") != NULL);
+    EXPECT_EQ(up_start(&e, b, "abc", 4), 413);
+    EXPECT_STREQ(code_of(&e.r, code), "account_limit_exceeded");
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_version"), 2);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_upload"), 0);
+    /* The limits are in the schema and the config is checked. */
+    EXPECT_EQ(req(&e, "GET", "content-types/pf.level", e.owner, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"max_item_bytes\":12") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"max_account_bytes\":20") != NULL);
+    char errors[1024];
+    EXPECT_NE(apply_config(&e, "alpha", 3,
+                           "{\"types\":{\"pf.level\":{\"max_item_bytes\":0,"
+                           "\"max_account_bytes\":17179869185}}}",
+                           errors, sizeof errors),
+              DE_OK);
+    EXPECT_TRUE(strstr(errors, "max_item_bytes") != NULL);
+    EXPECT_TRUE(strstr(errors, "max_account_bytes") != NULL);
+    env_close(&e);
+}
+
+/* DBE-R4.AC3: an upload is stored only after the validator returned ok. */
+TEST(backend_content, validator_gates_upload) {
+    env e;
+    env_open(&e);
+    const i64 id = make_item(&e, NULL, 0);
+    char code[64];
+    /* Deny: 422 with the reasons; the upload is deleted. */
+    ASSERT_EQ(up_start(&e, id, "bad level", 4), 201);
+    i64 up = at_int(e.r.body, "upload");
+    EXPECT_EQ(up_all(&e, id, up, "bad level", 4), 422);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_content");
+    EXPECT_TRUE(strstr(e.r.body, "the level has no exit") != NULL);
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/uploads/%lld", id, up), 404);
+    /* Hook error: 503 and nothing accepted; the upload stays for a retry. */
+    ASSERT_EQ(up_start(&e, id, "good level", 4), 201);
+    up = at_int(e.r.body, "upload");
+    g_validate = DE_BACKEND_HOOK_ERROR;
+    EXPECT_EQ(up_all(&e, id, up, "good level", 4), 503);
+    EXPECT_STREQ(code_of(&e.r, code), "hook_failed");
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_version"), 0);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_blob"), 0);
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/uploads/%lld", id, up), 200);
+    g_validate = DE_BACKEND_HOOK_ALLOW;
+    EXPECT_EQ(up_complete(&e, id, up), 201);
+    /* Chunks that do not match the declared hash are refused. */
+    char body[160];
+    snprintf(body, sizeof body, "{\"size\":3,\"sha256\":\"%064d\"}", 0);
+    ASSERT_EQ(reqf(&e, "POST", e.owner, body, "items/%lld/uploads", id, 0), 201);
+    up = at_int(e.r.body, "upload");
+    EXPECT_EQ(up_all(&e, id, up, "abc", 3), 422);
+    EXPECT_STREQ(code_of(&e.r, code), "hash_mismatch");
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_version"), 1);
+    /* Bad start bodies. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"size\":0,\"sha256\":\"\"}", "items/%lld/uploads", id,
+                   0),
+              400);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_upload");
+    env_close(&e);
+}
+
+/* DBE-R4: bytes are stored once per tenant under their SHA-256 and collected when unused. */
+TEST(backend_content, blobs_are_content_addressed) {
+    env e;
+    env_open(&e);
+    const i64 a = make_item(&e, k_three, 2);
+    const i64 b = make_item(&e, k_three, 1);
+    (void)a, (void)b;
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_version"), 3);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_blob"), 2);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM content_version WHERE data IS NOT NULL"), 0);
+    char hex[65], want[256];
+    hex_of("aaa", 3, hex);
+    snprintf(want, sizeof want,
+             "SELECT count(*) FROM content_blob WHERE key = 't/alpha/content/sha256/%s'", hex);
+    EXPECT_EQ(count_rows(&e, want), 1);
+    /* Too many open uploads. */
+    for (int i = 0; i < 8; ++i)
+        ASSERT_EQ(up_start(&e, b, "abc", 4), 201);
+    char code[64];
+    EXPECT_EQ(up_start(&e, b, "abc", 4), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "too_many_uploads");
+    EXPECT_EQ(reqf(&e, "DELETE", e.owner, NULL, "items/%lld/uploads/%lld", b, 1), 204);
+    EXPECT_EQ(up_start(&e, b, "abc", 4), 201);
     env_close(&e);
 }

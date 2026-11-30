@@ -1165,8 +1165,26 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * register_type fails with DE_ERR_VERSION_MISMATCH.
  *
  * Versions (DBE-R5): every POST of a version adds version N+1 with its SHA-256, size and
- * changelog; a stored version's bytes never change. The bytes travel as base64url in JSON until
- * the resumable upload and blob store of DBE-R4 lands. A version is kept while it is the latest
+ * changelog; a stored version's bytes never change. A small version can travel as base64url in
+ * JSON (POST items/{id}/versions); any version can come as a resumable upload in raw chunks.
+ *
+ * Uploads and storage (DBE-R4): an upload starts with the size and SHA-256 of the whole version,
+ * then takes its chunks in order (PUT .../chunks/{n}, n from 0, application/octet-stream). An
+ * interrupted upload resumes from GET .../uploads/{upload}, whose "received" is the next chunk
+ * to send; a chunk sent again is accepted once. Complete checks the size and the hash, then runs
+ * the type's validator hook; only when the hook answers allow is the version stored. A deny
+ * deletes the upload (422 invalid_content); a hook error or timeout refuses it (503) and keeps
+ * the chunks, so complete can be sent again. An upload expires 24 hours after it starts (410
+ * upload_expired), and an account has at most 8 open uploads. Bytes are stored content-addressed
+ * by SHA-256 under the tenant's prefix ("t/<tenant>/content/sha256/<hex>"); equal versions in
+ * one tenant share one blob, and no blob is shared between tenants.
+ * Limits, per content type and tenant: "max_version_bytes" (one blob), "max_item_bytes" (the kept
+ * versions of one item plus its open uploads) and "max_account_bytes" (the kept versions and open
+ * uploads of one account's items of that type). Each is checked when an upload starts, before any
+ * chunk is stored, again at complete, and on every inline version: 413 version_too_large,
+ * item_limit_exceeded or account_limit_exceeded {"limit","used","size"}.
+ *
+ * A version is kept while it is the latest
  * or the listed version, while a queue entry refers to it, while the item is taken down, and
  * while a holder pins it (de_backend_content_pin: a session, a save, a dependent item).
  * de_backend_content_collect() drops the bytes of every other version (410 version_collected).
@@ -1190,6 +1208,17 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   POST  items/{id}/versions           owner: {"changelog","data":<base64url>,"metadata"?}
  *                                       201 {"version",
  *                                       "hash","size"}; 422 invalid_content {"reasons"}
+ *   POST  items/{id}/uploads            owner: {"size","sha256":<hex>,"chunk_size"?:1..1048576,
+ *                                       "changelog"?,"metadata"?}  201 {"upload","size",
+ *                                       "chunk_size","chunks","received","expires_at"} (class
+ *                                       upload); 413 as for versions; 409 too_many_uploads
+ *   GET   items/{id}/uploads/{upload}   owner: the upload as above (the resume point)
+ *   PUT   items/{id}/uploads/{upload}/chunks/{n}   owner: the raw chunk; 200 the upload;
+ *                                       409 chunk_out_of_order {"received"}, 400 invalid_chunk
+ *   POST  items/{id}/uploads/{upload}/complete     owner: 201 {"version","hash","size"};
+ *                                       409 upload_incomplete, 422 hash_mismatch,
+ *                                       422 invalid_content {"reasons"}, 503 hook_*
+ *   DELETE items/{id}/uploads/{upload}  owner: 204, the chunks are deleted
  *   GET   items/{id}/versions           [{"version","hash","size","changelog","created_at"}]
  *   GET   items/{id}/versions/{n|latest}[?share=]  the version with "data"; 451 taken_down,
  *                                       410 version_collected
@@ -1214,6 +1243,8 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * Tenant config section "content" (de_backend_tenancy):
  *   "content": {"types": {"<type>": {"states": ["private","link_shared","public"],
  *                                    "review": ["public"], "max_version_bytes": 1048576,
+ *                                    "max_item_bytes": 67108864,
+ *                                    "max_account_bytes": 268435456,
  *                                    "rating": "any"|"hook"|"off"}},
  *               "deleted_user_content": "remove"|"keep"}
  * A type left out keeps the defaults of its registration. "deleted_user_content" (DBE-R43,
@@ -1277,6 +1308,8 @@ typedef de_backend_hook_result (*de_backend_content_hook_fn)(const de_backend_co
                                                              void *user);
 
 #define DE_BACKEND_CONTENT_VERSION_MAX 4194304u /**< ceiling of max_version_bytes (4 MiB) */
+#define DE_BACKEND_CONTENT_ITEM_MAX    1073741824ull   /**< ceiling of max_item_bytes (1 GiB) */
+#define DE_BACKEND_CONTENT_ACCOUNT_MAX 17179869184ull  /**< ceiling of max_account_bytes (16 GiB) */
 #define DE_BACKEND_CONTENT_META_FIELDS_MAX 32u    /**< metadata fields of one type */
 
 struct de_type_registry;
@@ -1310,6 +1343,11 @@ typedef struct de_backend_content_type_desc {
     const char *schema_type;
     /** Needed when the schema changes other than by added fields. */
     de_backend_content_migrate_fn migrate_metadata;
+    /** Defaults that the tenant config can change (DBE-R4). The kept versions and open uploads
+     * of one item; 0 = 64 MiB. */
+    u64 max_item_bytes;
+    /** The kept versions and open uploads of one account's items of this type; 0 = 256 MiB. */
+    u64 max_account_bytes;
 } de_backend_content_type_desc;
 
 typedef struct de_backend_content_desc {

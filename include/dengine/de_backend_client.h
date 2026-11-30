@@ -32,11 +32,13 @@ struct de_task_system; /* de_task.h */
 /* Every API error code the service sends, as X(NAME, "code"). */
 #define DE_BACKEND_API_ERRORS(X) \
     X(ACCOUNT_BANNED, "account_banned") \
+    X(ACCOUNT_LIMIT_EXCEEDED, "account_limit_exceeded") \
     X(ACCOUNT_NOT_FOUND, "account_not_found") \
     X(ADMIN_NETWORK_DENIED, "admin_network_denied") \
     X(ALREADY_RESOLVED, "already_resolved") \
     X(ALREADY_SEATED, "already_seated") \
     X(BOARD_NOT_FOUND, "board_not_found") \
+    X(CHUNK_OUT_OF_ORDER, "chunk_out_of_order") \
     X(CONFIRMATION_REQUIRED, "confirmation_required") \
     X(CONTENT_UNAVAILABLE, "content_unavailable") \
     X(CREDENTIAL_IN_USE, "credential_in_use") \
@@ -44,6 +46,7 @@ struct de_task_system; /* de_task.h */
     X(ENTRY_NOT_FOUND, "entry_not_found") \
     X(EXPECTATION_FAILED, "expectation_failed") \
     X(FORBIDDEN, "forbidden") \
+    X(HASH_MISMATCH, "hash_mismatch") \
     X(HEADERS_TOO_LARGE, "headers_too_large") \
     X(HOOK_FAILED, "hook_failed") \
     X(HOOK_MEMORY_LIMIT, "hook_memory_limit") \
@@ -59,6 +62,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_BASE_VERSION, "invalid_base_version") \
     X(INVALID_BODY, "invalid_body") \
     X(INVALID_CHANGELOG, "invalid_changelog") \
+    X(INVALID_CHUNK, "invalid_chunk") \
     X(INVALID_CONFIG, "invalid_config") \
     X(INVALID_CONTENT, "invalid_content") \
     X(INVALID_CREDENTIAL, "invalid_credential") \
@@ -94,7 +98,9 @@ struct de_task_system; /* de_task.h */
     X(INVALID_TENANT_ID, "invalid_tenant_id") \
     X(INVALID_TITLE, "invalid_title") \
     X(INVALID_TYPE, "invalid_type") \
+    X(INVALID_UPLOAD, "invalid_upload") \
     X(INVALID_VERSION, "invalid_version") \
+    X(ITEM_LIMIT_EXCEEDED, "item_limit_exceeded") \
     X(ITEM_NOT_FOUND, "item_not_found") \
     X(JOIN_CODE_EXPIRED, "join_code_expired") \
     X(JOIN_CODE_UNKNOWN, "join_code_unknown") \
@@ -148,12 +154,16 @@ struct de_task_system; /* de_task.h */
     X(TOO_MANY_INVITES, "too_many_invites") \
     X(TOO_MANY_SEATS, "too_many_seats") \
     X(TOO_MANY_SLOTS, "too_many_slots") \
+    X(TOO_MANY_UPLOADS, "too_many_uploads") \
     X(TRANSFER_ENCODING_NOT_SUPPORTED, "transfer_encoding_not_supported") \
     X(UNAUTHENTICATED, "unauthenticated") \
     X(UNAVAILABLE, "unavailable") \
     X(UNKNOWN_ACTION, "unknown_action") \
     X(UNKNOWN_TYPE, "unknown_type") \
     X(UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type") \
+    X(UPLOAD_EXPIRED, "upload_expired") \
+    X(UPLOAD_INCOMPLETE, "upload_incomplete") \
+    X(UPLOAD_NOT_FOUND, "upload_not_found") \
     X(VERSION_COLLECTED, "version_collected") \
     X(VERSION_CONFLICT, "version_conflict") \
     X(VERSION_NOT_FOUND, "version_not_found") \
