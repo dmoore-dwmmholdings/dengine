@@ -323,9 +323,9 @@ static bool color_is_output_ready(const de__view_frame *vf) {
 }
 
 /* "view.output_resolve": first in DE__VIEW_SLOT_OUTPUT, after the scale, upscale and AA passes.
- * When `color` is not at the output size (render scale) or is not a render target (an FXAA
- * result is a storage texture), it resolves to the output here, so the UI composite, text and
- * DE_HOOK_UI draw in output pixels on a render target. Otherwise it does nothing and the
+ * When `color` is not at the output size (render scale) or is not a render target (an FXAA or
+ * SMAA result is a storage texture), it resolves to the output here, so the UI composite, text
+ * and DE_HOOK_UI draw in output pixels on a render target. Otherwise it does nothing and the
  * end-of-graph resolve copies the result as before. */
 static void output_resolve_stage(de__view_frame *vf, void *user) {
     (void)user;

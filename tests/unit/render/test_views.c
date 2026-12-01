@@ -9,7 +9,7 @@
  * settings, the UI drawn in output pixels after scale and AA (DENG-1140). Metal (macOS; Metal
  * API validation on; SKIPs without a device or below the Base tier): split screen with a
  * half-resolution view and a render-to-texture inset, read back; a UI quad in output pixels at
- * render scale 1 and 2, with and without FXAA, read back; views created and destroyed while
+ * render scale 1 and 2, with no AA, FXAA and SMAA, read back; views created and destroyed while
  * frames are in flight.
  *
  * Each test drives frames like the host loop (PostUpdate, Extract, de__render_extract_and_kick),
@@ -1147,10 +1147,10 @@ static u32 marker_index(vfx *f, const char *name) {
     return UINT32_MAX;
 }
 
-/* DENG-1140: with render scale 1 or 2 (upscaler NONE), with and without FXAA, everything of the
+/* DENG-1140: with render scale 1 or 2 (upscaler NONE), with no AA, FXAA or SMAA, everything of the
  * output slot (the UI composite, DE_HOOK_UI) draws at the viewport size in output pixels, on a
  * render target, after the scale and AA passes. Before, at scale 2 the UI got the 2x internal
- * colour (drawn at half size), and with FXAA the FXAA storage texture (not drawn). At scale 1
+ * colour (drawn at half size), and with FXAA (or SMAA) a storage texture (not drawn). At scale 1
  * without AA the tonemapped colour is already such a target, so it stays (no early resolve). */
 TEST_F(views, ui_draws_in_output_pixels, vfx) {
     start(f, DE_GPU_NULL);
@@ -1164,9 +1164,10 @@ TEST_F(views, ui_draws_in_output_pixels, vfx) {
               DE_OK);
     const u32 W = DE__RENDER_OFFSCREEN_WIDTH, H = DE__RENDER_OFFSCREEN_HEIGHT;
     static const f32 scales[2] = {1.0f, 2.0f};
-    static const de_antialias aas[2] = {DE_AA_NONE, DE_AA_FXAA};
+    static const de_antialias aas[3] = {DE_AA_NONE, DE_AA_FXAA, DE_AA_SMAA};
+    static const char *const aa_names[3] = {"no AA", "FXAA", "SMAA"};
     for (u32 si = 0; si < 2; ++si)
-        for (u32 ai = 0; ai < 2; ++ai) {
+        for (u32 ai = 0; ai < 3; ++ai) {
             de_render_settings s = de_renderer_get_settings(f->r);
             s.upscaler = DE_UPSCALE_NONE;
             s.render_scale = scales[si];
@@ -1178,7 +1179,7 @@ TEST_F(views, ui_draws_in_output_pixels, vfx) {
             ASSERT_EQ(frame(f), DE_OK);
             de__gpu_null_log_enable(f->d, false);
             printf("scale %.0f, %s: hook %ux%u, info %ux%u, stage %ux%u on_output %d\n",
-                   (double)scales[si], ai ? "FXAA" : "no AA", p.size_w, p.size_h, p.info_w,
+                   (double)scales[si], aa_names[ai], p.size_w, p.size_h, p.info_w,
                    p.info_h, p.stage_w, p.stage_h, (int)p.on_output);
             const de__view_info vi = info(f, mv);
             EXPECT_EQ(vi.width, (u32)(W * scales[si])); /* still rendered at the internal size */
@@ -1200,17 +1201,20 @@ TEST_F(views, ui_draws_in_output_pixels, vfx) {
             EXPECT_EQ(p.size_h, H);
             EXPECT_EQ(p.info_w, W);
             EXPECT_EQ(p.info_h, H);
-            /* Order: FXAA (when it runs), then the resolve to the output, then the UI. Without
-             * scale or AA the colour can already be an output-sized target: no early resolve. */
+            /* Order: FXAA or SMAA (when it runs), then the resolve to the output, then the UI.
+             * Without scale or AA the colour can already be an output-sized target: no early
+             * resolve. */
             const u32 ui = marker_index(f, "test.ui"), res = marker_index(f, "view.resolve"),
-                      fx = marker_index(f, "post.fxaa");
+                      fx = marker_index(f, "post.fxaa"), sm = marker_index(f, "post.smaa.blend");
             EXPECT_NE(ui, UINT32_MAX);
-            if (scales[si] != 1.0f || fx != UINT32_MAX) {
+            if (scales[si] != 1.0f || fx != UINT32_MAX || sm != UINT32_MAX) {
                 EXPECT_NE(res, UINT32_MAX);
                 EXPECT_LT(res, ui);
             }
             if (fx != UINT32_MAX)
                 EXPECT_LT(fx, res);
+            if (sm != UINT32_MAX)
+                EXPECT_LT(sm, res);
         }
     stop(f);
 }
@@ -1318,7 +1322,7 @@ TEST_F(views, metal_split_rtt_readback, vfx) {
 }
 
 /* DENG-1140: a UI-like quad laid out in output pixels covers exactly those output pixels, with
- * render scale 1 and 2 (upscaler NONE), with and without FXAA. */
+ * render scale 1 and 2 (upscaler NONE), with no AA, FXAA and SMAA. */
 typedef struct ui_rect_hook {
     de_renderer *r;
     de_view consumer;
@@ -1363,9 +1367,10 @@ TEST_F(views, metal_ui_output_pixels, vfx) {
     de_render_add_hook(f->r, DE_HOOK_UI, ui_rect_fn, &h);
     const u32 W = DE__RENDER_OFFSCREEN_WIDTH, H = DE__RENDER_OFFSCREEN_HEIGHT;
     static const f32 scales[2] = {1.0f, 2.0f};
-    static const de_antialias aas[2] = {DE_AA_NONE, DE_AA_FXAA};
+    static const de_antialias aas[3] = {DE_AA_NONE, DE_AA_FXAA, DE_AA_SMAA};
+    static const char *const aa_names[3] = {"no AA", "FXAA", "SMAA"};
     for (u32 si = 0; si < 2; ++si)
-        for (u32 ai = 0; ai < 2; ++ai) {
+        for (u32 ai = 0; ai < 3; ++ai) {
             de_render_settings s = de_renderer_get_settings(f->r);
             s.upscaler = DE_UPSCALE_NONE;
             s.render_scale = scales[si];
@@ -1379,7 +1384,7 @@ TEST_F(views, metal_ui_output_pixels, vfx) {
             u8 *img =
                 readback(f, de__renderer_offscreen(f->r), W, H, DE__RENDER_OFFSCREEN_FINAL_ACCESS);
             ASSERT_TRUE(img != NULL);
-            printf("scale %.0f, %s\n", (double)scales[si], ai ? "FXAA" : "no AA");
+            printf("scale %.0f, %s\n", (double)scales[si], aa_names[ai]);
             /* Inside the quad's output-pixel rect (100..299, 60..179), near each corner. */
             EXPECT_TRUE(pixel_is(img, W, 101, 61, "monitor"));
             EXPECT_TRUE(pixel_is(img, W, 298, 61, "monitor"));
