@@ -602,6 +602,7 @@ de_result de__editor_start(de__host *h) {
     ed->idle_since_ns = de_time_now_ns();
 
     de__ed_session_register(ed);
+    de__ed_host_info_register(ed); /* DENG-1226: session.hostInfo */
     de__ed_reflect_register(ed);
     de__ed_world_register(ed);
     de__ed_edit_register(ed);

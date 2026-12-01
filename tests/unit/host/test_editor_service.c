@@ -192,6 +192,49 @@ TEST_F(editor_service, ping_and_info_report_the_edit_session, service_fx) {
     done(&r);
 }
 
+/* DENG-1226: session.hostInfo names this process and answers in every world mode. */
+static void expect_str(mpack_node_t m, const char *key, const char *want) {
+    const mpack_node_t n = mpack_node_map_cstr(m, key);
+    ASSERT_EQ(mpack_node_strlen(n), strlen(want));
+    EXPECT_EQ(memcmp(mpack_node_str(n), want, strlen(want)), 0);
+}
+
+static bool abs_path(const char *p, size_t n) {
+    if (n >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/'))
+        return true; /* C:\ */
+    return n >= 1 && p[0] == '/';
+}
+
+TEST_F(editor_service, host_info_names_the_engine_process_in_every_mode, service_fx) {
+    de__ed_session_register(&f->ed);
+    de__ed_host_info_register(&f->ed);
+    EXPECT_TRUE(de__ed_method_offered(&f->ed, DE_EP_METHOD_SESSION_HOST_INFO));
+    de__ed_host_info want;
+    de__ed_host_info_fill(&want);
+    static const de_ep_world_mode modes[] = {DE_EP_WORLD_MODE_EDIT, DE_EP_WORLD_MODE_PLAY,
+                                             DE_EP_WORLD_MODE_PAUSED};
+    for (u32 i = 0; i < 3; ++i) {
+        ASSERT_EQ(set_mode(f, modes[i]), 0);
+        reply r;
+        call(f, DE_EP_METHOD_SESSION_HOST_INFO, NULL, 0, &r);
+        ASSERT_EQ(code_of(&r), 0);
+        const mpack_node_t res = mpack_node_map_cstr(r.root, "result");
+        expect_str(res, "os", want.os);
+        expect_str(res, "arch", want.arch);
+        EXPECT_TRUE(strcmp(want.os, "linux") == 0 || strcmp(want.os, "macos") == 0 ||
+                    strcmp(want.os, "windows") == 0);
+        EXPECT_TRUE(strcmp(want.arch, "x86_64") == 0 || strcmp(want.arch, "aarch64") == 0);
+        EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(res, "pid")), want.pid);
+        EXPECT_TRUE(want.pid != 0u);
+        expect_str(res, "hostname", want.hostname);
+        expect_str(res, "executable", want.executable);
+        expect_str(res, "workingDir", want.working_dir);
+        EXPECT_TRUE(abs_path(want.executable, strlen(want.executable)));
+        EXPECT_TRUE(abs_path(want.working_dir, strlen(want.working_dir)));
+        done(&r);
+    }
+}
+
 static void no_op(de_system_ctx *ctx) {
     (void)ctx;
 }
