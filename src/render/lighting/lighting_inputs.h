@@ -45,6 +45,9 @@ typedef struct de__lighting_inputs {
      * DE_QUALITY_OFF): the frame gets a diffuse target, and SUBSURFACE pixels write their diffuse
      * light only there (the SSS pass adds it back blurred). The lighting stage sets it. */
     bool subsurface;
+    /** DENG-1211: the view's lighting diagnostic (the view's render mode; the lighting stage sets
+     * it). 1: the cluster heatmap (lightComplexity), 2: the shadow cascades. 0: none. */
+    u8 debug_view;
     de_rg_resource probe_records, probe_list; /**< DENG-340: clustered raw probe radiance. */
     u32 probe_entry, probe_sampler;
     f32 probe_view_z[4];

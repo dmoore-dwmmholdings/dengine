@@ -1481,8 +1481,14 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
     vf.color_format = DE__VIEW_OUTPUT_FORMAT;
 
     /* PT retains only canonical GPU scene/TLAS declarations; unused visibility work is culled. */
-    const bool diagnostic = vf.display.mode != DE_VIEW_RENDER_LIT;
-    const bool path = !diagnostic && de__pt_enabled(r, vf.settings) && !vf.probe_capture;
+    /* DENG-1211: the lighting diagnostics (lightComplexity, shadowCascades) keep the shadow and
+     * lighting stages, whose lighting stage makes the view's colour; the material
+     * visualizations skip them. Neither path traces. */
+    const bool lighting_debug = vf.display.mode == DE_VIEW_RENDER_LIGHT_COMPLEXITY ||
+                                vf.display.mode == DE_VIEW_RENDER_SHADOW_CASCADES;
+    const bool diagnostic = vf.display.mode != DE_VIEW_RENDER_LIT && !lighting_debug;
+    const bool path =
+        !diagnostic && !lighting_debug && de__pt_enabled(r, vf.settings) && !vf.probe_capture;
     if (!diagnostic && !path && de__rt_effects_prepare(r, vf.settings, vf.probe_capture) != DE_OK) {
         view_failed(r, s, "hybrid RT pipelines");
         return;

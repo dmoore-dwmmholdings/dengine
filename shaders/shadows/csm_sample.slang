@@ -73,6 +73,32 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
     return found && distance >= 0.0 && distance <= head.sphere.w ? value : 1.0;
 }
 
+/// DENG-1211 (the shadowCascades view): the cascade of the first directional light that covers `p`
+/// (the same selection as csm_shadow, without the identity match or the blend band), or -1. `dir`
+/// is that light's direction towards the scene.
+public int csm_cascade(uint metadata, float3 p, out float3 dir)
+{
+    dir = float3(0.0, -1.0, 0.0);
+    if (metadata == 0u) return -1;
+    CsmCascade head = de_robuffer<CsmCascade>(metadata)[0];
+    float distance = dot(p - head.sphere.xyz, head.light.xyz);
+    if (!(distance >= 0.0 && distance <= head.sphere.w)) return -1;
+    uint lights = min(head.identity.x, 2u), cascades = min(head.identity.y, 4u);
+    for (uint l = 0; l < lights; ++l)
+    {
+        for (uint i = 0; i < cascades; ++i)
+        {
+            CsmCascade c = de_robuffer<CsmCascade>(metadata)[1u + l * cascades + i];
+            if (length(p - c.sphere.xyz) <= c.sphere.w)
+            {
+                dir = c.light.xyz;
+                return int(i);
+            }
+        }
+    }
+    return -1;
+}
+
 // Internal acceptance/readback hook; every backend runs the same production sampler.
 import push_constants;
 public struct ShadowQuery

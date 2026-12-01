@@ -14,7 +14,12 @@
 //                            model is the dispatch's model. Unlit (model 1) is never dispatched,
 //                            and an Unlit pixel is never touched.
 //   cs_cluster_heatmap       8 x 8 threads per group: the debug view of the cluster light counts
-//                            (r.cluster_debug)
+//                            (r.cluster_debug; the lightComplexity view mode, DENG-1211)
+//   cs_cascade_debug         8 x 8 threads per group: the shadowCascades view mode (DENG-1211): the
+//                            surface in grey (half-Lambert to the cascade's light), tinted by the
+//                            cascade of the first shadowed directional light that covers it
+//                            (0 red, 1 green, 2 blue, 3 yellow; grey where none does). `lists`
+//                            carries the shadow records (0: none).
 //
 // Per pixel: the surface from the G-buffer (de_surface_from_gb), completed from the pixel's
 // material (DENG-429: vis ID -> visible meshlet -> instance -> submesh slot, then the model's
@@ -36,6 +41,7 @@
 import bindless;
 import push_constants;
 import "../lighting/lighting_common";
+import "../shadows/csm_sample"; // DENG-1211: csm_cascade
 import "../materials/standard/standard";
 import "../sprite/sprite_vis";
 // In an orthographic camera, the combined inverse VP subtracts far-scale floats to
@@ -335,4 +341,33 @@ void cs_cluster_heatmap(uint3 id : SV_DispatchThreadID, uniform LightingParams p
     uint cluster = de_cluster_index(lv, id.xy, view_depth);
     uint n = de_robuffer<uint2>(pc.cl.grid)[cluster].y;
     de_rwtex2d(pc.lighting)[id.xy] = float4(heat(n), 1.0);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cs_cascade_debug(uint3 id : SV_DispatchThreadID, uniform LightingParams pc)
+{
+    if (id.x >= pc.width || id.y >= pc.height)
+        return;
+    int3 pl = int3(int(id.x), int(id.y), 0);
+    float z = de_tex2d(pc.depth).Load(pl).r;
+    if (!(z > 0.0))
+    {
+        de_rwtex2d(pc.lighting)[id.xy] = float4(0.0, 0.0, 0.0, 1.0); // no surface
+        return;
+    }
+    DeLightingView lv = de_robuffer<DeLightingView>(pc.view)[pc.entry];
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
+    DeGbSurface g = gb_decode(de_tex2d(pc.gb0).Load(pl), de_tex2d(pc.gb1).Load(pl),
+                              de_tex2d(pc.gb2).Load(pl));
+    float2 ndc = float2((float(id.x) + 0.5) / float(pc.width) * 2.0 - 1.0,
+                        1.0 - (float(id.y) + 0.5) / float(pc.height) * 2.0);
+    float3 pos = lighting_position(sc, ndc, z, (lv.flags & DE_LIGHTING_ORTHO) != 0u);
+    float3 dir;
+    int cascade = csm_cascade(pc.lists, pos, dir);
+    float shade = lerp(0.3, 1.0, saturate(dot(g.normal, -dir) * 0.5 + 0.5));
+    const float3 tints[4] = { float3(1.0, 0.25, 0.25), float3(0.25, 1.0, 0.25),
+                              float3(0.3, 0.45, 1.0), float3(1.0, 0.9, 0.25) };
+    float3 tint = cascade >= 0 ? tints[min(uint(cascade), 3u)] : float3(1.0, 1.0, 1.0);
+    de_rwtex2d(pc.lighting)[id.xy] = float4(shade * tint, 1.0);
 }

@@ -14,6 +14,7 @@
 static const char *const de__ed_view_render_names[] = {
     "lit",      "unlit",         "baseColor", "normals",   "roughness",  "metallic", "ao",
     "emissive", "motionVectors", "depth",     "wireframe", "meshletIds", "uv0",      "uv1",
+    "lightComplexity", "shadowCascades", /* DENG-1211: DIDE-126 Lighting panel views */
 };
 _Static_assert(sizeof de__ed_view_render_names / sizeof de__ed_view_render_names[0] ==
                    DE_VIEW_RENDER_MODE_COUNT,

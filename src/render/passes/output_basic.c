@@ -181,7 +181,7 @@ static void debug_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
 de_rg_resource de__output_debug_add(de__output_basic *ob, de_rg *g, de_arena *arena,
                                     const de__vis_context *vc, de_view_render_mode mode) {
     if (!de__output_basic_enabled(ob) || !vc || !g || !arena || mode <= DE_VIEW_RENDER_LIT ||
-        mode >= DE_VIEW_RENDER_MODE_COUNT || !vc->depth.id)
+        mode > DE_VIEW_RENDER_UV1 || !vc->depth.id)
         return (de_rg_resource){0};
     for (u32 i = 0; i < DE__GB_COUNT; ++i)
         if (!vc->gbuffer[i].id)
@@ -224,7 +224,11 @@ static void output_stage(de__view_frame *vf, void *user) {
     de__output_basic *ob = (de__output_basic *)user;
     if (!de__output_basic_enabled(ob))
         return;
-    if (vf->display.mode != DE_VIEW_RENDER_LIT) {
+    /* DENG-1211: the lighting stage draws the lighting diagnostics (it replaces the colour, so
+     * the lit path below leaves it); without one this frame the view shows its lit colour. */
+    const bool lighting_debug = vf->display.mode == DE_VIEW_RENDER_LIGHT_COMPLEXITY ||
+                                vf->display.mode == DE_VIEW_RENDER_SHADOW_CASCADES;
+    if (vf->display.mode != DE_VIEW_RENDER_LIT && !lighting_debug) {
         const de__vis_context *vc =
             de__vis_frame_context(ob->vis, vf->view, vf->graph, vf->frame_index);
         const de_rg_resource out =
