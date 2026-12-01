@@ -390,6 +390,63 @@ TEST_F(gpu_validation, commands, val_fx) {
     EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "src_off 100 is not a multiple of 512");
     de_gpu_cmd_copy_buffer_to_texture(c, tex, 1, 0, src, 0, 256);
     EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "mip 1, but \"tex\" has 1");
+    /* DENG-1115: the box form. */
+    de_error_clear();
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 0, 0, NULL, src, 0, 256); /* whole */
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 0, 0, &(de_gpu_texture_box){0}, src, 0, 256);
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.x = 8, .y = 4, .width = 16, .height = 8}, src, 0,
+        256);
+    /* Zero sizes reach the edge: 64 - 60 = 4 columns, 64 - 63 = 1 row. */
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 0, 0, &(de_gpu_texture_box){.x = 60, .y = 63},
+                                          src, 0, 256);
+    EXPECT_TRUE(de_error_last() == NULL);
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.x = 64, .width = 1, .height = 1}, src, 0, 256);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "box origin (64,0,0) outside mip 0");
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.x = 32, .width = 33, .height = 1}, src, 0, 256);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "exceeds mip 0");
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.width = 64, .height = 1}, src, 0, 128);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "row_pitch 128 must be a multiple of 256");
+    /* 8 rows of 256 bytes fit where the whole mip (64 rows) did not. */
+    de_error_clear();
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.width = 64, .height = 8}, src, 30720, 256);
+    EXPECT_TRUE(de_error_last() == NULL);
+    de_gpu_cmd_copy_buffer_to_texture_box(
+        c, tex, 0, 0, &(de_gpu_texture_box){.width = 64, .height = 9}, src, 30720, 256);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "box needs 2304 bytes at 30720");
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 0, 0, NULL, src, 100, 256);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "src_off 100 is not a multiple of 512");
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 1, 0, NULL, src, 0, 256);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "mip 1, but \"tex\" has 1");
+    {
+        de_gpu_texture bc = de_gpu_texture_create(
+            f->d, &(de_gpu_texture_desc){.format = DE_FMT_BC7_UNORM,
+                                         .width = 32,
+                                         .height = 32,
+                                         .mip_count = 5,
+                                         .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_DST,
+                                         .name = "bc"});
+        ASSERT_TRUE(DE_HANDLE_VALID(bc));
+        de_error_clear();
+        /* Whole blocks, or a size that reaches the edge of a 2x2 mip. */
+        de_gpu_cmd_copy_buffer_to_texture_box(
+            c, bc, 0, 0, &(de_gpu_texture_box){.x = 4, .y = 8, .width = 8, .height = 4}, src, 0,
+            256);
+        de_gpu_cmd_copy_buffer_to_texture_box(
+            c, bc, 4, 0, &(de_gpu_texture_box){.width = 2, .height = 2}, src, 0, 256);
+        EXPECT_TRUE(de_error_last() == NULL);
+        de_gpu_cmd_copy_buffer_to_texture_box(
+            c, bc, 0, 0, &(de_gpu_texture_box){.x = 2, .width = 4, .height = 4}, src, 0, 256);
+        EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "is not aligned to the 4x4 blocks of \"bc\"");
+        de_gpu_cmd_copy_buffer_to_texture_box(
+            c, bc, 0, 0, &(de_gpu_texture_box){.width = 6, .height = 4}, src, 0, 256);
+        EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "is not aligned to the 4x4 blocks");
+        de_gpu_texture_destroy(f->d, bc);
+    }
 
     /* Barriers. */
     de_gpu_barrier bar = {.buffer = dst, .texture = tex};

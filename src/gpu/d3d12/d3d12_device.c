@@ -664,6 +664,7 @@ const de__gpu_backend_vtable de__gpu_d3d12_vtable = {
     .cmd_viewport = de__d3d12_cmd_viewport,
     .cmd_copy_buffer = de__d3d12_cmd_copy_buffer,
     .cmd_copy_buffer_to_texture = de__d3d12_cmd_copy_buffer_to_texture,
+    .cmd_copy_buffer_to_texture_box = de__d3d12_cmd_copy_buffer_to_texture_box, /* DENG-1115 */
     .queue_submit = de__d3d12_queue_submit,
     .queue_completed = d3d12_queue_completed,
     .fence_create = de__d3d12_fence_create,

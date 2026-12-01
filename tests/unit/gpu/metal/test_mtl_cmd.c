@@ -146,6 +146,79 @@ static void clear_readback_body(de_gpu_device *d) {
     de_gpu_fence_destroy(d, fence);
 }
 
+/* (DENG-1115) A box copy writes only its rectangle: the rest keeps the whole-texture copy. */
+static void copy_box_body(de_gpu_device *d) {
+    enum { W = 64, H = 64, PITCH = 256 };
+    de_gpu_texture tex = de_gpu_texture_create(
+        d, &(de_gpu_texture_desc){.format = DE_FMT_RGBA8_UNORM,
+                                  .width = W,
+                                  .height = H,
+                                  .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_DST |
+                                           DE_USAGE_COPY_SRC,
+                                  .name = "box target"});
+    de_gpu_buffer up = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = 2u * PITCH * H,
+                                                                     .usage = DE_USAGE_COPY_SRC,
+                                                                     .memory = DE_MEM_UPLOAD,
+                                                                     .name = "box upload"});
+    de_gpu_buffer rb = de_gpu_buffer_create(d, &(de_gpu_buffer_desc){.size = (u64)PITCH * H,
+                                                                     .usage = DE_USAGE_COPY_DST,
+                                                                     .memory = DE_MEM_READBACK,
+                                                                     .name = "box readback"});
+    de_gpu_fence fence = de_gpu_fence_create(d, 0);
+    ASSERT_TRUE(DE_HANDLE_VALID(tex) && DE_HANDLE_VALID(up) && DE_HANDLE_VALID(rb) &&
+                DE_HANDLE_VALID(fence));
+    u8 *in = (u8 *)de_gpu_buffer_map(d, up);
+    u8 *out = (u8 *)de_gpu_buffer_map(d, rb);
+    ASSERT_TRUE(in != NULL && out != NULL);
+    /* First half: the whole image, all 0x11. Second half: the box rows, texel (i, j) = i, j. */
+    memset(in, 0x11, (size_t)PITCH * H);
+    const de_gpu_texture_box box = {.x = 16, .y = 8, .width = 8, .height = 4};
+    for (u32 j = 0; j < box.height; ++j)
+        for (u32 i = 0; i < box.width; ++i) {
+            u8 *p = in + (size_t)PITCH * H + (size_t)j * PITCH + (size_t)i * 4u;
+            p[0] = (u8)i;
+            p[1] = (u8)j;
+            p[2] = 0xAB;
+            p[3] = 0xFF;
+        }
+    memset(out, 0xEE, (size_t)PITCH * H);
+
+    de_error_clear();
+    de_gpu_cmd *c = de_gpu_cmd_begin(d, DE_QUEUE_GRAPHICS, "copy_box");
+    ASSERT_TRUE(c != NULL);
+    de_gpu_barrier b = tex_barrier(tex, DE_ACCESS_NONE, DE_ACCESS_COPY_DST);
+    de_gpu_cmd_barriers(c, &b, 1);
+    de_gpu_cmd_copy_buffer_to_texture(c, tex, 0, 0, up, 0, PITCH);
+    b = tex_barrier(tex, DE_ACCESS_COPY_DST, DE_ACCESS_COPY_DST);
+    de_gpu_cmd_barriers(c, &b, 1);
+    de_gpu_cmd_copy_buffer_to_texture_box(c, tex, 0, 0, &box, up, (u64)PITCH * H, PITCH);
+    b = tex_barrier(tex, DE_ACCESS_COPY_DST, DE_ACCESS_COPY_SRC);
+    de_gpu_cmd_barriers(c, &b, 1);
+    de_gpu_cmd_copy_texture_to_buffer(c, rb, 0, PITCH, tex, 0, 0);
+    EXPECT_TRUE(de_error_last() == NULL);
+    submit_wait(d, DE_QUEUE_GRAPHICS, c, fence, 1u);
+
+    u32 bad = 0;
+    for (u32 y = 0; y < H; ++y)
+        for (u32 x = 0; x < W; ++x) {
+            const u8 *p = out + (size_t)y * PITCH + (size_t)x * 4u;
+            const bool inside = x >= box.x && x < box.x + box.width && y >= box.y &&
+                                y < box.y + box.height;
+            const u8 want[4] = {inside ? (u8)(x - box.x) : 0x11, inside ? (u8)(y - box.y) : 0x11,
+                                inside ? 0xAB : 0x11, inside ? 0xFF : 0x11};
+            if (memcmp(p, want, 4) != 0) {
+                if (bad == 0)
+                    printf("texel (%u,%u): %u %u %u %u\n", x, y, p[0], p[1], p[2], p[3]);
+                ++bad;
+            }
+        }
+    EXPECT_EQ(bad, 0u);
+    de_gpu_texture_destroy(d, tex);
+    de_gpu_buffer_destroy(d, up);
+    de_gpu_buffer_destroy(d, rb);
+    de_gpu_fence_destroy(d, fence);
+}
+
 /* False (nothing run) when the device has no BC formats. */
 static bool copy_bc7_mips_body(de_gpu_device *d) {
     enum { SIZE = 64, MIPS = 4, PITCH = 256 };
@@ -418,6 +491,10 @@ static void cmd_fx_teardown(cmd_fx *f) {
 
 TEST_F(mtl, clear_readback, cmd_fx) {
     clear_readback_body(f->d);
+}
+
+TEST_F(mtl, copy_box, cmd_fx) {
+    copy_box_body(f->d);
 }
 
 TEST_F(mtl, copy_bc7_mips, cmd_fx) {

@@ -310,6 +310,26 @@ void de__vk_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de__gpu_texture *dst, u32 
                                   vt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
 }
 
+/* DENG-1115: the box form; the box is resolved and checked by the front-end. The buffer's rows
+ * are the box's rows (bufferImageHeight 0 = tightly packed rows of the box). */
+void de__vk_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip,
+                                           u32 layer, const de_gpu_texture_box *box,
+                                           de__gpu_buffer *src, u64 src_off, u32 row_pitch) {
+    de__vk_device *vk = de__vk(c->device);
+    const de__vk_texture *vt = DE__GPU_PAYLOAD(de__vk_texture, dst);
+    VkBufferImageCopy r;
+    de__vk_buffer_image_copy(dst, vt->aspect, mip, layer, src_off, row_pitch, &r);
+    const bool is3d = dst->dim == DE_TEX_3D;
+    r.imageOffset.x = (int32_t)box->x;
+    r.imageOffset.y = (int32_t)box->y;
+    r.imageOffset.z = is3d ? (int32_t)box->z : 0;
+    r.imageExtent.width = box->width;
+    r.imageExtent.height = box->height;
+    r.imageExtent.depth = is3d ? box->depth : 1u;
+    vk->fn.vkCmdCopyBufferToImage(de__vk_cmd_of(c)->cb, DE__GPU_PAYLOAD(de__vk_buffer, src)->buffer,
+                                  vt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+}
+
 void de__vk_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off,
                                        u32 row_pitch, de__gpu_texture *src, u32 mip, u32 layer) {
     de__vk_device *vk = de__vk(c->device);

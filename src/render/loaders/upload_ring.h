@@ -52,6 +52,8 @@ DE_EXTERN_C_BEGIN
 #define DE__UPLOAD_MAX_TARGETS 5u
 /** Barriers one barrier call of the flush or of an acquire holds (fixed scratch). */
 #define DE__UPLOAD_SCRATCH_BARRIERS 64u
+/** Textures the graphics queue hands back to the copy queue per acquire submit (DENG-1115). */
+#define DE__UPLOAD_MAX_RETURNS 64u
 /** Largest buffer piece; longer ranges are cut. Also at most the ring size. */
 #define DE__UPLOAD_MAX_PIECE ((u64)16 << 20)
 /** Staged alignment of texture pieces (the D3D12 copy rule, DE_COOKED_TEXTURE_SUBRESOURCE_ALIGN)
@@ -77,6 +79,12 @@ typedef struct de__upload_piece {
     u32 row_pitch; /**< texture: bytes per row (a multiple of 256); 0 for a buffer */
     u32 mip, layer;
     u64 dst_off; /**< buffer: byte offset in the target */
+    /* DENG-1115: box_w != 0 copies only the box (box_x, box_y) + (box_w, box_h) of the texture's
+     * mip (de_gpu_cmd_copy_buffer_to_texture_box); row_pitch is then the box's row pitch. */
+    u32 box_x, box_y, box_w, box_h;
+    /* DENG-1115: blob_pitch != 0 gathers the staged rows from the blob: `size` / row_pitch rows
+     * of blob_row bytes, blob_pitch bytes apart from blob_off, each staged row_pitch apart. */
+    u32 blob_pitch, blob_row;
 } de__upload_piece;
 
 typedef enum de__upload_state {
@@ -96,6 +104,10 @@ typedef struct de__upload {
     de__upload_piece *pieces; /**< in the same block as the upload */
     u64 staged_size;          /**< bytes of the staged layout */
     size_t block_size;
+    /** DENG-1115: the targets come back from the graphics queue (de__uploader_return) with their
+     * contents, which the copies only partly replace: the first barrier is the acquire half of
+     * that return instead of a NONE -> COPY_DST transition (which may discard them). */
+    bool keep_contents;
 
     /* Under the uploader's lock. */
     u32 state;      /**< de__upload_state */
@@ -186,6 +198,13 @@ struct de_render_uploader {
     struct de__material_models *material_models;
     /* DENG-1004: runtime textures from CPU pixels (runtime_texture.c); NULL until the first. */
     struct de__runtime_textures *runtime_textures;
+    /* DENG-1115: textures handed back from the graphics queue to the copy queue (texture reuse).
+     * The release halves wait in `returns` until the next acquire submit records them and
+     * signals `gfx_fence` (made at the first return) with `gfx_next`. Under `lock`. */
+    de_gpu_barrier returns[DE__UPLOAD_MAX_RETURNS];
+    u32 return_count;
+    de_gpu_fence gfx_fence;
+    u64 gfx_next; /**< the value the next acquire submit with returns signals */
 };
 
 /** DENG-302: a material or texture changed (de_render_uploader.material_epoch). Any thread. */
@@ -216,6 +235,18 @@ void de__runtime_textures_poll(de_render_uploader *u);
 void de__runtime_textures_free_all(de_render_uploader *u);
 /** Frees every retired object now (the uploader's destroy; the GPU must be idle). */
 void de__uploader_retire_all(de_render_uploader *u);
+/**
+ * DENG-1115: hands texture `tex` (sampled on the graphics queue, which no longer uses it) back
+ * to the copy queue with its contents: the next de_render_uploader_acquire_submit records the
+ * graphics-side release. Returns a ticket for de__uploader_returned, or 0 when it cannot (no
+ * room or no fence): then the texture is not to be reused. An upload into it sets
+ * keep_contents. Main thread.
+ */
+u64 de__uploader_return(de_render_uploader *u, de_gpu_texture tex);
+/** True once the release of return `ticket` has completed on the graphics queue. */
+bool de__uploader_returned(de_render_uploader *u, u64 ticket);
+/** Drops a return of `tex` that is not recorded yet (the texture is going away). */
+void de__uploader_return_cancel(de_render_uploader *u, de_gpu_texture tex);
 
 /**
  * Creates the ring and the fence of `u` (its `alloc` and `dev` set): a `ring_bytes` UPLOAD buffer

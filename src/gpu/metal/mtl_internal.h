@@ -371,6 +371,10 @@ void de__mtl_cmd_copy_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off, de
                              u64 src_off, u64 bytes);
 void de__mtl_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip, u32 layer,
                                         de__gpu_buffer *src, u64 src_off, u32 row_pitch);
+/** Buffer -> box of a texture: de_gpu_cmd_copy_buffer_to_texture_box (DENG-1115). */
+void de__mtl_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip,
+                                            u32 layer, const de_gpu_texture_box *box,
+                                            de__gpu_buffer *src, u64 src_off, u32 row_pitch);
 /** Texture -> buffer (the reverse of the above): de_gpu_cmd_copy_texture_to_buffer (DENG-284). */
 void de__mtl_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off,
                                         u32 row_pitch, de__gpu_texture *src, u32 mip, u32 layer);

@@ -1616,6 +1616,84 @@ void de_gpu_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de_gpu_texture dst, u32 mi
         c->device->vt->cmd_copy_buffer_to_texture(c, t, mip, layer, sb, src_off, row_pitch);
 }
 
+void de_gpu_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de_gpu_texture dst, u32 mip, u32 layer,
+                                           const de_gpu_texture_box *box, de_gpu_buffer src,
+                                           u64 src_off, u32 row_pitch) {
+    static const char F[] = "de_gpu_cmd_copy_buffer_to_texture_box";
+    CMD_ENTER(F);
+    CHECK(!c->in_render, "%s(\"%s\"): copy inside a render pass", F, c->name);
+    CMD_RESOLVE(t, de__gpu_texture, DE__GPU_TEXTURE, dst.id, F);
+    CMD_RESOLVE(sb, de__gpu_buffer, DE__GPU_BUFFER, src.id, F);
+    CHECK(t->usage & DE_USAGE_COPY_DST, "%s(\"%s\"): dst \"%s\" lacks DE_USAGE_COPY_DST", F,
+          c->name, t->name);
+    CHECK(sb->usage & DE_USAGE_COPY_SRC, "%s(\"%s\"): src \"%s\" lacks DE_USAGE_COPY_SRC", F,
+          c->name, sb->name);
+    CHECK(mip < t->mip_count, "%s(\"%s\"): mip %u, but \"%s\" has %u", F, c->name, mip, t->name,
+          t->mip_count);
+    CHECK(t->dim == DE_TEX_3D || layer < t->depth_or_layers,
+          "%s(\"%s\"): layer %u, but \"%s\" has %u", F, c->name, layer, t->name,
+          t->depth_or_layers);
+    /* The mip's extent; the box resolves against it (zero sizes reach the edge). */
+    u32 w = t->width >> mip, h = t->height >> mip, dz = 1u;
+    w = w ? w : 1u;
+    h = h ? h : 1u;
+    if (t->dim == DE_TEX_3D) {
+        dz = t->depth_or_layers >> mip;
+        dz = dz ? dz : 1u;
+    }
+    de_gpu_texture_box b = box ? *box : (de_gpu_texture_box){0};
+    /* Bounds are checked in every build: a bad box would reach the driver as a wild copy. */
+#define BOX_CHECK(cond, ...)                                                                       \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            de__gpu_fail(c->device, DE_ERR_INVALID_ARGUMENT, __VA_ARGS__);                         \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+    BOX_CHECK(b.x < w && b.y < h && b.z < dz,
+          "%s(\"%s\"): box origin (%u,%u,%u) outside mip %u of \"%s\" (%ux%ux%u)", F, c->name,
+          b.x, b.y, b.z, mip, t->name, w, h, dz);
+    if (!b.width) b.width = w - b.x;
+    if (!b.height) b.height = h - b.y;
+    if (!b.depth) b.depth = dz - b.z;
+    BOX_CHECK(b.width <= w - b.x && b.height <= h - b.y && b.depth <= dz - b.z,
+          "%s(\"%s\"): box (%u,%u,%u)+(%ux%ux%u) exceeds mip %u of \"%s\" (%ux%ux%u)", F,
+          c->name, b.x, b.y, b.z, b.width, b.height, b.depth, mip, t->name, w, h, dz);
+    const u32 bw = de__gpu_format_block_w(t->format), bh = de__gpu_format_block_h(t->format);
+    BOX_CHECK(b.x % bw == 0 && b.y % bh == 0 && (b.width % bw == 0 || b.x + b.width == w) &&
+              (b.height % bh == 0 || b.y + b.height == h),
+          "%s(\"%s\"): box (%u,%u)+(%ux%u) is not aligned to the %ux%u blocks of \"%s\"", F,
+          c->name, b.x, b.y, b.width, b.height, bw, bh, t->name);
+#undef BOX_CHECK
+#if DE__GPU_VALIDATE_COMMANDS
+    {
+        const u32 cols = (b.width + bw - 1u) / bw;
+        const u32 rows = (b.height + bh - 1u) / bh;
+        const u64 row_bytes = (u64)cols * de__gpu_format_block_bytes(t->format);
+        CHECK(row_pitch % COPY_ROW_PITCH_ALIGN == 0 && row_pitch >= row_bytes,
+              "%s(\"%s\"): row_pitch %u must be a multiple of %u and at least %llu", F, c->name,
+              row_pitch, COPY_ROW_PITCH_ALIGN, (unsigned long long)row_bytes);
+        CHECK(src_off % COPY_OFFSET_ALIGN == 0, "%s(\"%s\"): src_off %llu is not a multiple of %u",
+              F, c->name, (unsigned long long)src_off, COPY_OFFSET_ALIGN);
+        const u64 need = (u64)row_pitch * rows * b.depth;
+        CHECK(src_off <= sb->size && need <= sb->size - src_off,
+              "%s(\"%s\"): box needs %llu bytes at %llu; \"%s\" has %llu", F, c->name,
+              (unsigned long long)need, (unsigned long long)src_off, sb->name,
+              (unsigned long long)sb->size);
+    }
+#endif
+    const bool whole = b.x == 0 && b.y == 0 && b.z == 0 && b.width == w && b.height == h &&
+                       b.depth == dz;
+    const de__gpu_backend_vtable *vt = c->device->vt;
+    if (vt->cmd_copy_buffer_to_texture_box)
+        vt->cmd_copy_buffer_to_texture_box(c, t, mip, layer, &b, sb, src_off, row_pitch);
+    else if (whole && vt->cmd_copy_buffer_to_texture)
+        vt->cmd_copy_buffer_to_texture(c, t, mip, layer, sb, src_off, row_pitch);
+    else
+        CHECK(!vt->cmd_copy_buffer_to_texture, "%s(\"%s\"): this backend has no box copy", F,
+              c->name);
+}
+
 void de_gpu_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de_gpu_buffer dst, u64 dst_off, u32 row_pitch,
                                        de_gpu_texture src, u32 mip, u32 layer) {
     static const char F[] = "de_gpu_cmd_copy_texture_to_buffer";

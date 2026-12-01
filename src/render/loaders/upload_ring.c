@@ -259,6 +259,8 @@ de_result de__uploader_init(de_render_uploader *u, u64 ring_bytes, u64 frame_cap
 void de__uploader_fini(de_render_uploader *u) {
     DE_ASSERT(u->q_head == NULL);
     if (u->dev != NULL) {
+        if (DE_HANDLE_VALID(u->gfx_fence))
+            de_gpu_fence_destroy(u->dev, u->gfx_fence);
         if (DE_HANDLE_VALID(u->fence))
             de_gpu_fence_destroy(u->dev, u->fence);
         if (DE_HANDLE_VALID(u->ring))
@@ -332,7 +334,14 @@ de_result de__upload_submit(de_render_uploader *u, de__upload *up, const u8 *blo
     }
     for (u32 i = 0; i < up->piece_count; ++i) {
         const de__upload_piece *p = &up->pieces[i];
-        memcpy(dst + p->src, blob + p->blob_off, (size_t)p->size);
+        if (p->blob_pitch != 0u && p->row_pitch != 0u) { /* DENG-1115: a box, row by row */
+            const u64 rows = p->size / p->row_pitch;
+            for (u64 j = 0; j < rows; ++j)
+                memcpy(dst + p->src + j * p->row_pitch, blob + p->blob_off + j * p->blob_pitch,
+                       p->blob_row);
+        } else {
+            memcpy(dst + p->src, blob + p->blob_off, (size_t)p->size);
+        }
     }
     de_mutex_lock(&u->lock);
     up->in_ring = in_ring;
@@ -434,7 +443,12 @@ static de_gpu_barrier target_barrier(const de__upload_target *t, u32 before, u32
 static void record_piece(de_gpu_cmd *cmd, const de__upload *up, const de__upload_piece *p,
                          de_gpu_buffer ring, u64 src) {
     const de__upload_target *t = &up->targets[p->target];
-    if (DE_HANDLE_VALID(t->texture))
+    if (DE_HANDLE_VALID(t->texture) && p->box_w != 0u) {
+        const de_gpu_texture_box box = {
+            .x = p->box_x, .y = p->box_y, .width = p->box_w, .height = p->box_h, .depth = 1u};
+        de_gpu_cmd_copy_buffer_to_texture_box(cmd, t->texture, p->mip, p->layer, &box, ring, src,
+                                              p->row_pitch);
+    } else if (DE_HANDLE_VALID(t->texture))
         de_gpu_cmd_copy_buffer_to_texture(cmd, t->texture, p->mip, p->layer, ring, src,
                                           p->row_pitch);
     else
@@ -509,9 +523,17 @@ void de_render_uploader_flush(de_render_uploader *u) {
                 }
             }
             if (!up->began) {
-                for (u32 t = 0; t < up->target_count; ++t)
-                    u->scratch[t] =
-                        target_barrier(&up->targets[t], DE_ACCESS_NONE, DE_ACCESS_COPY_DST);
+                for (u32 t = 0; t < up->target_count; ++t) {
+                    if (up->keep_contents) { /* DENG-1115: the acquire half of a return */
+                        u->scratch[t] = target_barrier(&up->targets[t], DE_ACCESS_SHADER_READ,
+                                                       DE_ACCESS_COPY_DST);
+                        u->scratch[t].src_queue = DE_QUEUE_GRAPHICS;
+                        u->scratch[t].dst_queue = DE_QUEUE_COPY;
+                    } else {
+                        u->scratch[t] =
+                            target_barrier(&up->targets[t], DE_ACCESS_NONE, DE_ACCESS_COPY_DST);
+                    }
+                }
                 de_gpu_cmd_barriers(cmd, u->scratch, up->target_count);
                 up->began = true;
             }
@@ -642,19 +664,32 @@ u32 de_render_uploader_acquire_submit(de_render_uploader *u) {
     if (u == NULL)
         return 0;
     de_mutex_lock(&u->lock);
-    const bool any = u->release_count != 0;
+    const bool any = u->release_count != 0 || u->return_count != 0;
     de_mutex_unlock(&u->lock);
-    if (!any) /* the main thread is the only one that adds releases (flush) */
+    if (!any) /* the main thread is the only one that adds releases (flush) and returns */
         return 0;
     de_gpu_cmd *cmd = de_gpu_cmd_begin(u->dev, DE_QUEUE_GRAPHICS, "asset upload acquire");
     if (cmd == NULL)
         return 0;
     de_gpu_wait wait;
     const u32 n = de_render_uploader_acquire(u, cmd, &wait);
+    /* DENG-1115: after the acquires (a texture's acquire comes before its return), the releases
+     * of the textures handed back to the copy queue. */
+    de_mutex_lock(&u->lock);
+    const u32 returns = u->return_count;
+    if (returns != 0)
+        de_gpu_cmd_barriers(cmd, u->returns, returns);
+    u->return_count = 0;
+    const u64 signal = u->gfx_next;
+    if (returns != 0)
+        u->gfx_next++;
+    de_mutex_unlock(&u->lock);
     de_gpu_submit sub = {.cmds = &cmd,
                          .cmd_count = 1,
                          .waits = n != 0 ? &wait : NULL,
-                         .wait_count = n != 0 ? 1u : 0u};
+                         .wait_count = n != 0 ? 1u : 0u,
+                         .signal = returns != 0 ? u->gfx_fence : (de_gpu_fence){0},
+                         .signal_value = returns != 0 ? signal : 0u};
     (void)de_gpu_queue_submit(u->dev, DE_QUEUE_GRAPHICS, &sub);
     return n;
 }
@@ -817,5 +852,54 @@ void de__render_uploader_retire_stats(de_render_uploader *u, u32 *pending, u64 *
 void de__render_uploader_test_hold_frames(de_render_uploader *u, u64 cap) {
     de_mutex_lock(&u->lock);
     u->test_frame_cap = cap;
+    de_mutex_unlock(&u->lock);
+}
+
+/* ---- Returns (DENG-1115) ------------------------------------------------------------------- */
+
+u64 de__uploader_return(de_render_uploader *u, de_gpu_texture tex) {
+    if (u == NULL || !DE_HANDLE_VALID(tex) || de_gpu_device_is_lost(u->dev))
+        return 0;
+    de_mutex_lock(&u->lock);
+    u64 ticket = 0;
+    if (!DE_HANDLE_VALID(u->gfx_fence)) {
+        u->gfx_fence = de_gpu_fence_create(u->dev, 0);
+        u->gfx_next = 1u;
+    }
+    if (DE_HANDLE_VALID(u->gfx_fence) && u->return_count < DE__UPLOAD_MAX_RETURNS) {
+        de_gpu_barrier b;
+        memset(&b, 0, sizeof b);
+        b.texture = tex;
+        b.before = DE_ACCESS_SHADER_READ;
+        b.after = DE_ACCESS_COPY_DST;
+        b.src_queue = DE_QUEUE_GRAPHICS;
+        b.dst_queue = DE_QUEUE_COPY;
+        u->returns[u->return_count++] = b;
+        ticket = u->gfx_next;
+    }
+    de_mutex_unlock(&u->lock);
+    return ticket;
+}
+
+bool de__uploader_returned(de_render_uploader *u, u64 ticket) {
+    if (u == NULL || ticket == 0 || !DE_HANDLE_VALID(u->gfx_fence))
+        return false;
+    de_mutex_lock(&u->lock);
+    /* A ticket not signalled yet is the value the next acquire submit signals. */
+    const bool recorded = ticket < u->gfx_next;
+    de_mutex_unlock(&u->lock);
+    return recorded && de_gpu_fence_value(u->dev, u->gfx_fence) >= ticket;
+}
+
+void de__uploader_return_cancel(de_render_uploader *u, de_gpu_texture tex) {
+    if (u == NULL)
+        return;
+    de_mutex_lock(&u->lock);
+    for (u32 i = 0; i < u->return_count;) {
+        if (u->returns[i].texture.id == tex.id)
+            u->returns[i] = u->returns[--u->return_count];
+        else
+            ++i;
+    }
     de_mutex_unlock(&u->lock);
 }

@@ -361,6 +361,26 @@ void de__d3d12_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de__gpu_texture *dst, u
     ID3D12GraphicsCommandList_CopyTextureRegion(dc->list, &tex, 0, 0, 0, &buf, NULL);
 }
 
+/* DENG-1115: the box form; the box is resolved and checked by the front-end. The placed footprint
+ * describes the box (BC: rounded up to whole blocks, as D3D12 sizes a mip that is not a multiple
+ * of 4) and lands at DstX/DstY/DstZ. */
+void de__d3d12_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip,
+                                              u32 layer, const de_gpu_texture_box *box,
+                                              de__gpu_buffer *src, u64 src_off, u32 row_pitch) {
+    d3d12_cmd *dc = de__d3d12_cmd(c);
+    if (!dc->open)
+        return;
+    D3D12_TEXTURE_COPY_LOCATION tex, buf;
+    copy_locations(c->device, dst, mip, layer, src, src_off, row_pitch, &tex, &buf);
+    const u32 bw = de__gpu_format_block_w(dst->format), bh = de__gpu_format_block_h(dst->format);
+    const bool is3d = dst->dim == DE_TEX_3D;
+    buf.PlacedFootprint.Footprint.Width = (box->width + bw - 1u) / bw * bw;
+    buf.PlacedFootprint.Footprint.Height = (box->height + bh - 1u) / bh * bh;
+    buf.PlacedFootprint.Footprint.Depth = is3d ? box->depth : 1u;
+    ID3D12GraphicsCommandList_CopyTextureRegion(dc->list, &tex, box->x, box->y,
+                                                is3d ? box->z : 0u, &buf, NULL);
+}
+
 void de__d3d12_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off,
                                           u32 row_pitch, de__gpu_texture *src, u32 mip, u32 layer) {
     d3d12_cmd *dc = de__d3d12_cmd(c);
