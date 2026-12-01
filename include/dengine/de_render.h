@@ -1735,8 +1735,9 @@ typedef struct de_render_stats {
     /** DENG-1167: where gpu_ms goes besides the passes. gpu_ms is the sum of the graphs' spans;
      * gpu_gap_ms is the part of those spans outside every timed pass (barriers, encoder and
      * command-list switches, the timers themselves), so the pass_gpu_ms of the graphics and
-     * compute passes plus gpu_gap_ms is gpu_ms (passes on an async queue that overlap make the
-     * gap 0, never negative). gpu_idle_ms is the time between the graphs of the frame where the
+     * compute passes plus gpu_gap_ms is gpu_ms (passes that overlap, on an async queue or on Metal
+     * passes of one command list with no barrier between them (DENG-1171), make the gap
+     * smaller, at least 0). gpu_idle_ms is the time between the graphs of the frame where the
      * GPU ran none of them, and gpu_frame_ms = gpu_ms + gpu_idle_ms is the first graph's start to
      * the last graph's end. Both are 0 when the graphs' timings are of different frames. */
     f32 gpu_gap_ms, gpu_idle_ms, gpu_frame_ms;
