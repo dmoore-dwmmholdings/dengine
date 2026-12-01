@@ -220,6 +220,13 @@ bool de__ed_scene_member(u64 entity, u64 *scene, u64 *sid);
 bool de__ed_scene_member_set(u64 entity, u64 scene, u64 sid);
 /** Takes an entity out of its scene. */
 void de__ed_scene_member_drop(u64 entity);
+/* DENG-1208: prefab-mode views. The revision changes whenever isolated-scene membership may
+ * have. de__ed_scene_isolated: whether `scene` is an open prefab.open session, and its root.
+ * de__ed_scene_members: the entities of `scene` (0: of every isolated scene); returns the total,
+ * writes at most `cap`. */
+u64 de__ed_scene_revision(void);
+bool de__ed_scene_isolated(u64 scene, u64 *root);
+u32 de__ed_scene_members(u64 scene, u64 *out, u32 cap);
 /** Every entity of the tree under `root`, root first, breadth-first, at most `cap`. */
 u32 de__ed_scene_tree(de__editor *ed, de_entity root, u64 *out, u32 cap);
 /** Instantiates prefab `asset` under `parent` into `scene`: new entities and stable ids, and an

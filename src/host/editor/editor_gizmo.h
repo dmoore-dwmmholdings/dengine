@@ -92,6 +92,10 @@ bool de__ed_cam_flat(const de__ed_cam *c);
 void de__ed_cam_ray(const de__ed_cam *c, f32 x, f32 y, f64 origin[3], f32 direction[3]);
 /** A connection ended: no drag, no hover. */
 void de__ed_gizmo_reset(de__editor *ed);
+/** DENG-1208: limits drawing, handles, input and picks to the entities `fn` accepts, until the
+ * next call (NULL: every entity). Main thread; the views module scopes one view at a time. */
+typedef bool (*de__ed_scope_fn)(u64 entity, void *user);
+void de__ed_gizmo_scope(de__ed_scope_fn fn, void *user);
 
 DE_EXTERN_C_END
 

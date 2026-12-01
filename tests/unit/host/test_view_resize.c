@@ -187,3 +187,63 @@ TEST(editor_view_resize, malformed_dimensions_fail_before_mutation) {
     ed_view *view = seed_view(false);
     resize_request(view->id, 8193, 1, true, DE_EP_ERR_INVALID_PARAMS);
 }
+
+/* DENG-1208: view.create's optional `scene`, read raw from the params map. */
+static bool scene_of(const char *data, size_t len, u64 *scene) {
+    const de_ep_request req = {.id = 1, .params = {data, len}};
+    return param_scene(&req, scene);
+}
+
+TEST(editor_view_prefab, scene_param_is_an_optional_scene_id) {
+    u64 scene = 7;
+    EXPECT_TRUE(scene_of(NULL, 0, &scene));
+    EXPECT_EQ(scene, 0u);
+    EXPECT_TRUE(scene_of("\x81\xa5scene\x2a", 8, &scene)); /* {scene: 42} */
+    EXPECT_EQ(scene, 42u);
+    EXPECT_TRUE(scene_of("\x81\xa5scene\xc0", 8, &scene)); /* {scene: nil} */
+    EXPECT_EQ(scene, 0u);
+    EXPECT_TRUE(scene_of("\x81\xa1w\x01", 4, &scene)); /* no scene */
+    EXPECT_EQ(scene, 0u);
+    EXPECT_FALSE(scene_of("\x81\xa5scene\xa1x", 9, &scene)); /* {scene: "x"} */
+    EXPECT_FALSE(scene_of("\x81\xa5scene\xff", 8, &scene)); /* {scene: -1} */
+}
+
+#if ED_VIEWS && DE_HAS_RENDER
+TEST(editor_view_prefab, prefab_views_see_only_their_scene_and_level_views_never_do) {
+    ed_view *prefab = seed_view(false);
+    ed_view *level = &g_views.views[1];
+    ed_view *game = &g_views.views[2];
+    level->id = 8;
+    game->id = 9;
+    game->game = true;
+    prefab->scene = 5;
+    const u64 members[] = {10, 11};
+    const u64 isolated[] = {10, 11, 20};
+    const u64 user[] = {30};
+    prefab->members = set_of(members, 2);
+    g_views.iso = set_of(isolated, 3);
+    g_views.hidden = set_of(user, 1);
+    ASSERT_TRUE(prefab->members != NULL && g_views.iso != NULL && g_views.hidden != NULL);
+
+    EXPECT_FALSE(hidden(prefab, 10));
+    EXPECT_FALSE(hidden(prefab, 11));
+    EXPECT_TRUE(hidden(prefab, 20)); /* another prefab scene */
+    EXPECT_TRUE(hidden(prefab, 40)); /* the game world */
+    EXPECT_TRUE(hidden(level, 10));
+    EXPECT_TRUE(hidden(level, 20));
+    EXPECT_TRUE(hidden(level, 30)); /* the user's hidden set still applies */
+    EXPECT_FALSE(hidden(level, 40));
+    EXPECT_FALSE(hidden(game, 10)); /* the game view is not scoped */
+    EXPECT_FALSE(hidden(NULL, 10));
+
+    /* The gizmo's scope: the same split. */
+    EXPECT_TRUE(scope_pred(10, prefab));
+    EXPECT_FALSE(scope_pred(40, prefab));
+    EXPECT_FALSE(scope_pred(10, level));
+    EXPECT_TRUE(scope_pred(40, level));
+
+    set_swap(&prefab->members, NULL);
+    set_swap(&g_views.iso, NULL);
+    set_swap(&g_views.hidden, NULL);
+}
+#endif

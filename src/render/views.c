@@ -559,6 +559,17 @@ de_result de_view_set_light_mask(de_renderer *r, de_view v, u32 mask) {
     return m ? DE_OK : DE_FAIL(DE_ERR_INVALID_ARGUMENT, "stale view");
 }
 
+u32 de__view_light_mask(de_renderer *r, de_view v) {
+    de__views *vs = views_of(r);
+    if (!vs)
+        return ~0u;
+    de_mutex_lock(&vs->lock);
+    const view_main *m = main_of(vs, v);
+    const u32 mask = m ? ~m->excluded_light_mask : ~0u;
+    de_mutex_unlock(&vs->lock);
+    return mask;
+}
+
 de_result de_view_set_display(de_renderer *r, de_view v, const de_view_display *display) {
     const de_view_display policy = display ? *display : (de_view_display){0};
     if ((u32)policy.mode >= DE_VIEW_RENDER_MODE_COUNT ||
