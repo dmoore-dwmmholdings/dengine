@@ -358,6 +358,8 @@ TEST_F(restir_di, alpha_visibility, di_fixture) {
     rt_fixture *r = &f->shadow.rt;
     set_lights(f, 1);
     ASSERT_TRUE(cvar_set("r.rt.restir_di_unbiased", "0"));
+    /* Hard visibility is checked on the ReSTIR signal; the denoiser blurs a 64x32 first frame. */
+    de__restir_di_debug(r->r->restir_di, &(de__di_debug){.raw = true});
     r->w.f.lights.transform[0] = at(5.6f, 0, 4);
     world_set(&r->w, 1, 2, trs((de_vec3){3, 0, 2}, (de_vec3){0, 0, 1}, 0, .6f), 2);
     r->w.f.instances.flags[1] |= DE__RW_INST_VISIBLE_IN_RT | DE__RW_INST_CAST_SHADOWS;

@@ -29,6 +29,7 @@ de_result de__restir_di_build(de__restir_di *, de_rg *, de__vis_context *, de__l
                               de__lighting_inputs *);
 typedef struct de__di_debug {
     bool reference;
+    bool raw; /* Production reservoirs and visibility, without the radiance denoisers. */
 } de__di_debug;
 void de__restir_di_complete(de__restir_di *, de_view, const de_rg *, u64 frame, bool success);
 void de__restir_di_debug(de__restir_di *, const de__di_debug *);
