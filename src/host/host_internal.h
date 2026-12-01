@@ -201,5 +201,9 @@ de_result de__loop_add_lifecycle_hook(de__host *h, de__lifecycle_hook_fn fn, voi
  */
 void de__loop_app_event(de__host *h, const de_app_event *ev);
 
+/** DENG-1233: copies the command line for de_app_argc / de_app_argv (replacing an earlier one;
+ * argc <= 0 or NULL argv clears it). de_host_run calls it; tests too. */
+void de__app_args_set(int argc, char **argv);
+
 DE_EXTERN_C_END
 #endif /* DE_HOST_HOST_INTERNAL_H */

@@ -190,7 +190,7 @@ static void load_table(load_ctx *c, const toml_datum_t *tab, size_t path_len) {
             } else {
                 de__cvar_batch_note(
                     &c->batch,
-                    de__cvar_set_by_name(c->path, len, text, DE__CVAR_SRC_STARTUP, c->source));
+                    de__cvar_set_by_name(c->path, len, text, DE__CVAR_SRC_CONFIG, c->source));
             }
         }
         c->path[path_len] = '\0';

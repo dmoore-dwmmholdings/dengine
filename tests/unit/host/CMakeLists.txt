@@ -826,3 +826,9 @@ if(TARGET test_host_physics)
         DE_HOST_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_host_physics_tmp")
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_host_physics_tmp")
 endif()
+
+# DENG-1233: de_app_argc / de_app_argv.
+de_add_test(NAME app_args SOURCES test_app_args.c LIBS de_host)
+if(TARGET test_app_args)
+    target_include_directories(test_app_args PRIVATE "${DE_ROOT_DIR}/src")
+endif()
