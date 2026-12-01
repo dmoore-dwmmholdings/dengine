@@ -11,6 +11,8 @@
  * is in different encoders) and records where the time is, placed once the next encoder or the
  * next timestamp of the list shows which applies:
  *   - an encoder follows before the next timestamp: the START of that encoder (a pass's begin);
+ *     A render encoder's start is sampled at its fragment stage (DENG-1203): its vertex stage can
+ *     start long before the earlier passes end, which made small passes read milliseconds.
  *   - else an encoder of the list precedes it: the END of that encoder (a pass's end). Every
  *     encoder after timestamp T ends in sample count + T, so the last of them leaves its end
  *     there (an encoder group; a later encoder of the group overwrites an earlier one's end);

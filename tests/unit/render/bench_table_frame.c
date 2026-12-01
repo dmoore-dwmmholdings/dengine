@@ -17,9 +17,10 @@
  * Not modelled: the exact game UI content and pass list (Playfoil's own overlay; tf_ui is a
  * stand-in of similar coverage), the GGX prefilter of the environment's mips (box-filtered here;
  * the cost is the same) and the game's card mesh density.
- * On Metal the timers of bench.ui.panels and bench.ui.images read high (several ms each, the same
- * value): a render encoder's span runs from its vertex start, which can begin long before the
- * passes ahead of it end. gpu_frame_ms is not affected; the UI's real cost is a few 0.1 ms.
+ * DENG-1203: on Metal a render pass's span used to start at its vertex stage, which can begin long
+ * before the passes ahead of it end, so bench.ui.panels and bench.ui.images read 3.6-7.9 ms each
+ * at scale 1 (the same value; the real cost is about 0.01-0.2 ms). It now starts at the pass's
+ * fragment stage, and the passes plus the gaps add up to gpu_ms again.
  *
  * A perf note, never a gate: CTest perf.render_table_frame (labels perf;bench;render;gpu) fails
  * only when a frame fails. It prints, for the frames it times:
