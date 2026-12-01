@@ -30,6 +30,7 @@
 DE_STATIC_ASSERT(sizeof(de_projection) == 4 && sizeof(de_light_kind) == 4 &&
                      sizeof(de_water_kind) == 4 && sizeof(de_wave_spectrum) == 4,
                  "the render enums are reflected as 4-byte DE_FK_ENUM fields");
+DE_STATIC_ASSERT(sizeof(de_builtin_tonemapper) == 4, "DeCamera.tonemap is a 4-byte DE_FK_ENUM");
 DE_STATIC_ASSERT(sizeof(de_view) == 4 && sizeof(de_tonemapper) == 4 && sizeof(de_mesh) == 4 &&
                      sizeof(de_material) == 4 && sizeof(de_texture) == 4 && sizeof(de_blob) == 4,
                  "handles are reflected as 4-byte fields");
@@ -127,6 +128,13 @@ static de_result register_enums(de_type_registry *reg) {
         {"jonswap", DE_WAVE_JONSWAP},
         {"pierson_moskowitz", DE_WAVE_PIERSON_MOSKOWITZ},
     };
+    /* DENG-1215: the built-in tonemappers by name, for DeCamera.tonemap (the DIDE environment
+     * panel shows the enum as a select). */
+    static const de_enum_value k_tonemap[] = {
+        {"agx", DE_TM_AGX},         {"aces", DE_TM_ACES},   {"pbr_neutral", DE_TM_PBR_NEUTRAL},
+        {"reinhard", DE_TM_REINHARD}, {"none", DE_TM_NONE},
+    };
+    DE_TRY(ensure_enum(reg, "de_builtin_tonemapper", k_tonemap, 5));
     DE_TRY(ensure_enum(reg, "de_water_kind", k_water_kind, 3));
     DE_TRY(ensure_enum(reg, "de_wave_spectrum", k_spectrum, 3));
     return DE_OK;
@@ -178,6 +186,9 @@ static de_result reg_camera(de_world *w, de_component *out) {
         DE_FIELD_EX(
             DeCamera, tonemap_params, DE_FK_FIXED_ARRAY, AUTHORED,
             {0, 0, 0, "Parameters of the camera's tonemapper (meaning per tonemapper)", "f32", 8}),
+        DE_FIELD_EX(DeCamera, tonemap, DE_FK_ENUM, AUTHORED,
+                    {0, 0, 0, "Built-in tonemapper by name; a registered `tonemapper` handle wins",
+                     "de_builtin_tonemapper", 0}),
     };
     return register_component(w, DE_TYPE_DESC(DeCamera, 1, k_fields), construct_camera, out);
 }

@@ -2458,12 +2458,17 @@ void de_ep_write_asset_list_params(mpack_writer_t *w, const de_ep_asset_list_par
     uint32_t n = 0;
     ++n;
     n += v->has_cursor ? 1u : 0u;
+    n += v->has_platform ? 1u : 0u;
     mpack_start_map(w, n);
     mpack_write_cstr(w, "filter");
     de_ep_write_str(w, v->filter);
     if (v->has_cursor) {
         mpack_write_cstr(w, "cursor");
         de_ep_write_str(w, v->cursor);
+    }
+    if (v->has_platform) {
+        mpack_write_cstr(w, "platform");
+        de_ep_write_str(w, v->platform);
     }
     mpack_finish_map(w);
 }
@@ -2482,6 +2487,10 @@ void de_ep_read_asset_list_params(mpack_reader_t *r, de_ep_arena *a, de_ep_asset
             seen |= (uint64_t)1 << 1;
             out->has_cursor = true;
             de_ep_read_str(r, &out->cursor);
+        } else if (de_ep_str_eq(k, "platform")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_platform = true;
+            de_ep_read_str(r, &out->platform);
         } else {
             mpack_discard(r);
         }

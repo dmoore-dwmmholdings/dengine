@@ -77,6 +77,11 @@ static const char *state_name(de_load_state st) {
     }
 }
 
+/* DENG-1242 (DIDE-476): the `platform` values asset.list accepts. */
+static bool cooked_size_platform_known(de_ep_str p) {
+    return de_ep_str_eq(p, "macos") || de_ep_str_eq(p, "windows") || de_ep_str_eq(p, "ios");
+}
+
 static void asset_info(de__editor *ed, const de__manifest_asset *ma, de_ep_asset_info *o) {
     memset(o, 0, sizeof *o);
     o->id = de_ep_cstr(ma->id);
@@ -103,8 +108,19 @@ static bool matches(const de__manifest_asset *ma, de_ep_str filter) {
     return strstr(ma->id, f) != NULL || (ma->source != NULL && strstr(ma->source, f) != NULL);
 }
 
+/* asset.list with `platform` (DENG-1242, DIDE-R159). The cooked bytes of a loaded asset are what
+ * the cooker produced; no importer reads the cook platform yet (cooked data and the manifest's
+ * `variants` are platform-independent, see de_asset_import_platform), so they are also the
+ * estimate for any known platform. An asset that is not loaded has no bytes to report: absent. */
+
 static void on_list(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
     DE__ED_PARAMS(asset_list, de_ep_asset_list_params, q);
+    if (q.has_platform && !cooked_size_platform_known(q.platform)) {
+        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS,
+                     "unknown platform %.*s (macos, windows or ios)", (int)q.platform.len,
+                     q.platform.ptr);
+        return;
+    }
     const de__manifest *m = manifest(ed);
     de_ep_asset_list list;
     memset(&list, 0, sizeof list);
@@ -1091,6 +1107,7 @@ void de__ed_assets_register(de__editor *ed) {
     memset(&g_assets, 0, sizeof g_assets);
     ed->assets = (struct de__ed_assets *)&g_assets;
     de__ed_on(ed, DE_EP_METHOD_ASSET_LIST, on_list);
+    de__ed_add_capability(ed, "assets.cookedSizePlatform"); /* DENG-1242 */
     de__ed_on(ed, DE_EP_METHOD_ASSET_STATUS, on_status);
     de__ed_on(ed, DE_EP_METHOD_ASSET_REIMPORT, on_reimport);
     de__ed_on(ed, DE_EP_METHOD_ASSET_DEPENDENCIES, on_dependencies);

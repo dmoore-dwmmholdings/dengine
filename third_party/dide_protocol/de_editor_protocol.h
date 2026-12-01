@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.41"
-#define DE_EP_SCHEMA_HASH "a0f3fcc7880341ca"
+#define DE_EP_PROTOCOL_VERSION "1.42"
+#define DE_EP_SCHEMA_HASH "a8a252d08a035391"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -1364,7 +1364,7 @@ struct de_ep_asset_info {
     de_ep_str path;
     de_ep_str state; /* unloaded, loading, streaming, loaded, failed */
     bool has_cooked_size;
-    uint64_t cooked_size; /* cooked bytes for the session's platform (DIDE-R35) */
+    uint64_t cooked_size; /* cooked bytes for the session's platform, or for AssetListParams.platform when set; absent when the engine cannot estimate it (DIDE-R35) */
 };
 
 struct de_ep_asset_list {
@@ -1377,6 +1377,8 @@ struct de_ep_asset_list_params {
     de_ep_str filter;
     bool has_cursor;
     de_ep_str cursor;
+    bool has_platform;
+    de_ep_str platform; /* macos, windows or ios: report cookedSize for that platform's variant. Absent means the session's platform. Needs assets.cookedSizePlatform; an unknown platform is invalid_params */
 };
 
 struct de_ep_asset_preview_side {
