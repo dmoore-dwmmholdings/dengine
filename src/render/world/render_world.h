@@ -169,6 +169,14 @@ typedef struct de__fog_snapshot {
     de_affine transform;
     DeFogVolume volume;
 } de__fog_snapshot;
+/** DENG-1214: capacity of the per-frame decal snapshot. Extra decals are dropped with a warning. */
+#define DE__RW_DECAL_MAX 256u
+/** One DeDecal: its box transform (relative to the frame origin) and its settings. */
+typedef struct de__decal_snapshot {
+    u64 entity;
+    de_affine transform;
+    DeDecal decal;
+} de__decal_snapshot;
 typedef struct de__skin_palette_snapshot {
     u64 entity;
     u32 slot, offset, count;
@@ -202,6 +210,9 @@ typedef struct de__render_world_frame {
     u32 fog_count;
     de__fog_snapshot fog[32]; /* S17: bounded, allocation-free local participating regions. */
     u32 environment_count;    /**< DeEnvironment entities seen (only the first is used) */
+    /** DENG-1214: DeDecal boxes, sorted by (sort, entity) ascending, so later entries draw on top. */
+    u32 decal_count;
+    de__decal_snapshot decals[DE__RW_DECAL_MAX];
 
     /** Slots written this frame (new, changed, prev catch-up), ascending. After an origin change
      * every live slot changed too; only the slots changed for other reasons are listed. */

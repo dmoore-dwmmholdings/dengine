@@ -151,6 +151,33 @@ static void fill_fog(const de_query_chunk *c, void *user) {
     }
 }
 
+/* DENG-1214: insertion keeps decals sorted by (sort, entity) so the draw order is stable. */
+static void fill_decals(const de_query_chunk *c, void *user) {
+    de__render_world_frame *f = user;
+    const DeGlobalTransform *transforms = c->columns[0];
+    const DeDecal *decals = c->columns[1];
+    for (u32 i = 0; i < c->count; ++i) {
+        const u64 entity = c->entities[i].bits;
+        const i32 sort = decals[i].sort;
+        u32 at = f->decal_count;
+        while (at > 0 && (f->decals[at - 1].decal.sort > sort ||
+                          (f->decals[at - 1].decal.sort == sort && f->decals[at - 1].entity > entity)))
+            --at;
+        if (f->decal_count == DE__RW_DECAL_MAX) {
+            if (at == DE__RW_DECAL_MAX)
+                continue;
+            f->decal_count--; /* drop the top-most entry to keep the bound */
+        }
+        for (u32 k = f->decal_count; k > at; --k)
+            f->decals[k] = f->decals[k - 1];
+        f->decals[at] = (de__decal_snapshot){
+            .entity = entity,
+            .transform = de_transform_to_affine_relative(&transforms[i], f->origin),
+            .decal = decals[i]};
+        f->decal_count++;
+    }
+}
+
 static void sys_views(de_system_ctx *ctx) {
     de__render_world *rw = (de__render_world *)ctx->user;
     if (ctx->world != rw->world)
@@ -181,6 +208,11 @@ static void sys_views(de_system_ctx *ctx) {
     de_query_each(ctx->world, ctx->queries[4], fill_fog, f);
     if (de_query_count(ctx->world, ctx->queries[4]) > 32)
         DE_WARN(rw->log, "fog extraction: capacity 32 exceeded; extra regions omitted");
+    f->decal_count = 0;
+    de_query_each(ctx->world, ctx->queries[6], fill_decals, f);
+    if (de_query_count(ctx->world, ctx->queries[6]) > DE__RW_DECAL_MAX)
+        DE_WARN(rw->log, "decal extraction: capacity %u exceeded; extra decals omitted",
+                DE__RW_DECAL_MAX);
     u32 volumes_seen = de_query_count(ctx->world, ctx->queries[3]);
     if (volumes_seen > 8)
         DE_WARN(rw->log,
@@ -472,13 +504,17 @@ static bool add_systems(de__render_world *rw, de_world *w) {
     const de_query_term fog_terms[2] = {{rw->builtins.global_transform, DE_READ},
                                         {rw->ids.fog_volume, DE_READ}};
     const de_query_term foliage_terms[1] = {{rw->ids.foliage, DE_READ}};
-    /* [5]: DeFoliage, whose foliageType assets and meshes resolve here (main thread). */
-    const de_query_desc view_queries[6] = {{.terms = cam_terms, .term_count = 2},
+    const de_query_term decal_terms[2] = {{rw->builtins.global_transform, DE_READ},
+                                          {rw->ids.decal, DE_READ}};
+    /* [5]: DeFoliage, whose foliageType assets and meshes resolve here (main thread).
+     * [6]: DeDecal boxes (DENG-1214). */
+    const de_query_desc view_queries[7] = {{.terms = cam_terms, .term_count = 2},
                                            {.terms = env_terms, .term_count = 1},
                                            {.terms = probe_terms, .term_count = 2},
                                            {.terms = gi_terms, .term_count = 2},
                                            {.terms = fog_terms, .term_count = 2},
-                                           {.terms = foliage_terms, .term_count = 1}};
+                                           {.terms = foliage_terms, .term_count = 1},
+                                           {.terms = decal_terms, .term_count = 2}};
     const de_system views =
         de_system_add(w, &(de_system_desc){.name = SYS_VIEWS,
                                            .schedule = DE_SCHEDULE_EXTRACT,
@@ -487,7 +523,7 @@ static bool add_systems(de__render_world *rw, de_world *w) {
                                            .flags = DE_SYSTEM_MAIN_THREAD,
                                            .user = rw,
                                            .queries = view_queries,
-                                           .query_count = 6});
+                                           .query_count = 7});
     if (!DE_HANDLE_VALID(views))
         return false;
     const de_system meshes =

@@ -56,6 +56,8 @@ de_engine_shader(shadow_sample shadows/csm_sample.slang)
 de_engine_shader(gtao ao/gtao.slang)
 de_engine_shader(gtao_filter ao/gtao_filter.slang)
 
+de_engine_shader(decal decal/decal.slang)
+
 de_engine_shader(scene_color_pyramid forward/scene_color_pyramid.slang)
 de_engine_shader(ss_refraction forward/ss_refraction.slang)
 

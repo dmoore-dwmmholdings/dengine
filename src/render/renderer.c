@@ -4,6 +4,7 @@
 #include "render/skin/skin_internal.h"
 #include "render/pathtracer/pt_internal.h"
 #include "render/rt/restir_di.h"
+#include "render/passes/decal/decal.h"
 #include "render/passes/fog/fog_stage.h"
 #include "render/rt/rt_shadows.h"
 #include "render/shadows/shadows_internal.h"
@@ -83,6 +84,8 @@ static void gpu_scene_view_stage(de__view_frame *vf, void *user) {
 /* Releases what `r` holds; NULL members are skipped, so it also unwinds a partial create. The
  * GPU must be idle (or never used). */
 static void renderer_free(de_renderer *r) {
+    de__decal_destroy(r, r->decal);
+    r->decal = NULL;
     de__fog_stage_destroy(r, r->fog);
     r->fog = NULL;
     de__denoise_destroy(r->denoise);
@@ -414,6 +417,12 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     res = de__fog_stage_create(r, &r->fog);
     if (res != DE_OK) {
         res = DE_FAIL_WRAP(res, "de_renderer_create: fog");
+        goto fail;
+    }
+    /* DENG-1214: DeDecal projection into the G-buffer, for every view, with no attach call. */
+    res = de__decal_create(r, &r->decal);
+    if (res != DE_OK) {
+        res = DE_FAIL_WRAP(res, "de_renderer_create: decals");
         goto fail;
     }
     de__gpu_pipeline_stats pipes1;

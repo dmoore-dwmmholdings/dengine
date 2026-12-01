@@ -616,6 +616,10 @@ static void pack_material(const de__gpu_scene *gs, u64 key, de__gs_material *o) 
     de__material_pack(m, gs->material_models, material_texture, (void *)gs, o);
 }
 
+void de__gpu_scene_pack_material(const de__gpu_scene *gs, de_material m, de__gs_material *out) {
+    pack_material(gs, (u64)m.id, out);
+}
+
 /* prev_view moved from its origin onto `origin` (the camera did not move; the numbers did). */
 static de_mat4 rebase_view(const de_mat4 *v, de_dvec3 from, de_dvec3 to) {
     de_mat4 r = *v;

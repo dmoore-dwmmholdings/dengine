@@ -599,3 +599,46 @@ TEST_F(extract, no_heap_after_warmup, rwt) {
     run_no_heap(f, false);
     run_no_heap(f, true);
 }
+
+/* DENG-1214: every DeDecal reaches the frame, relative to the origin, sorted by (sort, entity). */
+static de_entity spawn_decal(rwt *f, de_transform t, i32 sort, f32 angle_fade) {
+    const de_component comps[2] = {f->bi.transform, f->ids.decal};
+    de_entity e = DE_ENTITY_NULL;
+    if (de_entity_spawn_with(f->w, comps, 2, &e) != DE_OK)
+        return DE_ENTITY_NULL;
+    *(DeTransform *)de_entity_get(f->w, e, f->bi.transform) = t;
+    DeDecal *d = (DeDecal *)de_entity_get(f->w, e, f->ids.decal);
+    d->sort = sort;
+    d->angle_fade = angle_fade;
+    d->material.id = 77u;
+    return e;
+}
+
+TEST_F(extract, decal_snapshot_sorted, rwt) {
+    rwt_start(f, 0, false);
+    (void)rwt_spawn_camera(f, xf_at(0.0, 0.0, 0.0), 0);
+    ASSERT_EQ(rwt_frame(f), DE_OK);
+    EXPECT_EQ(rwt_last(f)->decal_count, 0u); /* no decals: nothing extracted */
+    const de_entity a = spawn_decal(f, xf_at(1.0, 2.0, 3.0), 5, 0.25f);
+    const de_entity b = spawn_decal(f, xf_at(4.0, 5.0, 6.0), -1, 1.0f);
+    const de_entity c = spawn_decal(f, xf_at(7.0, 8.0, 9.0), 5, 0.5f);
+    ASSERT_EQ(rwt_frame(f), DE_OK);
+    const de__render_world_frame *fr = rwt_last(f);
+    ASSERT_EQ(fr->decal_count, 3u);
+    EXPECT_EQ(fr->decals[0].entity, b.bits); /* lowest sort first (drawn first, underneath) */
+    const bool ac = a.bits < c.bits;
+    EXPECT_EQ(fr->decals[1].entity, ac ? a.bits : c.bits); /* ties by entity */
+    EXPECT_EQ(fr->decals[2].entity, ac ? c.bits : a.bits);
+    EXPECT_EQ(fr->decals[0].decal.sort, -1);
+    EXPECT_EQ(fr->decals[0].decal.material.id, 77u);
+    EXPECT_FLOAT_EQ(fr->decals[0].decal.angle_fade, 1.0f, 0.0f);
+    const de__decal_snapshot *sb = &fr->decals[0];
+    EXPECT_FLOAT_EQ(sb->transform.m[9], (f32)(4.0 - fr->origin.x), 1e-5f);
+    EXPECT_FLOAT_EQ(sb->transform.m[10], (f32)(5.0 - fr->origin.y), 1e-5f);
+    EXPECT_FLOAT_EQ(sb->transform.m[11], (f32)(6.0 - fr->origin.z), 1e-5f);
+    EXPECT_FLOAT_EQ(sb->transform.m[0], 1.0f, 1e-6f);
+    de_entity_despawn(f->w, b);
+    ASSERT_EQ(rwt_frame(f), DE_OK);
+    EXPECT_EQ(rwt_last(f)->decal_count, 2u);
+    rwt_stop(f);
+}

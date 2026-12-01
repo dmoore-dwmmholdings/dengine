@@ -176,6 +176,16 @@ if(TARGET test_render_world)
     target_include_directories(test_render_world PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-1214: deferred decals, the CPU side (src/render/passes/decal/): the unit-box transform, the
+# axes and angle fade, the screen rectangle and culling, the frame packing order. No GPU.
+de_add_test(NAME render_decal
+    SOURCES test_decal.c
+    LIBS de_render de_asset de_gpu de_ecs de_reflect de_task de_platform de_test_support
+    LABELS unit render)
+if(TARGET test_render_decal)
+    target_include_directories(test_render_decal PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-173: render graph record + submit (test_rg_execute.c), executable test_render_graph_execute,
 # CTest names render_graph_execute.rg_execute.<test>: the fixed partition and parallel recording
 # on the task system, the per-pass markers, timestamps and breadcrumbs (null backend command log),
