@@ -1211,7 +1211,8 @@ TEST(clustered_lights, layout_match) {
 /* lighting.renderer_stage: the renderer registers "lighting" after the vis frame and the output
  * pass (DENG-304) reads its target, so the cluster and deferred passes run and "post.tonemap"
  * makes the view's colour; with r.cluster_debug the heatmap is the view's colour instead (no
- * output pass). */
+ * output pass). DENG-1211: so is the lightComplexity view mode's heatmap, and the shadowCascades
+ * mode's "lighting.cascades" target. */
 TEST(lighting, renderer_stage) {
     de_tracking_allocator track;
     de_allocator a = de_tracking_allocator_init(&track, NULL, DE_MEM_RENDER);
@@ -1263,15 +1264,21 @@ TEST(lighting, renderer_stage) {
         ASSERT_EQ(de_world_run_schedule(w, DE_SCHEDULE_EXTRACT, 1.0f / 60.0f, 0.0f), DE_OK);       \
         ASSERT_EQ(de__render_extract_and_kick(r, w), DE_OK);                                       \
     } while (0)
-    for (u32 pass = 0; pass < 2; ++pass) {
+    const de_view main_view = de_renderer_main_view(r);
+    for (u32 pass = 0; pass < 4; ++pass) {
         const bool heat = pass == 1;
         if (heat && !cvar_set("r.cluster_debug", "1"))
-            break; /* Shipping: no debug cvar */
+            continue; /* Shipping: no debug cvar */
+        /* DENG-1211: the view modes (2 lightComplexity, 3 shadowCascades). */
+        const de_view_render_mode mode = pass == 2   ? DE_VIEW_RENDER_LIGHT_COMPLEXITY
+                                         : pass == 3 ? DE_VIEW_RENDER_SHADOW_CASCADES
+                                                     : DE_VIEW_RENDER_LIT;
+        ASSERT_EQ(de_view_set_display(r, main_view, &(de_view_display){.mode = mode}), DE_OK);
         de__gpu_null_log_enable(d, true);
         RUN_FRAME();
         de__gpu_null_log_enable(d, false);
         u32 lighting = 0;
-        bool deferred = false, heatmap = false, bounds = false, output = false;
+        bool deferred = false, heatmap = false, bounds = false, output = false, cascades = false;
         for (u32 i = 0; i < de__gpu_null_log_count(d); ++i) {
             const de__gpu_null_entry *e = de__gpu_null_log_entry(d, i);
             if (e->op != DE__GPU_NULL_OP_MARKER_PUSH || strncmp(e->list, "view:main", 9) != 0)
@@ -1279,16 +1286,25 @@ TEST(lighting, renderer_stage) {
             lighting += strncmp(e->text, "lighting.", 9) == 0;
             deferred |= strcmp(e->text, "lighting.deferred") == 0;
             heatmap |= strcmp(e->text, "lighting.heatmap") == 0;
+            cascades |= strcmp(e->text, "lighting.cascades") == 0;
             bounds |= strcmp(e->text, "lighting.cluster_bounds") == 0;
             output |= strcmp(e->text, "post.tonemap") == 0;
         }
-        printf("%s: %u lighting passes%s\n", heat ? "r.cluster_debug 1" : "default", lighting,
+        static const char *const names[4] = {"default", "r.cluster_debug 1", "lightComplexity",
+                                             "shadowCascades"};
+        printf("%s: %u lighting passes%s\n", names[pass], lighting,
                output ? ", post.tonemap" : "");
-        if (!heat) {
+        if (pass >= 2) {
+            EXPECT_FALSE(output); /* the diagnostic is the view's colour */
+            EXPECT_TRUE(deferred);
+            EXPECT_EQ(heatmap, pass == 2);
+            EXPECT_EQ(cascades, pass == 3);
+        } else if (!heat) {
             /* DENG-304: the output pass reads the lighting target, so lighting runs. */
             EXPECT_TRUE(deferred);
             EXPECT_TRUE(bounds);
             EXPECT_FALSE(heatmap);
+            EXPECT_FALSE(cascades);
             EXPECT_TRUE(output);
         } else {
             EXPECT_FALSE(output); /* the heatmap is the view's colour */
@@ -1299,6 +1315,7 @@ TEST(lighting, renderer_stage) {
         }
     }
 #undef RUN_FRAME
+    ASSERT_EQ(de_view_set_display(r, main_view, NULL), DE_OK);
     (void)de_cvar_set(pipelined, "1");
     de_renderer_destroy(r);
     de_world_destroy(w);

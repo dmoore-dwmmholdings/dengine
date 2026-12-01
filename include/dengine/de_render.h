@@ -386,7 +386,12 @@ DE_API void de_view_set_layer_mask(de_renderer *r, de_view v, u32 mask);
  * Depth is raw reverse-Z; motion is signed NDC velocity mapped around neutral gray.
  * Geometry diagnostics use actual visible triangles/meshlet IDs/vertex UV streams. Wireframe
  * draws approximately one-pixel triangle edges; UVs repeat a unit-square colour/checker pattern
- * and missing channels are magenta. Transparent forward geometry is not included. */
+ * and missing channels are magenta. Transparent forward geometry is not included.
+ * The lighting diagnostics (DENG-1211) come from the clustered lighting pass instead:
+ * LIGHT_COMPLEXITY is the local lights per cluster as a heatmap (0 black, then blue, green,
+ * yellow and red at 32 or more; the same view as r.cluster_debug), and SHADOW_CASCADES is the
+ * surface in grey, tinted by the cascade of the first shadowed directional light that covers it
+ * (0 red, 1 green, 2 blue, 3 yellow; untinted where no cascade covers it). */
 typedef enum de_view_render_mode {
     DE_VIEW_RENDER_LIT = 0,
     DE_VIEW_RENDER_UNLIT,
@@ -402,6 +407,8 @@ typedef enum de_view_render_mode {
     DE_VIEW_RENDER_MESHLETS,
     DE_VIEW_RENDER_UV0,
     DE_VIEW_RENDER_UV1,
+    DE_VIEW_RENDER_LIGHT_COMPLEXITY, /**< DENG-1211 */
+    DE_VIEW_RENDER_SHADOW_CASCADES,  /**< DENG-1211 */
     DE_VIEW_RENDER_MODE_COUNT
 } de_view_render_mode;
 enum { DE_VIEW_HIDE_UI = 1u, DE_VIEW_DISABLE_POST_EFFECTS = 2u };

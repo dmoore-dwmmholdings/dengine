@@ -192,7 +192,9 @@ typedef struct de__lighting_context {
     /** RGBA16F split targets (invalid when not split). DENG-306: with the subsurface input and
      * no r.split_lighting, only `diffuse` (written at SUBSURFACE pixels, not cleared). */
     de_rg_resource diffuse, specular;
-    de_rg_resource heatmap; /**< RGBA16F cluster heatmap (r.cluster_debug) */
+    /** RGBA16F lighting diagnostic: the cluster heatmap (r.cluster_debug, the lightComplexity
+     * view mode) or the shadow cascades (DENG-1211). The stage makes it the view's colour. */
+    de_rg_resource heatmap;
     bool lit;               /**< the deferred pass was added */
     /* ---- DENG-304 ---- */
     de_rg_resource target; /**< the HDR lighting target it lit (vc->gbuffer[DE__GB_LIGHTING]) */
@@ -438,6 +440,7 @@ struct de__lighting {
     de__vis_kernel cluster_build; /* lighting_clusters */
     de__vis_kernel light_clear, light_prep, light_count, light_scan, light_fill; /* lighting_cull */
     de__vis_kernel deferred, clear_split, heatmap; /* lighting_deferred */
+    de__vis_kernel cascades; /* lighting_deferred: the shadow cascades view (DENG-1211) */
     de__vis_kernel deferred_direct; /* lighting_deferred, no local light loop (DENG-1209) */
     /* DENG-1218: deferred_direct and deferred for the Standard model's tiles only ([0] direct,
      * [1] full; without the other models' paths). */

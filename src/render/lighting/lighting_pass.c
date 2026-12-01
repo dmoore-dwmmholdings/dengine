@@ -13,6 +13,9 @@
  * skipped: per pixel of the  lighting, split model, the clustered direct light and the targets,
  * tile indirect inputs, added to the HDR lighting target counters: READ+WRITE lighting.heatmap
  * r.cluster_debug: the lights per cluster as a     heatmap: WRITE colour (the view shows it)
+ * or the lightComplexity view mode (DENG-1211)
+ *   lighting.cascades         the shadowCascades view mode (DENG-1211): grey   heatmap: WRITE
+ *                             surface tinted by its directional shadow cascade colour
  *   lighting.readback         r.cluster_debug or the test readback: the        COPY_SRC -> ring
  *                             counters into the view's readback ring
  *
@@ -195,7 +198,7 @@ static void kernels_free(de__lighting *lt) {
                            &lt->light_count,   &lt->light_scan,  &lt->light_fill,
                            &lt->deferred,      &lt->deferred_direct, &lt->clear_split,
                            &lt->heatmap,       &lt->deferred_standard[0],
-                           &lt->deferred_standard[1]};
+                           &lt->deferred_standard[1], &lt->cascades};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
 }
@@ -248,13 +251,14 @@ static de_result kernels_load(de__lighting *lt) {
     if (r != DE_OK)
         return r;
 
-    static const char *const k_def[6] = {"cs_lighting_standard",
+    static const char *const k_def[7] = {"cs_lighting_standard",
                                          "cs_lighting_clear_split",
                                          "cs_cluster_heatmap",
                                          "cs_lighting_standard_direct",
                                          "cs_lighting_standard_direct_only",
-                                         "cs_lighting_standard_only"};
-    r = de__vis_shader_load(s, "lighting_deferred", k_def, 6, &code);
+                                         "cs_lighting_standard_only",
+                                         "cs_cascade_debug"};
+    r = de__vis_shader_load(s, "lighting_deferred", k_def, 7, &code);
     if (r != DE_OK)
         return r;
     const u32 pb = (u32)sizeof(lp_params);
@@ -272,6 +276,8 @@ static de_result kernels_load(de__lighting *lt) {
     if (r == DE_OK)
         r = de__vis_kernel_create(s, &code, 5, "lighting deferred standard only", g64, pb,
                                   &lt->deferred_standard[1]);
+    if (r == DE_OK) /* DENG-1211 */
+        r = de__vis_kernel_create(s, &code, 6, "lighting shadow cascades", g8, pb, &lt->cascades);
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -629,6 +635,15 @@ static void heatmap_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user)
     de_gpu_cmd_dispatch(cmd, (pc.width + 7u) / 8u, (pc.height + 7u) / 8u, 1);
 }
 
+/* DENG-1211: the shadowCascades view. `lists` carries the shadow records (0: none). */
+static void cascades_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
+    const lp_pass *p = (const lp_pass *)user;
+    const lp_params pc = params(p, pass);
+    de_gpu_cmd_set_pipeline(cmd, p->lt->cascades.pipeline);
+    de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
+    de_gpu_cmd_dispatch(cmd, (pc.width + 7u) / 8u, (pc.height + 7u) / 8u, 1);
+}
+
 static void readback_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     const lp_pass *p = (const lp_pass *)user;
     de_gpu_cmd_copy_buffer(cmd, p->rb, p->rb_offset, de_rg_buffer(pass, p->counters), 0,
@@ -755,9 +770,12 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de__lighting_build: the frame arena is full");
 
     const bool split = lt->debug.split || de_cvar_bool(lt->cv_split);
-    const bool heatmap =
+    const bool cluster_debug =
         lt->debug.heatmap || (DE_HANDLE_VALID(lt->cv_debug) && de_cvar_bool(lt->cv_debug));
-    const bool readback = lt->debug.readback || heatmap;
+    /* DENG-1211: the view's lighting diagnostic (lightComplexity, shadowCascades). */
+    const bool cascades = !cluster_debug && in.debug_view == 2u;
+    const bool heatmap = cluster_debug || in.debug_view == 1u;
+    const bool readback = lt->debug.readback || cluster_debug;
     const bool sss = in.subsurface; /* DENG-306 */
     fill_view(lt, vc, &in, split, sss, lc);
     lc->shadow_records = in.shadow_records;
@@ -985,8 +1003,8 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
         lc->lit = true;
     }
 
-    /* r.cluster_debug: the heatmap (the stage makes it the view's colour). */
-    if (heatmap) {
+    /* r.cluster_debug or lightComplexity: the heatmap (the stage makes it the view's colour). */
+    if (heatmap || (cascades && lc->lit)) {
         lc->heatmap = de_rg_create_texture(
             g,
             &(de_gpu_texture_desc){.format = DE_FMT_RGBA16_FLOAT,
@@ -998,13 +1016,30 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
         b.depth = vc->depth;
         b.lighting = lc->heatmap;
         b.grid = lc->grid_buf;
+        if (!heatmap) { /* the cascades: the surface's normal, and the shadow records (raw, in
+                           * the `lists` slot, which only the deferred passes use) */
+            for (u32 t = 0; t < 3; ++t)
+                b.gb[t] = vc->gbuffer[DE__GB0 + t];
+            b.lists = in.shadow_records;
+        }
         lp_pass *pd = DE_HANDLE_VALID(lc->heatmap) ? pass_data(vc, &b) : NULL;
-        if (pd != NULL) {
+        if (pd != NULL && heatmap) {
             de_rg_pass *p =
                 de_rg_add_pass(g, "lighting.heatmap", DE_QUEUE_GRAPHICS, heatmap_execute, pd);
             de_rg_read(p, vc->depth, DE_ACCESS_SHADER_READ);
             de_rg_read(p, vc->scene_views, DE_ACCESS_SHADER_READ);
             de_rg_read(p, lc->grid_buf, DE_ACCESS_SHADER_READ);
+            de_rg_write(p, lc->heatmap, DE_ACCESS_SHADER_WRITE);
+        } else if (pd != NULL) {
+            de_rg_pass *p =
+                de_rg_add_pass(g, "lighting.cascades", DE_QUEUE_GRAPHICS, cascades_execute, pd);
+            de_rg_read(p, vc->depth, DE_ACCESS_SHADER_READ);
+            de_rg_read(p, vc->scene_views, DE_ACCESS_SHADER_READ);
+            for (u32 t = 0; t < 3; ++t)
+                if (b.gb[t].id)
+                    de_rg_read(p, b.gb[t], DE_ACCESS_SHADER_READ);
+            if (DE_HANDLE_VALID(in.shadow_records))
+                de_rg_read(p, in.shadow_records, DE_ACCESS_SHADER_READ);
             de_rg_write(p, lc->heatmap, DE_ACCESS_SHADER_WRITE);
         }
     }
@@ -1069,8 +1104,12 @@ static void lighting_stage(de__view_frame *vf, void *user) {
         vf->camera != NULL ? vf->camera->camera.exposure_ev100 : (f32)NAN, NULL);
     /* DENG-306: the SSS stage runs after this one when the view's sss quality is on. */
     de__lighting_inputs *in = de__lighting_view_inputs(lt, vc->view_slot);
-    if (in != NULL)
+    if (in != NULL) {
         in->subsurface = vf->settings != NULL && vf->settings->sss != DE_QUALITY_OFF;
+        in->debug_view = vf->display.mode == DE_VIEW_RENDER_LIGHT_COMPLEXITY ? 1u
+                         : vf->display.mode == DE_VIEW_RENDER_SHADOW_CASCADES ? 2u
+                                                                             : 0u;
+    }
     de__lighting_context *lc = NULL;
     const de_result res = de__lighting_build(lt, vf->graph, vc, &lc);
     if (res != DE_OK) {

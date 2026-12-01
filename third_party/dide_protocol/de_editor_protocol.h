@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.38"
-#define DE_EP_SCHEMA_HASH "734bf25554fe83be"
+#define DE_EP_PROTOCOL_VERSION "1.41"
+#define DE_EP_SCHEMA_HASH "a0f3fcc7880341ca"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -311,6 +311,20 @@ typedef struct de_ep_asset_thumbnail_params de_ep_asset_thumbnail_params;
 typedef struct de_ep_asset_type_info de_ep_asset_type_info;
 typedef struct de_ep_asset_type_list de_ep_asset_type_list;
 typedef struct de_ep_asset_type_params de_ep_asset_type_params;
+typedef struct de_ep_audio_bus_meter de_ep_audio_bus_meter;
+typedef struct de_ep_audio_bus_state_params de_ep_audio_bus_state_params;
+typedef struct de_ep_audio_effect_param_params de_ep_audio_effect_param_params;
+typedef struct de_ep_audio_load_mixer de_ep_audio_load_mixer;
+typedef struct de_ep_audio_load_mixer_params de_ep_audio_load_mixer_params;
+typedef struct de_ep_audio_meter_sample de_ep_audio_meter_sample;
+typedef struct de_ep_audio_meters_subscribe_params de_ep_audio_meters_subscribe_params;
+typedef struct de_ep_audio_preview de_ep_audio_preview;
+typedef struct de_ep_audio_preview_params de_ep_audio_preview_params;
+typedef struct de_ep_audio_snapshot_params de_ep_audio_snapshot_params;
+typedef struct de_ep_audio_voice_params de_ep_audio_voice_params;
+typedef struct de_ep_audio_voice_row de_ep_audio_voice_row;
+typedef struct de_ep_audio_voice_sample de_ep_audio_voice_sample;
+typedef struct de_ep_audio_voices_subscribe_params de_ep_audio_voices_subscribe_params;
 typedef struct de_ep_blend_preview_clip de_ep_blend_preview_clip;
 typedef struct de_ep_blend_preview_frame de_ep_blend_preview_frame;
 typedef struct de_ep_blend_preview_open de_ep_blend_preview_open;
@@ -515,6 +529,7 @@ typedef struct de_ep_scene_params de_ep_scene_params;
 typedef struct de_ep_scene_reload_params de_ep_scene_reload_params;
 typedef struct de_ep_scene_text de_ep_scene_text;
 typedef struct de_ep_schema de_ep_schema;
+typedef struct de_ep_session_host_info de_ep_session_host_info;
 typedef struct de_ep_session_info de_ep_session_info;
 typedef struct de_ep_session_state de_ep_session_state;
 typedef struct de_ep_set_mode_params de_ep_set_mode_params;
@@ -964,6 +979,16 @@ typedef struct de_ep_list_asset_type_info {
     uint32_t count;
 } de_ep_list_asset_type_info;
 
+typedef struct de_ep_list_audio_bus_meter {
+    de_ep_audio_bus_meter *items;
+    uint32_t count;
+} de_ep_list_audio_bus_meter;
+
+typedef struct de_ep_list_audio_voice_row {
+    de_ep_audio_voice_row *items;
+    uint32_t count;
+} de_ep_list_audio_voice_row;
+
 typedef struct de_ep_list_clip_bone_error {
     de_ep_clip_bone_error *items;
     uint32_t count;
@@ -1397,6 +1422,120 @@ struct de_ep_asset_type_list {
 
 struct de_ep_asset_type_params {
     de_ep_str type;
+};
+
+struct de_ep_audio_bus_meter {
+    de_ep_str bus;
+    float peak_db; /* dBFS since the last sample; -120 for silence */
+    float rms_db;
+    float gain_reduction_db; /* compressor, limiter and ducking reduction, 0 or less */
+    bool solo;
+    bool mute;
+    bool audible; /* false when muted or silenced by another bus's solo */
+};
+
+/* Solo or mute a bus of the running mixer. Solo on any bus silences every bus that is not soloed, not a parent of a soloed bus and not below one. Not saved; a new session or audio.loadMixer clears it. */
+struct de_ep_audio_bus_state_params {
+    de_ep_str bus;
+    bool has_solo;
+    bool solo; /* absent: unchanged */
+    bool has_mute;
+    bool mute; /* absent: unchanged */
+};
+
+/* Change one effect parameter of the running mixer (de_audio_effect_param), smoothed by the mixer. Not saved. */
+struct de_ep_audio_effect_param_params {
+    de_ep_str bus;
+    uint32_t effect; /* index in the bus's effect chain */
+    de_ep_str param; /* the mixer asset's parameter name (decay, wet, cutoff_hz, ...) */
+    float value;
+};
+
+struct de_ep_audio_load_mixer {
+    de_ep_list_str buses; /* the loaded buses, parents first */
+    uint32_t effects;
+};
+
+/* Load (or reload) a mixer asset (TOML: [buses.<name>] with parent, volume_db and effects; [mixer] ducking rows; [snapshots.<name>]). Buses of the same name keep their voices; solo and mute are cleared. Text the engine refuses is invalid_params with its message. */
+struct de_ep_audio_load_mixer_params {
+    de_ep_str path; /* project-relative path, used in messages */
+    bool has_text;
+    de_ep_str text; /* the file text, at most 1 MiB; absent: the engine reads path */
+};
+
+struct de_ep_audio_meter_sample {
+    uint32_t subscription;
+    uint64_t frame;
+    de_ep_list_audio_bus_meter buses;
+    bool has_snapshot;
+    de_ep_str snapshot; /* the previewed snapshot */
+};
+
+/* Stream bus levels, post-fader, in every mode. */
+struct de_ep_audio_meters_subscribe_params {
+    bool has_rate_hz;
+    float rate_hz; /* samples per second, 1 to 60; absent: 20. Out of range is invalid_params */
+};
+
+struct de_ep_audio_preview {
+    uint32_t voice;
+    float duration_seconds;
+    uint32_t sample_rate;
+    uint32_t channels;
+};
+
+/* Play a sound asset once (or looped) through the engine mixer, in any mode. A second preview does not stop the first. */
+struct de_ep_audio_preview_params {
+    de_ep_str asset; /* sound asset id; not_found when the catalog has none */
+    bool loop;
+    bool has_loop_start;
+    uint32_t loop_start; /* first looped frame; absent: the import settings' loop_start */
+    bool has_loop_end;
+    uint32_t loop_end; /* frame after the loop; absent: the import settings' loop_end, or the end. loopEnd <= loopStart is invalid_params */
+    bool has_start_seconds;
+    float start_seconds; /* where playback starts (a scrub); absent: 0 */
+    bool has_bus;
+    de_ep_str bus; /* mixer bus; absent: master */
+};
+
+/* Preview a mix snapshot of the loaded mixer (de_audio_snapshot_apply). Not saved. */
+struct de_ep_audio_snapshot_params {
+    bool has_name;
+    de_ep_str name; /* absent: back to the base mix */
+    bool has_fade_seconds;
+    float fade_seconds; /* absent: 0.25 */
+};
+
+/* Stop a preview voice with a 5 ms fade. not_found for an unknown or ended voice. */
+struct de_ep_audio_voice_params {
+    uint32_t voice;
+};
+
+struct de_ep_audio_voice_row {
+    uint32_t voice;
+    de_ep_str sound; /* sound asset id */
+    de_ep_str bus;
+    uint32_t priority; /* lower is more important */
+    bool virtualized; /* tracked but not mixed (out of range or stolen by priority) */
+    bool has_entity;
+    uint64_t entity; /* the DeAudioSource entity; absent for a 2D voice or a preview */
+    bool has_distance;
+    float distance; /* metres to the active listener; absent for a 2D voice */
+    float gain_db; /* after attenuation, cone and bus volume */
+};
+
+struct de_ep_audio_voice_sample {
+    uint32_t subscription;
+    uint64_t frame;
+    uint32_t active;
+    uint32_t virtualized;
+    de_ep_list_audio_voice_row voices; /* most important first */
+};
+
+/* Stream the voice pool for the voice monitor, in every mode. */
+struct de_ep_audio_voices_subscribe_params {
+    bool has_rate_hz;
+    float rate_hz; /* samples per second, 1 to 60; absent: 10. Out of range is invalid_params */
 };
 
 struct de_ep_blend_preview_clip {
@@ -1901,7 +2040,7 @@ struct de_ep_gizmo_drag_update {
 
 /* The transform gizmo (DIDE-R142). The engine draws it at a constant size on screen, hit-tests it and drives the drag; the IDE commits `gizmo.dragEnd`. While a drag is on, the engine takes typed digits (key events) as the exact value; Shift places on the surface under the cursor; holding V snaps to vertices; Ctrl/Cmd (`modifiers`) snaps with `snap`, or the defaults 0.25 m, 15 deg, 0.1 when `snap` is off. */
 struct de_ep_gizmo_tool_params {
-    de_ep_str tool; /* select, move, rotate, scale, universal, rect (2D and UI); light and decal with world.shapeHandles (protocol 1.38): drags edit DeLight range, spot cones and area size, or DeDecal extent, through gizmo.dragUpdate and gizmo.dragEnd set ops */
+    de_ep_str tool; /* select, move, rotate, scale, universal, rect (2D and UI); light and decal with world.shapeHandles (protocol 1.38): drags edit DeLight range, spot cones and area size, or DeDecal extent, through gizmo.dragUpdate and gizmo.dragEnd set ops; audioSource and reverbZone with audio.spatial (protocol 1.39): drags edit DeAudioSource max_distance (Shift: min_distance, Alt: cone_outer) or DeReverbZone extent (Shift: blend_distance) */
     de_ep_str space; /* world, local or parent */
     de_ep_str pivot; /* center (of the selection) or origin (each entity's own) */
     de_ep_map_f32 snap; /* move (m), rotate (deg), scale steps, absent or 0 = off; surfaceAlign 1 aligns surface placement to the normal */
@@ -2948,6 +3087,15 @@ struct de_ep_schema {
     de_ep_raw schema;
 };
 
+struct de_ep_session_host_info {
+    de_ep_str os; /* linux, macos or windows */
+    de_ep_str arch; /* x86_64 or aarch64 */
+    uint32_t pid; /* the engine's process id */
+    de_ep_str hostname;
+    de_ep_str executable; /* the engine executable's absolute path */
+    de_ep_str working_dir;
+};
+
 struct de_ep_session_info {
     de_ep_build_info build;
     de_ep_list_str capabilities;
@@ -3792,6 +3940,8 @@ struct de_ep_view_create_params {
     de_ep_list_str show_flags;
     bool has_game;
     bool game; /* the Game view: render through the game's own active camera at the given size (`camera` is ignored), as a build of the game would show it */
+    bool has_scene;
+    uint64_t scene; /* an isolated scene from prefab.open: the view renders only it, with neutral lighting, framed on its root. Needs views.prefabScene; leave `game` unset, and send no view.setCamera until the user moves the camera */
 };
 
 struct de_ep_view_created {
@@ -3997,6 +4147,34 @@ void de_ep_write_asset_type_list(mpack_writer_t *w, const de_ep_asset_type_list 
 void de_ep_read_asset_type_list(mpack_reader_t *r, de_ep_arena *a, de_ep_asset_type_list *out);
 void de_ep_write_asset_type_params(mpack_writer_t *w, const de_ep_asset_type_params *v);
 void de_ep_read_asset_type_params(mpack_reader_t *r, de_ep_arena *a, de_ep_asset_type_params *out);
+void de_ep_write_audio_bus_meter(mpack_writer_t *w, const de_ep_audio_bus_meter *v);
+void de_ep_read_audio_bus_meter(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_bus_meter *out);
+void de_ep_write_audio_bus_state_params(mpack_writer_t *w, const de_ep_audio_bus_state_params *v);
+void de_ep_read_audio_bus_state_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_bus_state_params *out);
+void de_ep_write_audio_effect_param_params(mpack_writer_t *w, const de_ep_audio_effect_param_params *v);
+void de_ep_read_audio_effect_param_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_effect_param_params *out);
+void de_ep_write_audio_load_mixer(mpack_writer_t *w, const de_ep_audio_load_mixer *v);
+void de_ep_read_audio_load_mixer(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_load_mixer *out);
+void de_ep_write_audio_load_mixer_params(mpack_writer_t *w, const de_ep_audio_load_mixer_params *v);
+void de_ep_read_audio_load_mixer_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_load_mixer_params *out);
+void de_ep_write_audio_meter_sample(mpack_writer_t *w, const de_ep_audio_meter_sample *v);
+void de_ep_read_audio_meter_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_meter_sample *out);
+void de_ep_write_audio_meters_subscribe_params(mpack_writer_t *w, const de_ep_audio_meters_subscribe_params *v);
+void de_ep_read_audio_meters_subscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_meters_subscribe_params *out);
+void de_ep_write_audio_preview(mpack_writer_t *w, const de_ep_audio_preview *v);
+void de_ep_read_audio_preview(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_preview *out);
+void de_ep_write_audio_preview_params(mpack_writer_t *w, const de_ep_audio_preview_params *v);
+void de_ep_read_audio_preview_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_preview_params *out);
+void de_ep_write_audio_snapshot_params(mpack_writer_t *w, const de_ep_audio_snapshot_params *v);
+void de_ep_read_audio_snapshot_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_snapshot_params *out);
+void de_ep_write_audio_voice_params(mpack_writer_t *w, const de_ep_audio_voice_params *v);
+void de_ep_read_audio_voice_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_params *out);
+void de_ep_write_audio_voice_row(mpack_writer_t *w, const de_ep_audio_voice_row *v);
+void de_ep_read_audio_voice_row(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_row *out);
+void de_ep_write_audio_voice_sample(mpack_writer_t *w, const de_ep_audio_voice_sample *v);
+void de_ep_read_audio_voice_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_sample *out);
+void de_ep_write_audio_voices_subscribe_params(mpack_writer_t *w, const de_ep_audio_voices_subscribe_params *v);
+void de_ep_read_audio_voices_subscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voices_subscribe_params *out);
 void de_ep_write_blend_preview_clip(mpack_writer_t *w, const de_ep_blend_preview_clip *v);
 void de_ep_read_blend_preview_clip(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_clip *out);
 void de_ep_write_blend_preview_frame(mpack_writer_t *w, const de_ep_blend_preview_frame *v);
@@ -4405,6 +4583,8 @@ void de_ep_write_scene_text(mpack_writer_t *w, const de_ep_scene_text *v);
 void de_ep_read_scene_text(mpack_reader_t *r, de_ep_arena *a, de_ep_scene_text *out);
 void de_ep_write_schema(mpack_writer_t *w, const de_ep_schema *v);
 void de_ep_read_schema(mpack_reader_t *r, de_ep_arena *a, de_ep_schema *out);
+void de_ep_write_session_host_info(mpack_writer_t *w, const de_ep_session_host_info *v);
+void de_ep_read_session_host_info(mpack_reader_t *r, de_ep_arena *a, de_ep_session_host_info *out);
 void de_ep_write_session_info(mpack_writer_t *w, const de_ep_session_info *v);
 void de_ep_read_session_info(mpack_reader_t *r, de_ep_arena *a, de_ep_session_info *out);
 void de_ep_write_session_state(mpack_writer_t *w, const de_ep_session_state *v);
@@ -4682,6 +4862,14 @@ typedef enum de_ep_method {
     DE_EP_METHOD_ASSET_RENDER_MODEL,
     DE_EP_METHOD_ASSET_STATUS,
     DE_EP_METHOD_ASSET_THUMBNAIL,
+    DE_EP_METHOD_AUDIO_LOAD_MIXER,
+    DE_EP_METHOD_AUDIO_METERS_SUBSCRIBE,
+    DE_EP_METHOD_AUDIO_PREVIEW,
+    DE_EP_METHOD_AUDIO_PREVIEW_SNAPSHOT,
+    DE_EP_METHOD_AUDIO_PREVIEW_STOP,
+    DE_EP_METHOD_AUDIO_SET_BUS_STATE,
+    DE_EP_METHOD_AUDIO_SET_EFFECT_PARAM,
+    DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE,
     DE_EP_METHOD_BLEND_PREVIEW_CLOSE,
     DE_EP_METHOD_BLEND_PREVIEW_OPEN,
     DE_EP_METHOD_BLEND_PREVIEW_RENDER,
@@ -4776,6 +4964,7 @@ typedef enum de_ep_method {
     DE_EP_METHOD_SCENE_SERIALIZE,
     DE_EP_METHOD_SCENE_SET_ACTIVE,
     DE_EP_METHOD_SCENE_UNLOAD,
+    DE_EP_METHOD_SESSION_HOST_INFO,
     DE_EP_METHOD_SESSION_INFO,
     DE_EP_METHOD_SESSION_RESTART,
     DE_EP_METHOD_SESSION_SET_MODE,
@@ -4852,6 +5041,8 @@ const char *de_ep_method_name(de_ep_method m);
 const char *de_ep_method_capability(de_ep_method m);
 
 #define DE_EP_TOPIC_ASSET_EVENT "asset.event"
+#define DE_EP_TOPIC_AUDIO_METERS "audio.meters"
+#define DE_EP_TOPIC_AUDIO_VOICES "audio.voices"
 #define DE_EP_TOPIC_CAPTURE_DONE "capture.done"
 #define DE_EP_TOPIC_DEBUGDRAW_CATEGORIES_CHANGED "debugdraw.categoriesChanged"
 #define DE_EP_TOPIC_EDIT_APPLIED "edit.applied"
@@ -4933,6 +5124,22 @@ bool de_ep_read_params_asset_status(const de_ep_request *req, de_ep_arena *a, de
 void de_ep_write_response_asset_status(mpack_writer_t *w, uint64_t id, const de_ep_asset_list *result);
 bool de_ep_read_params_asset_thumbnail(const de_ep_request *req, de_ep_arena *a, de_ep_asset_thumbnail_params *out);
 void de_ep_write_response_asset_thumbnail(mpack_writer_t *w, uint64_t id, const de_ep_blob_ref *result);
+bool de_ep_read_params_audio_load_mixer(const de_ep_request *req, de_ep_arena *a, de_ep_audio_load_mixer_params *out);
+void de_ep_write_response_audio_load_mixer(mpack_writer_t *w, uint64_t id, const de_ep_audio_load_mixer *result);
+bool de_ep_read_params_audio_meters_subscribe(const de_ep_request *req, de_ep_arena *a, de_ep_audio_meters_subscribe_params *out);
+void de_ep_write_response_audio_meters_subscribe(mpack_writer_t *w, uint64_t id, const de_ep_subscribe_result *result);
+bool de_ep_read_params_audio_preview(const de_ep_request *req, de_ep_arena *a, de_ep_audio_preview_params *out);
+void de_ep_write_response_audio_preview(mpack_writer_t *w, uint64_t id, const de_ep_audio_preview *result);
+bool de_ep_read_params_audio_preview_snapshot(const de_ep_request *req, de_ep_arena *a, de_ep_audio_snapshot_params *out);
+void de_ep_write_response_audio_preview_snapshot(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_audio_preview_stop(const de_ep_request *req, de_ep_arena *a, de_ep_audio_voice_params *out);
+void de_ep_write_response_audio_preview_stop(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_audio_set_bus_state(const de_ep_request *req, de_ep_arena *a, de_ep_audio_bus_state_params *out);
+void de_ep_write_response_audio_set_bus_state(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_audio_set_effect_param(const de_ep_request *req, de_ep_arena *a, de_ep_audio_effect_param_params *out);
+void de_ep_write_response_audio_set_effect_param(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_audio_voices_subscribe(const de_ep_request *req, de_ep_arena *a, de_ep_audio_voices_subscribe_params *out);
+void de_ep_write_response_audio_voices_subscribe(mpack_writer_t *w, uint64_t id, const de_ep_subscribe_result *result);
 bool de_ep_read_params_blend_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_world_params *out);
 void de_ep_write_response_blend_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_blend_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_open_params *out);
@@ -5121,6 +5328,8 @@ bool de_ep_read_params_scene_set_active(const de_ep_request *req, de_ep_arena *a
 void de_ep_write_response_scene_set_active(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_scene_unload(const de_ep_request *req, de_ep_arena *a, de_ep_scene_params *out);
 void de_ep_write_response_scene_unload(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_session_host_info(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
+void de_ep_write_response_session_host_info(mpack_writer_t *w, uint64_t id, const de_ep_session_host_info *result);
 bool de_ep_read_params_session_info(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
 void de_ep_write_response_session_info(mpack_writer_t *w, uint64_t id, const de_ep_session_info *result);
 bool de_ep_read_params_session_restart(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
@@ -5257,6 +5466,8 @@ bool de_ep_read_params_world_systems(const de_ep_request *req, de_ep_arena *a, d
 void de_ep_write_response_world_systems(mpack_writer_t *w, uint64_t id, const de_ep_system_list *result);
 
 void de_ep_write_notify_asset_event(mpack_writer_t *w, uint64_t seq, const de_ep_asset_event *data);
+void de_ep_write_notify_audio_meters(mpack_writer_t *w, uint64_t seq, const de_ep_audio_meter_sample *data);
+void de_ep_write_notify_audio_voices(mpack_writer_t *w, uint64_t seq, const de_ep_audio_voice_sample *data);
 void de_ep_write_notify_capture_done(mpack_writer_t *w, uint64_t seq, const de_ep_capture_done *data);
 void de_ep_write_notify_debugdraw_categories_changed(mpack_writer_t *w, uint64_t seq, const de_ep_debug_draw_categories *data);
 void de_ep_write_notify_edit_applied(mpack_writer_t *w, uint64_t seq, const de_ep_edit_applied *data);

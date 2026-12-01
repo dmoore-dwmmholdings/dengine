@@ -23,6 +23,8 @@ TEST(editor_view_modes, implemented_modes) {
         {"meshletIds", DE_VIEW_RENDER_MESHLETS},
         {"uv0", DE_VIEW_RENDER_UV0},
         {"uv1", DE_VIEW_RENDER_UV1},
+        {"lightComplexity", DE_VIEW_RENDER_LIGHT_COMPLEXITY}, /* DENG-1211 */
+        {"shadowCascades", DE_VIEW_RENDER_SHADOW_CASCADES},
     };
     EXPECT_EQ(sizeof expected / sizeof expected[0], (size_t)DE_VIEW_RENDER_MODE_COUNT);
     for (size_t i = 0; i < sizeof expected / sizeof expected[0]; ++i) {

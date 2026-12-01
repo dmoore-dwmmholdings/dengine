@@ -188,24 +188,49 @@ TEST(editor_view_resize, malformed_dimensions_fail_before_mutation) {
     resize_request(view->id, 8193, 1, true, DE_EP_ERR_INVALID_PARAMS);
 }
 
-/* DENG-1208: view.create's optional `scene`, read raw from the params map. */
-static bool scene_of(const char *data, size_t len, u64 *scene) {
-    const de_ep_request req = {.id = 1, .params = {data, len}};
-    return param_scene(&req, scene);
+/* DENG-1237: view.create's optional `scene`, the typed ViewCreateParams.scene (protocol 1.41).
+ * kind 0: absent, 1: the typed field, 2: nil, 3: a string, 4: -1 (raw, after the typed fields). */
+static bool scene_of(int kind, u64 value, de_ep_view_create_params *q) {
+    char params[256];
+    mpack_writer_t pw;
+    mpack_writer_init(&pw, params, sizeof params);
+    const de_ep_view_create_params in = {.width = 64,
+                                         .height = 48,
+                                         .scale = 1,
+                                         .render_mode = de_ep_cstr("lit"),
+                                         .has_scene = kind == 1,
+                                         .scene = value};
+    de_ep_write_view_create_params(&pw, &in);
+    if (kind >= 2) {
+        mpack_write_cstr(&pw, "scene");
+        if (kind == 2)
+            mpack_write_nil(&pw);
+        else if (kind == 3)
+            mpack_write_cstr(&pw, "x");
+        else
+            mpack_write_i64(&pw, -1);
+    }
+    const size_t size = mpack_writer_buffer_used(&pw);
+    EXPECT_EQ(mpack_writer_destroy(&pw), mpack_ok);
+    if (kind >= 2) /* the typed writer emitted a fixmap: one more entry for `scene` */
+        params[0] = (char)((u8)params[0] + 1u);
+    unsigned char mem[1024];
+    de_ep_arena a = {mem, sizeof mem, 0};
+    const de_ep_request req = {.id = 1, .params = {params, size}};
+    *q = (de_ep_view_create_params){0};
+    return de_ep_read_params_view_create(&req, &a, q);
 }
 
 TEST(editor_view_prefab, scene_param_is_an_optional_scene_id) {
-    u64 scene = 7;
-    EXPECT_TRUE(scene_of(NULL, 0, &scene));
-    EXPECT_EQ(scene, 0u);
-    EXPECT_TRUE(scene_of("\x81\xa5scene\x2a", 8, &scene)); /* {scene: 42} */
-    EXPECT_EQ(scene, 42u);
-    EXPECT_TRUE(scene_of("\x81\xa5scene\xc0", 8, &scene)); /* {scene: nil} */
-    EXPECT_EQ(scene, 0u);
-    EXPECT_TRUE(scene_of("\x81\xa1w\x01", 4, &scene)); /* no scene */
-    EXPECT_EQ(scene, 0u);
-    EXPECT_FALSE(scene_of("\x81\xa5scene\xa1x", 9, &scene)); /* {scene: "x"} */
-    EXPECT_FALSE(scene_of("\x81\xa5scene\xff", 8, &scene)); /* {scene: -1} */
+    de_ep_view_create_params q;
+    ASSERT_TRUE(scene_of(0, 0, &q));
+    EXPECT_FALSE(q.has_scene); /* a level view */
+    ASSERT_TRUE(scene_of(1, 42, &q));
+    EXPECT_TRUE(q.has_scene);
+    EXPECT_EQ(q.scene, 42u);
+    EXPECT_FALSE(scene_of(2, 0, &q)); /* nil is not a scene id (omit it for a level view) */
+    EXPECT_FALSE(scene_of(3, 0, &q));
+    EXPECT_FALSE(scene_of(4, 0, &q));
 }
 
 #if ED_VIEWS && DE_HAS_RENDER
