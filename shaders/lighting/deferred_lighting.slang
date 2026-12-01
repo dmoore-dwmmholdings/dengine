@@ -4,6 +4,9 @@
 //
 //   cs_lighting_standard_direct  the same without the local light loop; both are dispatched over
 //                            the same tiles and one of them returns at once (DENG-1209)
+//   cs_lighting_standard[_direct]_{base,clearcoat,sheen_clearcoat}  the two through the Standard
+//                            feature permutations; the pass picks one per material model
+//                            (DENG-1218)
 //   cs_lighting_clear_split  8 x 8 threads per group: the diffuse and specular targets to 0 (only
 //                            when the frame has them)
 //   cs_lighting_standard     de_lighting_tiles<StandardModel>: one 64-thread group per tile
@@ -271,6 +274,61 @@ void cs_lighting_standard_direct(uint3 group : SV_GroupID, uint3 thread : SV_Gro
                                  uniform LightingParams pc)
 {
     de_lighting_tiles<StandardModel, 0>(group, thread.x, pc);
+}
+
+// DENG-1218: the Standard feature permutations of both variants (lighting_pass.c k_perm). The
+// pass picks, per material model, the smallest one covering the model's materials this frame
+// (the permutation the resolve wrote the G-buffer with, de__gpu_scene_material_permutation;
+// the clearcoat texture bit only changes the resolve's sample). Lobes and layers a model's
+// materials never use are compiled out, so the kernel keeps fewer registers live; a pixel's
+// lobes are the same, so the output is the same. cs_lighting_standard and
+// cs_lighting_standard_direct above are the "every feature" members.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_base(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                               uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<0u>, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_base(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                      uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<0u>, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                    uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                           uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_sheen_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                          uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN>, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_sheen_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                                 uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN>, 0>(group, thread.x, pc);
 }
 
 [shader("compute")]

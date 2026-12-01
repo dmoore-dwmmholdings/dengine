@@ -25,11 +25,16 @@
  */
 #include "render/lighting/lighting.h"
 
+#include "core/de_bitset.h"
+
 #include "render/graph/rg_internal.h"
 
 #include "render/materials/brdf_luts.h"
+#include "render/materials/material_models.h"
+#include "render/materials/material_params.h"
 #include "render/passes/vis/gbuffer.h"
 #include "render/renderer_internal.h"
+#include "render/scene/gpu_scene.h"
 #include "render/world/render_world.h"
 
 #include <math.h>
@@ -194,6 +199,9 @@ static void kernels_free(de__lighting *lt) {
                            &lt->heatmap};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
+    for (u32 v = 0; v < 2; ++v)
+        for (u32 i = 0; i < 3; ++i)
+            de__vis_kernel_destroy(s, &lt->deferred_perm[v][i]);
 }
 
 void de__lighting_destroy(de__lighting *lt) {
@@ -210,6 +218,30 @@ void de__lighting_destroy(de__lighting *lt) {
         de_gpu_sampler_destroy(lt->dev, lt->sampler);
     de__ibl_shutdown(lt); /* DENG-304 */
     DE_FREE(lt->alloc, lt, sizeof *lt);
+}
+
+/* DENG-1218: the features of the Standard lighting permutations (the cs_lighting_standard*_base,
+ * _clearcoat and _sheen_clearcoat kernels of deferred_lighting.slang, lt->deferred_perm), smallest
+ * first; index 3 is the kernel with every feature. */
+static const u32 k_perm[3] = {0u, DE__MATERIAL_FEATURE_CLEARCOAT,
+                              DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN};
+
+/* DENG-1218: the lighting permutation of model `model` whose materials need resolve permutation
+ * `resolve_perm` (de__gpu_scene_material_permutation): the smallest k_perm covering its features
+ * (the clearcoat texture bit is the resolve's sample only), else 3. A model without the Standard
+ * permutation table (a game model, lit as Standard with every feature) is 3. */
+static u32 lp_perm(u32 model, u32 resolve_perm) {
+    u32 n = 0;
+    const de__material_permutation *t = de__material_permutations(model, &n);
+    if (t == NULL || n < 2u || resolve_perm >= n)
+        return 3u;
+    const u32 f = t[resolve_perm].features;
+    if (f == UINT32_MAX)
+        return 3u;
+    for (u32 i = 0; i < 3u; ++i)
+        if ((f & ~DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE & ~k_perm[i]) == 0u)
+            return i;
+    return 3u;
 }
 
 /* The kernels of the three engine shaders. */
@@ -258,6 +290,29 @@ static de_result kernels_load(de__lighting *lt) {
     if (r == DE_OK)
         r = de__vis_kernel_create(s, &code, 3, "lighting deferred direct", g64, pb,
                                   &lt->deferred_direct);
+    de__engine_shader_code_free(&code);
+    if (r != DE_OK)
+        return r;
+
+    /* DENG-1218: the feature permutations (k_perm), direct then full; a second load of the same
+     * shader (at most DE__ENGINE_SHADER_MAX_ENTRIES entries per load). Every permutation is made
+     * now (pre-warmed, as the resolve's), so a material's features crossing to another one never
+     * creates a pipeline. */
+    static const char *const k_perm_entries[6] = {
+        "cs_lighting_standard_direct_base", "cs_lighting_standard_direct_clearcoat",
+        "cs_lighting_standard_direct_sheen_clearcoat", "cs_lighting_standard_base",
+        "cs_lighting_standard_clearcoat", "cs_lighting_standard_sheen_clearcoat"};
+    r = de__vis_shader_load(s, "lighting_deferred", k_perm_entries, 6, &code);
+    if (r != DE_OK)
+        return r;
+    for (u32 v = 0; v < 2 && r == DE_OK; ++v)
+        for (u32 i = 0; i < 3 && r == DE_OK; ++i) {
+            char name[64];
+            snprintf(name, sizeof name, "lighting deferred %s %u", v == 0 ? "direct" : "standard",
+                     i);
+            r = de__vis_kernel_create(s, &code, v * 3u + i, name, g64, pb,
+                                      &lt->deferred_perm[v][i]);
+        }
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -493,6 +548,10 @@ typedef struct lp_pass {
     u32 probe_entry, probe_sampler;
     f32 probe_view_z[4];
     u8 *inputs_dst;  /**< the inputs of this frame's constants entry (the deferred pass) */
+    /* DENG-1218: each model's lighting permutation (k_perm index, 3 every feature) and the
+     * models whose tile lists may hold tiles (the resolve's model_mask). */
+    u8 perm[DE__GS_MATERIAL_MODELS];
+    u32 model_mask;
     u32 input_flags; /**< DENG-339: bit 0 is an opaque-only indirect specular override. */
     de_gpu_buffer rb;
     u64 rb_offset;
@@ -582,13 +641,23 @@ static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
     /* DENG-1209: two variants over the same tiles. The light count is on the GPU, so both are
      * dispatched and each group of the one that does not apply returns at once: the direct
      * variant (no local light loop, fewer registers) lights the view when it has no local lights
-     * or uses ReSTIR DI, the full one otherwise. */
+     * or uses ReSTIR DI, the full one otherwise.
+     * DENG-1218: each model through its feature permutation (lp_perm); only the models whose
+     * tile lists may hold tiles are dispatched (the others' indirect arguments are 0 groups).
+     */
     const de_gpu_pipeline *k[2] = {&p->lt->deferred_direct.pipeline, &p->lt->deferred.pipeline};
     for (u32 v = 0; v < 2; ++v) {
-        de_gpu_cmd_set_pipeline(cmd, *k[v]);
-        for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
+        de_gpu_pipeline bound = {0};
+        for (u32 bits = p->model_mask; bits != 0; bits &= bits - 1u) {
+            const u32 m = de__bitset_ctz64(bits);
             if (m == DE__GS_MATERIAL_MODEL_UNLIT)
                 continue; /* emission only: the resolve wrote it */
+            const de_gpu_pipeline pipe =
+                p->perm[m] < 3u ? p->lt->deferred_perm[v][p->perm[m]].pipeline : *k[v];
+            if (pipe.id != bound.id) {
+                de_gpu_cmd_set_pipeline(cmd, pipe);
+                bound = pipe;
+            }
             pc.model = m;
             de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
             de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
@@ -778,6 +847,15 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
                .height = vc->height,
                .sampler = lt->sampler_bindless},
     };
+    /* DENG-1218: each model's permutation, from the resolve's (the same frame's GPU scene
+     * statistics, so the kernel covers every feature the G-buffer and the materials hold), and
+     * the resolve's model mask (DENG-1184). No GPU scene: every model, every feature. */
+    for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m)
+        base.perm[m] = (u8)(vc->gpu_scene != NULL
+                                ? lp_perm(m, de__gpu_scene_material_permutation(vc->gpu_scene, m))
+                                : 3u);
+    base.model_mask = (vc->gpu_scene != NULL ? de__gpu_scene_material_models(vc->gpu_scene) : ~0u) |
+                      1u << DE__GS_MATERIAL_MODEL_STANDARD;
     /* The LTC tables (uploaded at create). */
     const de_rg_resource ltc1 = de_rg_import_texture(g, lt->ltc1, DE_ACCESS_SHADER_READ);
     const de_rg_resource ltc2 = de_rg_import_texture(g, lt->ltc2, DE_ACCESS_SHADER_READ);

@@ -439,6 +439,10 @@ struct de__lighting {
     de__vis_kernel light_clear, light_prep, light_count, light_scan, light_fill; /* lighting_cull */
     de__vis_kernel deferred, clear_split, heatmap; /* lighting_deferred */
     de__vis_kernel deferred_direct; /* lighting_deferred, no local light loop (DENG-1209) */
+    /* DENG-1218: the Standard feature permutations of the two ([0] deferred_direct's, [1]
+     * deferred's; lighting_pass.c k_perm: base, clearcoat, sheen + clearcoat). deferred and
+     * deferred_direct are the members with every feature. */
+    de__vis_kernel deferred_perm[2][3];
     /* The LTC tables: RGBA32F and RG32F, DE__LTC_SIZE square, uploaded at create (one blocking
      * copy), DE_ACCESS_SHADER_READ ever after. */
     de_gpu_texture ltc1, ltc2;
