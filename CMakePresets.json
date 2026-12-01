@@ -140,6 +140,20 @@
       }
     },
     {
+      "name": "os-linux-sysroot",
+      "hidden": true,
+      "inherits": [
+        "base"
+      ],
+      "condition": {
+        "type": "notEquals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "description": "Cross build from macOS/Windows with clang + lld; needs DE_LINUX_SYSROOT (tools/sysroot/fetch_linux_sysroot.py).",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-sysroot.cmake"
+    },
+    {
       "name": "os-windows-xwin",
       "hidden": true,
       "inherits": [
@@ -314,6 +328,22 @@
         "os-windows-clang-cl",
         "headless",
         "cfg-release"
+      ]
+    },
+    {
+      "name": "linux-sysroot-debug",
+      "displayName": "Linux x64 cross (clang + lld + sysroot) Debug",
+      "inherits": [
+        "os-linux-sysroot",
+        "cfg-debug"
+      ]
+    },
+    {
+      "name": "linux-sysroot-dev",
+      "displayName": "Linux x64 cross (clang + lld + sysroot) Dev",
+      "inherits": [
+        "os-linux-sysroot",
+        "cfg-dev"
       ]
     },
     {
@@ -515,6 +545,15 @@
       }
     },
     {
+      "name": "host-not-linux",
+      "hidden": true,
+      "condition": {
+        "type": "notEquals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
       "name": "host-not-windows",
       "hidden": true,
       "condition": {
@@ -662,6 +701,20 @@
         "host-windows"
       ],
       "configurePreset": "windows-headless-release"
+    },
+    {
+      "name": "linux-sysroot-debug",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-debug"
+    },
+    {
+      "name": "linux-sysroot-dev",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-dev"
     },
     {
       "name": "windows-xwin-debug",

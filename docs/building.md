@@ -100,6 +100,7 @@ that can use it (a `condition` on the host system), so `cmake --list-presets` on
 | Windows MSVC | `windows-msvc-debug`, `windows-msvc-release` | Windows | none (`cl` from the VS prompt) | portability check |
 | Windows headless | `windows-headless-release` | Windows | none (`clang-cl`) | `DE_HEADLESS=ON` (server) |
 | Windows cross | `windows-xwin-debug`, `windows-xwin-dev` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
+| Linux cross | `linux-sysroot-debug`, `linux-sysroot-dev` | macOS, Windows | `linux-sysroot.cmake` | build only: needs `DE_LINUX_SYSROOT` ([Linux from a sysroot](#linux-from-a-sysroot)); the output is a Linux binary |
 | iOS / iPadOS | `ios-sim-debug`, `ios-sim-dev`, `ios-device-debug`, `ios-device-release` | macOS | `ios-simulator-arm64.cmake`, `ios-arm64.cmake` | build only: no tests or tools; see [iOS and iPadOS](#ios-and-ipados) |
 | Host alias | `dev` | macOS | `macos-arm64.cmake` | same settings as `macos-dev`, built in `build/dev/` |
 
@@ -219,7 +220,31 @@ are included too).
 Linux). The sysroot must have glibc 2.31 or newer and the development packages the build needs
 (for example a Debian 11 or Ubuntu 20.04 root made with `debootstrap`, or the Steam Runtime SDK).
 
-There is no preset for this toolchain. Configure it directly:
+On a macOS host, `tools/sysroot/fetch_linux_sysroot.py` builds such a sysroot with no root and no
+Docker. It downloads the Debian 12 (bookworm, glibc 2.36) `libc6`, `libc6-dev`, `linux-libc-dev`,
+`libgcc`, `libstdc++` and `libcrypt` packages from `snapshot.debian.org` (the only host it uses),
+checks each `.deb` against the sha256 in `tools/sysroot/debian-bookworm-amd64.json`, and
+extracts them with `bsdtar`. Absolute symlinks in the result are rewritten as relative ones. The
+output goes to `/Volumes/Code/research/dengine/.sysroots/debian-bookworm-amd64` (outside the
+repository; never commit it) unless you pass `--out DIR`. It is about 70 MB. `libavahi` is not
+needed: `mdns_avahi.c` loads it with `dlopen` (DENG-1110).
+
+```sh
+tools/sysroot/fetch_linux_sysroot.py
+export DE_LINUX_SYSROOT=/Volumes/Code/research/dengine/.sysroots/debian-bookworm-amd64
+brew install llvm lld                  # clang, ld.lld, llvm-ar, llvm-ranlib
+cmake --preset linux-sysroot-dev       # also: linux-sysroot-debug (hosts that are not Linux)
+cmake --build --preset linux-sysroot-dev --target de_platform test_mdns_avahi
+file build/linux-sysroot-dev/tests/unit/platform/test_mdns_avahi   # ELF 64-bit ... x86-64
+```
+
+To update the pins, change `snapshot_base` and the `path` and `sha256` of each package in the
+manifest (from the `Packages.xz` index of that snapshot), then run the script again. The
+toolchain uses `llvm-ar` and `llvm-ranlib` when it finds them, because Apple's `ar` does not
+index ELF objects. Only x86-64 is supported; the sysroot toolchain is fixed to
+`x86_64-linux-gnu`. The binaries cannot run on the macOS host.
+
+The presets above are shortcuts. To configure the toolchain directly:
 
 ```sh
 export DE_LINUX_SYSROOT=/path/to/sysroot      # Windows: set DE_LINUX_SYSROOT=C:\sysroots\linux
@@ -229,7 +254,8 @@ cmake -S . -B build/linux-sysroot-dev -G Ninja \
 cmake --build build/linux-sysroot-dev
 ```
 
-The output is a Linux program. Run the tests on Linux or in CI.
+The output is a Linux program. Run the tests on Linux or in CI. Not every module builds under
+`-std=c11` with glibc yet (some files need `_GNU_SOURCE` or `_POSIX_C_SOURCE`); build the targets you need.
 
 ### iOS and iPadOS
 
