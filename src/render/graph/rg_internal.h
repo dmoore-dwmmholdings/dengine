@@ -553,6 +553,12 @@ typedef struct de__rg_timings {
     const de_gpu_queue *pass_queue; /**< the queue it ran on */
     f32 gpu_ms;        /**< prologue start to epilogue end on graphics; 0 when not timed */
     f32 cpu_record_ms; /**< of the latest de__rg_execute (this is not late) */
+    /** DENG-1167: gpu_ms minus the graphics and compute passes' times (at least 0): the GPU time
+     * of the graph outside its timed passes. */
+    f32 gap_ms;
+    /** DENG-1167: the span's ends on the device's timestamp clock, in ms (0 when not timed), to
+     * order the graphs of one frame and find the GPU idle between them. */
+    f64 gpu_begin_ms, gpu_end_ms;
 } de__rg_timings;
 
 /** One frame in flight: its query heaps, readback buffers and a copy of what it timed. */

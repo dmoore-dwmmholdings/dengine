@@ -625,6 +625,21 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal AND TARGET test_
         ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
+# DENG-1167: bench_table_frame, the whole renderer frame of a Playfoil-like card table at
+# 1280 x 768: frame p50, GPU mean, every pass, the gaps between passes and graphs, with the timers
+# on and off. A perf note, never a gate (label perf); run it by hand with the load average:
+#     uptime; build/<preset>/tests/unit/render/bench_table_frame
+if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
+    add_executable(bench_table_frame bench_table_frame.c render_d3d12_test.c)
+    target_link_libraries(bench_table_frame PRIVATE de_test_framework de_build_flags ${_de_vis_libs})
+    target_include_directories(bench_table_frame PRIVATE "${DE_ROOT_DIR}/src")
+    set_target_properties(bench_table_frame PROPERTIES FOLDER "dengine/tests")
+    add_test(NAME perf.render_table_frame COMMAND bench_table_frame)
+    set_tests_properties(perf.render_table_frame PROPERTIES
+        LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
+endif()
+
 # DENG-298: the BSDF modules (shaders/brdf/), the material interface and the material model
 # registry, executable test_render_brdf; CTest names render_brdf.<suite>.<test>. brdf.* check the C
 # reference (brdf_ref.c, test-only: not part of de_render): the VNDF pdf integrates to 1, the
