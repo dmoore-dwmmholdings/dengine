@@ -47,6 +47,23 @@ endif()
 set(CMAKE_C_COMPILER_TARGET ${_de_triple})
 set(CMAKE_CXX_COMPILER_TARGET ${_de_triple})
 
+# Archives: Apple's ar/ranlib do not index ELF members, so lld would see empty static libraries.
+# Use the LLVM tools when the host has them (Homebrew llvm on macOS, PATH elsewhere).
+if(NOT DEFINED CMAKE_AR OR NOT DEFINED CMAKE_RANLIB)
+    find_program(_de_llvm_ar NAMES llvm-ar
+        HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin /usr/lib/llvm/bin)
+    find_program(_de_llvm_ranlib NAMES llvm-ranlib
+        HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin /usr/lib/llvm/bin)
+    if(_de_llvm_ar AND _de_llvm_ranlib)
+        set(CMAKE_AR "${_de_llvm_ar}" CACHE FILEPATH "Archiver")
+        set(CMAKE_RANLIB "${_de_llvm_ranlib}" CACHE FILEPATH "Ranlib")
+    elseif(CMAKE_HOST_APPLE)
+        message(FATAL_ERROR
+            "linux-sysroot.cmake: llvm-ar and llvm-ranlib not found. Apple's ar cannot index ELF "
+            "objects. Install them with 'brew install llvm'.")
+    endif()
+endif()
+
 # Link with lld: the host linker (link.exe, ld64) cannot produce ELF.
 foreach(_de_kind EXE SHARED MODULE)
     set(CMAKE_${_de_kind}_LINKER_FLAGS_INIT "-fuse-ld=lld")

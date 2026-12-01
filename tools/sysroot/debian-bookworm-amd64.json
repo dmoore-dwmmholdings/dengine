@@ -1,0 +1,69 @@
+{
+  "comment": "Pinned Debian bookworm amd64 glibc sysroot (DENG-1124). Every .deb is fetched from snapshot.debian.org at the snapshot below and verified by sha256.",
+  "suite": "bookworm",
+  "arch": "amd64",
+  "triple": "x86_64-linux-gnu",
+  "snapshot_base": "https://snapshot.debian.org/archive/debian/20251101T000000Z/",
+  "packages": [
+    {
+      "name": "gcc-12-base",
+      "version": "12.2.0-14+deb12u1",
+      "path": "pool/main/g/gcc-12/gcc-12-base_12.2.0-14+deb12u1_amd64.deb",
+      "sha256": "1896a2aacf4ad681ff5eacc24a5b0ca4d5d9c9b9c9e4b6de5197bc1e116ea619"
+    },
+    {
+      "name": "libgcc-s1",
+      "version": "12.2.0-14+deb12u1",
+      "path": "pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_amd64.deb",
+      "sha256": "3016e62cb4b7cd8038822870601f5ed131befe942774d0f745622cc77d8a88f7"
+    },
+    {
+      "name": "libgcc-12-dev",
+      "version": "12.2.0-14+deb12u1",
+      "path": "pool/main/g/gcc-12/libgcc-12-dev_12.2.0-14+deb12u1_amd64.deb",
+      "sha256": "d720259380a84f2ffc6fe516eff5cbe9c8a005138e8d6a5748747ba4b3404a82"
+    },
+    {
+      "name": "libstdc++6",
+      "version": "12.2.0-14+deb12u1",
+      "path": "pool/main/g/gcc-12/libstdc++6_12.2.0-14+deb12u1_amd64.deb",
+      "sha256": "5cd3171216d4ab0fc911cfe9c35509bf2dd8f47761c43b7f6a4296701551a24d"
+    },
+    {
+      "name": "libstdc++-12-dev",
+      "version": "12.2.0-14+deb12u1",
+      "path": "pool/main/g/gcc-12/libstdc++-12-dev_12.2.0-14+deb12u1_amd64.deb",
+      "sha256": "d28def6c23630432b57cb38a4c2fd67a79d4e0484027386ca6e8d6005c3d7a73"
+    },
+    {
+      "name": "libc6",
+      "version": "2.36-9+deb12u13",
+      "path": "pool/main/g/glibc/libc6_2.36-9+deb12u13_amd64.deb",
+      "sha256": "3d8072c73b017e907bbf44b7db870687888a991961d74f1ecbba6b9458f32a2c"
+    },
+    {
+      "name": "libc6-dev",
+      "version": "2.36-9+deb12u13",
+      "path": "pool/main/g/glibc/libc6-dev_2.36-9+deb12u13_amd64.deb",
+      "sha256": "1c07eaab8aeb1c8d18c14ff16e2e5ccc8135d51e0d8926cc1c50db5b98e4aa33"
+    },
+    {
+      "name": "linux-libc-dev",
+      "version": "6.1.148-1",
+      "path": "pool/main/l/linux/linux-libc-dev_6.1.148-1_amd64.deb",
+      "sha256": "91eadd656d4d68934281fb648f3b2f308f0af4686d32b86160899083fb473ff1"
+    },
+    {
+      "name": "libcrypt1",
+      "version": "1:4.4.33-2",
+      "path": "pool/main/libx/libxcrypt/libcrypt1_4.4.33-2_amd64.deb",
+      "sha256": "f5f60a5cdfd4e4eaa9438ade5078a57741a7a78d659fcb0c701204f523e8bd29"
+    },
+    {
+      "name": "libcrypt-dev",
+      "version": "1:4.4.33-2",
+      "path": "pool/main/libx/libxcrypt/libcrypt-dev_4.4.33-2_amd64.deb",
+      "sha256": "81ccd29130f75a9e3adabc80e61921abff42f76761e1f792fa2d1bb69af7f52f"
+    }
+  ]
+}
