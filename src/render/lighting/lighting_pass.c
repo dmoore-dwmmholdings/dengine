@@ -190,7 +190,8 @@ static void kernels_free(de__lighting *lt) {
         return;
     de__vis_kernel *k[] = {&lt->cluster_build, &lt->light_clear, &lt->light_prep,
                            &lt->light_count,   &lt->light_scan,  &lt->light_fill,
-                           &lt->deferred,      &lt->clear_split, &lt->heatmap};
+                           &lt->deferred,      &lt->deferred_direct, &lt->clear_split,
+                           &lt->heatmap};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
 }
@@ -243,9 +244,9 @@ static de_result kernels_load(de__lighting *lt) {
     if (r != DE_OK)
         return r;
 
-    static const char *const k_def[3] = {"cs_lighting_standard", "cs_lighting_clear_split",
-                                         "cs_cluster_heatmap"};
-    r = de__vis_shader_load(s, "lighting_deferred", k_def, 3, &code);
+    static const char *const k_def[4] = {"cs_lighting_standard", "cs_lighting_clear_split",
+                                         "cs_cluster_heatmap", "cs_lighting_standard_direct"};
+    r = de__vis_shader_load(s, "lighting_deferred", k_def, 4, &code);
     if (r != DE_OK)
         return r;
     const u32 pb = (u32)sizeof(lp_params);
@@ -254,6 +255,9 @@ static de_result kernels_load(de__lighting *lt) {
         r = de__vis_kernel_create(s, &code, 1, "lighting clear split", g8, pb, &lt->clear_split);
     if (r == DE_OK)
         r = de__vis_kernel_create(s, &code, 2, "lighting cluster heatmap", g8, pb, &lt->heatmap);
+    if (r == DE_OK)
+        r = de__vis_kernel_create(s, &code, 3, "lighting deferred direct", g64, pb,
+                                  &lt->deferred_direct);
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -575,13 +579,20 @@ static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
     if (!p->args.id)
         return; /* Forward-only scene: publish real shared lighting inputs, no deferred tiles. */
     const de_gpu_buffer args = de_rg_buffer(pass, p->args);
-    de_gpu_cmd_set_pipeline(cmd, p->lt->deferred.pipeline);
-    for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
-        if (m == DE__GS_MATERIAL_MODEL_UNLIT)
-            continue; /* emission only: the resolve wrote it */
-        pc.model = m;
-        de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
-        de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
+    /* DENG-1209: two variants over the same tiles. The light count is on the GPU, so both are
+     * dispatched and each group of the one that does not apply returns at once: the direct
+     * variant (no local light loop, fewer registers) lights the view when it has no local lights
+     * or uses ReSTIR DI, the full one otherwise. */
+    const de_gpu_pipeline *k[2] = {&p->lt->deferred_direct.pipeline, &p->lt->deferred.pipeline};
+    for (u32 v = 0; v < 2; ++v) {
+        de_gpu_cmd_set_pipeline(cmd, *k[v]);
+        for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
+            if (m == DE__GS_MATERIAL_MODEL_UNLIT)
+                continue; /* emission only: the resolve wrote it */
+            pc.model = m;
+            de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
+            de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
+        }
     }
 }
 
