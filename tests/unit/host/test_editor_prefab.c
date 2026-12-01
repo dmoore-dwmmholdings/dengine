@@ -1486,6 +1486,47 @@ TEST_F(editor_prefab_source, apply_recooks_the_written_prefab, safety_fx) {
     EXPECT_FLOAT_EQ(((THealth *)de_entity_get(f->engine.world, root, p.health))->current, 70, 0);
 }
 
+/* ---------- DENG-1207: a variant that lists only its root ---------- */
+
+#define ROOT_ONLY "safe676:/assets/crate_root_only.prefab.toml"
+
+/* What DIDE's "Create Prefab Variant" writes, with its manifest entry. */
+static void add_root_only_variant(safety_fx *f) {
+    const char *file = "[prefab]\nbase = \"props/crate\"\n\n[[entity]]\nid = \"0x1\"\n";
+    ASSERT_EQ(de_file_write_all_atomic(ROOT_ONLY, file, strlen(file)), DE_OK);
+    const text m = read_text("safe676:/assets.toml");
+    text next = m;
+    const char *entry = "\n\"props/crate_root_only\" = { type = \"prefab\", "
+                        "source = \"crate_root_only.prefab.toml\" }\n";
+    ASSERT_TRUE(m.n + strlen(entry) < sizeof next.s);
+    memcpy(next.s + next.n, entry, strlen(entry));
+    next.n += strlen(entry);
+    write_text("safe676:/assets.toml", next);
+    ASSERT_EQ(de_asset_manifest_load(f->engine.assets, "safe676:/assets.toml"), DE_OK);
+}
+
+TEST_F(editor_prefab_source, a_root_only_variant_saves_only_the_difference, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const text crate = read_text(CRATE);
+    add_root_only_variant(f);
+    const text variant = read_text(ROOT_ONLY);
+    const de_entity v = spawn_prefab(f, "props/crate_root_only");
+    /* The variant spawns the base's tree and values. */
+    THealth *h = (THealth *)de_entity_get(f->engine.world, v, p.health);
+    ASSERT_TRUE(h != NULL);
+    EXPECT_FLOAT_EQ(h->current, 50, 0);
+    EXPECT_FLOAT_EQ(h->max, 50, 0);
+    EXPECT_TRUE(first_child(f, v).bits != 0);
+    /* One field changes and is applied: the variant's file gets that field only. */
+    h->max = 81.5f;
+    prefab_ok(f, DE_EP_METHOD_PREFAB_APPLY_OVERRIDE, v, (pf_call){.path = "THealth.max"});
+    /* The file is what it was, plus one table with that one field: nothing inherited is copied. */
+    EXPECT_TRUE(text_eq(read_text(ROOT_ONLY),
+                        replaced(variant, "id = \"0x1\"\n",
+                                 "id = \"0x1\"\n[entity.THealth]\nmax = 81.5\n")));
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate)); /* the base is untouched */
+}
+
 TEST_F(editor_prefab_source, the_written_bytes_are_deterministic, safety_fx) {
     const pf_world p = prefab_world(f);
     const de_entity a = spawn_prefab(f, "props/crate");

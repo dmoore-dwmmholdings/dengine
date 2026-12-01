@@ -1,0 +1,12 @@
+# DENG-1207 fixtures: prefab variants that list only their root (test_scene_cook.c). Mounted
+# read-only as scnv:/. Kept apart from scenes/ so the editor's dependents of props/crate stay.
+[project]
+asset_root = "assets"
+
+[assets]
+"props/crate"                = { type = "prefab", source = "crate.prefab.toml" }
+"props/crate_heavy"          = { type = "prefab", source = "crate_heavy.prefab.toml" }
+"props/crate_root_only"      = { type = "prefab", source = "crate_root_only.prefab.toml" }
+"props/crate_heavy_root_only" = { type = "prefab", source = "crate_heavy_root_only.prefab.toml" }
+"props/crate_tuned"          = { type = "prefab", source = "crate_tuned.prefab.toml" }
+"ui/heart"                   = { type = "blob",   source = "heart.bin", compress = false }

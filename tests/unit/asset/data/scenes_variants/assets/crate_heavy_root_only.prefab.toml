@@ -1,0 +1,6 @@
+# DENG-1207: a variant of a variant (props/crate_heavy), root only: a two-level chain.
+[prefab]
+base = "props/crate_heavy"
+
+[[entity]]
+id = "0x1"
