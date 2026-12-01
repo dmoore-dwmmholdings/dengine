@@ -1,8 +1,8 @@
-/* session_worker.c: a session pool worker in a sandboxed child process (DENG-1099, Disegno
- * DBE-R17.AC3).
+/* session_worker.c: a session pool worker in a sandboxed child process (DENG-1099, DENG-1101,
+ * Disegno DBE-R17.AC3).
  *
- * de__sw_start() forks a child that runs one ONLINE de_session_host and its input logs. The
- * supervisor (the pool's process) and the child talk over a socket pair, one request at a time:
+ * de__sw_start() starts a child that runs one ONLINE de_session_host and its input logs. The
+ * supervisor (the pool's process) and the child talk over one byte stream, one request at a time:
  * the supervisor writes a request (create, admit, message, disconnect, close, update, quit), the
  * child runs it on its host and writes the events it caused (transport sends, disconnects,
  * reports) and then one reply. Nothing else crosses the line: the child never sees the backend,
@@ -11,14 +11,31 @@
  * Every wait for the child has a deadline. A child that dies (a plug-in crash) or does not answer
  * in time (a hung plug-in, then killed) makes the call return DE_ERR_IO; the caller reaps it.
  *
- * The sandbox needs no privileges: the child closes every inherited file descriptor except the
- * socket and stdio, makes no core files, caps its open files, restores the default crash signal
- * actions and, on Linux, sets no_new_privs and dies with its parent. OS sandbox profiles
- * (seccomp, sandbox-exec, AppContainer) are not applied yet.
+ * POSIX: fork() and a socket pair. fork() copies the supervisor: the plug-in, the tenant config
+ * and the session template are already in the child. The child uses only
+ * async-signal-safe-in-practice paths of its own host (no locks taken by other supervisor
+ * threads), and leaves with _exit(). The sandbox needs no privileges: the child closes every
+ * inherited file descriptor except the socket and stdio, makes no core files, caps its open files,
+ * restores the default crash signal actions and, on Linux, sets no_new_privs and dies with its
+ * parent.
  *
- * fork() copies the supervisor: the plug-in, the tenant config and the session template are
- * already in the child. The child uses only async-signal-safe-in-practice paths of its own host
- * (no locks taken by other supervisor threads), and leaves with _exit().
+ * Windows (DENG-1101): CreateProcessW starts the pool's own executable again with
+ * `--de-session-worker=<handle>`; its main() calls de_session_pool_worker_main() first, which
+ * runs the child. The channel is a local named pipe with one instance and a random name
+ * (overlapped on the supervisor's side for the deadlines, synchronous in the child); the child
+ * inherits only its pipe end and stderr (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). The supervisor sends
+ * the settings fork() would have copied in one START frame: the host limits, the log settings,
+ * the session template, and where the plug-in's entry point is (its module and the offset in it;
+ * the child loads the same module, checks its size and time stamp, and checks the plug-in's name
+ * and version). The child starts suspended and is put in its own job object before it runs:
+ * KILL_ON_JOB_CLOSE (a worker never outlives the pool, even when the pool's process dies), one
+ * active process (it cannot start others), death on an unhandled exception (no error dialog, no
+ * Windows Error Reporting dump with session secrets), and UI restrictions. The executable must
+ * call de_session_pool_worker_main(); without it de_session_pool_create() refuses PROCESS
+ * isolation (de__sw_available()). The frames are the same on both platforms.
+ *
+ * OS sandbox profiles (seccomp, sandbox-exec, AppContainer) are not applied yet; AppContainer
+ * waits for an owner decision.
  *
  * Log records (DENG-1103): the child's DE_LOG output does not go to its stderr.
  * de__log_set_forward() makes each record a LOG frame to the supervisor, which writes it to its own log (and so to the
@@ -28,8 +45,7 @@
  * before the next reply. The supervisor limits what it takes from a worker in the same way (twice
  * the child's rate, so a well-behaved child is never cut), parses every LOG frame strictly
  * (de__sw_log_parse) and drops what is malformed. A log record adds no data: it is what the
- * logger already holds. When the socket is gone the child writes records to its stderr again.
- * POSIX only; on Windows de__sw_start() returns DE_ERR_UNSUPPORTED. */
+ * logger already holds. When the channel is gone the child writes records to its stderr again. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
@@ -41,6 +57,7 @@
 #include "core/log_internal.h"
 
 #include <dengine/de_session.h>
+#include <dengine/de_session_pool.h>
 
 #include <string.h>
 
@@ -87,7 +104,17 @@ bool de__sw_log_parse(const void *data, u32 size, de__sw_log *out) {
     return true;
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <stdlib.h> /* _exit, _set_abort_behavior */
+#include <wchar.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -101,6 +128,7 @@ bool de__sw_log_parse(const void *data, u32 size, de__sw_log *out) {
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
+#endif
 
 enum {
     SW_CREATE = 1,
@@ -110,6 +138,7 @@ enum {
     SW_CLOSE,
     SW_UPDATE,
     SW_QUIT,
+    SW_START, /* Windows: the child's settings, the first frame (DENG-1101) */
     SW_EV_SEND = 0x81,
     SW_EV_DISCONNECT,
     SW_EV_REPORT,
@@ -149,6 +178,18 @@ typedef struct sw_report_wire {
     u8 hash[DE_SESSION_HASH_BYTES];
 } sw_report_wire;
 
+/* The channel to the other end: a stream socket (POSIX) or a named pipe (Windows). */
+#if defined(_WIN32)
+typedef struct sw_chan {
+    HANDLE h;
+    HANDLE rev, wev; /* overlapped I/O events (supervisor); NULL = synchronous (child) */
+} sw_chan;
+#else
+typedef struct sw_chan {
+    int fd;
+} sw_chan;
+#endif
+
 struct de__sw {
     const de_allocator *alloc;
     sw_bucket log_bucket;
@@ -156,12 +197,20 @@ struct de__sw {
     u32 log_rejected; /* malformed LOG frames */
     de__sw_events ev;
     u32 timeout_ms;
+    sw_chan ch;
+    bool open; /* ch is open */
+#if defined(_WIN32)
+    HANDLE proc;
+    HANDLE job;
+    DWORD code; /* exit code once dead */
+    bool has_code;
+#else
     pid_t pid;
-    int fd;
+    int status; /* waitpid() status once dead */
+#endif
     bool dead;
     bool busy;
-    int status; /* waitpid() status once dead */
-    u8 *buf;    /* incoming payloads */
+    u8 *buf; /* incoming payloads */
     u32 buf_cap;
     u8 *pend; /* reports and failed-send connections, handled after the reply */
     u32 pend_size;
@@ -191,6 +240,107 @@ static bool grow_buf(const de_allocator *a, u8 **buf, u32 *cap, u32 need) {
     return true;
 }
 
+static bool bucket_take(sw_bucket *b, i64 now, u32 burst, u32 refill_ms) {
+    if (!b->started) {
+        b->started = true;
+        b->tokens = burst;
+        b->last = now;
+    }
+    const i64 add = (now - b->last) / (i64)refill_ms;
+    if (add > 0) {
+        const bool full = add >= (i64)burst || b->tokens + (u32)add > burst;
+        b->tokens = full ? burst : b->tokens + (u32)add;
+        b->last += add * (i64)refill_ms;
+    }
+    if (!b->tokens)
+        return false;
+    --b->tokens;
+    return true;
+}
+
+static void sat_add(u32 *v, u32 n) {
+    *v = n > 0xffffffffu - *v ? 0xffffffffu : *v + n;
+}
+
+#if defined(_WIN32)
+
+/* ---------- Windows channel: a named pipe ---------- */
+
+static i64 mono_ms(void) {
+    return (i64)GetTickCount64();
+}
+
+static DWORD wait_left(i64 deadline) {
+    if (deadline < 0)
+        return INFINITE;
+    const i64 d = deadline - mono_ms();
+    return d <= 0 ? 0u : d > 0x7ffffffe ? 0x7ffffffeu : (DWORD)d;
+}
+
+/* One ReadFile or WriteFile. Overlapped (the supervisor) until `deadline`, then cancelled;
+ * blocking (the child). False when the pipe is broken, the deadline passed or nothing moved. */
+static bool chan_xfer(sw_chan *c, bool wr, void *p, DWORD n, i64 deadline, DWORD *done) {
+    *done = 0;
+    if (!c->rev) {
+        const BOOL ok = wr ? WriteFile(c->h, p, n, done, NULL) : ReadFile(c->h, p, n, done, NULL);
+        return ok && *done > 0;
+    }
+    OVERLAPPED o;
+    memset(&o, 0, sizeof o);
+    o.hEvent = wr ? c->wev : c->rev;
+    (void)ResetEvent(o.hEvent);
+    const BOOL ok = wr ? WriteFile(c->h, p, n, NULL, &o) : ReadFile(c->h, p, n, NULL, &o);
+    if (!ok && GetLastError() != ERROR_IO_PENDING)
+        return false;
+    if (WaitForSingleObject(o.hEvent, wait_left(deadline)) != WAIT_OBJECT_0) {
+        (void)CancelIoEx(c->h, &o);
+        (void)GetOverlappedResult(c->h, &o, done, TRUE);
+        *done = 0;
+        return false;
+    }
+    return GetOverlappedResult(c->h, &o, done, FALSE) && *done > 0;
+}
+
+static bool chan_write_all(sw_chan *c, const void *data, size_t n, i64 deadline) {
+    const u8 *p = (const u8 *)data;
+    while (n) {
+        DWORD done = 0;
+        const DWORD chunk = n > (1u << 20) ? (1u << 20) : (DWORD)n;
+        if (!chan_xfer(c, true, (void *)p, chunk, deadline, &done))
+            return false;
+        p += done;
+        n -= done;
+    }
+    return true;
+}
+
+static bool chan_read_all(sw_chan *c, void *data, size_t n, i64 deadline) {
+    u8 *p = (u8 *)data;
+    while (n) {
+        DWORD done = 0;
+        const DWORD chunk = n > (1u << 20) ? (1u << 20) : (DWORD)n;
+        if (!chan_xfer(c, false, p, chunk, deadline, &done))
+            return false;
+        p += done;
+        n -= done;
+    }
+    return true;
+}
+
+static void chan_close(sw_chan *c) {
+    if (c->h && c->h != INVALID_HANDLE_VALUE)
+        (void)CloseHandle(c->h);
+    if (c->rev)
+        (void)CloseHandle(c->rev);
+    if (c->wev)
+        (void)CloseHandle(c->wev);
+    c->h = c->rev = c->wev = NULL;
+}
+
+#else
+
+/* ---------- POSIX channel: a stream socket ---------- */
+
 static void no_sigpipe(int fd) {
 #if defined(SO_NOSIGPIPE)
     int one = 1;
@@ -214,28 +364,6 @@ static i64 mono_ms(void) {
     return (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static bool bucket_take(sw_bucket *b, i64 now, u32 burst, u32 refill_ms) {
-    if (!b->started) {
-        b->started = true;
-        b->tokens = burst;
-        b->last = now;
-    }
-    const i64 add = (now - b->last) / (i64)refill_ms;
-    if (add > 0) {
-        const bool full = add >= (i64)burst || b->tokens + (u32)add > burst;
-        b->tokens = full ? burst : b->tokens + (u32)add;
-        b->last += add * (i64)refill_ms;
-    }
-    if (!b->tokens)
-        return false;
-    --b->tokens;
-    return true;
-}
-
-static void sat_add(u32 *v, u32 n) {
-    *v = n > 0xffffffffu - *v ? 0xffffffffu : *v + n;
-}
-
 /* Waits until `fd` is ready for `events` or `deadline` (mono_ms) passes. deadline < 0 waits
  * forever (the child's side). */
 static bool wait_fd(int fd, short events, i64 deadline) {
@@ -256,10 +384,10 @@ static bool wait_fd(int fd, short events, i64 deadline) {
     }
 }
 
-static bool write_all(int fd, const void *data, size_t n, i64 deadline) {
+static bool chan_write_all(sw_chan *c, const void *data, size_t n, i64 deadline) {
     const u8 *p = (const u8 *)data;
     while (n) {
-        const ssize_t w = sw_send_raw(fd, p, n);
+        const ssize_t w = sw_send_raw(c->fd, p, n);
         if (w > 0) {
             p += w;
             n -= (size_t)w;
@@ -267,17 +395,18 @@ static bool write_all(int fd, const void *data, size_t n, i64 deadline) {
         }
         if (w < 0 && errno == EINTR)
             continue;
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(fd, POLLOUT, deadline))
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            wait_fd(c->fd, POLLOUT, deadline))
             continue;
         return false;
     }
     return true;
 }
 
-static bool read_all(int fd, void *data, size_t n, i64 deadline) {
+static bool chan_read_all(sw_chan *c, void *data, size_t n, i64 deadline) {
     u8 *p = (u8 *)data;
     while (n) {
-        const ssize_t r = read(fd, p, n);
+        const ssize_t r = read(c->fd, p, n);
         if (r > 0) {
             p += r;
             n -= (size_t)r;
@@ -287,25 +416,33 @@ static bool read_all(int fd, void *data, size_t n, i64 deadline) {
             return false; /* the other end is gone */
         if (errno == EINTR)
             continue;
-        if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(fd, POLLIN, deadline))
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(c->fd, POLLIN, deadline))
             continue;
         return false;
     }
     return true;
 }
 
-static bool write_frame(int fd, u32 type, i64 now, const void *a, u32 a_size, const void *b,
+static void chan_close(sw_chan *c) {
+    if (c->fd >= 0)
+        (void)close(c->fd);
+    c->fd = -1;
+}
+
+#endif
+
+static bool write_frame(sw_chan *c, u32 type, i64 now, const void *a, u32 a_size, const void *b,
                         u32 b_size, i64 deadline) {
     const sw_head h = {.size = a_size + b_size, .type = type, .now = now};
-    return write_all(fd, &h, sizeof h, deadline) &&
-           (!a_size || write_all(fd, a, a_size, deadline)) &&
-           (!b_size || write_all(fd, b, b_size, deadline));
+    return chan_write_all(c, &h, sizeof h, deadline) &&
+           (!a_size || chan_write_all(c, a, a_size, deadline)) &&
+           (!b_size || chan_write_all(c, b, b_size, deadline));
 }
 
 /* ---------- the child ---------- */
 
 typedef struct sw_child {
-    int fd;
+    sw_chan ch;
     i64 now;
     sw_bucket log_bucket;
     u32 log_dropped; /* dropped since the last report to the supervisor */
@@ -324,7 +461,7 @@ static bool child_log_frame(sw_child *c, de_log_level lvl, const char *cat, size
     memcpy(buf, &h, sizeof h);
     memcpy(buf + sizeof h, cat, cat_len);
     memcpy(buf + sizeof h + cat_len, msg, msg_len);
-    return write_frame(c->fd, SW_EV_LOG, c->now, buf, (u32)(sizeof h + cat_len + msg_len), NULL, 0,
+    return write_frame(&c->ch, SW_EV_LOG, c->now, buf, (u32)(sizeof h + cat_len + msg_len), NULL, 0,
                        -1);
 }
 
@@ -368,7 +505,7 @@ static void child_log(const de_log_record *rec, void *user) {
 
 static void child_out(sw_child *c, u32 type, const void *a, u32 a_size, const void *b,
                       u32 b_size) {
-    if (!write_frame(c->fd, type, c->now, a, a_size, b, b_size, -1))
+    if (!write_frame(&c->ch, type, c->now, a, a_size, b, b_size, -1))
         _exit(3); /* the supervisor is gone */
 }
 
@@ -444,6 +581,7 @@ static void child_reply(sw_child *c, de_result r, u32 value) {
     child_out(c, SW_EV_REPLY, msg, n, NULL, 0);
 }
 
+#if !defined(_WIN32)
 static void sandbox_child(int keep_fd, u32 max_files) {
     /* Only the socket and stdio survive: no backend database, listening socket or log sink. */
     long top = sysconf(_SC_OPEN_MAX);
@@ -465,10 +603,13 @@ static void sandbox_child(int keep_fd, u32 max_files) {
     (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
 #endif
 }
+#endif
 
-static void child_main(const de__sw_desc *d, int fd) {
-    sandbox_child(fd, d->max_files);
-    sw_child c = {.fd = fd, .now = 0};
+static void child_main(const de__sw_desc *d, sw_chan ch) {
+#if !defined(_WIN32)
+    sandbox_child(ch.fd, d->max_files);
+#endif
+    sw_child c = {.ch = ch, .now = 0};
     if (d->forward_log)
         de__log_set_forward(child_log, &c);
     const de_allocator *a = d->alloc;
@@ -506,10 +647,10 @@ static void child_main(const de__sw_desc *d, int fd) {
     u32 cap = 0;
     for (;;) {
         sw_head h;
-        if (!read_all(fd, &h, sizeof h, -1))
+        if (!chan_read_all(&c.ch, &h, sizeof h, -1))
             break; /* the supervisor closed the socket */
         if (h.size > SW_PAYLOAD_MAX || !grow_buf(a, &buf, &cap, h.size + 1u) ||
-            (h.size && !read_all(fd, buf, h.size, -1)))
+            (h.size && !chan_read_all(&c.ch, buf, h.size, -1)))
             _exit(4);
         c.now = h.now;
         de_result r = DE_OK;
@@ -617,33 +758,6 @@ static void child_main(const de__sw_desc *d, int fd) {
     de_session_host_destroy(host);
     de_session_log_files_destroy(logs);
     _exit(0);
-}
-
-/* ---------- the supervisor ---------- */
-
-static void sw_kill(de__sw *w) {
-    if (w->dead)
-        return;
-    w->dead = true;
-    if (w->fd >= 0) {
-        (void)close(w->fd);
-        w->fd = -1;
-    }
-    w->ring_head = w->ring_count = 0; /* no reply is coming any more */
-    if (w->pid > 0) {
-        /* Our own child: it may already be dead (crash) or hung. */
-        int st = 0;
-        pid_t r;
-        while ((r = waitpid(w->pid, &st, WNOHANG)) < 0 && errno == EINTR) {
-        }
-        if (r == 0) {
-            (void)kill(w->pid, SIGKILL);
-            while ((r = waitpid(w->pid, &st, 0)) < 0 && errno == EINTR) {
-            }
-        }
-        w->status = r == w->pid ? st : 0;
-        w->pid = 0;
-    }
 }
 
 static void forward_log(de__sw *w, const u8 *p, u32 size);
@@ -790,11 +904,11 @@ static bool ring_reserve(de__sw *w) {
  * in, the rest gets its own timeout. */
 static bool sw_read_frame(de__sw *w, i64 since, sw_head *h) {
     const i64 base = since > w->progress ? since : w->progress;
-    if (!read_all(w->fd, h, sizeof *h, base + (i64)w->timeout_ms) || h->size > SW_PAYLOAD_MAX ||
+    if (!chan_read_all(&w->ch, h, sizeof *h, base + (i64)w->timeout_ms) || h->size > SW_PAYLOAD_MAX ||
         !grow_buf(w->alloc, &w->buf, &w->buf_cap, h->size + 1u))
         return false;
     w->progress = mono_ms();
-    if (h->size && !read_all(w->fd, w->buf, h->size, w->progress + (i64)w->timeout_ms))
+    if (h->size && !chan_read_all(&w->ch, w->buf, h->size, w->progress + (i64)w->timeout_ms))
         return false;
     w->progress = mono_ms();
     return true;
@@ -824,13 +938,71 @@ static bool sw_drain(de__sw *w) {
     return true;
 }
 
+#if !defined(_WIN32)
+
+/* ---------- POSIX process: fork() ---------- */
+
+bool de__sw_available(void) {
+    return true;
+}
+
+bool de_session_pool_worker_main(int *out_exit_code) {
+    if (out_exit_code)
+        *out_exit_code = 0;
+    return false; /* fork(): workers never start in main() */
+}
+
+static void proc_reap(de__sw *w) {
+    if (w->pid <= 0)
+        return;
+    /* Our own child: it may already be dead (crash) or hung. */
+    int st = 0;
+    pid_t r;
+    while ((r = waitpid(w->pid, &st, WNOHANG)) < 0 && errno == EINTR) {
+    }
+    if (r == 0) {
+        (void)kill(w->pid, SIGKILL);
+        while ((r = waitpid(w->pid, &st, 0)) < 0 && errno == EINTR) {
+        }
+    }
+    w->status = r == w->pid ? st : 0;
+    w->pid = 0;
+}
+
+static de_result sw_launch(de__sw *w, const de__sw_desc *d) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        const int e = errno;
+        return DE_FAIL(DE_ERR_IO, "worker socket pair: errno %d", e);
+    }
+    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    no_sigpipe(sv[0]);
+    no_sigpipe(sv[1]);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        (void)close(sv[0]);
+        child_main(d, (sw_chan){.fd = sv[1]}); /* never returns */
+        _exit(5);
+    }
+    const int e = errno;
+    (void)close(sv[1]);
+    w->ch.fd = sv[0];
+    w->open = true;
+    if (pid < 0)
+        return DE_FAIL(DE_ERR_IO, "worker fork: errno %d", e);
+    w->pid = pid;
+    (void)fcntl(w->ch.fd, F_SETFL, fcntl(w->ch.fd, F_GETFL) | O_NONBLOCK);
+    return DE_OK;
+}
+
 /* Writes all of `data`. While the socket is full, takes the frames the child wrote meanwhile, so
  * neither end waits on the other with a full socket. */
 static bool sw_write_pump(de__sw *w, const void *data, size_t n) {
     const u8 *p = (const u8 *)data;
     i64 deadline = mono_ms() + (i64)w->timeout_ms;
     while (n) {
-        const ssize_t r = sw_send_raw(w->fd, p, n);
+        const ssize_t r = sw_send_raw(w->ch.fd, p, n);
         if (r > 0) {
             p += r;
             n -= (size_t)r;
@@ -839,9 +1011,9 @@ static bool sw_write_pump(de__sw *w, const void *data, size_t n) {
         if (r < 0 && errno == EINTR)
             continue;
         if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) ||
-            !wait_fd(w->fd, POLLIN | POLLOUT, deadline))
+            !wait_fd(w->ch.fd, POLLIN | POLLOUT, deadline))
             return false;
-        struct pollfd pf = {.fd = w->fd, .events = POLLIN};
+        struct pollfd pf = {.fd = w->ch.fd, .events = POLLIN};
         if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
             sw_head h;
             if (!sw_read_frame(w, mono_ms(), &h) || !sw_take(w, &h))
@@ -850,6 +1022,631 @@ static bool sw_write_pump(de__sw *w, const void *data, size_t n) {
         }
     }
     return true;
+}
+
+/* After QUIT: waits for the child to close its end (it exits after destroying its host). */
+static void sw_wait_eof(de__sw *w, i64 deadline) {
+    u8 sink[256];
+    for (;;) {
+        const ssize_t r = read(w->ch.fd, sink, sizeof sink);
+        if (r == 0)
+            break;
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            wait_fd(w->ch.fd, POLLIN, deadline))
+            continue;
+        if (r > 0)
+            continue;
+        break;
+    }
+}
+
+int de__sw_signal(const de__sw *w) {
+    return w && w->dead && WIFSIGNALED(w->status) ? WTERMSIG(w->status) : 0;
+}
+
+int de__sw_exit_code(const de__sw *w) {
+    return w && w->dead && WIFEXITED(w->status) ? WEXITSTATUS(w->status) : -1;
+}
+
+#endif
+
+#if defined(_WIN32)
+
+/* ---------- Windows process: CreateProcessW of this executable (DENG-1101) ---------- */
+
+#define SW_WORKER_ARG L"--de-session-worker="
+#define SW_START_MAGIC 0x57534544u /* "DESW" */
+#define SW_START_VERSION 1u
+#define SW_KILLED_CODE 137u /* a killed worker's exit code, as shells report SIGKILL */
+#define SW_PATH_MAX 32768u
+
+enum {
+    SW_START_FORWARD_LOG = 1u,
+    SW_START_FORWARD_CLOCK = 2u,
+    SW_START_SEED = 4u,
+    SW_START_LOG_DIR = 8u,
+    SW_START_CONFIG = 16u,
+    SW_START_CONTENT_VERSION = 32u,
+    SW_START_LOG_PREFIX = 64u
+};
+
+/* The START frame: this head, then the plug-in module path (module_len UTF-16 units; 0 = the
+ * executable), the log directory, the log prefix, the content version, the session config, the
+ * plug-in name and its version (bytes), and nothing else. */
+typedef struct sw_start_wire {
+    u32 magic;
+    u32 version;
+    u32 head_size; /* sizeof(sw_head): both ends are the same build */
+    u32 flags;     /* SW_START_* */
+    u32 max_seats;
+    u32 max_sessions;
+    u32 grace_ms;
+    u32 ticket_ttl_ms;
+    u32 grace_policy;
+    u32 bot_level;
+    u32 max_files;
+    u32 pad;
+    u64 entry_rva; /* the plug-in entry point's offset in its module */
+    u32 image_size;
+    u32 image_stamp;
+    u32 module_len;
+    u32 log_dir_len;
+    u32 log_prefix_len;
+    u32 cv_len;
+    u32 config_len;
+    u32 name_len;
+    u32 version_len;
+    u32 pad2;
+    u8 seed[DE_SESSION_SEED_BYTES];
+} sw_start_wire;
+
+static volatile LONG g_sw_hook;    /* de_session_pool_worker_main() ran in this process */
+static volatile LONG g_sw_counter; /* pipe names */
+
+bool de__sw_available(void) {
+    return InterlockedCompareExchange(&g_sw_hook, 0, 0) != 0;
+}
+
+/* Size and link time stamp of a loaded image, from its PE headers. */
+static bool image_info(HMODULE mod, u32 *size, u32 *stamp) {
+    const u8 *base = (const u8 *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        dos->e_lfanew > 4096)
+        return false;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
+        return false;
+    *size = (u32)nt->OptionalHeader.SizeOfImage;
+    *stamp = (u32)nt->FileHeader.TimeDateStamp;
+    return true;
+}
+
+static void proc_reap(de__sw *w) {
+    if (w->proc) {
+        /* Our own child: it may already be dead (crash) or hung. */
+        if (WaitForSingleObject(w->proc, 0) == WAIT_TIMEOUT) {
+            (void)TerminateProcess(w->proc, SW_KILLED_CODE);
+            (void)WaitForSingleObject(w->proc, 5000);
+        }
+        DWORD code = 0;
+        if (GetExitCodeProcess(w->proc, &code) && code != STILL_ACTIVE) {
+            w->code = code;
+            w->has_code = true;
+        }
+        (void)CloseHandle(w->proc);
+        w->proc = NULL;
+    }
+    if (w->job) {
+        (void)CloseHandle(w->job); /* KILL_ON_JOB_CLOSE: nothing of the worker is left */
+        w->job = NULL;
+    }
+}
+
+/* The START frame for `d`. */
+static de_result start_frame(const de_allocator *a, const de__sw_desc *d, wchar_t *path,
+                             u8 **out, u32 *out_size) {
+    const de_session_plugin *plug = d->session.plugin;
+    const de_session_plugin_entry_fn entry = de__session_plugin_entry(plug);
+    const de_session_plugin_api *api = de_session_plugin_get_api(plug);
+    if (!entry || !api || !api->name || !api->version)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "worker needs a plug-in");
+    HMODULE mod = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(uintptr_t)entry, &mod))
+        return DE_FAIL(DE_ERR_IO, "worker: no module holds the plug-in (error %lu)",
+                       GetLastError());
+    sw_start_wire sw;
+    memset(&sw, 0, sizeof sw);
+    if (!image_info(mod, &sw.image_size, &sw.image_stamp))
+        return DE_FAIL(DE_ERR_IO, "worker: plug-in module headers");
+    sw.entry_rva = (u64)((uintptr_t)entry - (uintptr_t)mod);
+    if (mod != GetModuleHandleW(NULL)) {
+        const DWORD n = GetModuleFileNameW(mod, path, SW_PATH_MAX);
+        if (n == 0 || n >= SW_PATH_MAX)
+            return DE_FAIL(DE_ERR_IO, "worker: plug-in module path");
+        sw.module_len = n;
+    }
+    sw.magic = SW_START_MAGIC;
+    sw.version = SW_START_VERSION;
+    sw.head_size = (u32)sizeof(sw_head);
+    sw.max_seats = d->host.max_seats;
+    sw.max_sessions = d->host.max_sessions;
+    sw.grace_ms = d->host.grace_ms;
+    sw.ticket_ttl_ms = d->host.ticket_ttl_ms;
+    sw.grace_policy = (u32)d->host.grace_policy;
+    sw.bot_level = d->host.bot_level;
+    sw.max_files = d->max_files;
+    sw.flags = (d->forward_log ? SW_START_FORWARD_LOG : 0u) |
+               (d->forward_clock ? SW_START_FORWARD_CLOCK : 0u);
+    if (d->session.seed) {
+        sw.flags |= SW_START_SEED;
+        memcpy(sw.seed, d->session.seed, sizeof sw.seed);
+    }
+    const size_t dir_len = d->log_dir ? strlen(d->log_dir) : 0;
+    const size_t prefix_len = d->log_prefix ? strlen(d->log_prefix) : 0;
+    const size_t cv_len = d->session.content_version ? strlen(d->session.content_version) : 0;
+    const size_t name_len = strlen(api->name), version_len = strlen(api->version);
+    if (dir_len >= SW_PATH_MAX || prefix_len > 4096 || cv_len > 255 || name_len > 4096 ||
+        version_len > 4096 || d->session.config_size > SW_PAYLOAD_MAX / 2u)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "worker settings too large");
+    sw.flags |= (d->log_dir ? SW_START_LOG_DIR : 0u) | (d->log_prefix ? SW_START_LOG_PREFIX : 0u) |
+                (d->session.content_version ? SW_START_CONTENT_VERSION : 0u) |
+                (d->session.config ? SW_START_CONFIG : 0u);
+    sw.log_dir_len = (u32)dir_len;
+    sw.log_prefix_len = (u32)prefix_len;
+    sw.cv_len = (u32)cv_len;
+    sw.config_len = d->session.config ? d->session.config_size : 0u;
+    sw.name_len = (u32)name_len;
+    sw.version_len = (u32)version_len;
+    const u32 size = (u32)sizeof sw + sw.module_len * 2u + sw.log_dir_len + sw.log_prefix_len +
+                     sw.cv_len + sw.config_len + sw.name_len + sw.version_len;
+    u8 *buf = (u8 *)DE_ALLOC(a, size, 16, DE_MEM_NET);
+    if (!buf)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "worker start frame");
+    u8 *p = buf;
+    memcpy(p, &sw, sizeof sw);
+    p += sizeof sw;
+    memcpy(p, path, sw.module_len * 2u);
+    p += sw.module_len * 2u;
+    memcpy(p, d->log_dir ? d->log_dir : "", dir_len);
+    p += dir_len;
+    memcpy(p, d->log_prefix ? d->log_prefix : "", prefix_len);
+    p += prefix_len;
+    memcpy(p, d->session.content_version ? d->session.content_version : "", cv_len);
+    p += cv_len;
+    if (sw.config_len)
+        memcpy(p, d->session.config, sw.config_len);
+    p += sw.config_len;
+    memcpy(p, api->name, name_len);
+    p += name_len;
+    memcpy(p, api->version, version_len);
+    *out = buf;
+    *out_size = size;
+    return DE_OK;
+}
+
+/* A job object for one worker: it dies with the pool (KILL_ON_JOB_CLOSE, the handle is not
+ * inherited), starts no other process, dies on an unhandled exception without an error dialog or
+ * a crash dump, and cannot touch the desktop, the clipboard or system settings. */
+static HANDLE worker_job(void) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job)
+        return NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                                          JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION |
+                                          JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    li.BasicLimitInformation.ActiveProcessLimit = 1;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+        (void)CloseHandle(job);
+        return NULL;
+    }
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui;
+    ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+                             JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS |
+                             JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
+                             JOB_OBJECT_UILIMIT_WRITECLIPBOARD |
+                             JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS;
+    (void)SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof ui); /* best effort */
+    return job;
+}
+
+/* The supervisor's end of a new pipe (w->ch, overlapped) and the child's end (`*client`,
+ * synchronous and inheritable). */
+static de_result worker_pipe(de__sw *w, HANDLE *client) {
+    *client = INVALID_HANDLE_VALUE;
+    u64 rnd = 0;
+    if (de__backend_random(&rnd, sizeof rnd) != DE_OK) {
+        de_error_clear(); /* the name only has to be unused; FIRST_PIPE_INSTANCE checks that */
+        rnd = (u64)GetTickCount64() ^ ((u64)(uintptr_t)w << 16);
+    }
+    wchar_t name[96];
+    (void)swprintf(name, sizeof name / sizeof name[0], L"\\\\.\\pipe\\dengine-sw-%lu-%ld-%016llx",
+                   (unsigned long)GetCurrentProcessId(), (long)InterlockedIncrement(&g_sw_counter),
+                   (unsigned long long)rnd);
+    w->ch.h = CreateNamedPipeW(name,
+                               PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE |
+                                   FILE_FLAG_OVERLAPPED,
+                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                   PIPE_REJECT_REMOTE_CLIENTS,
+                               1, 65536, 65536, 0, NULL);
+    if (w->ch.h == INVALID_HANDLE_VALUE) {
+        w->ch.h = NULL;
+        return DE_FAIL(DE_ERR_IO, "worker pipe (error %lu)", GetLastError());
+    }
+    w->open = true;
+    w->ch.rev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    w->ch.wev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!w->ch.rev || !w->ch.wev)
+        return DE_FAIL(DE_ERR_IO, "worker pipe events (error %lu)", GetLastError());
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    *client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, &sa, OPEN_EXISTING,
+                          SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (*client == INVALID_HANDLE_VALUE)
+        return DE_FAIL(DE_ERR_IO, "worker pipe client (error %lu)", GetLastError());
+    OVERLAPPED o;
+    memset(&o, 0, sizeof o);
+    o.hEvent = w->ch.rev;
+    if (!ConnectNamedPipe(w->ch.h, &o)) {
+        const DWORD e = GetLastError();
+        DWORD n = 0;
+        if (e == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(o.hEvent, 1000) != WAIT_OBJECT_0) {
+                (void)CancelIoEx(w->ch.h, &o);
+                (void)GetOverlappedResult(w->ch.h, &o, &n, TRUE);
+                return DE_FAIL(DE_ERR_IO, "worker pipe did not connect");
+            }
+            if (!GetOverlappedResult(w->ch.h, &o, &n, FALSE))
+                return DE_FAIL(DE_ERR_IO, "worker pipe connect (error %lu)", GetLastError());
+        } else if (e != ERROR_PIPE_CONNECTED) {
+            return DE_FAIL(DE_ERR_IO, "worker pipe connect (error %lu)", e);
+        }
+    }
+    /* One instance, and the client is our own handle: nobody else is on the line. */
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(w->ch.h, &pid) || pid != GetCurrentProcessId())
+        return DE_FAIL(DE_ERR_IO, "worker pipe has a foreign client");
+    return DE_OK;
+}
+
+static de_result sw_launch(de__sw *w, const de__sw_desc *d) {
+    if (!de__sw_available())
+        return DE_FAIL(DE_ERR_UNSUPPORTED, "worker processes on Windows need "
+                                           "de_session_pool_worker_main() at the start of main()");
+    const de_allocator *a = w->alloc;
+    de_result r = DE_OK;
+    HANDLE client = INVALID_HANDLE_VALUE, err = NULL;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    SIZE_T attrs_size = 0;
+    u8 *start = NULL;
+    u32 start_size = 0;
+    const size_t paths_bytes = sizeof(wchar_t) * SW_PATH_MAX * 2u;
+    wchar_t *paths = (wchar_t *)DE_ALLOC(a, paths_bytes, 16, DE_MEM_NET);
+    if (!paths)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "worker paths");
+    wchar_t *exe = paths, *cmd = paths + SW_PATH_MAX;
+    r = start_frame(a, d, cmd, &start, &start_size); /* cmd is free until the command line */
+    if (r != DE_OK)
+        goto done;
+    const DWORD exe_len = GetModuleFileNameW(NULL, exe, SW_PATH_MAX);
+    if (exe_len == 0 || exe_len >= SW_PATH_MAX - 64u) {
+        r = DE_FAIL(DE_ERR_IO, "worker: executable path");
+        goto done;
+    }
+    r = worker_pipe(w, &client);
+    if (r != DE_OK)
+        goto done;
+    (void)swprintf(cmd, SW_PATH_MAX, L"\"%ls\" " SW_WORKER_ARG L"%llu", exe,
+                   (unsigned long long)(uintptr_t)client);
+
+    /* The child inherits its pipe end and stderr, and no other handle. */
+    HANDLE inherit[2];
+    DWORD n_inherit = 0;
+    inherit[n_inherit++] = client;
+    const HANDLE std_err = GetStdHandle(STD_ERROR_HANDLE);
+    if (std_err && std_err != INVALID_HANDLE_VALUE &&
+        DuplicateHandle(GetCurrentProcess(), std_err, GetCurrentProcess(), &err, 0, TRUE,
+                        DUPLICATE_SAME_ACCESS))
+        inherit[n_inherit++] = err;
+    else
+        err = NULL;
+    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attrs_size);
+    attrs = attrs_size ? (LPPROC_THREAD_ATTRIBUTE_LIST)DE_ALLOC(a, attrs_size, 16, DE_MEM_NET)
+                       : NULL;
+    if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &attrs_size)) {
+        if (attrs)
+            DE_FREE(a, attrs, attrs_size);
+        attrs = NULL;
+        r = DE_FAIL(DE_ERR_IO, "worker attribute list");
+        goto done;
+    }
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                   sizeof(HANDLE) * n_inherit, NULL, NULL)) {
+        r = DE_FAIL(DE_ERR_IO, "worker handle list (error %lu)", GetLastError());
+        goto done;
+    }
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = NULL;
+    si.StartupInfo.hStdOutput = err;
+    si.StartupInfo.hStdError = err;
+    si.lpAttributeList = attrs;
+
+    w->job = worker_job();
+    if (!w->job) {
+        r = DE_FAIL(DE_ERR_IO, "worker job object (error %lu)", GetLastError());
+        goto done;
+    }
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE,
+                        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, NULL,
+                        NULL, &si.StartupInfo, &pi)) {
+        r = DE_FAIL(DE_ERR_IO, "worker CreateProcess (error %lu)", GetLastError());
+        goto done;
+    }
+    w->proc = pi.hProcess;
+    /* In the job before it runs a single instruction. */
+    if (!AssignProcessToJobObject(w->job, pi.hProcess)) {
+        const DWORD e = GetLastError();
+        (void)TerminateProcess(pi.hProcess, SW_KILLED_CODE);
+        (void)CloseHandle(pi.hThread);
+        r = DE_FAIL(DE_ERR_IO, "worker job assignment (error %lu)", e);
+        goto done;
+    }
+    (void)ResumeThread(pi.hThread);
+    (void)CloseHandle(pi.hThread);
+    (void)CloseHandle(client); /* the child holds its end now: a dead child breaks the pipe */
+    client = INVALID_HANDLE_VALUE;
+    if (!write_frame(&w->ch, SW_START, 0, start, start_size, NULL, 0,
+                     mono_ms() + (i64)w->timeout_ms))
+        r = DE_FAIL(DE_ERR_IO, "worker process did not start");
+done:
+    if (attrs) {
+        DeleteProcThreadAttributeList(attrs);
+        DE_FREE(a, attrs, attrs_size);
+    }
+    if (client != INVALID_HANDLE_VALUE)
+        (void)CloseHandle(client);
+    if (err)
+        (void)CloseHandle(err);
+    if (start)
+        DE_FREE(a, start, start_size);
+    DE_FREE(a, paths, paths_bytes);
+    return r;
+}
+
+/* Writes all of `data`. While the pipe is full, takes the frames the child wrote meanwhile, so
+ * neither end waits on the other with a full pipe. */
+static bool sw_write_pump(de__sw *w, const void *data, size_t n) {
+    const u8 *p = (const u8 *)data;
+    i64 deadline = mono_ms() + (i64)w->timeout_ms;
+    while (n) {
+        const DWORD chunk = n > (1u << 20) ? (1u << 20) : (DWORD)n;
+        OVERLAPPED o;
+        memset(&o, 0, sizeof o);
+        o.hEvent = w->ch.wev;
+        (void)ResetEvent(o.hEvent);
+        if (!WriteFile(w->ch.h, p, chunk, NULL, &o) && GetLastError() != ERROR_IO_PENDING)
+            return false;
+        bool ok = true;
+        while (WaitForSingleObject(o.hEvent, 1) != WAIT_OBJECT_0) {
+            DWORD avail = 0;
+            if (mono_ms() >= deadline || !PeekNamedPipe(w->ch.h, NULL, 0, NULL, &avail, NULL)) {
+                ok = false;
+                break;
+            }
+            if (avail) {
+                sw_head h;
+                if (!sw_read_frame(w, mono_ms(), &h) || !sw_take(w, &h)) {
+                    ok = false;
+                    break;
+                }
+                deadline = mono_ms() + (i64)w->timeout_ms;
+            }
+        }
+        DWORD done = 0;
+        if (!ok) {
+            (void)CancelIoEx(w->ch.h, &o);
+            (void)GetOverlappedResult(w->ch.h, &o, &done, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(w->ch.h, &o, &done, FALSE) || !done)
+            return false;
+        p += done;
+        n -= done;
+    }
+    return true;
+}
+
+/* After QUIT: waits for the child to close its end (it exits after destroying its host), then
+ * for the process to end. */
+static void sw_wait_eof(de__sw *w, i64 deadline) {
+    u8 sink[256];
+    DWORD n = 0;
+    while (chan_xfer(&w->ch, false, sink, sizeof sink, deadline, &n)) {
+    }
+    if (w->proc)
+        (void)WaitForSingleObject(w->proc, wait_left(deadline));
+}
+
+int de__sw_signal(const de__sw *w) {
+    (void)w;
+    return 0; /* Windows has no signals: a crash is an exit code (an NTSTATUS) */
+}
+
+int de__sw_exit_code(const de__sw *w) {
+    return w && w->dead && w->has_code ? (int)w->code : -1;
+}
+
+/* ---------- the worker process (Windows) ---------- */
+
+/* Copies `n` bytes at *p into `*dst` with a NUL, and moves both on. */
+static const char *take_str(const u8 **p, u32 n, char **dst) {
+    char *s = *dst;
+    memcpy(s, *p, n);
+    s[n] = '\0';
+    *p += n;
+    *dst += n + 1u;
+    return s;
+}
+
+/* Refuses the start with `r` (the supervisor reads it as the start handshake) and exits. */
+static void win_child_refuse(sw_chan ch, de_result r) {
+    sw_child c;
+    memset(&c, 0, sizeof c);
+    c.ch = ch;
+    c.log_gone = true;
+    child_reply(&c, r, 0);
+    _exit(2);
+}
+
+/* Reads the START frame, rebuilds the settings fork() would have copied, runs the worker. */
+static void win_child(HANDLE h) {
+    (void)SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#if defined(_MSC_VER)
+    (void)_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT); /* no dialog, no dump */
+#endif
+    sw_chan ch;
+    memset(&ch, 0, sizeof ch);
+    ch.h = h;
+    const de_allocator *a = de_heap_allocator();
+    sw_head hd;
+    if (!chan_read_all(&ch, &hd, sizeof hd, -1))
+        _exit(2);
+    if (hd.type != SW_START || hd.size < sizeof(sw_start_wire) || hd.size > SW_PAYLOAD_MAX)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_PARSE, "worker: bad start frame"));
+    /* Never freed: the settings live as long as the process. */
+    u8 *buf = (u8 *)DE_ALLOC(a, hd.size, 16, DE_MEM_NET);
+    if (!buf)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_OUT_OF_MEMORY, "worker start frame"));
+    if (!chan_read_all(&ch, buf, hd.size, -1))
+        _exit(2);
+    sw_start_wire sw;
+    memcpy(&sw, buf, sizeof sw);
+    if (sw.magic != SW_START_MAGIC || sw.version != SW_START_VERSION ||
+        sw.head_size != (u32)sizeof(sw_head))
+        win_child_refuse(ch, DE_FAIL(DE_ERR_VERSION_MISMATCH, "worker: start frame version"));
+    const u64 need = (u64)sizeof sw + (u64)sw.module_len * 2u + sw.log_dir_len +
+                     sw.log_prefix_len + sw.cv_len + sw.config_len + sw.name_len +
+                     sw.version_len;
+    if (need != hd.size || sw.module_len >= SW_PATH_MAX || sw.log_dir_len >= SW_PATH_MAX ||
+        sw.log_prefix_len > 4096 || sw.cv_len > 255 || sw.name_len == 0 || sw.name_len > 4096 ||
+        sw.version_len > 4096)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_PARSE, "worker: bad start frame lengths"));
+    const size_t str_bytes = (size_t)sw.log_dir_len + sw.log_prefix_len + sw.cv_len +
+                             sw.name_len + sw.version_len + 5u;
+    char *strs = (char *)DE_ALLOC(a, str_bytes, 1, DE_MEM_NET);
+    wchar_t *module = (wchar_t *)DE_ALLOC(a, sizeof(wchar_t) * (sw.module_len + 1u), 2, DE_MEM_NET);
+    if (!strs || !module)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_OUT_OF_MEMORY, "worker settings"));
+    const u8 *p = buf + sizeof sw;
+    memcpy(module, p, sizeof(wchar_t) * sw.module_len);
+    module[sw.module_len] = L'\0';
+    p += sizeof(wchar_t) * sw.module_len;
+    char *s = strs;
+    const char *log_dir = take_str(&p, sw.log_dir_len, &s);
+    const char *log_prefix = take_str(&p, sw.log_prefix_len, &s);
+    const char *cv = take_str(&p, sw.cv_len, &s);
+    const u8 *config = p;
+    p += sw.config_len;
+    const char *name = take_str(&p, sw.name_len, &s);
+    const char *version = take_str(&p, sw.version_len, &s);
+
+    /* The plug-in: the same module as in the supervisor (size and link time checked), the same
+     * entry point in it, the same name and version. */
+    HMODULE mod = sw.module_len ? LoadLibraryExW(module, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)
+                                : GetModuleHandleW(NULL);
+    u32 image_size = 0, image_stamp = 0;
+    if (!mod)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_NOT_FOUND, "worker: plug-in module did not load "
+                                                       "(error %lu)",
+                                     GetLastError()));
+    if (!image_info(mod, &image_size, &image_stamp) || image_size != sw.image_size ||
+        image_stamp != sw.image_stamp || sw.entry_rva == 0 || sw.entry_rva >= image_size)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_VERSION_MISMATCH,
+                                     "worker: plug-in module differs from the supervisor's"));
+    const de_session_plugin_entry_fn entry =
+        (de_session_plugin_entry_fn)((uintptr_t)mod + (uintptr_t)sw.entry_rva);
+    de_session_plugin *plug = NULL;
+    de_result r = de_session_plugin_from_entry(entry, a, &plug);
+    if (r != DE_OK)
+        win_child_refuse(ch, r);
+    const de_session_plugin_api *api = de_session_plugin_get_api(plug);
+    if (strlen(api->name) != sw.name_len || memcmp(api->name, name, sw.name_len) != 0 ||
+        strlen(api->version) != sw.version_len ||
+        memcmp(api->version, version, sw.version_len) != 0)
+        win_child_refuse(ch, DE_FAIL(DE_ERR_VERSION_MISMATCH,
+                                     "worker: plug-in is %s %s, the supervisor's is %s %s",
+                                     api->name, api->version, name, version));
+
+    u8 seed[DE_SESSION_SEED_BYTES];
+    memcpy(seed, sw.seed, sizeof seed);
+    de__sw_desc d;
+    memset(&d, 0, sizeof d);
+    d.alloc = a;
+    d.host.max_seats = sw.max_seats;
+    d.host.max_sessions = sw.max_sessions;
+    d.host.grace_ms = sw.grace_ms;
+    d.host.ticket_ttl_ms = sw.ticket_ttl_ms;
+    d.host.grace_policy = (de_session_grace_policy)sw.grace_policy;
+    d.host.bot_level = sw.bot_level;
+    d.session.plugin = plug;
+    if (sw.flags & SW_START_CONFIG) {
+        d.session.config = config;
+        d.session.config_size = sw.config_len;
+    }
+    d.session.seed = (sw.flags & SW_START_SEED) ? seed : NULL;
+    d.session.content_version = (sw.flags & SW_START_CONTENT_VERSION) ? cv : NULL;
+    d.log_dir = (sw.flags & SW_START_LOG_DIR) ? log_dir : NULL;
+    d.log_prefix = (sw.flags & SW_START_LOG_PREFIX) ? log_prefix : NULL;
+    d.forward_log = (sw.flags & SW_START_FORWARD_LOG) != 0;
+    d.forward_clock = (sw.flags & SW_START_FORWARD_CLOCK) != 0;
+    d.max_files = sw.max_files;
+    child_main(&d, ch); /* never returns */
+    _exit(5);
+}
+
+bool de_session_pool_worker_main(int *out_exit_code) {
+    if (out_exit_code)
+        *out_exit_code = 0;
+    const wchar_t *line = GetCommandLineW();
+    const wchar_t *arg = line ? wcsstr(line, SW_WORKER_ARG) : NULL;
+    if (!arg) {
+        (void)InterlockedExchange(&g_sw_hook, 1); /* this process may start workers */
+        return false;
+    }
+    arg += (sizeof SW_WORKER_ARG / sizeof(wchar_t)) - 1u;
+    wchar_t *end = NULL;
+    const unsigned long long v = wcstoull(arg, &end, 10);
+    const HANDLE h = (HANDLE)(uintptr_t)v;
+    if (end != arg && v != 0 && GetFileType(h) == FILE_TYPE_PIPE)
+        win_child(h); /* never returns */
+    if (out_exit_code)
+        *out_exit_code = 2; /* a worker argument without a worker pipe */
+    return true;
+}
+
+#endif
+
+static void sw_kill(de__sw *w) {
+    if (w->dead)
+        return;
+    w->dead = true;
+    if (w->open) {
+        chan_close(&w->ch);
+        w->open = false;
+    }
+    w->ring_head = w->ring_count = 0; /* no reply is coming any more */
+    proc_reap(w);
 }
 
 /* Writes a request without waiting for its reply (de__sw_desc.pipeline). */
@@ -916,12 +1713,12 @@ static de_result sw_call(de__sw *w, u32 type, i64 now, const void *a, u32 a_size
     bool ok = sw_drain(w); /* pipelined requests first: the child answers in order */
     const i64 deadline = mono_ms() + (i64)w->timeout_ms;
     de_result result = DE_OK;
-    ok = ok && write_frame(w->fd, type, now, a, a_size, b, b_size, deadline);
+    ok = ok && write_frame(&w->ch, type, now, a, a_size, b, b_size, deadline);
     while (ok) {
         sw_head h;
-        if (!read_all(w->fd, &h, sizeof h, deadline) || h.size > SW_PAYLOAD_MAX ||
+        if (!chan_read_all(&w->ch, &h, sizeof h, deadline) || h.size > SW_PAYLOAD_MAX ||
             !grow_buf(w->alloc, &w->buf, &w->buf_cap, h.size + 1u) ||
-            (h.size && !read_all(w->fd, w->buf, h.size, deadline))) {
+            (h.size && !chan_read_all(&w->ch, w->buf, h.size, deadline))) {
             ok = false;
             break;
         }
@@ -966,39 +1763,21 @@ de_result de__sw_start(const de__sw_desc *d, const de__sw_events *ev, de__sw **o
     w->ev = *ev;
     w->timeout_ms = d->timeout_ms ? d->timeout_ms : SW_TIMEOUT_DEFAULT_MS;
     w->pipeline = d->pipeline;
-    w->fd = -1;
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-        DE_FREE(a, w, sizeof *w);
-        return DE_FAIL(DE_ERR_IO, "worker socket pair: errno %d", errno);
+#if !defined(_WIN32)
+    w->ch.fd = -1;
+#endif
+    de_result r = sw_launch(w, d);
+    if (r != DE_OK) {
+        de__sw_free(w);
+        return r;
     }
-    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-    no_sigpipe(sv[0]);
-    no_sigpipe(sv[1]);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        (void)close(sv[0]);
-        child_main(d, sv[1]); /* never returns */
-        _exit(5);
-    }
-    (void)close(sv[1]);
-    if (pid < 0) {
-        (void)close(sv[0]);
-        DE_FREE(a, w, sizeof *w);
-        return DE_FAIL(DE_ERR_IO, "worker fork: errno %d", errno);
-    }
-    w->pid = pid;
-    w->fd = sv[0];
-    (void)fcntl(w->fd, F_SETFL, fcntl(w->fd, F_GETFL) | O_NONBLOCK);
     /* The start handshake: the child's host and log sink are ready (or why not). */
     w->busy = true;
     const i64 deadline = mono_ms() + (i64)w->timeout_ms;
     sw_head h;
-    de_result r = DE_OK;
-    if (!read_all(w->fd, &h, sizeof h, deadline) || h.type != SW_EV_REPLY || h.size < 8 ||
+    if (!chan_read_all(&w->ch, &h, sizeof h, deadline) || h.type != SW_EV_REPLY || h.size < 8 ||
         h.size > 8u + 255u || !grow_buf(a, &w->buf, &w->buf_cap, h.size + 1u) ||
-        !read_all(w->fd, w->buf, h.size, deadline)) {
+        !chan_read_all(&w->ch, w->buf, h.size, deadline)) {
         r = DE_FAIL(DE_ERR_IO, "worker process did not start");
     } else {
         i32 rc = 0;
@@ -1084,14 +1863,6 @@ u32 de__sw_log_rejected(const de__sw *w) {
     return w ? w->log_rejected : 0u;
 }
 
-int de__sw_signal(const de__sw *w) {
-    return w && w->dead && WIFSIGNALED(w->status) ? WTERMSIG(w->status) : 0;
-}
-
-int de__sw_exit_code(const de__sw *w) {
-    return w && w->dead && WIFEXITED(w->status) ? WEXITSTATUS(w->status) : -1;
-}
-
 void de__sw_stop(de__sw *w) {
     if (!w)
         return;
@@ -1099,23 +1870,8 @@ void de__sw_stop(de__sw *w) {
         (void)de__sw_sync(w); /* pipelined requests and their events first */
     if (!w->dead && !w->busy) {
         const i64 deadline = mono_ms() + SW_QUIT_WAIT_MS;
-        if (write_frame(w->fd, SW_QUIT, 0, NULL, 0, NULL, 0, deadline)) {
-            /* Wait for the child to close its end (it exits after destroying its host). */
-            u8 sink[256];
-            for (;;) {
-                const ssize_t r = read(w->fd, sink, sizeof sink);
-                if (r == 0)
-                    break;
-                if (r < 0 && errno == EINTR)
-                    continue;
-                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-                    wait_fd(w->fd, POLLIN, deadline))
-                    continue;
-                if (r > 0)
-                    continue;
-                break;
-            }
-        }
+        if (write_frame(&w->ch, SW_QUIT, 0, NULL, 0, NULL, 0, deadline))
+            sw_wait_eof(w, deadline);
     }
     sw_kill(w);
     de__sw_free(w);
@@ -1133,88 +1889,3 @@ void de__sw_free(de__sw *w) {
         DE_FREE(w->alloc, w->ring, sizeof(i64) * w->ring_cap);
     DE_FREE(w->alloc, w, sizeof *w);
 }
-
-#else /* _WIN32 */
-
-de_result de__sw_start(const de__sw_desc *d, const de__sw_events *ev, de__sw **out) {
-    (void)d;
-    (void)ev;
-    *out = NULL;
-    return DE_FAIL(DE_ERR_UNSUPPORTED, "worker processes are POSIX only");
-}
-de_result de__sw_create(de__sw *w, u32 seats, const void *config, u32 config_size,
-                        const char *content_version, i64 now, u32 *out_id) {
-    (void)w;
-    (void)config;
-    (void)config_size;
-    (void)content_version;
-    (void)seats;
-    (void)now;
-    *out_id = 0;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_admit(de__sw *w, u32 session_id, u32 seat, u64 conn, i64 now) {
-    (void)w;
-    (void)session_id;
-    (void)seat;
-    (void)conn;
-    (void)now;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_message(de__sw *w, u64 conn, const void *data, u32 size, i64 now) {
-    (void)w;
-    (void)conn;
-    (void)data;
-    (void)size;
-    (void)now;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_disconnect(de__sw *w, u64 conn, i64 now) {
-    (void)w;
-    (void)conn;
-    (void)now;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_close(de__sw *w, u32 session_id, i64 now) {
-    (void)w;
-    (void)session_id;
-    (void)now;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now) {
-    (void)w;
-    (void)dt_ms;
-    (void)now;
-    return DE_ERR_UNSUPPORTED;
-}
-de_result de__sw_sync(de__sw *w) {
-    (void)w;
-    return DE_OK;
-}
-u32 de__sw_inflight(const de__sw *w) {
-    (void)w;
-    return 0;
-}
-bool de__sw_alive(const de__sw *w) {
-    (void)w;
-    return false;
-}
-u32 de__sw_log_rejected(const de__sw *w) {
-    (void)w;
-    return 0;
-}
-int de__sw_signal(const de__sw *w) {
-    (void)w;
-    return 0;
-}
-int de__sw_exit_code(const de__sw *w) {
-    (void)w;
-    return -1;
-}
-void de__sw_stop(de__sw *w) {
-    (void)w;
-}
-void de__sw_free(de__sw *w) {
-    (void)w;
-}
-#endif

@@ -133,10 +133,13 @@ typedef bool (*de_session_pool_adopt_fn)(const char *tenant, i64 lobby_id, void 
 
 /** Where workers run. */
 typedef enum de_session_pool_isolation {
-    /** PROCESS where the platform has worker processes (POSIX), IN_PROCESS elsewhere (Windows). */
+    /** PROCESS where the process can start workers (POSIX; Windows once
+     * de_session_pool_worker_main() ran), IN_PROCESS elsewhere. */
     DE_SESSION_POOL_ISOLATION_DEFAULT = 0,
-    /** Each worker in a sandboxed child process: a crash ends only its worker's sessions.
-     * de_session_pool_create() returns DE_ERR_UNSUPPORTED where the platform has none. */
+    /** Each worker in a sandboxed child process: a crash ends only its worker's sessions. POSIX:
+     * fork(). Windows: this executable started again, in a job object that kills it with the pool
+     * (DENG-1101). de_session_pool_create() returns DE_ERR_UNSUPPORTED where the process cannot
+     * start workers. */
     DE_SESSION_POOL_ISOLATION_PROCESS = 1,
     /** Workers in the pool's process: a crash takes the pool down (tools, debugging). */
     DE_SESSION_POOL_ISOLATION_IN_PROCESS = 2
@@ -231,9 +234,25 @@ typedef struct de_session_pool_stats {
 } de_session_pool_stats;
 
 /**
+ * Worker process entry (DENG-1101). Call it first in main(), before anything else runs:
+ *
+ *     int code;
+ *     if (de_session_pool_worker_main(&code))
+ *         return code;
+ *
+ * On Windows a worker process is the pool's own executable started again with a worker argument;
+ * in that process this runs the worker and does not return, except with true and `*out_exit_code`
+ * when the worker cannot start. In any other process it returns false and marks the process as
+ * able to start workers (without the call, Windows pools run their sessions in process). On POSIX
+ * (fork) it always returns false.
+ */
+DE_API bool de_session_pool_worker_main(int *out_exit_code);
+
+/**
  * Creates an empty pool.
  * @return DE_OK, DE_ERR_INVALID_ARGUMENT (no transport), DE_ERR_UNSUPPORTED (PROCESS isolation
- *         on a platform without worker processes) or DE_ERR_OUT_OF_MEMORY.
+ *         where the process cannot start workers: on Windows without de_session_pool_worker_main())
+ *         or DE_ERR_OUT_OF_MEMORY.
  */
 DE_API de_result de_session_pool_create(const de_session_pool_desc *desc, de_session_pool **out);
 
