@@ -37,6 +37,10 @@ de_voice de__audio_play_region(de_audio *a, const de_play_desc *desc, u64 start_
  * like de_audio_bus_create. */
 de_bus de__audio_bus_find(de_audio *a, const char *name);
 
+/** DENG-1224: the name of bus `b` ("master" for the master bus), or NULL for an invalid bus.
+ * The string lives as long as `a`. Main thread. */
+const char *de__audio_bus_name(de_audio *a, de_bus b);
+
 DE_EXTERN_C_END
 
 #endif /* DE_AUDIO_PREVIEW_H */

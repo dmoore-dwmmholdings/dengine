@@ -418,6 +418,20 @@ void de__ed_audio_register(de__editor *ed);
 void de__ed_audio_mixer_register(de__editor *ed);
 bool de__ed_audio_unsubscribe(u32 id);
 bool de__ed_audio_meter_sample(de__editor *ed, u32 id, de_ep_audio_meter_sample *out);
+/* DENG-1224: audio.spatial (editor_audio_spatial.c; DIDE 1.39), registered by
+ * de__ed_audio_register: the audio.voices topic. de__ed_audio_voices_unsubscribe is for the
+ * generic unsubscribe; de__ed_audio_voices_sample builds the sample subscription `id` would send
+ * (a test hook; the rows live until the next call). de__ed_audio_previews lists the live
+ * audio.preview voices, by voice id, into `out` (strings owned by the preview list). */
+typedef struct de__ed_audio_voice_ref {
+    u32 voice;
+    const char *sound;
+    const char *bus;
+} de__ed_audio_voice_ref;
+void de__ed_audio_spatial_register(de__editor *ed);
+bool de__ed_audio_voices_unsubscribe(u32 id);
+bool de__ed_audio_voices_sample(de__editor *ed, u32 id, de_ep_audio_voice_sample *out);
+u32 de__ed_audio_previews(de__editor *ed, de__ed_audio_voice_ref *out, u32 max);
 #endif
 void de__ed_stream_shutdown(de__editor *ed);
 bool de__ed_input_unsubscribe(u32 id);

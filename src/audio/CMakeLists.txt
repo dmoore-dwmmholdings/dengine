@@ -142,3 +142,10 @@ if(TARGET de_audio)
     target_link_libraries(de_audio PRIVATE de_tp_tomlc17)
     set_property(TARGET de_audio APPEND PROPERTY DE_MODULE_LIBS de_tp_tomlc17)
 endif()
+
+# DENG-1224: reflected DeAudioSource / DeAudioListener / DeReverbZone (audio_reflect.c, which
+# DENG-114 extends) and distance attenuation with DE_ATTEN_CURVE (spatial/, which DENG-110 extends).
+if(TARGET de_audio)
+    target_sources(de_audio PRIVATE
+        audio_reflect.c spatial/attenuation.c spatial/spatial_internal.h)
+endif()

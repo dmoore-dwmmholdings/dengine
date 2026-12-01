@@ -26,6 +26,7 @@
 #include <dengine/de_audio.h>
 #include <dengine/de_debug.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #define AU_CAP          "audio.preview"
@@ -36,6 +37,8 @@
 typedef struct au_preview {
     de_voice voice;
     de_load_handle load;
+    char sound[256]; /* DENG-1224: the asset path, for audio.voices */
+    char bus[64];
 } au_preview;
 
 static struct {
@@ -180,7 +183,11 @@ static void h_preview(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
         de_asset_release(as, load);
         return;
     }
-    g_au.items[g_au.count++] = (au_preview){.voice = v, .load = load};
+    au_preview *p = &g_au.items[g_au.count++];
+    *p = (au_preview){.voice = v, .load = load};
+    snprintf(p->sound, sizeof p->sound, "%s", path);
+    const char *bus_name = de__audio_bus_name(au, bus);
+    snprintf(p->bus, sizeof p->bus, "%s", bus_name != NULL ? bus_name : "master");
 
     const de_ep_audio_preview out = {
         .voice = v.id,
@@ -211,9 +218,27 @@ static void h_preview_stop(de__editor *ed, const de_ep_request *req, de_ep_arena
     de__ed_error(w, req->id, DE_EP_ERR_NOT_FOUND, "audio.previewStop: no voice %u", q.voice);
 }
 
+u32 de__ed_audio_previews(de__editor *ed, de__ed_audio_voice_ref *out, u32 max) {
+    if (!au_available(ed))
+        return 0;
+    au_sweep(ed);
+    u32 n = 0;
+    for (u32 i = 0; i < g_au.count && n < max; ++i)
+        out[n++] = (de__ed_audio_voice_ref){g_au.items[i].voice.id, g_au.items[i].sound,
+                                            g_au.items[i].bus};
+    for (u32 i = 1; i < n; ++i) /* by voice id, as the mock lists them */
+        for (u32 j = i; j > 0 && out[j - 1].voice > out[j].voice; --j) {
+            const de__ed_audio_voice_ref t = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = t;
+        }
+    return n;
+}
+
 void de__ed_audio_register(de__editor *ed) {
     memset(&g_au, 0, sizeof g_au);
-    de__ed_audio_mixer_register(ed); /* DENG-1223: audio.mixer needs only the mixer */
+    de__ed_audio_mixer_register(ed);   /* DENG-1223: audio.mixer needs only the mixer */
+    de__ed_audio_spatial_register(ed); /* DENG-1224: audio.spatial, the same */
     if (!au_available(ed))
         return; /* no mixer: the capability is not offered and its methods answer unsupported */
     de__ed_add_capability(ed, AU_CAP);

@@ -134,3 +134,9 @@ if(TARGET de_audio)
     de_add_test(NAME audio_mixer_asset SOURCES test_mixer_asset.c LIBS de_audio)
     target_include_directories(test_audio_mixer_asset PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-1224: DeAudioSource distance attenuation (curves) and the reflected audio components.
+if(TARGET de_audio)
+    de_add_test(NAME audio_attenuation SOURCES test_attenuation.c LIBS de_audio)
+    target_include_directories(test_audio_attenuation PRIVATE "${DE_ROOT_DIR}/src")
+endif()

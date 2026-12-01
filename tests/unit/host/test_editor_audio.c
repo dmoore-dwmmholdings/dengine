@@ -9,7 +9,10 @@
 #include "audio/audio_preview.h" /* DENG-1223 */
 #include <dengine/de_asset.h>
 #include <dengine/de_audio.h>
+#include <dengine/de_ecs.h>     /* DENG-1224 */
+#include <dengine/de_reflect.h> /* DENG-1224 */
 #include <dengine/de_platform.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -146,6 +149,10 @@ static mpack_node_t call(au_fx *f, de_ep_method m, const void *params) {
     case DE_EP_METHOD_AUDIO_METERS_SUBSCRIBE:
         de_ep_write_audio_meters_subscribe_params(
             &w, (const de_ep_audio_meters_subscribe_params *)params);
+        break;
+    case DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE: /* DENG-1224 */
+        de_ep_write_audio_voices_subscribe_params(
+            &w, (const de_ep_audio_voices_subscribe_params *)params);
         break;
     default:
         de_ep_write_audio_voice_params(&w, (const de_ep_audio_voice_params *)params);
@@ -553,6 +560,155 @@ TEST_F(editor_audio, meters_rate_and_unsubscribe, au_fx) {
     EXPECT_TRUE(de__ed_audio_unsubscribe(sub));
     EXPECT_FALSE(de__ed_audio_unsubscribe(sub));
     EXPECT_FALSE(de__ed_audio_meter_sample(&f->editor, sub, &s));
+}
+
+/* ---- DENG-1224: audio.spatial (audio.voices) ---------------------------------------------- */
+
+TEST_F(editor_audio, spatial_capability_is_offered_with_a_mixer, au_fx) {
+    EXPECT_TRUE(has_cap(&f->editor, "audio.spatial"));
+    EXPECT_TRUE(f->editor.handlers[DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE] != NULL);
+}
+
+TEST(editor_audio, no_mixer_offers_no_spatial_capability) {
+    de_engine engine;
+    de__editor editor;
+    memset(&engine, 0, sizeof engine);
+    memset(&editor, 0, sizeof editor);
+    editor.e = &engine;
+    de__ed_audio_register(&editor);
+    EXPECT_FALSE(has_cap(&editor, "audio.spatial"));
+    EXPECT_TRUE(editor.handlers[DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE] == NULL);
+}
+
+static u32 voices_subscribe(au_fx *f) {
+    de_ep_audio_voices_subscribe_params p;
+    memset(&p, 0, sizeof p);
+    mpack_node_t r = result_of(call(f, DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE, &p));
+    return (u32)mpack_node_u64(mpack_node_map_cstr(r, "subscription"));
+}
+
+static bool str_is(de_ep_str s, const char *c) {
+    return s.len == strlen(c) && memcmp(s.ptr, c, s.len) == 0;
+}
+
+TEST_F(editor_audio, voices_rate_busy_and_unsubscribe, au_fx) {
+    de_ep_audio_voices_subscribe_params p = {.has_rate_hz = true, .rate_hz = 0.5f};
+    expect_error(call(f, DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE, &p), DE_EP_ERR_INVALID_PARAMS);
+    p.rate_hz = 61.0f;
+    expect_error(call(f, DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE, &p), DE_EP_ERR_INVALID_PARAMS);
+    u32 subs[4];
+    for (u32 i = 0; i < 4; ++i)
+        subs[i] = voices_subscribe(f);
+    EXPECT_TRUE(subs[0] != subs[1]);
+    EXPECT_FALSE(de__ed_audio_unsubscribe(subs[0])); /* not a meter subscription */
+    p.rate_hz = 30.0f;
+    expect_error(call(f, DE_EP_METHOD_AUDIO_VOICES_SUBSCRIBE, &p), DE_EP_ERR_BUSY);
+    de_ep_audio_voice_sample s;
+    ASSERT_TRUE(de__ed_audio_voices_sample(&f->editor, subs[0], &s));
+    EXPECT_EQ(s.subscription, subs[0]);
+    EXPECT_EQ(s.voices.count, 0u);
+    EXPECT_EQ(s.active, 0u);
+    EXPECT_TRUE(de__ed_audio_voices_unsubscribe(subs[0]));
+    EXPECT_FALSE(de__ed_audio_voices_unsubscribe(subs[0]));
+    EXPECT_FALSE(de__ed_audio_voices_sample(&f->editor, subs[0], &s));
+    EXPECT_EQ(s.subscription, subs[0]); /* untouched on failure */
+    for (u32 i = 0; i < f->editor.reset_count; ++i) /* a disconnect drops the rest */
+        f->editor.resets[i](&f->editor);
+    EXPECT_FALSE(de__ed_audio_voices_unsubscribe(subs[1]));
+}
+
+TEST_F(editor_audio, voices_list_previews, au_fx) {
+    de_ep_audio_preview_params p = click();
+    mpack_node_t r = result_of(call(f, DE_EP_METHOD_AUDIO_PREVIEW, &p));
+    const u32 voice = mpack_node_u32(mpack_node_map_cstr(r, "voice"));
+    const u32 sub = voices_subscribe(f);
+    de_ep_audio_voice_sample s;
+    ASSERT_TRUE(de__ed_audio_voices_sample(&f->editor, sub, &s));
+    ASSERT_EQ(s.voices.count, 1u);
+    const de_ep_audio_voice_row *v = &s.voices.items[0];
+    EXPECT_EQ(v->voice, voice);
+    EXPECT_TRUE(str_is(v->sound, "sfx/click"));
+    EXPECT_TRUE(str_is(v->bus, "master"));
+    EXPECT_EQ(v->priority, 255u);
+    EXPECT_FALSE(v->has_entity);
+    EXPECT_FALSE(v->has_distance);
+    EXPECT_FLOAT_EQ(v->gain_db, 0.0f, 1e-6);
+    EXPECT_EQ(s.active, 1u);
+    EXPECT_EQ(s.virtualized, 0u);
+}
+
+static de_entity spawn_at(de_world *w, f64 x) {
+    const de_entity e = de_entity_spawn(w);
+    de_transform *t = de_entity_add(w, e, de_builtin_components(w).transform);
+    t->position = (de_dvec3){x, 0, 0};
+    t->rotation = (de_quat){0, 0, 0, 1};
+    t->scale = (de_vec3){1, 1, 1};
+    return e;
+}
+
+static DeAudioSource *add_source(de_world *w, de_entity e, u32 sound) {
+    DeAudioSource *s = de_entity_add(w, e, de_component_find(w, "DeAudioSource"));
+    s->sound.id = sound;
+    s->min_distance = 2.0f;
+    s->max_distance = 10.0f;
+    s->attenuation = DE_ATTEN_LINEAR;
+    return s;
+}
+
+TEST_F(editor_audio, voices_list_world_sources_in_play, au_fx) {
+    de_type_registry *types = NULL;
+    ASSERT_EQ(de_type_registry_create(de_heap_allocator(), &types), DE_OK);
+    de_world *w = NULL;
+    ASSERT_EQ(de_world_create(&(de_world_desc){.allocator = de_heap_allocator(), .types = types},
+                              &w),
+              DE_OK);
+    f->engine.world = w;
+    ASSERT_EQ(de_audio_register_components(w), DE_OK);
+    const u32 sound = de__ed_asset_handle(&f->editor, "sfx/click", NULL);
+    EXPECT_TRUE(sound != 0);
+
+    const de_entity listener = spawn_at(w, 100.0);
+    DeAudioListener *l = de_entity_add(w, listener, de_component_find(w, "DeAudioListener"));
+    l->active = true;
+    const de_entity near = spawn_at(w, 104.0); /* 4 m: linear 0.75 */
+    add_source(w, near, sound)->volume = 1.0f;
+    const de_entity far = spawn_at(w, 120.0); /* 20 m: past max, virtual */
+    add_source(w, far, sound)->volume = 1.0f;
+    const de_entity silent = spawn_at(w, 101.0); /* no sound: no voice */
+    add_source(w, silent, 0)->volume = 1.0f;
+
+    const u32 sub = voices_subscribe(f);
+    de_ep_audio_voice_sample s;
+    ASSERT_TRUE(de__ed_audio_voices_sample(&f->editor, sub, &s));
+    EXPECT_EQ(s.voices.count, 0u); /* Edit mode: no world voices */
+
+    f->editor.mode = DE_EP_WORLD_MODE_PLAY;
+    ASSERT_TRUE(de__ed_audio_voices_sample(&f->editor, sub, &s));
+    ASSERT_EQ(s.voices.count, 2u);
+    const de_ep_audio_voice_row *a = &s.voices.items[0], *b = &s.voices.items[1];
+    EXPECT_EQ(a->voice, 0x80000000u | (u32)(near.bits & 0x7fffffffu));
+    EXPECT_TRUE(a->has_entity && a->entity == near.bits);
+    EXPECT_TRUE(a->has_distance);
+    EXPECT_FLOAT_EQ(a->distance, 4.0f, 1e-4);
+    EXPECT_FLOAT_EQ(a->gain_db, 20.0f * log10f(0.75f), 1e-3);
+    EXPECT_EQ(a->priority, 128u);
+    EXPECT_TRUE(str_is(a->sound, "sfx/click"));
+    EXPECT_TRUE(str_is(a->bus, "master"));
+    EXPECT_FALSE(a->virtualized);
+    EXPECT_EQ(b->entity, far.bits);
+    EXPECT_TRUE(b->virtualized);
+    EXPECT_FLOAT_EQ(b->gain_db, -120.0f, 1e-6);
+    EXPECT_EQ(s.active, 1u);
+    EXPECT_EQ(s.virtualized, 1u);
+
+    l->active = false; /* no active listener: distances from the origin */
+    ASSERT_TRUE(de__ed_audio_voices_sample(&f->editor, sub, &s));
+    ASSERT_EQ(s.voices.count, 2u);
+    EXPECT_EQ(s.virtualized, 2u);
+
+    f->engine.world = NULL;
+    de_world_destroy(w);
+    de_type_registry_destroy(types);
 }
 
 #else

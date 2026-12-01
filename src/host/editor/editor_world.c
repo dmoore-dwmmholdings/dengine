@@ -695,6 +695,7 @@ static void on_unsubscribe(de__editor *ed, const de_ep_request *req, de_ep_arena
     bool done = de__ed_logs_unsubscribe(q.subscription) || de__ed_input_unsubscribe(q.subscription);
 #if DE_HAS_AUDIO
     done = done || de__ed_audio_unsubscribe(q.subscription);
+    done = done || de__ed_audio_voices_unsubscribe(q.subscription); /* DENG-1224 */
 #endif
     if (done) {
         de_ep_empty e;
