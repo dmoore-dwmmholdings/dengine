@@ -624,9 +624,9 @@ notes = "Joe-Kuo D(6) numeric inputs for the generated 1024-dimensional PT matri
 # cache before offline verification (see docs/building.md).
 [[lib]]
 name = "dide_protocol"
-version = "1.42-f43eb815d05e"
-url = "https://api.github.com/repos/dmoore-dwmmholdings/dide/tarball/f43eb815d05eaf0329d895d9488ceea5a170e70f"
-sha256 = "eed0be7c352b20a8949b6f38bffbad1b6d0f703b41267268f2df57a2048f1475"
+version = "1.43-18abb62813c2"
+url = "https://api.github.com/repos/dmoore-dwmmholdings/dide/tarball/18abb62813c2ec13c4cdaf0042ab560435962d84"
+sha256 = "669ee3c2ba157ccd2a0fcf555b8fd74b0a0a2467d98ea8cb1e6684022a811718"
 license = "MIT"
 strip = 3
 license_file = "third_party/mpack/LICENSE"
@@ -670,6 +670,8 @@ local = ["CMakeLists.txt", "patches/**"]
 # ViewCreateParams.scene, read typed by view.create). 1.39-1.41 also add audio.* (the audio.spatial
 # gizmo tools, mixer, meters, voices, preview) and session.hostInfo; the engine does not register
 # or advertise them, so they answer unsupported.
+# DENG-1252: pinned at DIDE main 18abb62 (protocol 1.43, schema 7c24023cf8990700; DIDE-408:
+# NavInfo.source, enum NavSource baked/navTiles, no capability).
 # DENG-1242: pinned at DIDE main f43eb81 (protocol 1.42, schema a8a252d08a035391; DIDE-476:
 # AssetListParams.platform, capability assets.cookedSizePlatform).
 patches = ["patches/0001-raw-values-preserve-reader-tracking.patch"]

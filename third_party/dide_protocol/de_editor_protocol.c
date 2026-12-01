@@ -557,6 +557,28 @@ bool de_ep_nav_plane2d_parse(de_ep_str s, de_ep_nav_plane2d *out) {
     return false;
 }
 
+const char *de_ep_nav_source_name(de_ep_nav_source v) {
+    switch (v) {
+    case DE_EP_NAV_SOURCE_BAKED:
+        return "baked";
+    case DE_EP_NAV_SOURCE_NAV_TILES:
+        return "navTiles";
+    }
+    return "";
+}
+
+bool de_ep_nav_source_parse(de_ep_str s, de_ep_nav_source *out) {
+    if (de_ep_str_eq(s, "baked")) {
+        *out = DE_EP_NAV_SOURCE_BAKED;
+        return true;
+    }
+    if (de_ep_str_eq(s, "navTiles")) {
+        *out = DE_EP_NAV_SOURCE_NAV_TILES;
+        return true;
+    }
+    return false;
+}
+
 const char *de_ep_nav_tile_state_name(de_ep_nav_tile_state v) {
     switch (v) {
     case DE_EP_NAV_TILE_STATE_UNBAKED:
@@ -11273,6 +11295,7 @@ void de_ep_write_nav_info(mpack_writer_t *w, const de_ep_nav_info *v) {
     n += v->has_bake ? 1u : 0u;
     ++n;
     n += v->has_plane2d ? 1u : 0u;
+    n += v->has_source ? 1u : 0u;
     mpack_start_map(w, n);
     mpack_write_cstr(w, "revision");
     mpack_write_u64(w, v->revision);
@@ -11321,6 +11344,10 @@ void de_ep_write_nav_info(mpack_writer_t *w, const de_ep_nav_info *v) {
     if (v->has_plane2d) {
         mpack_write_cstr(w, "plane2d");
         mpack_write_cstr(w, de_ep_nav_plane2d_name(v->plane2d));
+    }
+    if (v->has_source) {
+        mpack_write_cstr(w, "source");
+        mpack_write_cstr(w, de_ep_nav_source_name(v->source));
     }
     mpack_finish_map(w);
 }
@@ -11403,6 +11430,15 @@ void de_ep_read_nav_info(mpack_reader_t *r, de_ep_arena *a, de_ep_nav_info *out)
                 de_ep_str s_;
                 de_ep_read_str(r, &s_);
                 if (!de_ep_nav_plane2d_parse(s_, &out->plane2d))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 16;
+            out->has_source = true;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_nav_source_parse(s_, &out->source))
                     mpack_reader_flag_error(r, mpack_error_data);
             }
         } else {

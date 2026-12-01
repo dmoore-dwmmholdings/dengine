@@ -655,6 +655,9 @@ TEST_F(editor_nav, tiles_persist, nav_fx) {
     de_error_clear();
     bake_all(f);
     ASSERT_TRUE(run_until_done(f, 400));
+    /* DENG-1252: NavInfo.source says the tiles were baked in this session. */
+    EXPECT_TRUE(is_str(mpack_node_map_cstr(result_of(call(f, DE_EP_METHOD_NAV_INFO, NULL)), "source"),
+                       "baked"));
     tile_rec before[16];
     read_tiles(f, before);
     ASSERT_EQ(de_file_read_all("ednavt:/nav.tiles", de_heap_allocator(), &data, &size), DE_OK);
@@ -670,6 +673,9 @@ TEST_F(editor_nav, tiles_persist, nav_fx) {
     de__ed_nav_register(&f->editor);
     tile_rec after[16];
     read_tiles(f, after);
+    /* DENG-1252: after a restart they came from nav.tiles. */
+    EXPECT_TRUE(is_str(mpack_node_map_cstr(result_of(call(f, DE_EP_METHOD_NAV_INFO, NULL)), "source"),
+                       "navTiles"));
     u32 polys = 0;
     for (u32 t = 0; t < 16; ++t) {
         EXPECT_EQ(strcmp(after[t].state, "baked"), 0);

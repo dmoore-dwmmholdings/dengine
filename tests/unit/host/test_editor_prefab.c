@@ -2823,8 +2823,8 @@ static bool u64s_has(mpack_node_t list, u64 v) {
     return false;
 }
 
-TEST(editor_prefab_mode, pins_protocol_142_schema) { /* DENG-1242: 1.42 */
-    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "a8a252d08a035391");
+TEST(editor_prefab_mode, pins_protocol_143_schema) { /* DENG-1252: 1.43 */
+    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "7c24023cf8990700");
 }
 
 TEST_F(editor_prefab_mode, advertises_prefab_edit_and_registers_methods, safety_fx) {

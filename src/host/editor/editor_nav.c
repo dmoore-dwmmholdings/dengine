@@ -127,6 +127,7 @@ typedef struct nv_state {
     u32 tiles_x, tiles_y;
     bool auto_rebake;
     char settings_path[1024]; /* the nav.toml last loaded or written; empty = no project */
+    u8 source;                /* DENG-1252: NavInfo.source: 0 unknown, 1 baked, 2 navTiles (last tile to land) */
     bool tiles_pending;       /* the tiles file to load (new world, project or scene) */
     char tiles_path[1024];    /* DENG-877: the tiles file key: the active scene's, else legacy */
     u64 revision;
@@ -558,6 +559,7 @@ static void land(de__editor *ed) {
             nv_tile *r = &n->tiles[f->tile];
             r->busy = false;
             r->baked = true;
+            g_nv.source = 1;
             r->revision = ++g_nv.revision;
             r->fp = f->fp;
             r->ms = (f32)((f64)(now - f->start_ns) / 1e6);
@@ -993,6 +995,7 @@ static void load_tiles(de__editor *ed) {
             de__nav_tiles_record(&g, r, &rec);
             nv_tile *t = &n->tiles[rec.tile];
             t->baked = true;
+            g_nv.source = 2; /* DENG-1252 */
             t->revision = ++g_nv.revision;
             t->polys = rec.polys;
             t->links = rec.links;
@@ -1081,6 +1084,11 @@ static bool fill_info(de_ep_arena *a, de_ep_nav_info *o) {
     o->has_plane2d = true;
     o->plane2d = plane2d_of(g_nv.world) == DE_PLANE_TOP_XY ? DE_EP_NAV_PLANE2D_TOP_XY
                                                            : DE_EP_NAV_PLANE2D_SIDE_XZ;
+    /* DENG-1252 (1.43): where the tiles came from; absent while none is baked. */
+    if (g_nv.source != 0 && any_baked()) {
+        o->has_source = true;
+        o->source = g_nv.source == 2 ? DE_EP_NAV_SOURCE_NAV_TILES : DE_EP_NAV_SOURCE_BAKED;
+    }
     return true;
 }
 
