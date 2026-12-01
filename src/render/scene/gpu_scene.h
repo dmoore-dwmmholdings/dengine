@@ -578,6 +578,8 @@ de_result de__gpu_scene_prepare(de__gpu_scene *gs, const struct de__render_world
  * makes the uploads visible to every view graph after it. Reads no asset record.
  */
 de_result de__gpu_scene_frame(de__gpu_scene *gs, de_arena *arena, u64 frame_index);
+/** DENG-1167: the GPU scene's own graph (its timings go into de_render_stats); NULL for NULL. */
+de_rg *de__gpu_scene_graph(const de__gpu_scene *gs);
 /**
  * Inside view slot `slot`'s graph `g` (a view stage, DENG-176): sets its scene constants
  * (de__gpu_scene_set_view) and, when the packed entry changed, stages it and adds the copy pass

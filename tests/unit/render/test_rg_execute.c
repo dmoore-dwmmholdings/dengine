@@ -628,6 +628,10 @@ TEST_F(rg_execute, stats_latency, xfx) {
             EXPECT_FLOAT_EQ(t->pass_gpu_ms[i], (f32)(q + 2u) * 1e-3f, 1e-6f);
         }
         EXPECT_FLOAT_EQ(t->gpu_ms, 2e-3f, 1e-6f); /* queries 0 and 1 */
+        /* DENG-1167: the graphics passes (null ticks) outlast the span, so the gap clamps to 0;
+         * the span's ends are on the device clock and are gpu_ms apart. */
+        EXPECT_FLOAT_EQ(t->gap_ms, 0.0f, 0.0f);
+        EXPECT_FLOAT_EQ((f32)(t->gpu_end_ms - t->gpu_begin_ms), t->gpu_ms, 1e-6f);
         de_render_stats s;
         memset(&s, 0, sizeof s);
         de__rg_fill_stats(f->g, &s);

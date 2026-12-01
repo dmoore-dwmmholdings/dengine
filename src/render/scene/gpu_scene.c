@@ -1847,6 +1847,10 @@ de_result de__gpu_scene_frame(de__gpu_scene *gs, de_arena *arena, u64 frame_inde
                       : DE_FAIL_WRAP(r, "gpu scene: frame %llu", (unsigned long long)frame_index);
 }
 
+de_rg *de__gpu_scene_graph(const de__gpu_scene *gs) {
+    return gs != NULL ? gs->graph : NULL;
+}
+
 static void pass_view(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     (void)pass;
     const gs_view_copy *c = (const gs_view_copy *)user;

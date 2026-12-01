@@ -181,6 +181,7 @@ static void publish(de_rg *g, de__rg_exec *x, de__rg_tslot *ts) {
     de_gpu_queue *queues = (de_gpu_queue *)(void *)(ms + x->pub_cap);
     if (ts->names_used)
         memcpy(x->pub_text, ts->names, ts->names_used);
+    f32 main_ms = 0.0f;
     for (u32 i = 0; i < n; ++i) {
         const de__rg_tpass *tp = &ts->passes[i];
         const u32 hq = heap_of(tp->queue);
@@ -189,6 +190,8 @@ static void publish(de_rg *g, de__rg_exec *x, de__rg_tslot *ts) {
         ms[i] = tp->query != DE__RG_NONE && ticks[hq]
                     ? ticks_ms(x->device, tp->queue, ticks[hq], tp->query)
                     : 0.0f;
+        if (hq == DE__RG_HEAP_MAIN)
+            main_ms += ms[i];
     }
     x->pub.valid = true;
     x->pub.frame_index = ts->frame_index;
@@ -200,6 +203,15 @@ static void publish(de_rg *g, de__rg_exec *x, de__rg_tslot *ts) {
                         ? ticks_ms(x->device, DE_QUEUE_GRAPHICS, ticks[DE__RG_HEAP_MAIN],
                                    DE__RG_QUERY_FRAME_BEGIN)
                         : 0.0f;
+    x->pub.gap_ms = x->pub.gpu_ms > main_ms ? x->pub.gpu_ms - main_ms : 0.0f;
+    x->pub.gpu_begin_ms = x->pub.gpu_end_ms = 0.0;
+    if (x->pub.gpu_ms > 0.0f) {
+        const u64 *t = ticks[DE__RG_HEAP_MAIN];
+        x->pub.gpu_begin_ms = de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS,
+                                                     t[DE__RG_QUERY_FRAME_BEGIN]);
+        x->pub.gpu_end_ms = de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS,
+                                                   t[DE__RG_QUERY_FRAME_BEGIN + 1u]);
+    }
     DE_PROFILE_PLOT("render.rg.gpu_ms", x->pub.gpu_ms);
 }
 

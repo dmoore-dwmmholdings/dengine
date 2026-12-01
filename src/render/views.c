@@ -1605,13 +1605,30 @@ static void sort_views(de__views *vs) {
     vs->order_count = n;
 }
 
+/* DENG-1167: the GPU spans of the graphs in the frame's stats, to find the idle between them. */
+typedef struct stat_spans {
+    u32 n;
+    bool mixed; /* timings of different frames */
+    u64 frame;
+    f64 begin[DE__VIEW_MAX + 2u], end[DE__VIEW_MAX + 2u];
+} stat_spans;
+
 /* Appends the published timings of `g` to the frame's stats. */
-static void add_stats(de_renderer *r, de__views *vs, const de_rg *g, u32 *count) {
+static void add_stats(de_renderer *r, de__views *vs, const de_rg *g, u32 *count, stat_spans *sp) {
     const de__rg_timings *t = de__rg_timings_get(g);
     if (t == NULL || !t->valid)
         return;
     r->stats.gpu_ms += t->gpu_ms;
+    r->stats.gpu_gap_ms += t->gap_ms;
     r->stats.cpu_record_ms += t->cpu_record_ms;
+    if (t->gpu_ms > 0.0f && sp->n < DE__VIEW_MAX + 2u) {
+        if (sp->n > 0 && t->frame_index != sp->frame)
+            sp->mixed = true;
+        sp->frame = t->frame_index;
+        sp->begin[sp->n] = t->gpu_begin_ms;
+        sp->end[sp->n] = t->gpu_end_ms;
+        ++sp->n;
+    }
     const u32 need = *count + t->pass_count;
     if (need > vs->stat_cap) {
         u32 cap = vs->stat_cap != 0 ? vs->stat_cap : 32u;
@@ -1644,6 +1661,30 @@ static void add_stats(de_renderer *r, de__views *vs, const de_rg *g, u32 *count)
         vs->stat_ms[*count + i] = t->pass_gpu_ms[i];
     }
     *count = need;
+}
+
+/* DENG-1167: gpu_idle_ms and gpu_frame_ms from the graphs' spans (insertion sort by start; at
+ * most DE__VIEW_MAX + 2 spans). */
+static void stats_idle(de_renderer *r, stat_spans *sp) {
+    if (sp->n == 0 || sp->mixed)
+        return;
+    for (u32 i = 1; i < sp->n; ++i)
+        for (u32 j = i; j > 0 && sp->begin[j] < sp->begin[j - 1u]; --j) {
+            const f64 b = sp->begin[j], e = sp->end[j];
+            sp->begin[j] = sp->begin[j - 1u];
+            sp->end[j] = sp->end[j - 1u];
+            sp->begin[j - 1u] = b;
+            sp->end[j - 1u] = e;
+        }
+    f64 idle = 0.0, reach = sp->end[0];
+    for (u32 i = 1; i < sp->n; ++i) {
+        if (sp->begin[i] > reach)
+            idle += sp->begin[i] - reach;
+        if (sp->end[i] > reach)
+            reach = sp->end[i];
+    }
+    r->stats.gpu_idle_ms = (f32)idle;
+    r->stats.gpu_frame_ms = (f32)(reach - sp->begin[0]);
 }
 
 /* The output graph: clear `target`, composite the swapchain views, leave it in `final_access`. */
@@ -1738,8 +1779,13 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
     }
 
     r->stats.gpu_ms = 0.0f;
+    r->stats.gpu_gap_ms = r->stats.gpu_idle_ms = r->stats.gpu_frame_ms = 0.0f;
     r->stats.cpu_record_ms = 0.0f;
     u32 stat_count = 0;
+    stat_spans spans = {0};
+    /* DENG-1167: the GPU scene's graph, when the timings it published are of this frame's
+     * predecessor set (it only runs on frames with uploads; a stale one is left out). */
+    const de_rg *scene_graph = de__gpu_scene_graph(r->gpu_scene);
     for (u32 k = 0; k < vs->order_count; ++k) {
         view_rs *s = &vs->rs[vs->order[k]];
         const u64 now = de_time_now_ns();
@@ -1752,7 +1798,7 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
             s->next_render_ns = s->copy.max_fps
                                     ? now + (1000000000ull + s->copy.max_fps - 1u) / s->copy.max_fps
                                     : 0;
-            add_stats(r, vs, s->graph, &stat_count);
+            add_stats(r, vs, s->graph, &stat_count, &spans);
         }
     }
     vs->last_order_count = vs->order_count;
@@ -1763,7 +1809,11 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
     de__irradiance_after_views(r, frame_index);
     const de_result out = render_output(r, vs, arena, target, final_access, frame_index);
     if (out == DE_OK) {
-        add_stats(r, vs, r->graph, &stat_count);
+        add_stats(r, vs, r->graph, &stat_count, &spans);
+        const de__rg_timings *st = scene_graph != NULL ? de__rg_timings_get(scene_graph) : NULL;
+        if (st != NULL && st->valid && spans.n > 0 && st->frame_index == spans.frame)
+            add_stats(r, vs, scene_graph, &stat_count, &spans);
+        stats_idle(r, &spans);
     } else {
         /* Nothing (or not all) of the output graph ran: the target must still end in its final
          * state (a swapchain image must be presentable). */
