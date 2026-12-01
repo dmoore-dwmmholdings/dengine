@@ -6,9 +6,11 @@
  * instances), render to texture consumed in the same frame (order), independent render scales,
  * the compiled-graph cache in a steady frame (and no heap allocation), deferred release of a
  * destroyed view, hooks and registered stages in slot order then registration order, per-view
- * settings. Metal (macOS; Metal API validation on; SKIPs without a device or below the Base
- * tier): split screen with a half-resolution view and a render-to-texture inset, read back; views
- * created and destroyed while frames are in flight.
+ * settings, the UI drawn in output pixels after scale and AA (DENG-1140). Metal (macOS; Metal
+ * API validation on; SKIPs without a device or below the Base tier): split screen with a
+ * half-resolution view and a render-to-texture inset, read back; a UI quad in output pixels at
+ * render scale 1 and 2, with and without FXAA, read back; views created and destroyed while
+ * frames are in flight.
  *
  * Each test drives frames like the host loop (PostUpdate, Extract, de__render_extract_and_kick),
  * unpipelined, so the render side can be read between frames.
@@ -636,11 +638,18 @@ TEST_F(views, render_scale_independent, vfx) {
     EXPECT_EQ(il.width, 480u);
     EXPECT_EQ(il.height, 540u);
     EXPECT_EQ(ir.width, 320u);
-    /* A size change recompiles once (the transient-free graph keys on its imports only, so the
-     * same plan serves: compiles stay at 1). */
-    u64 compiles = 0;
-    de__view_graph_stats(f->r, l, &compiles, NULL);
-    EXPECT_EQ(compiles, 1u);
+    /* DENG-1140: scale 1 -> 0.75 adds the internal colour transient and the output resolve
+     * (the output stays at the viewport), so the graph recompiles for the new shape, once more
+     * when the resolve composite becomes ready. After that, frames at this size reuse the plan. */
+    u64 settled = 0, compiles = 0;
+    ASSERT_EQ(frame(f), DE_OK);
+    de__view_graph_stats(f->r, l, &settled, NULL);
+    EXPECT_LE(settled, 3u);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(frame(f), DE_OK);
+        de__view_graph_stats(f->r, l, &compiles, NULL);
+        EXPECT_EQ(compiles, settled);
+    }
     stop(f);
 }
 
@@ -1038,6 +1047,144 @@ TEST_F(views, pass_registration_order, vfx) {
     stop(f);
 }
 
+/* ---- DENG-1140: the UI draws in output pixels, after scale and AA ---------------------------- */
+
+typedef struct ui_probe {
+    de_renderer *r;
+    de_view view;
+    u32 hooks;
+    u32 size_w, size_h;     /* de_view_size at DE_HOOK_UI */
+    u32 info_w, info_h;     /* de_view_hook_info at DE_HOOK_UI */
+    de_gpu_format format;   /* de_view_hook_info().color_format */
+    bool color_valid;       /* de_view_color at DE_HOOK_UI */
+    u32 stages;             /* the internal stage at DE__VIEW_ORDER_UI */
+    bool on_output;         /* that stage: color is the output */
+    u32 out_w, out_h;       /* that stage: output_width x output_height */
+    u32 stage_w, stage_h;   /* that stage: width x height */
+} ui_probe;
+
+static void ui_probe_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
+    (void)cmd;
+    (void)pass;
+    (void)user;
+}
+
+static void ui_probe_hook(de_rg *g, de_view v, void *user) {
+    ui_probe *p = (ui_probe *)user;
+    if (v.id != p->view.id)
+        return;
+    ++p->hooks;
+    de_view_size(p->r, v, &p->size_w, &p->size_h);
+    de_render_hook_info hi;
+    if (de_view_hook_info(p->r, v, &hi)) {
+        p->info_w = hi.width;
+        p->info_h = hi.height;
+        p->format = hi.color_format;
+    }
+    const de_rg_resource color = de_view_color(p->r, v);
+    p->color_valid = DE_HANDLE_VALID(color);
+    if (!p->color_valid)
+        return;
+    /* A UI-like draw onto the colour, named so the pass order can be read back. */
+    de_rg_pass *pass = de_rg_add_pass(g, "test.ui", DE_QUEUE_GRAPHICS, ui_probe_execute, p);
+    if (pass != NULL) {
+        de_rg_read(pass, color, DE_ACCESS_RENDER_TARGET);
+        de_rg_write(pass, color, DE_ACCESS_RENDER_TARGET);
+    }
+}
+
+static void ui_probe_stage(de__view_frame *vf, void *user) {
+    ui_probe *p = (ui_probe *)user;
+    if (vf->view.id != p->view.id)
+        return;
+    ++p->stages;
+    p->on_output = vf->color.id == vf->output.id;
+    p->out_w = vf->output_width;
+    p->out_h = vf->output_height;
+    p->stage_w = vf->width;
+    p->stage_h = vf->height;
+}
+
+/* Index of the first marker `name` of the main view's graph in the null log, or UINT32_MAX. */
+static u32 marker_index(vfx *f, const char *name) {
+    const u32 n = de__gpu_null_log_count(f->d);
+    for (u32 i = 0; i < n; ++i) {
+        const de__gpu_null_entry *e = de__gpu_null_log_entry(f->d, i);
+        if (e->op == DE__GPU_NULL_OP_MARKER_PUSH && strncmp(e->list, "view:main", 9) == 0 &&
+            strcmp(e->text, name) == 0)
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+/* DENG-1140: with render scale 1 or 2 (upscaler NONE), with and without FXAA, everything of the
+ * output slot (the UI composite, DE_HOOK_UI) draws at the viewport size in output pixels, on a
+ * render target, after the scale and AA passes. Before, at scale 2 the UI got the 2x internal
+ * colour (drawn at half size), and with FXAA the FXAA storage texture (not drawn). At scale 1
+ * without AA the tonemapped colour is already such a target, so it stays (no early resolve). */
+TEST_F(views, ui_draws_in_output_pixels, vfx) {
+    start(f, DE_GPU_NULL);
+    const bool composite = de__composite_ready(de__views_composite(f->r));
+    const de_view mv = de_renderer_main_view(f->r);
+    (void)camera(f, mv, 0.0);
+    ui_probe p = {.r = f->r, .view = mv};
+    de_render_add_hook(f->r, DE_HOOK_UI, ui_probe_hook, &p);
+    ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_OUTPUT, DE__VIEW_ORDER_UI,
+                                      "test.ui_stage", ui_probe_stage, &p),
+              DE_OK);
+    const u32 W = DE__RENDER_OFFSCREEN_WIDTH, H = DE__RENDER_OFFSCREEN_HEIGHT;
+    static const f32 scales[2] = {1.0f, 2.0f};
+    static const de_antialias aas[2] = {DE_AA_NONE, DE_AA_FXAA};
+    for (u32 si = 0; si < 2; ++si)
+        for (u32 ai = 0; ai < 2; ++ai) {
+            de_render_settings s = de_renderer_get_settings(f->r);
+            s.upscaler = DE_UPSCALE_NONE;
+            s.render_scale = scales[si];
+            s.aa = aas[ai];
+            de_renderer_set_settings(f->r, &s);
+            ASSERT_EQ(frame(f), DE_OK);
+            p = (ui_probe){.r = f->r, .view = mv};
+            de__gpu_null_log_enable(f->d, true);
+            ASSERT_EQ(frame(f), DE_OK);
+            de__gpu_null_log_enable(f->d, false);
+            printf("scale %.0f, %s: hook %ux%u, info %ux%u, stage %ux%u on_output %d\n",
+                   (double)scales[si], ai ? "FXAA" : "no AA", p.size_w, p.size_h, p.info_w,
+                   p.info_h, p.stage_w, p.stage_h, (int)p.on_output);
+            const de__view_info vi = info(f, mv);
+            EXPECT_EQ(vi.width, (u32)(W * scales[si])); /* still rendered at the internal size */
+            EXPECT_EQ(vi.height, (u32)(H * scales[si]));
+            /* The output slot gets the output: the viewport in output pixels. */
+            EXPECT_EQ(p.stages, 1u);
+            EXPECT_EQ(p.out_w, W);
+            EXPECT_EQ(p.out_h, H);
+            EXPECT_EQ(p.hooks, 1u);
+            EXPECT_TRUE(p.color_valid);
+            EXPECT_EQ(p.format, DE__VIEW_OUTPUT_FORMAT);
+            if (!composite && scales[si] != 1.0f)
+                continue; /* no composite shader in this build: nothing can scale */
+            if (scales[si] != 1.0f)
+                EXPECT_TRUE(p.on_output); /* resolved to the output before the UI */
+            EXPECT_EQ(p.stage_w, W);
+            EXPECT_EQ(p.stage_h, H);
+            EXPECT_EQ(p.size_w, W);
+            EXPECT_EQ(p.size_h, H);
+            EXPECT_EQ(p.info_w, W);
+            EXPECT_EQ(p.info_h, H);
+            /* Order: FXAA (when it runs), then the resolve to the output, then the UI. Without
+             * scale or AA the colour can already be an output-sized target: no early resolve. */
+            const u32 ui = marker_index(f, "test.ui"), res = marker_index(f, "view.resolve"),
+                      fx = marker_index(f, "post.fxaa");
+            EXPECT_NE(ui, UINT32_MAX);
+            if (scales[si] != 1.0f || fx != UINT32_MAX) {
+                EXPECT_NE(res, UINT32_MAX);
+                EXPECT_LT(res, ui);
+            }
+            if (fx != UINT32_MAX)
+                EXPECT_LT(fx, res);
+        }
+    stop(f);
+}
+
 /* ---- Metal: pixels and validation ----------------------------------------------------------- */
 
 /* The offscreen target read back (RGBA8, rows of DE__RENDER_OFFSCREEN_WIDTH * 4 bytes), or the
@@ -1134,6 +1281,88 @@ TEST_F(views, metal_split_rtt_readback, vfx) {
     EXPECT_TRUE(pixel_is(tex, 256, 0, 0, "monitor"));
     EXPECT_TRUE(pixel_is(tex, 256, 255, 255, "monitor"));
     free(tex);
+    de_renderer_destroy(f->r);
+    f->r = NULL;
+    de_gpu_texture_destroy(f->d, t);
+    stop(f);
+}
+
+/* DENG-1140: a UI-like quad laid out in output pixels covers exactly those output pixels, with
+ * render scale 1 and 2 (upscaler NONE), with and without FXAA. */
+typedef struct ui_rect_hook {
+    de_renderer *r;
+    de_view consumer;
+    de_gpu_texture tex;
+    f32 rect[4]; /* output pixels */
+    u32 drawn;
+} ui_rect_hook;
+
+static void ui_rect_fn(de_rg *g, de_view v, void *user) {
+    ui_rect_hook *h = (ui_rect_hook *)user;
+    if (v.id != h->consumer.id)
+        return;
+    const de_rg_resource color = de_view_color(h->r, v);
+    if (!DE_HANDLE_VALID(color))
+        return;
+    const de_rg_resource src = de_rg_import_texture(g, h->tex, DE_ACCESS_SHADER_READ);
+    de_rg_set_name(g, src, "monitor");
+    const de__composite_item it = {.src = src,
+                                   .rect = {h->rect[0], h->rect[1], h->rect[2], h->rect[3]}};
+    if (de__composite_add(de__views_composite(h->r), g, g->arena, "test.ui_rect", color,
+                          DE__VIEW_OUTPUT_FORMAT, NULL, &it, 1) != NULL)
+        ++h->drawn;
+}
+
+TEST_F(views, metal_ui_output_pixels, vfx) {
+    start(f, DE_GPU_METAL);
+    if (!de__composite_ready(de__views_composite(f->r)))
+        SKIP("no composite shader in this build (the cooker and Slang are needed)");
+    const de_gpu_texture t = de_gpu_texture_create(
+        f->d, &(de_gpu_texture_desc){.format = DE_FMT_RGBA8_UNORM,
+                                     .width = 64,
+                                     .height = 64,
+                                     .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
+                                              DE_USAGE_COPY_SRC,
+                                     .name = "monitor"});
+    ASSERT_TRUE(DE_HANDLE_VALID(t));
+    const de_view g = view(f, "game", 0, 0, 1, 1, 0, (de_gpu_texture){0});
+    const de_view m = view(f, "monitor", 0, 0, 0, 0, -1, t);
+    (void)camera(f, g, 0.0);
+    (void)camera(f, m, 2.0);
+    ui_rect_hook h = {.r = f->r, .consumer = g, .tex = t, .rect = {100, 60, 200, 120}};
+    de_render_add_hook(f->r, DE_HOOK_UI, ui_rect_fn, &h);
+    const u32 W = DE__RENDER_OFFSCREEN_WIDTH, H = DE__RENDER_OFFSCREEN_HEIGHT;
+    static const f32 scales[2] = {1.0f, 2.0f};
+    static const de_antialias aas[2] = {DE_AA_NONE, DE_AA_FXAA};
+    for (u32 si = 0; si < 2; ++si)
+        for (u32 ai = 0; ai < 2; ++ai) {
+            de_render_settings s = de_renderer_get_settings(f->r);
+            s.upscaler = DE_UPSCALE_NONE;
+            s.render_scale = scales[si];
+            s.aa = aas[ai];
+            de_renderer_set_settings(f->r, &s);
+            h.drawn = 0;
+            for (u32 k = 0; k < 3; ++k)
+                ASSERT_EQ(frame(f), DE_OK);
+            EXPECT_EQ(h.drawn, 3u);
+            EXPECT_EQ(info(f, g).width, (u32)(W * scales[si]));
+            u8 *img =
+                readback(f, de__renderer_offscreen(f->r), W, H, DE__RENDER_OFFSCREEN_FINAL_ACCESS);
+            ASSERT_TRUE(img != NULL);
+            printf("scale %.0f, %s\n", (double)scales[si], ai ? "FXAA" : "no AA");
+            /* Inside the quad's output-pixel rect (100..299, 60..179), near each corner. */
+            EXPECT_TRUE(pixel_is(img, W, 101, 61, "monitor"));
+            EXPECT_TRUE(pixel_is(img, W, 298, 61, "monitor"));
+            EXPECT_TRUE(pixel_is(img, W, 101, 178, "monitor"));
+            EXPECT_TRUE(pixel_is(img, W, 298, 178, "monitor"));
+            /* Just outside it: the game view. */
+            EXPECT_TRUE(pixel_is(img, W, 98, 120, "game"));
+            EXPECT_TRUE(pixel_is(img, W, 301, 120, "game"));
+            EXPECT_TRUE(pixel_is(img, W, 200, 58, "game"));
+            EXPECT_TRUE(pixel_is(img, W, 200, 181, "game"));
+            EXPECT_TRUE(pixel_is(img, W, W - 1, H - 1, "game"));
+            free(img);
+        }
     de_renderer_destroy(f->r);
     f->r = NULL;
     de_gpu_texture_destroy(f->d, t);

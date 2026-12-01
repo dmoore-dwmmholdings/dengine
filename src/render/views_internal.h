@@ -48,8 +48,9 @@
  *      own or the renderer's, then its render_scale, clamped to the device and to the renderer's
  *      tier), its viewport in pixels of its output (the swapchain / offscreen target, or its
  *      `target`), its internal size, its projection (reverse-Z: de_m4_perspective_rz,
- *      de_m4_ortho_rz). Its graph: import its output texture (DE__VIEW_OUTPUT_FORMAT, the internal
- *      size), run the stages and hooks, then
+ *      de_m4_ortho_rz). Its graph: import its output texture (DE__VIEW_OUTPUT_FORMAT, the viewport
+ *      size; DENG-1140), run the stages and hooks (the first stage of DE__VIEW_SLOT_OUTPUT
+ *      composites the internal colour into it), then
  *        - render-to-texture: composite the output into the target's viewport; the target ends the
  *          frame in DE_ACCESS_SHADER_READ, so a later view (higher `order`) or a material can
  *          sample it in the same frame;
@@ -115,6 +116,11 @@ typedef enum de__view_slot {
 #define DE__VIEW_ORDER_FXAA (DE__VIEW_ORDER_TONEMAP + 10)
 /** Order of the engine's UI composite inside DE__VIEW_SLOT_OUTPUT (DE_HOOK_UI runs after it). */
 #define DE__VIEW_ORDER_UI 0
+/** DENG-1140: order of "view.output_resolve", first in DE__VIEW_SLOT_OUTPUT: it composites the
+ * view's colour (internal size, after scale, upscale and AA) into its output (the viewport in
+ * output pixels), so everything of the output slot (UI, screen text, DE_HOOK_UI) draws on the
+ * output at output resolution. */
+#define DE__VIEW_ORDER_OUTPUT_RESOLVE INT32_MIN
 
 /**
  * What a stage gets while one view's graph is built. Read-only except `color`.
@@ -144,13 +150,15 @@ typedef struct de__view_frame {
     /** Matrices (camera-relative render-origin space; SPEC §12.4). `prev_*` are last frame's
      * (equal to the current ones in a view's first frame). */
     de_mat4 view_matrix, proj, view_proj, prev_view_proj;
-    /** The view's output (de_rg import, DE__VIEW_OUTPUT_FORMAT), at the internal size; ends the
-     * frame in DE_ACCESS_SHADER_READ. */
+    /** The view's output (de_rg import, DE__VIEW_OUTPUT_FORMAT), the viewport in output pixels
+     * (output_width x output_height, DENG-1140); ends the frame in DE_ACCESS_SHADER_READ. */
     de_rg_resource output;
     /**
      * The colour later stages draw into. Starts as `output`. A stage that renders into a texture
      * of its own (a transient, another size) sets it; after the last stage views.c composites
-     * `color` into `output` when they differ.
+     * `color` into `output` when they differ: first in DE__VIEW_SLOT_OUTPUT
+     * ("view.output_resolve", which then sets `width`/`height` to the output size), and again
+     * after the last stage.
      */
     de_rg_resource color;
     de_rg_resource

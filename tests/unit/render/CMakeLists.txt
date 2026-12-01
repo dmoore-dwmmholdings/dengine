@@ -207,9 +207,11 @@ endif()
 # executable test_views; CTest names views.<test>: the main view and camera binding, split screen
 # (two graph instances), render to texture consumed in the same frame, independent render scales,
 # the compiled-graph cache in a steady frame (no heap allocation), deferred release, hooks and
-# registered stages in slot then registration order, per-view settings (null backend); and on
+# registered stages in slot then registration order, per-view settings, the UI in output pixels
+# after scale and AA (DENG-1140) (null backend); and on
 # Metal (macOS, API validation on; SKIPs without a device or below the Base tier) a split-screen
-# + render-to-texture readback and views destroyed while frames are in flight.
+# + render-to-texture readback, a UI quad in output pixels at scale 1 and 2 with and without
+# FXAA (DENG-1140), and views destroyed while frames are in flight.
 set(_de_rv_libs de_render de_asset de_gpu de_ecs de_reflect de_task de_platform de_test_support)
 if(TARGET de_gpu_metal)
     list(APPEND _de_rv_libs de_gpu_metal "-framework Metal" "-framework Foundation")

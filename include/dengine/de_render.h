@@ -607,12 +607,14 @@ DE_API void de_render_add_hook(de_renderer *r, de_rg_hook at, de_rg_hook_fn fn, 
 /**
  * Inside a de_render_add_hook callback for view `v` (render thread): the colour target its later
  * passes draw into (a de_rg resource of `v`'s graph, DE_FMT_RGBA16_FLOAT: linear HDR scene colour,
- * at the view's internal size). A pass that
+ * at the view's internal size; at DE_HOOK_UI, the view's output, after render scale, upscaling
+ * and anti-aliasing, at the viewport size in output pixels, DENG-1140). A pass that
  * draws onto it declares de_rg_read(p, color, DE_ACCESS_RENDER_TARGET) and de_rg_write(...).
  * An invalid handle anywhere else.
  */
 DE_API de_rg_resource de_view_color(de_renderer *r, de_view v);
-/** Inside a hook for `v`: the view's internal size in pixels; 0 x 0 anywhere else. */
+/** Inside a hook for `v`: the size in pixels of de_view_color (the internal size; at DE_HOOK_UI
+ * the viewport in output pixels, DENG-1140); 0 x 0 anywhere else. */
 DE_API void de_view_size(de_renderer *r, de_view v, u32 *width, u32 *height);
 
 /* Public custom-pass support (DENG-317); no renderer-private headers required. */
