@@ -79,10 +79,32 @@ static id<MTLBinaryArchive> archive_of(mtl_device *m) {
     return list.count ? list[0] : nil;
 }
 
-void de__mtl_archive_open(de_gpu_device *d, const de_gpu_device_desc *desc) {
+bool de__mtl_archive_supported(bool base_tier_ok, bool architecture_nil) {
+    return base_tier_ok && !architecture_nil;
+}
+
+/* True when the device reports no MTLArchitecture (the iOS Simulator's paravirtual GPU):
+ * serializing a binary archive then aborts in MTLLoader ("Target device architecture is nil"). */
+static bool device_architecture_nil(id<MTLDevice> dev) {
+    if (@available(macOS 14.0, iOS 17.0, *))
+        return dev.architecture == nil || dev.architecture.name == nil;
+    return false;
+}
+
+void de__mtl_archive_open(de_gpu_device *d, const de_gpu_device_desc *desc,
+                          const de_gpu_caps *caps) {
     mtl_device *m = de__mtl_dev(d);
     m->archive_state = DE__MTL_ARCHIVE_NONE;
     m->archive_vpath[0] = m->archive_path[0] = '\0';
+    /* DENG-1133: below the Base tier or without a device architecture there is no archive, so
+     * neither the creation-time cache nor the save at destroy can reach MTLLoader. */
+    if (!de__mtl_archive_supported(caps->base_tier_ok,
+                                   device_architecture_nil((__bridge id<MTLDevice>)m->device))) {
+        DE_INFO(d->log, "metal: no persistent pipeline cache: \"%s\" is below the Base tier or "
+                        "has no device architecture",
+                caps->device_name);
+        return;
+    }
     const char *dir = desc->pipeline_cache_dir ? desc->pipeline_cache_dir : DEFAULT_DIR;
     if (!dir[0]) {
         DE_INFO(d->log, "metal: no persistent pipeline cache (pipeline_cache_dir is \"\")");

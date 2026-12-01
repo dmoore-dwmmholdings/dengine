@@ -156,7 +156,7 @@ static de_result mtl_device_create(de_gpu_device *d, const de_gpu_device_desc *d
         if (r == DE_OK)
             r = de__mtl_residency_init(d);
         if (r == DE_OK)
-            de__mtl_archive_open(d, desc); /* DENG-325: never fails */
+            de__mtl_archive_open(d, desc, caps); /* DENG-325: never fails */
 #if TARGET_OS_IPHONE
         if (r == DE_OK)
             de__gpu_set_owner_yield(d, mtl_turn_run_loop, NULL, OWNER_YIELD_NS); /* DENG-919 */

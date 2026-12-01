@@ -1246,3 +1246,10 @@ TEST(mtl, archive_file_name) {
     de__mtl_archive_file_name(7, "x", "25/../G83", name, sizeof name);
     EXPECT_STREQ(name, "metal-0000000000000007-25G83.metallib");
 }
+
+TEST(mtl, archive_supported_guard) {
+    EXPECT_TRUE(de__mtl_archive_supported(true, false));
+    EXPECT_FALSE(de__mtl_archive_supported(false, false)); /* below the Base tier */
+    EXPECT_FALSE(de__mtl_archive_supported(true, true));   /* architecture nil (Simulator) */
+    EXPECT_FALSE(de__mtl_archive_supported(false, true));
+}
