@@ -243,6 +243,52 @@ bool de_ui__panel_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phas
     }
     return moved;
 }
+/* The floating panel that is `e` or holds it, or null. */
+static de_entity panel_of(const de_ui *ui, de_entity e) {
+    const de_ui_advanced *a = ui->advanced;
+    if (!a || !a->floating_panel.id)
+        return (de_entity){0};
+    for (u32 depth = 0; e.bits && depth < ui->capacity; ++depth) {
+        if (de_entity_has(ui->world, e, a->floating_panel))
+            return e;
+        e = de_entity_parent(ui->world, e);
+    }
+    return (de_entity){0};
+}
+/* Put `panel` above every other raised panel. Raising the top panel again changes nothing, so
+ * the order of the others stays stable. */
+static bool raise(de_ui *ui, de_entity panel) {
+    de_ui_advanced *a = ui->advanced;
+    if (!de_entity_has(ui->world, panel, a->panel_state))
+        (void)de_entity_add(ui->world, panel, a->panel_state);
+    de_ui_panel_state *s = de_entity_get(ui->world, panel, a->panel_state);
+    if (!s)
+        return false;
+    if (s->stack == a->panel_stack && s->stack)
+        return true;
+    if (a->panel_stack == UINT32_MAX)
+        return true; /* 4 billion raises: keep the last order rather than wrap */
+    s->stack = ++a->panel_stack;
+    return true;
+}
+bool de_ui__panel_raise_at(de_ui *ui, de_entity e) {
+    de_entity panel = panel_of(ui, e);
+    return panel.bits && raise(ui, panel);
+}
+u32 de_ui__panel_layer(const de_ui *ui, de_entity root) {
+    const de_ui_advanced *a = ui->advanced;
+    if (!a || !a->panel_state.id)
+        return 0;
+    const de_ui_panel_state *s = de_entity_get_const(ui->world, root, a->panel_state);
+    return s && de_entity_has(ui->world, root, a->floating_panel) ? s->stack : 0;
+}
+bool de_ui_floating_panel_raise(de_ui *ui, de_entity panel) {
+    if (!ui || !ui->world || !ui->advanced || !ui->advanced->floating_panel.id ||
+        !de_entity_alive(ui->world, panel) ||
+        !de_entity_has(ui->world, panel, ui->advanced->floating_panel))
+        return false;
+    return raise(ui, panel);
+}
 void de_ui__panel_release_map(de_ui *ui) {
     de_ui_advanced *a = ui->advanced;
     if (!a || !a->panel_map_owner.bits)
@@ -254,6 +300,13 @@ void de_ui__panel_release_map(de_ui *ui) {
 void de_ui__panel_frame(de_ui *ui) {
     de_ui_advanced *a = ui->advanced;
     de_input *in = ui->desc.input;
+    /* Focus entering a panel (Tab, arrows, a call) raises it; staying in it does not. */
+    de_entity held = panel_of(ui, de_ui_focused(ui));
+    if (held.bits != a->panel_focus.bits) {
+        a->panel_focus = held;
+        if (held.bits)
+            (void)raise(ui, held);
+    }
     if (!in || !a->panel_map.id || !a->panel_part.id)
         return;
     de_entity title = de_ui_focused(ui), panel = {0};

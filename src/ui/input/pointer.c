@@ -1,4 +1,5 @@
 #include "ui/widgets/widgets_internal.h"
+#include "ui/widgets/advanced_internal.h"
 #include "ui/style/stylesheet_internal.h"
 #include "ui/render/draw_list.h"
 #include "ui/world/world_internal.h"
@@ -94,6 +95,7 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
     if (pressed && !pointer->captured.bits && hit.bits) {
         pointer->captured = hit;
         began = true;
+        (void)de_ui__panel_raise_at(ui, hit);
     }
     if (hit.bits)
         interaction(ui, hit, true, pointer->captured.bits == hit.bits && down);

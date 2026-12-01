@@ -366,3 +366,109 @@ TEST_F(ui_floating_panel, any_scale_keeps_normalized_rect_and_scales_snap, nav_f
     ASSERT_EQ(de_cvar_set(f->base.ui->scale_cvar, "1"), DE_OK);
     settle(f);
 }
+
+/* DENG-1160: raise order. The topmost panel at a point is what the pointer route hits. */
+static de_entity top_at(nav_fx *f, f32 x, f32 y) {
+    return de_ui__hit_test(f->base.ui, DE_ENTITY_NULL, (de_vec2){x, y});
+}
+static void click_at(nav_fx *f, f32 x, f32 y) {
+    input_test_mouse_move(f->input, x, y, 0, 0);
+    nav_frame(f);
+    mouse_button(f, (de_vec2){x, y}, true);
+    mouse_button(f, (de_vec2){x, y}, false);
+    settle(f);
+}
+/* Two panels: a at (0, 0), b at (100, 50). They overlap at (150, 100); later roots draw on top. */
+static void make_pair(nav_fx *f, panel_parts *a, panel_parts *b) {
+    *a = make_panel(f);
+    *b = make_panel(f);
+    place(f, a->panel, 0, 0, 0);
+    place(f, b->panel, 100.f / 600.f, 50.f / 400.f, 0);
+}
+
+TEST_F(ui_floating_panel, press_raises_the_pressed_panel, nav_fx) {
+    panel_parts a, b;
+    make_pair(f, &a, &b);
+    EXPECT_EQ(top_at(f, 150, 100).bits, b.panel.bits);
+    /* A press on the body of a (not its title bar, and outside b) raises a. */
+    click_at(f, 20, 100);
+    EXPECT_EQ(top_at(f, 150, 100).bits, a.panel.bits);
+    click_at(f, 280, 190); /* only b is here */
+    EXPECT_EQ(top_at(f, 150, 100).bits, b.panel.bits);
+    /* A press on a title bar raises too, and a drag release keeps the panel on top. */
+    click_at(f, 20, 10);
+    EXPECT_EQ(top_at(f, 150, 100).bits, a.panel.bits);
+}
+
+TEST_F(ui_floating_panel, keyboard_focus_raises_the_panel, nav_fx) {
+    panel_parts a, b;
+    make_pair(f, &a, &b);
+    EXPECT_EQ(top_at(f, 150, 100).bits, b.panel.bits);
+    de_ui_set_focus(f->base.ui, a.title);
+    settle(f);
+    EXPECT_EQ(top_at(f, 150, 100).bits, a.panel.bits);
+    /* Focus staying in a does not re-raise: raising b by call wins until focus moves again. */
+    EXPECT_TRUE(de_ui_floating_panel_raise(f->base.ui, b.panel));
+    settle(f);
+    EXPECT_EQ(top_at(f, 150, 100).bits, b.panel.bits);
+    de_ui_set_focus(f->base.ui, b.title);
+    settle(f);
+    de_ui_set_focus(f->base.ui, a.title);
+    settle(f);
+    EXPECT_EQ(top_at(f, 150, 100).bits, a.panel.bits);
+}
+
+TEST_F(ui_floating_panel, raise_order_is_stable, nav_fx) {
+    panel_parts a, b, c;
+    a = make_panel(f);
+    b = make_panel(f);
+    c = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    place(f, b.panel, 0, 0, 0);
+    place(f, c.panel, 0, 0, 0);
+    EXPECT_EQ(top_at(f, 50, 100).bits, c.panel.bits);
+    EXPECT_TRUE(de_ui_floating_panel_raise(f->base.ui, b.panel));
+    EXPECT_TRUE(de_ui_floating_panel_raise(f->base.ui, b.panel)); /* top again: no change */
+    settle(f);
+    EXPECT_EQ(top_at(f, 50, 100).bits, b.panel.bits);
+    EXPECT_TRUE(de_ui_floating_panel_raise(f->base.ui, a.panel));
+    settle(f);
+    EXPECT_EQ(top_at(f, 50, 100).bits, a.panel.bits);
+    /* Move a away: b is next (raised before a), and c, never raised, is still below b. */
+    place(f, a.panel, 400.f / 600.f, 200.f / 400.f, 0);
+    EXPECT_EQ(top_at(f, 50, 100).bits, b.panel.bits);
+    place(f, b.panel, 400.f / 600.f, 0, 0);
+    EXPECT_EQ(top_at(f, 50, 100).bits, c.panel.bits);
+    /* Moving or collapsing a panel does not change its place in the order. */
+    place(f, a.panel, 0, 0, 0);
+    EXPECT_EQ(top_at(f, 50, 100).bits, a.panel.bits);
+    /* Not a floating panel. */
+    EXPECT_FALSE(de_ui_floating_panel_raise(f->base.ui, ui_node(&f->base, DE_ENTITY_NULL)));
+    EXPECT_FALSE(de_ui_floating_panel_raise(NULL, a.panel));
+}
+
+TEST_F(ui_floating_panel, raising_leaves_other_roots_in_order, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity x = ui_node(&f->base, DE_ENTITY_NULL), y = ui_node(&f->base, DE_ENTITY_NULL);
+    de_entity roots[] = {x, y};
+    for (u32 i = 0; i < 2; ++i) {
+        DeUiNode *n = ui_node_edit(&f->base, roots[i]);
+        n->width = (de_ui_len){DE_UI_PX, 100};
+        n->height = (de_ui_len){DE_UI_PX, 100};
+        de_ui__advanced_tag(ui, roots[i], DE_UI_WIDGET_PANEL);
+    }
+    panel_parts a = make_panel(f), b = make_panel(f);
+    place(f, a.panel, 300.f / 600.f, 200.f / 400.f, 0);
+    place(f, b.panel, 300.f / 600.f, 0, 0);
+    EXPECT_EQ(top_at(f, 50, 50).bits, y.bits);
+    EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+    click_at(f, 320, 220);
+    click_at(f, 320, 20);
+    EXPECT_EQ(top_at(f, 50, 50).bits, y.bits); /* x and y keep their order */
+    /* Pressing a plain root raises nothing: b stays on top of a where they overlap. */
+    place(f, a.panel, 300.f / 600.f, 0, 0);
+    EXPECT_EQ(top_at(f, 350, 50).bits, b.panel.bits);
+    click_at(f, 50, 50);
+    EXPECT_EQ(top_at(f, 350, 50).bits, b.panel.bits);
+    EXPECT_EQ(top_at(f, 50, 50).bits, y.bits);
+}
