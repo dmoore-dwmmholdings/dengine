@@ -108,8 +108,11 @@ Only the latest minor version of each supported major gets patches.
 - Bump it when the layout of `de_game_api` changes, when a callback's signature changes, or when
   the host calls a callback with different rules (order, threads, how often).
 - A bump makes every game built before it fail to load, so it is a breaking change. Bump it only
-  together with a new major version. The ABI check reports every change to it as breaking.
-  (DENG-128)
+  together with a new major version (in 0.x, see "0.x releases": any release may break). The ABI
+  check reports every change to it as breaking. (DENG-128)
+- History: 1 is the first table. 2 appends the optional `on_app_event` callback (DENG-1127). A
+  version-1 game is refused with DE_ERR_VERSION_MISMATCH on load and on hot reload; the host
+  never reads a table shorter than its own.
 - Do not bump it for engine changes that a game cannot see through `de_game_api`.
 
 ## The ABI check

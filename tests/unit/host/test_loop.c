@@ -803,6 +803,137 @@ TEST(loop, timing_critical_thread_opt_in) {
     de_thread_clear_timing_critical();
 }
 
+/* ---- de_game_api.on_app_event (DENG-1127, game API v2) ---------------------------------- */
+
+#define AE_MAX 8
+static struct {
+    u32 n;
+    de_app_event_kind kind[AE_MAX];
+    u32 a[AE_MAX];
+    bool suspended[AE_MAX]; /* h->loop_suspended when the game saw the event */
+    bool quit[AE_MAX];      /* de_engine_quit_requested() when the game saw the event */
+    const de_engine *engine;
+    const de__host *host;
+    bool add_system; /* the callback adds a system (owner tag check) */
+} g_ae;
+
+static void ae_update(de_system_ctx *ctx) {
+    (void)ctx;
+}
+
+static void ae_on_app_event(de_engine *e, const de_app_event *ev) {
+    g_ae.engine = e;
+    if (g_ae.n < AE_MAX) {
+        g_ae.kind[g_ae.n] = ev->kind;
+        g_ae.a[g_ae.n] = ev->a;
+        g_ae.suspended[g_ae.n] = g_ae.host->loop_suspended;
+        g_ae.quit[g_ae.n] = de_engine_quit_requested(e);
+    }
+    ++g_ae.n;
+    if (g_ae.add_system) {
+        de_system_desc sd;
+        memset(&sd, 0, sizeof sd);
+        sd.schedule = DE_SCHEDULE_UPDATE;
+        sd.fn = ae_update;
+        (void)de_system_add(e->world, &sd);
+    }
+}
+
+static de_game_api ae_api(void) {
+    de_game_api api;
+    memset(&api, 0, sizeof api);
+    api.api_version = DE_GAME_API_VERSION;
+    api.name = "app_event_game";
+    api.init = host_game_init;
+    api.shutdown = host_game_shutdown;
+    api.register_types = host_game_types;
+    api.register_systems = host_game_systems;
+    return api;
+}
+
+static void ae_push(de__host *h, de_app_event_kind kind, u32 a) {
+    de_app_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = kind;
+    ev.a = a;
+    de__loop_app_event(h, &ev);
+}
+
+TEST(loop, game_on_app_event_reduce_motion) {
+    de__game_config c = small_config();
+    de__host h;
+    host_start(&h, &c, NULL);
+    de_game_api api = ae_api();
+    api.on_app_event = ae_on_app_event;
+    h.api = &api;
+    memset(&g_ae, 0, sizeof g_ae);
+    g_ae.host = &h;
+
+    /* The game gets the event the host did not act on, with its payload, exactly once. */
+    ae_push(&h, DE_EV_REDUCE_MOTION, 1);
+    ae_push(&h, DE_EV_REDUCE_MOTION, 0);
+    ASSERT_EQ(g_ae.n, 2u);
+    EXPECT_EQ(g_ae.kind[0], DE_EV_REDUCE_MOTION);
+    EXPECT_EQ(g_ae.a[0], 1u);
+    EXPECT_EQ(g_ae.kind[1], DE_EV_REDUCE_MOTION);
+    EXPECT_EQ(g_ae.a[1], 0u);
+    EXPECT_TRUE(g_ae.engine == h.engine);
+
+    /* The host acts first: by the time the game sees a background or quit event, the loop is
+     * already paused or the quit already requested. */
+    ae_push(&h, DE_EV_APP_BACKGROUND, 1);
+    ASSERT_EQ(g_ae.n, 3u);
+    EXPECT_EQ(g_ae.kind[2], DE_EV_APP_BACKGROUND);
+    EXPECT_TRUE(g_ae.suspended[2]);
+    ae_push(&h, DE_EV_REDUCE_MOTION, 1); /* still forwarded while suspended */
+    ae_push(&h, DE_EV_APP_BACKGROUND, 0);
+    ASSERT_EQ(g_ae.n, 5u);
+    EXPECT_EQ(g_ae.kind[3], DE_EV_REDUCE_MOTION);
+    EXPECT_TRUE(g_ae.suspended[3]);
+    EXPECT_FALSE(g_ae.suspended[4]);
+    EXPECT_FALSE(g_ae.quit[4]);
+    ae_push(&h, DE_EV_QUIT, 0);
+    ASSERT_EQ(g_ae.n, 6u);
+    EXPECT_EQ(g_ae.kind[5], DE_EV_QUIT);
+    EXPECT_TRUE(g_ae.quit[5]);
+
+    /* Systems the game adds from the callback carry its owner tag (a hot reload removes them),
+     * and the engine owner is back afterwards. */
+    g_ae.add_system = true;
+    ae_push(&h, DE_EV_REDUCE_MOTION, 0);
+    g_ae.add_system = false;
+    EXPECT_EQ(de__world_remove_systems_by_owner(h.engine->world, DE__HOST_GAME_SYSTEM_OWNER), 1u);
+    de_system_desc sd;
+    memset(&sd, 0, sizeof sd);
+    sd.schedule = DE_SCHEDULE_UPDATE;
+    sd.fn = ae_update;
+    ASSERT_TRUE(DE_HANDLE_VALID(de_system_add(h.engine->world, &sd)));
+    EXPECT_EQ(de__world_remove_systems_by_owner(h.engine->world, DE__HOST_GAME_SYSTEM_OWNER), 0u);
+    host_stop(&h);
+}
+
+TEST(loop, game_on_app_event_null_is_safe) {
+    de__game_config c = small_config();
+    de__host h;
+    host_start(&h, &c, NULL);
+    memset(&g_ae, 0, sizeof g_ae);
+    g_ae.host = &h;
+
+    /* No game attached, then a game without the callback: the host still handles the events. */
+    ae_push(&h, DE_EV_REDUCE_MOTION, 1);
+    de_game_api api = ae_api();
+    h.api = &api;
+    ae_push(&h, DE_EV_REDUCE_MOTION, 1);
+    ae_push(&h, DE_EV_APP_BACKGROUND, 1);
+    EXPECT_TRUE(h.loop_suspended);
+    ae_push(&h, DE_EV_APP_BACKGROUND, 0);
+    EXPECT_FALSE(h.loop_suspended);
+    ae_push(&h, DE_EV_QUIT, 0);
+    EXPECT_TRUE(de_engine_quit_requested(h.engine));
+    EXPECT_EQ(g_ae.n, 0u);
+    host_stop(&h);
+}
+
 #else /* DE_LOOP_TIMING_TESTS */
 
 /* ---- Frame cap (wall clock) ------------------------------------------------------------- */

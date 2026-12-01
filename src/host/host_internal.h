@@ -195,8 +195,9 @@ de_result de__loop_add_lifecycle_hook(de__host *h, de__lifecycle_hook_fn fn, voi
 /**
  * Handles one app event the way the loop's event pump does: DE_EV_QUIT and DE_EV_APP_TERMINATING
  * ask to quit, DE_EV_APP_BACKGROUND pauses or resumes the loop (`h->loop_suspended`) and
- * DE_EV_LOW_MEMORY evicts unused assets; the lifecycle hooks run for the last three. For tests,
- * which push events without a platform. Main thread.
+ * DE_EV_LOW_MEMORY evicts unused assets; the lifecycle hooks run for the last three. Then input
+ * and audio get the event, and last the game (`h->api->on_app_event`, when set; DENG-1127).
+ * For tests, which push events without a platform. Main thread.
  */
 void de__loop_app_event(de__host *h, const de_app_event *ev);
 
