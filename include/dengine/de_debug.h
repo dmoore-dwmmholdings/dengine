@@ -256,6 +256,23 @@ DE_API i64 de_cvar_int(de_cvar cv);
 DE_API f64 de_cvar_float(de_cvar cv);
 DE_API const char *de_cvar_string(de_cvar cv);
 
+/** Where a cvar's current value came from (DENG-1233). */
+typedef enum de_cvar_source {
+    DE_CVAR_SOURCE_DEFAULT = 0, /**< never set: the registered default */
+    DE_CVAR_SOURCE_CMDLINE,     /**< an explicit `+name value` from de_cvar_apply_args */
+    DE_CVAR_SOURCE_CONFIG,      /**< config.toml (de_cvar_load) */
+    DE_CVAR_SOURCE_SET,         /**< de_cvar_set (console, game code) */
+} de_cvar_source;
+
+/**
+ * The source of the cvar's current value. A set that is accepted records its source even when
+ * the value is unchanged, so `+name <default>` reads CMDLINE. A refused set changes nothing.
+ * config.toml never replaces a CMDLINE value (the call succeeds and the value stays), however
+ * the order of de_cvar_load and de_cvar_apply_args and of registration; de_cvar_set still does
+ * and makes it SET. Lock-free. DEFAULT for an invalid handle.
+ */
+DE_API de_cvar_source de_cvar_get_source(de_cvar cv);
+
 /**
  * Sets the value from text, as the console does: parses it for the cvar's type (leading and
  * trailing whitespace is ignored except for strings), clamps numbers, checks the flags, then

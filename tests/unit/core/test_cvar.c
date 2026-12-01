@@ -120,6 +120,11 @@ static de_cvar reg(const char *name, de_cvar_type type, u32 flags) {
     return de_cvar_register(&(de_cvar_desc){.name = name, .type = type, .flags = flags});
 }
 
+static de_cvar regi(const char *name, f64 def) {
+    return de_cvar_register(
+        &(de_cvar_desc){.name = name, .type = DE_CVAR_INT, .default_number = def});
+}
+
 /* ---- types ----------------------------------------------------------------------------- */
 
 TEST(cvar, types_roundtrip) {
@@ -349,7 +354,7 @@ TEST(cvar, clamp) {
     EXPECT_EQ(de_cvar_int(i), 10);
     static const char toml[] = "[c]\nint = -3\nfloat = 9.5\n";
     EXPECT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_OK);
-    EXPECT_EQ(de_cvar_int(i), 0);
+    EXPECT_EQ(de_cvar_int(i), 10); /* DENG-1233: the command line value stays */
     EXPECT_FLOAT_EQ(de_cvar_float(f), 2.0, 0.0);
 }
 
@@ -439,7 +444,7 @@ TEST(cvar, readonly_startup_only) {
     EXPECT_EQ(de_cvar_int(ro), 5);
     static const char toml[] = "[ro]\nvalue = 6\n";
     EXPECT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_OK);
-    EXPECT_EQ(de_cvar_int(ro), 6);
+    EXPECT_EQ(de_cvar_int(ro), 5); /* DENG-1233: the command line value stays */
     EXPECT_EQ(de_cvar_set(ro, "7"), DE_ERR_UNSUPPORTED); /* the console never may */
 
     /* A pending startup value reaches a read-only cvar registered before the lock... */
@@ -451,7 +456,7 @@ TEST(cvar, readonly_startup_only) {
     EXPECT_EQ(de_cvar_apply_args(3, argv), DE_ERR_UNSUPPORTED);
     EXPECT_TRUE(error_mentions("ro.value"));
     EXPECT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_ERR_UNSUPPORTED);
-    EXPECT_EQ(de_cvar_int(ro), 6);
+    EXPECT_EQ(de_cvar_int(ro), 5);
 
     /* ...but not to one registered after it. */
     char *argv2[] = {"game", "+ro.after", "9"};
@@ -624,6 +629,9 @@ TEST(cvar, on_change) {
     EXPECT_EQ(log.calls, 2);
     static const char toml[] = "[cb]\nvalue = 5\n";
     EXPECT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_OK);
+    EXPECT_EQ(log.calls, 2); /* DENG-1233: config does not replace the command line value */
+    EXPECT_EQ(de_cvar_int(log.mirror), 8);
+    EXPECT_EQ(de_cvar_set(cv, "5"), DE_OK); /* the console does */
     EXPECT_EQ(log.calls, 3);
     EXPECT_EQ(de_cvar_int(log.mirror), 10);
 
@@ -1079,4 +1087,75 @@ TEST(cvar, getters_lock_free) {
     de_thread_join(t);
     EXPECT_TRUE(finished);
     EXPECT_EQ(c.sum, 1000 * (2 + 3 + 1 + 2 + 0 + 6));
+}
+
+/* DENG-1233: where the current value came from. */
+TEST(cvar, source_query) {
+    reset();
+    de_cvar a = regi("src.a", 3);
+    ASSERT_TRUE(DE_HANDLE_VALID(a));
+    EXPECT_EQ(de_cvar_get_source(a), DE_CVAR_SOURCE_DEFAULT);
+    EXPECT_EQ(de_cvar_get_source((de_cvar){0}), DE_CVAR_SOURCE_DEFAULT);
+
+    ASSERT_EQ(de_cvar_set(a, "4"), DE_OK);
+    EXPECT_EQ(de_cvar_get_source(a), DE_CVAR_SOURCE_SET);
+
+    const char toml[] = "[src]\nb = 9\n";
+    ASSERT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_OK);
+    char *argv[] = {"game", "+src.c", "5"};
+    ASSERT_EQ(de_cvar_apply_args(3, argv), DE_OK);
+    de_cvar b = regi("src.b", 1); /* pending config value applies at registration */
+    de_cvar c = regi("src.c", 0); /* pending command-line value */
+    EXPECT_EQ(de_cvar_int(b), 9);
+    EXPECT_EQ(de_cvar_get_source(b), DE_CVAR_SOURCE_CONFIG);
+    EXPECT_EQ(de_cvar_int(c), 5);
+    EXPECT_EQ(de_cvar_get_source(c), DE_CVAR_SOURCE_CMDLINE);
+
+    /* A refused set leaves the source alone. */
+    EXPECT_EQ(de_cvar_set(c, "nope"), DE_ERR_PARSE);
+    EXPECT_EQ(de_cvar_get_source(c), DE_CVAR_SOURCE_CMDLINE);
+    de_error_clear();
+}
+
+TEST(cvar, cmdline_wins_over_config_at_default) {
+    reset();
+    const char toml[] = "[w]\nx = 7\ns = \"saved\"\n";
+
+    /* Registered first: the command line value equals the default, config comes after. */
+    de_cvar x = regi("w.x", 3);
+    de_cvar s = de_cvar_register(
+        &(de_cvar_desc){.name = "w.s", .type = DE_CVAR_STRING, .default_string = "def"});
+    char *argv[] = {"game", "+w.x", "3", "+w.s", "def"};
+    ASSERT_EQ(de_cvar_apply_args(5, argv), DE_OK);
+    EXPECT_EQ(de_cvar_get_source(x), DE_CVAR_SOURCE_CMDLINE);
+    ASSERT_EQ(de_cvar_load_from_memory(toml, sizeof toml - 1), DE_OK);
+    EXPECT_EQ(de_cvar_int(x), 3);
+    EXPECT_STREQ(de_cvar_string(s), "def");
+    EXPECT_EQ(de_cvar_get_source(x), DE_CVAR_SOURCE_CMDLINE);
+
+    /* Not registered yet: both are pending; the command line still wins in either order. */
+    char *argv2[] = {"game", "+w.y", "3"};
+    const char toml2[] = "[w]\ny = 7\nz = 8\n";
+    ASSERT_EQ(de_cvar_apply_args(3, argv2), DE_OK);
+    ASSERT_EQ(de_cvar_load_from_memory(toml2, sizeof toml2 - 1), DE_OK);
+    char *argv3[] = {"game", "+w.z", "0"};
+    ASSERT_EQ(de_cvar_apply_args(3, argv3), DE_OK);
+    de_cvar y = regi("w.y", 3);
+    de_cvar z = regi("w.z", 0);
+    EXPECT_EQ(de_cvar_int(y), 3);
+    EXPECT_EQ(de_cvar_get_source(y), DE_CVAR_SOURCE_CMDLINE);
+    EXPECT_EQ(de_cvar_int(z), 0);
+    EXPECT_EQ(de_cvar_get_source(z), DE_CVAR_SOURCE_CMDLINE);
+
+    /* The console still overrides the command line. */
+    ASSERT_EQ(de_cvar_set(x, "11"), DE_OK);
+    EXPECT_EQ(de_cvar_int(x), 11);
+    EXPECT_EQ(de_cvar_get_source(x), DE_CVAR_SOURCE_SET);
+
+    /* Config alone, with no command line, still applies. */
+    de_cvar q = regi("w.q", 1);
+    const char toml3[] = "[w]\nq = 2\n";
+    ASSERT_EQ(de_cvar_load_from_memory(toml3, sizeof toml3 - 1), DE_OK);
+    EXPECT_EQ(de_cvar_int(q), 2);
+    EXPECT_EQ(de_cvar_get_source(q), DE_CVAR_SOURCE_CONFIG);
 }

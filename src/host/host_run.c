@@ -313,11 +313,57 @@ shutdown:
     return r;
 }
 
+/* DENG-1233: process-wide copy of the command line for de_app_argc / de_app_argv. */
+static struct {
+    int argc;
+    char **argv;
+} g_app_args;
+
+void de__app_args_set(int argc, char **argv) {
+    const de_allocator *a = de_heap_allocator();
+    if (g_app_args.argv != NULL) { /* a second run in one process (tests): replace */
+        for (int i = 0; i < g_app_args.argc; ++i)
+            if (g_app_args.argv[i] != NULL)
+                DE_FREE(a, g_app_args.argv[i], strlen(g_app_args.argv[i]) + 1);
+        DE_FREE(a, g_app_args.argv, sizeof(char *) * (size_t)g_app_args.argc);
+        g_app_args.argv = NULL;
+        g_app_args.argc = 0;
+    }
+    if (argc <= 0 || argv == NULL)
+        return;
+    char **copy = (char **)DE_ALLOC(a, sizeof(char *) * (size_t)argc, DE_ALIGNOF(char *),
+                                    DE_MEM_GENERAL);
+    if (copy == NULL)
+        return;
+    for (int i = 0; i < argc; ++i) {
+        copy[i] = NULL;
+        if (argv[i] == NULL)
+            continue;
+        size_t n = strlen(argv[i]) + 1;
+        copy[i] = (char *)DE_ALLOC(a, n, 1, DE_MEM_GENERAL);
+        if (copy[i] != NULL)
+            memcpy(copy[i], argv[i], n);
+    }
+    g_app_args.argv = copy;
+    g_app_args.argc = argc;
+}
+
+int de_app_argc(void) {
+    return g_app_args.argc;
+}
+
+const char *de_app_argv(int i) {
+    if (g_app_args.argv == NULL || i < 0 || i >= g_app_args.argc)
+        return NULL;
+    return g_app_args.argv[i];
+}
+
 int de_host_run(const de_host_desc *desc) {
     de__host h;
     memset(&h, 0, sizeof h);
     if (desc != NULL)
         h.desc = *desc;
+    de__app_args_set(h.desc.argc, h.desc.argv);
     /* Custom static hosts receive the same pre-platform mode selection as the generated and
      * development executables. Never defer this until a game's init callback. */
     for (int i = 1; h.desc.argv != NULL && i < h.desc.argc; ++i) {

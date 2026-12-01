@@ -67,6 +67,7 @@ typedef struct pending_value {
     size_t name_len;
     char *value;
     size_t value_size; /* bytes allocated, with the NUL */
+    de__cvar_source source;
 } pending_value;
 
 static struct {
@@ -384,6 +385,17 @@ static de_result publish_string_locked(de__cvar_entry *e, const char *text, bool
     return DE_OK;
 }
 
+static de_cvar_source source_of(de__cvar_source src) {
+    switch (src) {
+    case DE__CVAR_SRC_CMDLINE:
+        return DE_CVAR_SOURCE_CMDLINE;
+    case DE__CVAR_SRC_CONFIG:
+        return DE_CVAR_SOURCE_CONFIG;
+    default:
+        return DE_CVAR_SOURCE_SET;
+    }
+}
+
 /* Checks the flags, parses and publishes. Caller holds the lock. */
 static de_result set_locked(de__cvar_entry *e, const char *text, de__cvar_source src,
                             bool *changed) {
@@ -398,14 +410,23 @@ static de_result set_locked(de__cvar_entry *e, const char *text, de__cvar_source
     }
     if ((e->flags & DE_CVAR_CHEAT) && !cheats_allowed())
         return DE_FAIL(DE_ERR_UNSUPPORTED, "cvar %s is a cheat; set cheats to 1 first", e->name);
-    if (e->type == DE_CVAR_STRING)
-        return publish_string_locked(e, text, changed);
-    u64 bits;
-    DE_TRY(parse_bits(e, text, &bits));
-    if (de_atomic_load_u64(&e->bits, DE_ATOMIC_RELAXED) != bits) {
-        de_atomic_store_u64(&e->bits, bits, DE_ATOMIC_RELEASE);
-        *changed = true;
+    /* DENG-1233: an explicit command-line value is not replaced by config.toml, even when it
+     * equals the default. */
+    if (src == DE__CVAR_SRC_CONFIG &&
+        de_atomic_load_u32(&e->source, DE_ATOMIC_RELAXED) == (u32)DE_CVAR_SOURCE_CMDLINE)
+        return DE_OK;
+    if (e->type == DE_CVAR_STRING) {
+        DE_TRY(publish_string_locked(e, text, changed));
+    } else {
+        u64 bits;
+        DE_TRY(parse_bits(e, text, &bits));
+        if (de_atomic_load_u64(&e->bits, DE_ATOMIC_RELAXED) != bits) {
+            de_atomic_store_u64(&e->bits, bits, DE_ATOMIC_RELEASE);
+            *changed = true;
+        }
     }
+    /* The source is recorded even when the value did not change. */
+    de_atomic_store_u32(&e->source, (u32)source_of(src), DE_ATOMIC_RELEASE);
     return DE_OK;
 }
 
@@ -429,7 +450,8 @@ static char *copy_str(const char *s, size_t len) {
 }
 
 /* Remembers `text` for the unregistered name. Caller holds the lock. */
-static de_result pending_put_locked(const char *name, size_t len, u64 hash, const char *text) {
+static de_result pending_put_locked(const char *name, size_t len, u64 hash, const char *text,
+                                    de__cvar_source src) {
     size_t value_size = strlen(text) + 1;
     char *value = copy_str(text, value_size - 1);
     if (value == NULL)
@@ -444,9 +466,14 @@ static de_result pending_put_locked(const char *name, size_t len, u64 hash, cons
                            "cvar %.*s: its name hash collides with the pending cvar %s", (int)len,
                            name, p->name);
         }
+        if (src == DE__CVAR_SRC_CONFIG && p->source == DE__CVAR_SRC_CMDLINE) {
+            DE_FREE(g_cvars.a, value, value_size); /* the command line wins */
+            return DE_OK;
+        }
         DE_FREE(g_cvars.a, p->value, p->value_size);
         p->value = value;
         p->value_size = value_size;
+        p->source = src;
         return DE_OK;
     }
     char *name_copy = copy_str(name, len);
@@ -454,7 +481,7 @@ static de_result pending_put_locked(const char *name, size_t len, u64 hash, cons
     de_result r = name_copy != NULL ? DE_OK : DE_ERR_OUT_OF_MEMORY;
     if (r == DE_OK)
         r = DE_ARRAY_PUSH(&g_cvars.pending, pending_value,
-                          (pending_value){name_copy, len, value, value_size});
+                          (pending_value){name_copy, len, value, value_size, src});
     if (r == DE_OK) {
         r = de_hashmap_put(&g_cvars.pending_by_name, hash, &hash, &index);
         if (r != DE_OK)
@@ -647,6 +674,7 @@ static de__cvar_entry *entry_create(const de_cvar_desc *d, size_t name_len) {
     e->user = d->user;
     de_atomic_init_u64(&e->bits, 0);
     de_atomic_init_ptr(&e->str, NULL);
+    de_atomic_init_u32(&e->source, (u32)DE_CVAR_SOURCE_DEFAULT);
     return e;
 }
 
@@ -740,7 +768,7 @@ static de_cvar register_locked(const de_cvar_desc *d) {
     pending_value p;
     if (pending_take_locked(e->name, name_len, hash, &p)) {
         bool changed;
-        if (set_locked(e, p.value, DE__CVAR_SRC_STARTUP, &changed) != DE_OK) {
+        if (set_locked(e, p.value, p.source, &changed) != DE_OK) {
             /* Registration still succeeds with the default; say so, since nobody else will. */
             const de_error *err = de_error_last();
             size_t n = strlen(p.value);
@@ -844,6 +872,12 @@ u32 de_cvar_get_flags(de_cvar cv) {
     return e != NULL ? e->flags : 0u;
 }
 
+de_cvar_source de_cvar_get_source(de_cvar cv) {
+    const de__cvar_entry *e = entry_of(cv);
+    return e != NULL ? (de_cvar_source)de_atomic_load_u32(&e->source, DE_ATOMIC_ACQUIRE)
+                     : DE_CVAR_SOURCE_DEFAULT;
+}
+
 /* Sets `e` and calls its on_change without the lock. Takes the lock itself. */
 static de_result set_and_notify(de__cvar_entry *e, const char *text, de__cvar_source src) {
     de__cvar_lock();
@@ -878,7 +912,7 @@ de_result de__cvar_set_by_name(const char *name, size_t len, const char *text, d
     de__cvar_lock();
     u32 index = find_locked(name, len, hash);
     if (index == UINT32_MAX) {
-        de_result r = pending_put_locked(name, len, hash, text);
+        de_result r = pending_put_locked(name, len, hash, text, src);
         de__cvar_unlock();
         return r;
     }
@@ -922,7 +956,7 @@ de_result de_cvar_apply_args(int argc, char **argv) {
         }
         const char *value = argv[++i];
         de__cvar_batch_note(&b, de__cvar_set_by_name(name, strlen(name), value,
-                                                     DE__CVAR_SRC_STARTUP, "command line"));
+                                                     DE__CVAR_SRC_CMDLINE, "command line"));
     }
     return de__cvar_batch_result(&b);
 }

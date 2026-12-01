@@ -151,6 +151,15 @@ typedef struct de_game_api {
  * (`--game-toml <vpath>`) names one. */
 #define DE_HOST_DEFAULT_GAME_TOML "game:/game.toml"
 
+/**
+ * Read-only access to the command line given to de_host_run (de_host_desc.argc / argv), for game
+ * code that has its own options. The host keeps a copy, so the strings outlive the caller's
+ * argv. Before de_host_run, or without a command line, de_app_argc is 0 and de_app_argv is
+ * NULL. `i` is 0 for the program name; out of range gives NULL. Thread-safe once the host runs.
+ */
+DE_API int de_app_argc(void);
+DE_API const char *de_app_argv(int i);
+
 typedef struct de_host_desc {
     const char *game_toml; /* virtual path; NULL = DE_HOST_DEFAULT_GAME_TOML */
     /** Dev: native path of the game library (`game.dll`, `libgame.so`, `libgame.dylib`), which

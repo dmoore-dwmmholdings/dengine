@@ -51,13 +51,15 @@ typedef struct de__cvar_entry {
     size_t block_size;           /* bytes of this allocation */
     de_cvar_change_fn on_change; /* lock */
     void *user;                  /* lock */
+    de_atomic_u32 source;        /* de_cvar_source of the current value (lock to write) */
     de__cvar_strval *strings;    /* lock: every string value this cvar has had */
 } de__cvar_entry;
 
 /** Who sets a value. Startup sources may set DE_CVAR_READONLY cvars until the startup lock. */
 typedef enum de__cvar_source {
     DE__CVAR_SRC_CONSOLE, /* de_cvar_set */
-    DE__CVAR_SRC_STARTUP, /* command line, config.toml, pending values at registration */
+    DE__CVAR_SRC_CONFIG,  /* config.toml (a pending value keeps its own source) */
+    DE__CVAR_SRC_CMDLINE, /* the command line; config.toml never replaces it (DENG-1233) */
 } de__cvar_source;
 
 /** The registry's allocator. Creates the registry on first use. */
