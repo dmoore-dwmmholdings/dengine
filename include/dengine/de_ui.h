@@ -448,11 +448,20 @@ typedef struct DeUiBinding {
     de_ui_binding_mode mode; /**< Zero: source to widget; TWO_WAY also accepts CHANGED. */
     char format[32];         /**< Optional S28 inline message pattern, with argument `value`. */
 } DeUiBinding;
+/** DENG-1220: how a world panel turns to the camera. The vertex stage replaces the panel's
+ * rotation each frame; position and scale stay. Pointer hits and picks use the same pose. */
+typedef enum de_ui_billboard {
+    DE_UI_BILLBOARD_NONE,      /**< Default: the panel keeps the rotation of its transform. */
+    DE_UI_BILLBOARD_SPHERICAL, /**< The panel is parallel to the view plane (camera right and up). */
+    DE_UI_BILLBOARD_AXIS_Y     /**< The panel turns about its own +Y axis (its authored up) to face
+                                    the camera; its up does not tilt. */
+} de_ui_billboard;
 /* Renders this UI subtree into the 3D world as a panel. */
 typedef struct DeUiWorldPanel {
     de_vec2 size_m;
     f32 pixels_per_meter;
     bool lit, depth_test;
+    u8 billboard; /**< A de_ui_billboard; any other value counts as NONE. */
 } DeUiWorldPanel;
 
 /** One UI node under an editor pick point (DENG-779). */

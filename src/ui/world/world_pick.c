@@ -158,6 +158,9 @@ de_result de_ui_pick_ray(de_ui *ui, de_dvec3 origin, de_vec3 direction, de_ui_pa
     if (!type.id)
         return DE_OK;
     de_ui_panel_pick best = {.distance = INFINITY};
+    /* DENG-1220: a billboard panel is hit in the pose the shader draws, from the last extract. */
+    de_view_frame_info camera;
+    const bool has_camera = de_ui__world_camera(ui, &camera);
     for (u32 i = 0; i < ui->record_count; ++i) {
         if (!is_root(ui, i))
             continue;
@@ -167,7 +170,10 @@ de_result de_ui_pick_ray(de_ui *ui, de_dvec3 origin, de_vec3 direction, de_ui_pa
             p ? de_entity_get_const(ui->world, e, ui->hierarchy.global_transform) : NULL;
         de_vec2 pixel;
         f32 distance;
-        if (!t || !de_ui__world_intersect(p, t, origin, direction, &pixel, &distance))
+        DeGlobalTransform pose = {0};
+        if (t)
+            de_ui__world_pose(p, t, has_camera ? &camera : NULL, &pose);
+        if (!t || !de_ui__world_intersect(p, &pose, origin, direction, &pixel, &distance))
             continue;
         if (pixel.x < 0 || pixel.y < 0 || pixel.x >= p->size_m.x * p->pixels_per_meter ||
             pixel.y >= p->size_m.y * p->pixels_per_meter || !(distance < best.distance))
@@ -212,6 +218,10 @@ de_result de_ui_node_world_corners(de_ui *ui, de_entity node, de_dvec3 corners[4
                        "de_ui_node_world_corners: 0x%016llx is not on a placed world panel",
                        (unsigned long long)node.bits);
     const de_vec4 root_rect = ui->records[index].node.computed_rect;
+    de_view_frame_info camera;
+    DeGlobalTransform pose;
+    de_ui__world_pose(p, t, de_ui__world_camera(ui, &camera) ? &camera : NULL, &pose);
+    t = &pose;
     const f32 x0 = rect.x - root_rect.x, y0 = rect.y - root_rect.y;
     const f32 xs[4] = {x0, x0 + rect.z, x0 + rect.z, x0};
     const f32 ys[4] = {y0, y0, y0 + rect.w, y0 + rect.w};
