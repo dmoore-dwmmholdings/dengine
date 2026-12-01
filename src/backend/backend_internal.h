@@ -313,13 +313,25 @@ typedef enum de__hook_fault {
     DE__HOOK_FAULT_BUSY
 } de__hook_fault;
 
-/* What one hook call answered. The worker sends `result`, `fault` and `reasons` back; `signal`
- * is filled by the supervisor (the signal that ended a worker, or 0). */
+/* One ref a hook looked up that its snapshot did not answer (DENG-1249). */
+#define DE__HOOK_LOOKUP_TYPE_MAX 32u
+typedef struct de__hook_lookup_key {
+    char type[DE__HOOK_LOOKUP_TYPE_MAX + 1];
+    i64 item_id;
+    i64 version;
+} de__hook_lookup_key;
+
+/* What one hook call answered. The worker sends `result`, `fault`, `reasons` and `misses` back;
+ * `signal` is filled by the supervisor (the signal that ended a worker, or 0). `misses` are the
+ * refs the hook looked up that were not in its snapshot: the server answers them and runs the
+ * hook again (DENG-1249). */
 typedef struct de__hook_outcome {
     de_backend_hook_result result;
     de__hook_fault fault;
     de_backend_hook_reasons reasons;
     int signal;
+    u32 miss_count;
+    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
 } de__hook_outcome;
 
 /* Runs the hook and fills `out` (result, fault, reasons). In the worker with PROCESS isolation. */
