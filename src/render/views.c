@@ -2077,6 +2077,23 @@ de_result de_render_remove_hook(de_renderer *r, de_rg_hook at, de_rg_hook_fn fn,
     de_gpu_wait_idle(r->dev);
     return DE_OK;
 }
+bool de_view_applied_exposure(de_renderer *r, de_view view, f32 *ev100, f32 *pre_exposure) {
+    de__views *vs = views_of(r);
+    if (!vs || !vs->building || vs->building->view.id != view.id || !vs->lighting)
+        return false;
+    const u32 slot = (view.id & 0xFFu) - 1u; /* slot + 1 in the low byte */
+    if (slot >= DE__VIEW_MAX)
+        return false;
+    const de__exposure_state *s = &vs->lighting->exposure[slot];
+    if (!s->valid || s->view.id != view.id || s->frame != vs->building->frame_index)
+        return false;
+    if (ev100)
+        *ev100 = s->ev100;
+    if (pre_exposure)
+        *pre_exposure = s->current;
+    return true;
+}
+
 bool de_view_hook_info(de_renderer *r, de_view view, de_render_hook_info *out) {
     if (out)
         memset(out, 0, sizeof *out);
