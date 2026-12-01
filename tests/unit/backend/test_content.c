@@ -1425,3 +1425,190 @@ TEST(backend_content, blobs_are_content_addressed) {
     EXPECT_EQ(up_start(&e, b, "abc", 4), 201);
     env_close(&e);
 }
+
+/* ---------- DENG-1253, DENG-1254: owner withdraw and share-code rotation ---------- */
+
+/* An item that was public (with an open player report), then published again into review.
+ * Sets *report and *listing to the two open queue entries. */
+static i64 held_item(env *e, i64 *report, i64 *listing) {
+    const i64 id = make_item(e, k_three, 2);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    ASSERT_EQ(publish(e, id, "public"), 200);
+    ASSERT_EQ(reqf(e, "POST", e->player, "{\"reason\":\"offensive\"}", "items/%lld/reports", id, 0),
+              201);
+    *report = at_int(e->r.body, "id");
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(e, id, "public"), 202);
+    *listing = at_int(e->r.body, "queue_entry");
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    return id;
+}
+
+static bool has_id(const char *body, i64 id) {
+    char needle[48];
+    snprintf(needle, sizeof needle, "\"id\":%lld,", (long long)id);
+    return strstr(body, needle) != NULL;
+}
+
+TEST(backend_content, withdraw_is_owner_or_admin_only) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64];
+    i64 report = 0, listing = 0;
+    const i64 id = held_item(&e, &report, &listing);
+    /* Other players, a moderator without admin, no token, another tenant and a bad id fail. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/withdraw", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, NULL, "items/%lld/withdraw", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", NULL, NULL, "items/%lld/withdraw", id, 0), 401);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", 999999, 0), 404);
+    char tok[512], path[128];
+    ASSERT_EQ(sign_in(&e, "beta", &e.owner_dev, tok, NULL), 200);
+    snprintf(path, sizeof path, "/v1/beta/items/%lld/withdraw", (long long)id);
+    ASSERT_TRUE(at_request(e.srv, "POST", path, tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "pending_review");
+    /* The owner withdraws: private, not listed, the listing entry resolved "withdrawn". */
+    ASSERT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "private");
+    EXPECT_FALSE(listed(&e, id));
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", id, 0), 404);
+    ASSERT_EQ(req(&e, "GET", "moderation/queue?status=resolved", e.mod, NULL), 200);
+    EXPECT_TRUE(has_id(e.r.body, listing));
+    EXPECT_TRUE(strstr(e.r.body, "\"withdrawn\"") != NULL);
+    /* The player's report stays open: a withdraw cannot clear reports. */
+    ASSERT_EQ(req(&e, "GET", "moderation/queue", e.mod, NULL), 200);
+    EXPECT_TRUE(has_id(e.r.body, report));
+    EXPECT_FALSE(has_id(e.r.body, listing));
+    EXPECT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"ok\"}", "moderation/queue/%lld/approve", listing, 0),
+        409);
+    EXPECT_STREQ(code_of(&e.r, code), "already_resolved");
+    EXPECT_FALSE(listed(&e, id));
+    /* Audited with actor and owner. */
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "withdraw");
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.owner_acc);
+    EXPECT_STREQ(at_str(e.r.body, "target_kind", buf, sizeof buf), "item");
+    EXPECT_EQ(at_int(e.r.body, "target"), id);
+    EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc);
+    /* Not idempotent: a second withdraw, a draft, a public and a taken-down item are 409. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_pending_review");
+    const i64 draft = make_item(&e, k_three, 0);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", draft, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_pending_review");
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_pending_review");
+    ASSERT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"rule 4\"}", "moderation/items/%lld/takedown", id, 0),
+        200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_pending_review");
+    env_close(&e);
+}
+
+TEST(backend_content, admin_withdraw_notifies_owner) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    i64 report = 0, listing = 0;
+    const i64 id = held_item(&e, &report, &listing);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", e.player_acc, DE_BACKEND_ROLE_ADMIN),
+              DE_OK);
+    ASSERT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/withdraw", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "private");
+    EXPECT_TRUE(strstr(e.r.body, "share_code") == NULL); /* an admin is not the owner */
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "withdrawn");
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "withdraw");
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.player_acc);
+    EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc);
+    env_close(&e);
+}
+
+static int get_shared(env *e, const char *what, i64 id, const char *share) {
+    char path[192];
+    snprintf(path, sizeof path, "items/%lld%s?share=%s", (long long)id, what, share);
+    return req(e, "GET", path, e->player, NULL);
+}
+
+TEST(backend_content, share_code_rotation_is_owner_only_and_revokes) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64], old_code[48], new_code[48];
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "link_shared"), 200);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    at_str(e.r.body, "share_code", old_code, sizeof old_code);
+    ASSERT_EQ(get_shared(&e, "", id, old_code), 200);
+    /* Another player, a moderator, an admin who is not the owner, no token, another tenant and a
+     * bad id are refused; the old code still works after each. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/share-code/rotate", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, NULL, "items/%lld/share-code/rotate", id, 0), 403);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", e.mod_acc, DE_BACKEND_ROLE_ADMIN),
+              DE_OK);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, NULL, "items/%lld/share-code/rotate", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", NULL, NULL, "items/%lld/share-code/rotate", id, 0), 401);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", 999999, 0), 404);
+    char tok[512], path[128];
+    ASSERT_EQ(sign_in(&e, "beta", &e.owner_dev, tok, NULL), 200);
+    snprintf(path, sizeof path, "/v1/beta/items/%lld/share-code/rotate", (long long)id);
+    ASSERT_TRUE(at_request(e.srv, "POST", path, tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    ASSERT_EQ(get_shared(&e, "", id, old_code), 200);
+    /* The owner rotates: a new code, the old one stops resolving at once, state unchanged. */
+    ASSERT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 200);
+    at_str(e.r.body, "share_code", new_code, sizeof new_code);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "link_shared");
+    EXPECT_EQ(strlen(new_code), 22u);
+    EXPECT_TRUE(strcmp(new_code, old_code) != 0);
+    EXPECT_EQ(get_shared(&e, "", id, old_code), 404);
+    EXPECT_STREQ(code_of(&e.r, code), "item_not_found");
+    EXPECT_EQ(get_shared(&e, "/versions/latest", id, old_code), 404);
+    EXPECT_EQ(get_shared(&e, "", id, new_code), 200);
+    EXPECT_EQ(get_shared(&e, "/versions/latest", id, new_code), 200);
+    /* Audited with the owner, and neither code is written to the audit. */
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "rotate_share_code");
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.owner_acc);
+    EXPECT_EQ(at_int(e.r.body, "target"), id);
+    EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc);
+    EXPECT_TRUE(strstr(e.r.body, old_code) == NULL);
+    EXPECT_TRUE(strstr(e.r.body, new_code) == NULL);
+    env_close(&e);
+}
+
+TEST(backend_content, rotated_share_codes_are_random_and_unique) {
+    env e;
+    env_open(&e);
+    enum { N = 32 };
+    static char codes[N + 1][48];
+    const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    at_str(e.r.body, "share_code", codes[0], sizeof codes[0]);
+    for (u32 i = 1; i <= N; ++i) {
+        ASSERT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 200);
+        at_str(e.r.body, "share_code", codes[i], sizeof codes[i]);
+        ASSERT_EQ(strlen(codes[i]), 22u); /* 128 random bits, base64url */
+        for (const char *p = codes[i]; *p; ++p)
+            EXPECT_TRUE((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                        (*p >= '0' && *p <= '9') || *p == '-' || *p == '_');
+        for (u32 j = 0; j < i; ++j)
+            EXPECT_TRUE(strcmp(codes[i], codes[j]) != 0);
+    }
+    /* Another item's code is unrelated to this one's. */
+    const i64 other = make_item(&e, k_three, 1);
+    char other_code[48];
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", other, 0), 200);
+    at_str(e.r.body, "share_code", other_code, sizeof other_code);
+    for (u32 j = 0; j <= N; ++j)
+        EXPECT_TRUE(strcmp(other_code, codes[j]) != 0);
+    env_close(&e);
+}
