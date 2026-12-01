@@ -141,3 +141,13 @@ if(TARGET de_input)
         target_include_directories(test_input_touch PRIVATE "${DE_ROOT_DIR}/src")
     endif()
 endif()
+
+# DENG-1238: the public injection API (de_input_inject_*), with the same frame semantics as
+# platform events. The equivalence test reads the internal frame event list, so src/ is on the
+# include path.
+if(TARGET de_input)
+    de_add_test(NAME input_inject_public SOURCES test_inject_public.c LIBS de_input de_test_support)
+    if(TARGET test_input_inject_public)
+        target_include_directories(test_input_inject_public PRIVATE "${DE_ROOT_DIR}/src")
+    endif()
+endif()

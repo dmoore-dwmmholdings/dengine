@@ -1612,5 +1612,51 @@ DE_API bool de_action_held_p(const de_input *in, de_action a, u32 player);
 DE_API f32 de_action_value_p(const de_input *in, de_action a, u32 player);
 DE_API de_vec2 de_action_value2_p(const de_input *in, de_action a, u32 player);
 
+/* ---------- Event injection (DENG-1238) ----------
+ * For tests, replays and offscreen or headless drivers that have no platform events. Each call
+ * queues one raw event with the same effect as the platform's event of that kind. Queued events
+ * are applied by the next de_input_begin_frame(), in call order and before the platform's own
+ * events of that frame, so edges (pressed, released), deltas, text and the frame event list behave
+ * exactly as for real input: an event injected after a begin_frame becomes visible after the next
+ * one, and a down and an up in the same frame give both edges. Nothing is applied at the call.
+ * The queue holds 256 events; further events are dropped and counted (de_input_injected_dropped()).
+ * Every call returns without effect for a NULL `in`. Main thread only; allocates nothing. The
+ * event time is de_time_now_ns() (de_input_inject_raw() keeps a non-zero `time_ns`). */
+
+/** Queues `ev` as given (any kind, including DE_RAW_TOUCH and DE_RAW_PAD_SENSOR). A zero
+ * `time_ns` is replaced by de_time_now_ns(). Does nothing for a NULL `ev`. */
+DE_API void de_input_inject_raw(de_input *in, const de_raw_input_event *ev);
+/** A key going down (`down`), up, or auto-repeating (`down` and `repeat`). `mods` is a
+ * de_key_mod bit set. */
+DE_API void de_input_inject_key(de_input *in, de_key key, bool down, bool repeat, u16 mods);
+/** Committed text (UTF-8). Text over 31 bytes is split between code points into several
+ * events. NULL or empty text does nothing. */
+DE_API void de_input_inject_text(de_input *in, const char *utf8);
+/** The pointer moved to (`x`, `y`) in window logical points, by (`dx`, `dy`) since the last
+ * move. */
+DE_API void de_input_inject_mouse_move(de_input *in, f32 x, f32 y, f32 dx, f32 dy);
+/** A mouse button down or up at (`x`, `y`). `clicks` is 1 for a single click, 2 for a double
+ * click; 0 is taken as 1. */
+DE_API void de_input_inject_mouse_button(de_input *in, de_mouse_button button, bool down, f32 x,
+                                         f32 y, u8 clicks);
+/** A wheel scroll of (`dx`, `dy`) notches (+dy up) with the pointer at (`x`, `y`). */
+DE_API void de_input_inject_mouse_wheel(de_input *in, f32 dx, f32 dy, f32 x, f32 y);
+/** Connects gamepad `device` (an instance id, not 0) with the given family, platform caps
+ * (de_platform_pad_cap flags) and name (NULL: empty; cut to fit). The pad appears in the next
+ * de_input_begin_frame(), with the metadata given here instead of asking the platform. */
+DE_API void de_input_inject_pad_connect(de_input *in, u32 device, de_platform_pad_type type,
+                                        u32 platform_caps, const char *name);
+/** Disconnects gamepad `device`; its handle is invalid from the next begin_frame. */
+DE_API void de_input_inject_pad_disconnect(de_input *in, u32 device);
+/** A button of pad `device` going down or up. The pad must be connected by the time the event
+ * is applied (inject_pad_connect first, in the same frame or earlier). */
+DE_API void de_input_inject_pad_button(de_input *in, u32 device, de_pad_button button, bool down);
+/** A raw axis value of pad `device`, in the platform convention: sticks in [-1, 1] with +y down
+ * (the engine flips +y to up when it applies the event, as for a real device; no dead zone is
+ * applied), triggers in [0, 1]. Values are clamped. */
+DE_API void de_input_inject_pad_axis(de_input *in, u32 device, de_pad_axis axis, f32 value);
+/** Injected events dropped because the queue was full, since `in` was created. 0 for NULL. */
+DE_API u64 de_input_injected_dropped(const de_input *in);
+
 DE_EXTERN_C_END
 #endif

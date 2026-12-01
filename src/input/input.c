@@ -467,3 +467,130 @@ void de__input_inject_pad_info(de_input *in, const de_platform_pad_info *info) {
     if (in->inject_pad_info_count < DE_INPUT_MAX_PADS)
         in->inject_pad_info[in->inject_pad_info_count++] = *info;
 }
+
+/* ---------- Public injection (DENG-1238) ----------
+ * Typed wrappers around de__input_inject(): same queue, same frame semantics as the tests'
+ * helpers, and as platform events (applied at the next begin_frame, before the platform's). */
+
+static de__input_event inject_event(de_raw_input_kind kind) {
+    de__input_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = kind;
+    ev.time_ns = de_time_now_ns();
+    return ev;
+}
+
+void de_input_inject_raw(de_input *in, const de_raw_input_event *ev) {
+    if (in == NULL || ev == NULL)
+        return;
+    de__input_event copy = *ev;
+    if (copy.time_ns == 0)
+        copy.time_ns = de_time_now_ns();
+    de__input_inject(in, &copy);
+}
+
+void de_input_inject_key(de_input *in, de_key key, bool down, bool repeat, u16 mods) {
+    de__input_event ev = inject_event(DE_RAW_KEY);
+    ev.key.code = (u16)key;
+    ev.key.mods = mods;
+    ev.key.down = down;
+    ev.key.repeat = down && repeat;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_text(de_input *in, const char *utf8) {
+    if (in == NULL || utf8 == NULL)
+        return;
+    const size_t cap = sizeof(((de_raw_text *)0)->utf8) - 1;
+    size_t left = strlen(utf8);
+    while (left > 0) {
+        size_t n = left < cap ? left : cap;
+        if (n < left) /* cut at a code point boundary (not on a UTF-8 continuation byte) */
+            while (n > 0 && ((unsigned char)utf8[n] & 0xC0u) == 0x80u)
+                --n;
+        if (n == 0)
+            break; /* malformed: a code point longer than the event */
+        de__input_event ev = inject_event(DE_RAW_TEXT);
+        memcpy(ev.text.utf8, utf8, n);
+        de__input_inject(in, &ev);
+        utf8 += n;
+        left -= n;
+    }
+}
+
+void de_input_inject_mouse_move(de_input *in, f32 x, f32 y, f32 dx, f32 dy) {
+    de__input_event ev = inject_event(DE_RAW_MOUSE_MOVE);
+    ev.mouse_move.x = x;
+    ev.mouse_move.y = y;
+    ev.mouse_move.dx = dx;
+    ev.mouse_move.dy = dy;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_mouse_button(de_input *in, de_mouse_button button, bool down, f32 x, f32 y,
+                                  u8 clicks) {
+    de__input_event ev = inject_event(DE_RAW_MOUSE_BUTTON);
+    ev.mouse_button.x = x;
+    ev.mouse_button.y = y;
+    ev.mouse_button.button = (u8)button;
+    ev.mouse_button.down = down;
+    ev.mouse_button.clicks = clicks == 0 ? 1 : clicks;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_mouse_wheel(de_input *in, f32 dx, f32 dy, f32 x, f32 y) {
+    de__input_event ev = inject_event(DE_RAW_MOUSE_WHEEL);
+    ev.mouse_wheel.dx = dx;
+    ev.mouse_wheel.dy = dy;
+    ev.mouse_wheel.x = x;
+    ev.mouse_wheel.y = y;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_pad_connect(de_input *in, u32 device, de_platform_pad_type type,
+                                 u32 platform_caps, const char *name) {
+    if (in == NULL || device == 0)
+        return;
+    de_platform_pad_info info;
+    memset(&info, 0, sizeof info);
+    info.id = device;
+    info.type = type;
+    info.caps = platform_caps;
+    info.player_index = -1;
+    if (name != NULL) {
+        size_t n = strlen(name);
+        if (n >= sizeof info.name)
+            n = sizeof info.name - 1;
+        memcpy(info.name, name, n);
+    }
+    de__input_inject_pad_info(in, &info);
+    de__input_event ev = inject_event(DE_RAW_PAD_ADDED);
+    ev.device = device;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_pad_disconnect(de_input *in, u32 device) {
+    de__input_event ev = inject_event(DE_RAW_PAD_REMOVED);
+    ev.device = device;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_pad_button(de_input *in, u32 device, de_pad_button button, bool down) {
+    de__input_event ev = inject_event(DE_RAW_PAD_BUTTON);
+    ev.device = device;
+    ev.pad_button.button = (u8)button;
+    ev.pad_button.down = down;
+    de__input_inject(in, &ev);
+}
+
+void de_input_inject_pad_axis(de_input *in, u32 device, de_pad_axis axis, f32 value) {
+    de__input_event ev = inject_event(DE_RAW_PAD_AXIS);
+    ev.device = device;
+    ev.pad_axis.axis = (u8)axis;
+    ev.pad_axis.value = value;
+    de__input_inject(in, &ev);
+}
+
+u64 de_input_injected_dropped(const de_input *in) {
+    return in != NULL ? in->inject_dropped : 0;
+}
