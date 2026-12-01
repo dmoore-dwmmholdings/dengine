@@ -249,6 +249,7 @@ void de__mtl_cmd_barriers(de_gpu_cmd *c, const de_gpu_barrier *b, u32 count) {
 void de__mtl_cmd_finish(de_gpu_cmd *c) {
     mtl_cmd *mc = (mtl_cmd *)de__gpu_cmd_payload(c);
     mtl_device *m = de__mtl_dev(c->device);
+    de__mtl_query_finish(c); /* DENG-1171: timestamps still unplaced */
     /* The first encoder waits for the previous queue fence. With exactly one
      * compute encoder, every command is already ordered before its final update;
      * no separate blit encoder is needed to join earlier, independent encoders. */

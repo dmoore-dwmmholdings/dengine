@@ -5,13 +5,28 @@
  * values. Counter values count nanoseconds on Apple GPUs (caps.timestamp_frequency is 1 GHz,
  * DENG-288), in the clock of sampleTimestamps:gpuTimestamp:.
  *
- * Timestamps. Apple GPUs sample counters only at stage boundaries (encoder start and end), not
- * between commands. de_gpu_cmd_timestamp therefore ends the open encoder and records a blit
- * encoder of its own with startOfEncoderSampleIndex = the query and one tiny fill (an encoder
- * needs a command to run and so to be sampled). Barriers on both sides (mtl_barriers.m's fence
- * epochs, with no resource) make it wait for every earlier encoder of the list and every later
- * encoder wait for it, so the time is when the earlier work finished and later work does not
- * overlap it.
+ * Timestamps (DENG-1171). Apple GPUs sample counters only at stage boundaries (encoder start and
+ * end), not between commands, and an encoder's samples are fixed by its pass descriptor when it
+ * is made. de_gpu_cmd_timestamp therefore ends the open encoder (so the work before and after it
+ * is in different encoders) and records where the time is, placed once the next encoder or the
+ * next timestamp of the list shows which applies:
+ *   - an encoder follows before the next timestamp: the START of that encoder (a pass's begin);
+ *   - else an encoder of the list precedes it: the END of that encoder (a pass's end). Every
+ *     encoder after timestamp T ends in sample count + T, so the last of them leaves its end
+ *     there (an encoder group; a later encoder of the group overwrites an earlier one's end);
+ *   - else (no encoder in the list before it, none until the next timestamp): the start of the
+ *     list's first encoder, like the timestamps before it with nothing between them.
+ * A timestamp that is still unplaced when the list ends or resolves, or whose end sample does
+ * not exist (heaps over DE__MTL_MAX_QUERIES / 2 queries have no end samples for the upper half),
+ * is a small blit encoder of its own as before DENG-1171: startOfEncoderSampleIndex = the query,
+ * one tiny fill (an encoder needs a command to run and so to be sampled), and barriers on both
+ * sides (mtl_barriers.m's fence epochs, with no resource). The heap's `src` array (in its staging
+ * buffer) maps each query to its sample; the resolve reads the samples through it. Timestamps add
+ * no barriers: passes of one list keep their own dependencies and may overlap, so a pass's time is
+ * from its first encoder's start to its last encoder's end. That takes away most of the
+ * r.rg_gpu_timers cost of DENG-1167 (per pass two blit encoders and two full barriers: 1.2 ms of
+ * a 9 ms frame on the table bench); what remains (about 0.6 ms there) is the GPU waiting for the
+ * CPU resolve below.
  *
  * Resolve. GPU-side resolveCounters: writes zeros on Apple GPUs, so the samples are resolved on
  * the CPU (resolveCounterRange:) while the list waits: the command buffer signals the list's
@@ -61,6 +76,10 @@
 
 /* Bytes after the resolved values that timestamp encoders fill. */
 #define SCRATCH_BYTES 16u
+
+/* DENG-1171: no sample / an encoder end that was not sampled (mtl_cmd.ts_*, src). */
+#define TS_NONE      UINT32_MAX
+#define TS_UNSAMPLED (UINT32_MAX - 1u)
 
 /* TSan annotations for the hand-off through Metal's event path (see "Thread sanitizer"). */
 #if defined(__has_feature)
@@ -112,7 +131,9 @@ de_result de__mtl_query_heap_create(de_gpu_device *d, de__gpu_query_heap *h,
         MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
         sd.counterSet = set;
         sd.storageMode = MTLStorageModeShared; /* resolveCounterRange: reads it on the CPU */
-        sd.sampleCount = h->count;
+        /* DENG-1171: the queries' own samples, then encoder-group ends while they fit. */
+        const u32 phys = h->count <= DE__MTL_MAX_QUERIES / 2u ? h->count * 2u : DE__MTL_MAX_QUERIES;
+        sd.sampleCount = phys;
         if (h->name[0])
             sd.label = [NSString stringWithUTF8String:h->name];
         NSError *err = nil;
@@ -121,19 +142,23 @@ de_result de__mtl_query_heap_create(de_gpu_device *d, de__gpu_query_heap *h,
         if (samples == nil)
             return de__gpu_fail(d, DE_ERR_UNSUPPORTED,
                                 "%s(\"%s\"): metal: newCounterSampleBufferWithDescriptor (%u): %s",
-                                F, h->name, h->count,
+                                F, h->name, phys,
                                 err ? err.localizedDescription.UTF8String : "no reason given");
-        id<MTLBuffer> staging =
-            [dev newBufferWithLength:(NSUInteger)h->count * sizeof(u64) + SCRATCH_BYTES
-                             options:MTLResourceStorageModeShared |
-                                     MTLResourceHazardTrackingModeUntracked];
+        id<MTLBuffer> staging = [dev
+            newBufferWithLength:(NSUInteger)h->count * (sizeof(u64) + sizeof(u32)) + SCRATCH_BYTES
+                        options:MTLResourceStorageModeShared |
+                                MTLResourceHazardTrackingModeUntracked];
         if (staging == nil)
             return de__gpu_fail(d, DE_ERR_OUT_OF_MEMORY,
                                 "%s(\"%s\"): metal: staging buffer (%u timestamps)", F, h->name,
                                 h->count);
-        memset(staging.contents, 0xFF, staging.length); /* "never written" until resolved */
+        /* "never written" until resolved; src: TS_NONE (no sample) */
+        memset(staging.contents, 0xFF, staging.length);
         qh->samples = (void *)CFBridgingRetain(samples);
         qh->staging = (void *)CFBridgingRetain(staging);
+        qh->src = (u32 *)(void *)((u8 *)staging.contents + (size_t)h->count * sizeof(u64) +
+                                  SCRATCH_BYTES);
+        qh->phys = phys;
         de_atomic_init_u64(&qh->handoff, 0);
     }
     return DE_OK;
@@ -152,13 +177,17 @@ void de__mtl_query_heap_destroy(de_gpu_device *d, de__gpu_query_heap *h) {
     }
     qh->samples = NULL;
     qh->staging = NULL;
+    qh->src = NULL;
 }
 
 /* ---------- Timestamps ---------- */
 
-void de__mtl_cmd_timestamp(de_gpu_cmd *c, de__gpu_query_heap *h, u32 index) {
+/* The old timestamp (DENG-326): a blit encoder of its own whose start is query `index`, waited
+ * for by every later encoder and waiting for every earlier one. */
+static void blit_timestamp(de_gpu_cmd *c, de__gpu_query_heap *h, u32 index) {
     mtl_cmd *mc = cmd_payload(c);
     mtl_query_heap *qh = payload(h);
+    qh->src[index] = index;
     /* Everything recorded so far is waited for by the timestamp's encoder... */
     de__mtl_encoder_end(c);
     de__mtl_cmd_barriers(c, NULL, 0);
@@ -187,6 +216,91 @@ void de__mtl_cmd_timestamp(de_gpu_cmd *c, de__gpu_query_heap *h, u32 index) {
     de__mtl_encoder_end(c);
     /* ...and waits for it. */
     de__mtl_cmd_barriers(c, NULL, 0);
+    /* Its start is placed; a later timestamp with no encoder between takes its own blit too. */
+    mc->ts_last = TS_UNSAMPLED;
+}
+
+/* Places the newest timestamp when the next timestamp (or the end) shows no encoder follows it:
+ * at the end of the encoder before it, or with the ones that wait for the next encoder's start.
+ * `final`: the list ends or resolves; what still waits becomes a blit timestamp. */
+static void place_open(de_gpu_cmd *c, bool final) {
+    mtl_cmd *mc = cmd_payload(c);
+    de__gpu_query_heap *h = (de__gpu_query_heap *)mc->ts_heap;
+    if (!h)
+        return;
+    mtl_query_heap *qh = payload(h);
+    const u32 t = mc->ts_pend;
+    mc->ts_pend = TS_NONE;
+    if (t != TS_NONE) {
+        if (mc->ts_last == TS_UNSAMPLED) {
+            blit_timestamp(c, h, t);
+        } else if (mc->ts_last != TS_NONE) {
+            qh->src[t] = mc->ts_last;
+        } else {
+            if (mc->ts_wait == TS_NONE)
+                mc->ts_wait = t;
+            qh->src[t] = mc->ts_wait;
+        }
+    }
+    if (!final)
+        return;
+    if (mc->ts_wait != TS_NONE) {
+        const u32 w = mc->ts_wait;
+        mc->ts_wait = TS_NONE;
+        blit_timestamp(c, h, w);
+    }
+    mc->ts_heap = NULL;
+    /* Publishes `src` to the resolve blocks that read it (see "Hand-off"). */
+    (void)de_atomic_fetch_add_u64(&qh->handoff, 1u, DE_ATOMIC_ACQ_REL);
+    DE__MTL_TSAN_RELEASE(&qh->handoff);
+}
+
+void de__mtl_query_finish(de_gpu_cmd *c) {
+    place_open(c, true);
+}
+
+bool de__mtl_query_encoder_samples(de_gpu_cmd *c, void **buffer, u64 *start, u64 *end) {
+    mtl_cmd *mc = cmd_payload(c);
+    de__gpu_query_heap *h = (de__gpu_query_heap *)mc->ts_heap;
+    *buffer = NULL;
+    *start = *end = MTLCounterDontSample;
+    if (!h)
+        return false;
+    mtl_query_heap *qh = payload(h);
+    /* The newest timestamp, and the ones waiting before it, are this encoder's start. */
+    u32 s = mc->ts_wait;
+    if (mc->ts_pend != TS_NONE) {
+        if (s == TS_NONE)
+            s = mc->ts_pend;
+        qh->src[mc->ts_pend] = s;
+    }
+    if (s != TS_NONE)
+        qh->src[s] = s;
+    mc->ts_pend = mc->ts_wait = TS_NONE;
+    mc->ts_last = mc->ts_group != TS_NONE ? mc->ts_group : TS_UNSAMPLED;
+    if (s == TS_NONE && mc->ts_group == TS_NONE)
+        return false;
+    *buffer = qh->samples;
+    *start = s != TS_NONE ? (u64)s : (u64)MTLCounterDontSample;
+    *end = mc->ts_group != TS_NONE ? (u64)mc->ts_group : (u64)MTLCounterDontSample;
+    return true;
+}
+
+void de__mtl_cmd_timestamp(de_gpu_cmd *c, de__gpu_query_heap *h, u32 index) {
+    mtl_cmd *mc = cmd_payload(c);
+    mtl_query_heap *qh = payload(h);
+    if (mc->ts_heap != (void *)h) {
+        place_open(c, true); /* another heap's timestamps: placed as they are */
+        mc->ts_heap = h;
+        mc->ts_pend = mc->ts_wait = mc->ts_group = TS_NONE;
+        /* Encoders before the list's first timestamp have no end sample. */
+        mc->ts_last = mc->encoders > 0 ? TS_UNSAMPLED : TS_NONE;
+    }
+    /* The work before and after the timestamp go to different encoders. */
+    de__mtl_encoder_end(c);
+    place_open(c, false);
+    mc->ts_pend = index;
+    mc->ts_group = h->count + index < qh->phys ? h->count + index : TS_NONE;
 }
 
 /* ---------- Resolve ---------- */
@@ -212,6 +326,7 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
                                  de__gpu_buffer *dst, u64 dst_off) {
     mtl_cmd *mc = cmd_payload(c);
     mtl_query_heap *qh = payload(h);
+    de__mtl_query_finish(c); /* this list's timestamps are placed before they are read */
     de__mtl_encoder_end(c);
     de__mtl_cmd_barriers(c, NULL, 0);
     if (!mc->cb)
@@ -227,6 +342,7 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
         MTLSharedEventListener *listener = (__bridge MTLSharedEventListener *)mc->resolve_listener;
         id<MTLCounterSampleBuffer> samples = (__bridge id<MTLCounterSampleBuffer>)qh->samples;
         id<MTLBuffer> staging = (__bridge id<MTLBuffer>)qh->staging;
+        const u32 *src = qh->src;
         const u64 ready = mc->resolve_value + 1u, done = mc->resolve_value + 2u;
         mc->resolve_value = done;
 
@@ -240,14 +356,25 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
                         * sanitizer" (DENG-424). */
                        DE__MTL_TSAN_ACQUIRE(handoff);
                        (void)de_atomic_fetch_add_u64(handoff, 1u, DE_ATOMIC_ACQ_REL);
-                       NSData *data = [samples resolveCounterRange:NSMakeRange(first, count)];
-                       u8 *out = (u8 *)staging.contents + (size_t)first * sizeof(u64);
-                       const size_t want = (size_t)count * sizeof(u64);
-                       const size_t got = data ? data.length : 0;
-                       if (got)
-                           memcpy(out, data.bytes, got < want ? got : want);
-                       if (got < want) /* not written: "never written" */
-                           memset(out + got, 0xFF, want - got);
+                       /* DENG-1171: each query's sample (src), resolved as one range. */
+                       u32 lo = UINT32_MAX, hi = 0;
+                       for (u32 i = first; i < first + count; ++i)
+                           if (src[i] < TS_UNSAMPLED) {
+                               lo = src[i] < lo ? src[i] : lo;
+                               hi = src[i] > hi ? src[i] : hi;
+                           }
+                       NSData *data =
+                           lo <= hi ? [samples resolveCounterRange:NSMakeRange(lo, hi - lo + 1u)]
+                                    : nil;
+                       const u64 *in = data ? (const u64 *)data.bytes : NULL;
+                       const size_t got = data ? data.length / sizeof(u64) : 0;
+                       u64 *out = (u64 *)(void *)((u8 *)staging.contents) + first;
+                       for (u32 i = 0; i < count; ++i) {
+                           const u32 k = src[first + i];
+                           /* not written: "never written" */
+                           out[i] =
+                               k < TS_UNSAMPLED && (size_t)(k - lo) < got ? in[k - lo] : UINT64_MAX;
+                       }
                        /* Publishes the staging writes to the heap's next resolve. */
                        (void)de_atomic_fetch_add_u64(handoff, 1u, DE_ATOMIC_ACQ_REL);
                        e.signaledValue = done;

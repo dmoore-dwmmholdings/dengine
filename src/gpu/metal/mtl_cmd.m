@@ -126,6 +126,8 @@ de_result de__mtl_cmd_begin(de_gpu_cmd *c, const char *name) {
     mc->wait_stages = m->render_stages;
     mc->update_stages = m->render_stages;
     mc->encoders = 0;
+    mc->ts_heap = NULL; /* DENG-1171 */
+    mc->ts_pend = mc->ts_wait = mc->ts_group = mc->ts_last = UINT32_MAX;
     return DE_OK;
 }
 
@@ -142,14 +144,42 @@ void *de__mtl_cmd_encoder(de_gpu_cmd *c, de__mtl_encoder_kind kind) {
         return NULL;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mc->cb;
-        id<MTLCommandEncoder> enc =
-            kind == DE__MTL_ENC_ACCEL
-                ? (id<MTLCommandEncoder>)[cb accelerationStructureCommandEncoder]
-            : kind == DE__MTL_ENC_BLIT
-                ? (id<MTLCommandEncoder>)[cb blitCommandEncoder]
-                /* Concurrent: dispatches are ordered by barriers only, as everywhere else. */
-                : (id<MTLCommandEncoder>)[cb
-                      computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        /* DENG-1171: timestamps placed at this encoder's start and end (mtl_query.m). */
+        void *sb = NULL;
+        u64 start = 0, end = 0;
+        id<MTLCommandEncoder> enc = nil;
+        if (de__mtl_query_encoder_samples(c, &sb, &start, &end)) {
+            id<MTLCounterSampleBuffer> samples = (__bridge id<MTLCounterSampleBuffer>)sb;
+            if (kind == DE__MTL_ENC_ACCEL) {
+                MTLAccelerationStructurePassDescriptor *ap =
+                    [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+                ap.sampleBufferAttachments[0].sampleBuffer = samples;
+                ap.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)start;
+                ap.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)end;
+                enc = [cb accelerationStructureCommandEncoderWithDescriptor:ap];
+            } else if (kind == DE__MTL_ENC_BLIT) {
+                MTLBlitPassDescriptor *bp = [MTLBlitPassDescriptor blitPassDescriptor];
+                bp.sampleBufferAttachments[0].sampleBuffer = samples;
+                bp.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)start;
+                bp.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)end;
+                enc = [cb blitCommandEncoderWithDescriptor:bp];
+            } else {
+                MTLComputePassDescriptor *cp = [MTLComputePassDescriptor computePassDescriptor];
+                cp.dispatchType = MTLDispatchTypeConcurrent;
+                cp.sampleBufferAttachments[0].sampleBuffer = samples;
+                cp.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)start;
+                cp.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)end;
+                enc = [cb computeCommandEncoderWithDescriptor:cp];
+            }
+        } else {
+            enc = kind == DE__MTL_ENC_ACCEL
+                      ? (id<MTLCommandEncoder>)[cb accelerationStructureCommandEncoder]
+                  : kind == DE__MTL_ENC_BLIT
+                      ? (id<MTLCommandEncoder>)[cb blitCommandEncoder]
+                      /* Concurrent: dispatches are ordered by barriers only, as everywhere else. */
+                      : (id<MTLCommandEncoder>)[cb
+                            computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        }
         if (enc == nil) {
             de__gpu_fail(c->device, DE_ERR_DEVICE_LOST, "metal: \"%s\": no %s encoder", c->name,
                          kind == DE__MTL_ENC_ACCEL  ? "acceleration"
@@ -222,6 +252,17 @@ void de__mtl_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u3
                         deferred |= DE__MTL_STORE_STENCIL;
                 }
             }
+        }
+        /* DENG-1171: timestamps placed at this encoder's start and end (mtl_query.m). */
+        void *sb = NULL;
+        u64 start = 0, end = 0;
+        if (de__mtl_query_encoder_samples(c, &sb, &start, &end)) {
+            MTLRenderPassSampleBufferAttachmentDescriptor *sa = rp.sampleBufferAttachments[0];
+            sa.sampleBuffer = (__bridge id<MTLCounterSampleBuffer>)sb;
+            sa.startOfVertexSampleIndex = (NSUInteger)start;
+            sa.endOfVertexSampleIndex = MTLCounterDontSample;
+            sa.startOfFragmentSampleIndex = MTLCounterDontSample;
+            sa.endOfFragmentSampleIndex = (NSUInteger)end;
         }
         id<MTLRenderCommandEncoder> enc =
             [(__bridge id<MTLCommandBuffer>)mc->cb renderCommandEncoderWithDescriptor:rp];

@@ -344,6 +344,12 @@ typedef struct mtl_cmd {
     void *resolve_listener; /* MTLSharedEventListener, retained */
     void *accel_keep;       /* retained AS dependencies and storage objects named by residency */
     u64 resolve_value;      /* the last value used on resolve_event */
+    /* DENG-1171 (mtl_query.m): where this recording's timestamps go. NONE = UINT32_MAX. */
+    void *ts_heap; /* de__gpu_query_heap * of the timestamps being placed; NULL: none */
+    u32 ts_pend;   /* the newest timestamp, not placed yet: no encoder since it */
+    u32 ts_wait;   /* first of the timestamps that wait for the next encoder's start */
+    u32 ts_group;  /* sample new encoders end in (count + newest timestamp), NONE: none */
+    u32 ts_last;   /* sample the last encoder ended in; NONE: no encoder, UNSAMPLED: not kept */
 } mtl_cmd;
 
 typedef struct mtl_fence {
@@ -595,12 +601,14 @@ void de__mtl_archive_file_name(u64 registry_id, const char *device_name, const c
 /* ---------- DENG-326: timestamps, debug groups, labels, capture ----------
  *
  * Timestamps (mtl_query.m): Apple GPUs sample the timestamp counter set only at stage (encoder)
- * boundaries, so de_gpu_cmd_timestamp is a small blit encoder of its own whose start is sampled
- * into the heap's MTLCounterSampleBuffer, ordered after every earlier encoder and before every
- * later one (a full barrier). GPU-side resolveCounters: writes zeros on these GPUs (checked on an
- * M5 Pro), so a resolve signals an event, a listener resolves the samples on the CPU
- * (resolveCounterRange:) into the heap's staging buffer and signals back, and a blit copies them
- * into the destination: later commands of the list wait for it. */
+ * boundaries. DENG-1171: de_gpu_cmd_timestamp ends the open encoder and is placed on the encoders
+ * around it through the sample-buffer attachments of their pass descriptors: the start of the
+ * next encoder, or the end of the previous one (de__mtl_query_encoder_samples). Only a timestamp
+ * that has neither in its list is still a small blit encoder of its own with a full barrier
+ * (DENG-326). GPU-side resolveCounters: writes zeros on these GPUs (checked on an M5 Pro), so a
+ * resolve signals an event, a listener resolves the samples on the CPU (resolveCounterRange:)
+ * into the heap's staging buffer and signals back, and a blit copies them into the destination:
+ * later commands of the list wait for it. */
 
 /** Most timestamps in one heap: a counter sample buffer holds 32 KiB of 8-byte samples. */
 #define DE__MTL_MAX_QUERIES 4096u
@@ -608,7 +616,9 @@ void de__mtl_archive_file_name(u64 registry_id, const char *device_name, const c
 typedef struct mtl_query_heap {
     void *samples; /* id<MTLCounterSampleBuffer>, shared storage, retained */
     void *staging; /* id<MTLBuffer>, shared: count resolved u64, then 16 bytes the timestamp
-                      encoders fill (their one command) */
+                      encoders fill (their one command), then `src` */
+    u32 *src;      /* DENG-1171: per query, the sample that holds its time (in staging) */
+    u32 phys;      /* samples in `samples`: [0, count) starts, [count, phys) encoder ends */
     /* DENG-419: the hand-off between the threads that record resolves and the listener blocks
      * that run them (mtl_query.m). Only ever changed by acq_rel read-modify-writes. */
     de_atomic_u64 handoff;
@@ -625,6 +635,12 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
 bool de__mtl_queue_timestamp_now(de_gpu_device *d, de_gpu_queue q, u64 *ticks);
 /** Releases a list's resolve event and listener (cmd_fini). */
 void de__mtl_query_cmd_fini(de_gpu_cmd *c);
+/** DENG-1171: just before an encoder of list `c` is made. False when it samples nothing; else
+ * the counter sample buffer (id<MTLCounterSampleBuffer>, not retained) and the sample indices to
+ * attach at its start and its end (MTLCounterDontSample for none). */
+bool de__mtl_query_encoder_samples(de_gpu_cmd *c, void **buffer, u64 *start, u64 *end);
+/** DENG-1171: places the list's timestamps still open (cmd_finish, before a resolve). */
+void de__mtl_query_finish(de_gpu_cmd *c);
 
 /* mtl_debug.m */
 /** Debug groups: on the open render encoder inside a render pass, else on the command buffer

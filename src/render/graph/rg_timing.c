@@ -14,10 +14,12 @@
  * later. The newest completed frame is published (de__rg_timings): copies of its names and times
  * that stay valid until the next publish.
  *
- * Metal (DENG-326): a timestamp is a small blit encoder of its own and a full barrier. The
- * timestamps of a pass sit outside its barrier lists (begin before PRE, end after POST), so the
- * plan's barriers are unchanged; what timing costs on Metal is that passes of one list no longer
- * overlap. r.rg_gpu_timers 0 turns the timers off (no queries, no resolve; times read 0).
+ * Metal (DENG-326, DENG-1171): a pass's begin is sampled at the start of its first encoder and its
+ * end at the end of its last encoder (mtl_query.m); timestamps add no barriers, so the plan's
+ * barriers are unchanged and passes of one list overlap as they do without timers. What timing
+ * still costs on Metal is the CPU resolve that the frame's last list waits for (the timestamps
+ * end the pass's encoders, but its markers do that already). r.rg_gpu_timers 0 turns the timers
+ * off (no queries, no resolve; times read 0).
  *
  * Heaps and buffers grow to the largest graph seen (rounded up to a power of two, at least 64
  * queries, at most DE__RG_MAX_QUERIES; passes past that are not timed). Nothing allocates once
@@ -129,8 +131,7 @@ static bool timers_on(de_rg *g, de__rg_exec *x) {
         x->timers_cvar = de_cvar_register(&(de_cvar_desc){
             .name = "r.rg_gpu_timers",
             .help = "Per-pass GPU timers of the render graph (de_render_stats.pass_gpu_ms). On "
-                    "Metal every timestamp is a full barrier, so passes of one command list stop "
-                    "overlapping while timers are on",
+                    "Metal the frame's last command list waits for a CPU resolve of the times",
             .type = DE_CVAR_BOOL,
             .default_number = 1,
         });
@@ -207,10 +208,10 @@ static void publish(de_rg *g, de__rg_exec *x, de__rg_tslot *ts) {
     x->pub.gpu_begin_ms = x->pub.gpu_end_ms = 0.0;
     if (x->pub.gpu_ms > 0.0f) {
         const u64 *t = ticks[DE__RG_HEAP_MAIN];
-        x->pub.gpu_begin_ms = de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS,
-                                                     t[DE__RG_QUERY_FRAME_BEGIN]);
-        x->pub.gpu_end_ms = de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS,
-                                                   t[DE__RG_QUERY_FRAME_BEGIN + 1u]);
+        x->pub.gpu_begin_ms =
+            de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS, t[DE__RG_QUERY_FRAME_BEGIN]);
+        x->pub.gpu_end_ms =
+            de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS, t[DE__RG_QUERY_FRAME_BEGIN + 1u]);
     }
     DE_PROFILE_PLOT("render.rg.gpu_ms", x->pub.gpu_ms);
 }

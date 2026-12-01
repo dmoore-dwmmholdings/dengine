@@ -600,9 +600,13 @@ DE_API void de_gpu_cmd_dispatch_mesh(de_gpu_cmd *c, u32 x, u32 y, u32 z);
  *   - Vulkan: vkCmdWriteTimestamp2 at ALL_COMMANDS (the query is reset just before).
  *   - D3D12: EndQuery on a TIMESTAMP (copy queue: COPY_QUEUE_TIMESTAMP) heap.
  *   - Metal: Apple GPUs sample time only at encoder (stage) boundaries, so a timestamp ends the
- *     open encoder and becomes a small blit encoder of its own that samples at its start. It
- *     waits for every earlier encoder of the list and every later encoder waits for it: a
- *     timestamp is also a full barrier on Metal.
+ *     open encoder and is sampled at a boundary next to it (DENG-1171): the start of the next
+ *     encoder when one follows before the next timestamp, else the end of the encoder before it
+ *     (the last of the encoders after the previous timestamp). Only when the list has no such
+ *     encoder is it a small blit encoder of its own with full barriers on both sides. Timestamps
+ *     add no barriers otherwise: encoders with no barrier between them may overlap, so a time
+ *     taken at one encoder's end can be later than the next encoder's start, and monotonic order
+ *     holds only across a barrier.
  */
 DE_API void de_gpu_cmd_timestamp(de_gpu_cmd *c, de_gpu_query_heap h, u32 index);
 /**
