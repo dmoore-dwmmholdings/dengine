@@ -128,3 +128,9 @@ if(TARGET de_audio)
     de_add_test(NAME audio_session SOURCES test_session.c LIBS de_audio TIMEOUT 60)
     target_include_directories(test_audio_session PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-1223: the mixer asset (*.mixer.toml) parser.
+if(TARGET de_audio)
+    de_add_test(NAME audio_mixer_asset SOURCES test_mixer_asset.c LIBS de_audio)
+    target_include_directories(test_audio_mixer_asset PRIVATE "${DE_ROOT_DIR}/src")
+endif()

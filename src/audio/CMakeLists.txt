@@ -133,3 +133,12 @@ if(TARGET de_audio AND IOS)
     set_property(TARGET de_audio APPEND PROPERTY DE_MODULE_LIBS "-framework AudioToolbox"
         "-framework AVFoundation" "-framework Foundation")
 endif()
+
+# DENG-1223: the mixer asset (*.mixer.toml, DIDE's format) and the editor's live mixer helpers
+# (bus re-parent and post-fader meters are in bus.c). Parses through core's tomlc17 entry point
+# (core/de_toml_internal.h), like src/input; recorded in DE_MODULE_LIBS for the aggregate.
+if(TARGET de_audio)
+    target_sources(de_audio PRIVATE mixer_asset.c audio_mixer.h)
+    target_link_libraries(de_audio PRIVATE de_tp_tomlc17)
+    set_property(TARGET de_audio APPEND PROPERTY DE_MODULE_LIBS de_tp_tomlc17)
+endif()

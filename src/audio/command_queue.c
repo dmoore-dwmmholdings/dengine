@@ -170,6 +170,7 @@ void de__audio_cmd_apply(de_audio *a, const de__audio_cmd *cmd, u64 sample) {
     case DE__ACMD_BUS_CREATE:
     case DE__ACMD_BUS_VOLUME:
     case DE__ACMD_BUS_MUTE:
+    case DE__ACMD_BUS_PARENT: /* DENG-1223 */
         de__bus_on_control(a, cmd);
         break;
     default:

@@ -213,6 +213,7 @@ static void h_preview_stop(de__editor *ed, const de_ep_request *req, de_ep_arena
 
 void de__ed_audio_register(de__editor *ed) {
     memset(&g_au, 0, sizeof g_au);
+    de__ed_audio_mixer_register(ed); /* DENG-1223: audio.mixer needs only the mixer */
     if (!au_available(ed))
         return; /* no mixer: the capability is not offered and its methods answer unsupported */
     de__ed_add_capability(ed, AU_CAP);

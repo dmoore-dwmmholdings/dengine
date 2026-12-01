@@ -79,6 +79,7 @@ typedef enum de__audio_cmd_op {
     DE__ACMD_BUS_CREATE,
     DE__ACMD_BUS_VOLUME,
     DE__ACMD_BUS_MUTE,
+    DE__ACMD_BUS_PARENT, /* DENG-1223: u.param.parent; the editor's mixer re-parents buses */
     DE__ACMD_OP_COUNT_
 } de__audio_cmd_op;
 
@@ -137,6 +138,10 @@ typedef struct de__audio_bus {
     bool active, mute;
     char name[64];
     de__audio_ramp gain;
+    /* DENG-1223: post-fader meter of the last blocks, written by the mixer and taken (reset) by
+     * de__audio_bus_meter_take. Peak and sum of squares are f32 bits; `meter_samples` counts the
+     * channel samples in the sum. */
+    de_atomic_u32 meter_peak, meter_sumsq, meter_samples;
 } de__audio_bus;
 typedef struct de__voice_reservation {
     de_atomic_u32 priority, busy;
@@ -279,6 +284,11 @@ struct de_audio {
 
     de__audio_devmgr dev;
     /* DENG-312 appends the bus tree here; S26 appends listener, spatial and virtual voices. */
+
+    /* DENG-1223: bus mix order (audio thread), children before parents. Re-parenting breaks the
+     * "parents have lower ids" rule, so the order is computed from depth. 0 = recompute. */
+    u8 bus_order[64];
+    u32 bus_order_count;
 };
 
 #if defined(_MSC_VER) && !defined(__clang__)
