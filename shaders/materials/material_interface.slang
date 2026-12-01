@@ -213,10 +213,16 @@ public float4 de_material_sample(TextureLodInfo lod, VertexAttribs v, uint textu
 {
     if (texture == DE_BINDLESS_INVALID)
         return fallback;
-    uint s = set != 0u ? 1u : 0u;
+    // DENG-1216: select the UV set, never index v.uv / lod.dx / lod.dy with it. A runtime array
+    // index puts VertexAttribs and TextureLodInfo in thread memory on Metal: the vis resolve
+    // spent about 2 ms (3.2 -> 1.2 ms, bench_table_frame scale 1) on it. The same values.
+    bool one = set != 0u;
+    float2 uv = one ? v.uv[1] : v.uv[0];
+    float2 dx = one ? lod.dx[1] : lod.dx[0];
+    float2 dy = one ? lod.dy[1] : lod.dy[0];
     if (lod.record)
-        de_feedback_record(lod.feedback, lod.feedback_capacity, texture, lod.dx[s], lod.dy[s]);
-    return de_tex2d(texture).SampleGrad(de_sampler(lod.sampler), v.uv[s], lod.dx[s], lod.dy[s]);
+        de_feedback_record(lod.feedback, lod.feedback_capacity, texture, dx, dy);
+    return de_tex2d(texture).SampleGrad(de_sampler(lod.sampler), uv, dx, dy);
 }
 
 /// The shading frame of `s`: its tangent when it has one, else one built from the normal.

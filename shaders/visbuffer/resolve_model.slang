@@ -149,7 +149,8 @@ public float4 de_resolve_sample(DeGpuMaterial m, uint s, VertexAttribs v, Textur
     uint t = de_resolve_texture(m, s, set);
     if(t!=DE_BINDLESS_INVALID && (m.textures[s>>2][s&3]&DE_GPU_MATERIAL_TEXTURE_POINT)!=0) {
         uint w,h;de_tex2d(t).GetDimensions(w,h);
-        int2 pixel=clamp(int2(floor(v.uv[set]*float2(w,h))),int2(0),int2(w,h)-1);
+        float2 uv = set != 0u ? v.uv[1] : v.uv[0]; // DENG-1216: no runtime array index
+        int2 pixel=clamp(int2(floor(uv*float2(w,h))),int2(0),int2(w,h)-1);
         return de_tex2d(t).Load(int3(pixel,0));
     }
     return de_material_sample(lod, v, t, set, fallback);
@@ -168,8 +169,9 @@ public void de_resolve_feedback(DeGpuMaterial m, uint s, VertexAttribs v, Textur
     if (!lod.record || t == DE_BINDLESS_INVALID ||
         (m.textures[s >> 2][s & 3] & DE_GPU_MATERIAL_TEXTURE_POINT) != 0)
         return;
-    uint i = set != 0u ? 1u : 0u;
-    de_feedback_record(lod.feedback, lod.feedback_capacity, t, lod.dx[i], lod.dy[i]);
+    bool one = set != 0u; // DENG-1216: select, no runtime array index (de_material_sample)
+    de_feedback_record(lod.feedback, lod.feedback_capacity, t, one ? lod.dx[1] : lod.dx[0],
+                       one ? lod.dy[1] : lod.dy[0]);
 }
 
 /// The vertex data of resolve point `r` seen from `eye`; `time` is the view's frame time.
@@ -237,9 +239,21 @@ public void de_resolve_tiles<M : IMaterialModel>(uint3 group, uint t, ResolvePar
         lod.sampler = pc.sampler;
         lod.feedback = pc.feedback;
         lod.feedback_capacity = pc.feedback_capacity;
-        lod.record = i == record_pixel;
         DeGpuMaterial m = de_resolve_material_raw(de_resolve_material(r), sc);
-        SurfaceData s = M.resolve_gbuffer(M.load_params(m), v, lod);
+        M.Params params = M.load_params(m);
+        // DENG-1216: the tile's record pixel records its texture feedback in a call of its own,
+        // whose surface is unused: its samples are dead code, its feedback writes stay. The
+        // main call runs with `record` false, so no feedback code is in the hot material path
+        // (0.19 ms of vis.resolve, bench_table_frame scale 1). The same model, point and
+        // footprint, so the streamer sees the same mips.
+        if (i == record_pixel)
+        {
+            TextureLodInfo rec = lod;
+            rec.record = true;
+            M.resolve_gbuffer(params, v, rec);
+        }
+        lod.record = false;
+        SurfaceData s = M.resolve_gbuffer(params, v, lod);
         s.model = pc.model;
         DeGbSurface g = de_surface_to_gb(s);
         de_rwtex2d(pc.gb0)[p] = gb0_encode(g);
