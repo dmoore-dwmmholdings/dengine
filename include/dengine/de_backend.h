@@ -1615,12 +1615,20 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   POST  items/{id}/reports            {"reason":<code>,"note"?}  201 {"id"} (class reports)
  *   GET   notices                       the caller's moderation notices (takedowns, rejections)
  * Moderator routes (moderator or admin role in the tenant; 403 role_required otherwise):
- *   GET   moderation/queue[?status=open|resolved]
+ *   GET   moderation/queue[?status=open|resolved]   entries carry "owner": the reported item's
+ *                                       owner account id, null for a deleted owner (DENG-1246)
  *   POST  moderation/queue/{entry}/approve|reject|dismiss|takedown   {"reason"}
  *   POST  moderation/items/{id}/takedown|restore                     {"reason"}
+ *   POST  moderation/items/{id}/unlist  {"reason"}  public -> private, versions kept, open entries
+ *                                       resolved "unlisted", owner notified; 200 the item;
+ *                                       409 not_public, 409 taken_down (DENG-1245)
  *   POST  moderation/accounts/{account_id}/ban|unban                 {"reason","scope"?:"tenant",
  *                                                                     "expires_at"?: unix s|null}
- *   GET   moderation/audit              actor, action, target, reason and time of every action
+ *   POST  moderation/accounts/{account_id}/warn  {"reason"}  200 {"account_id","warning","reason",
+ *                                       "at","warnings"}; the player gets a "warning" notice
+ *                                       (item null); 409 own_account (DENG-1244)
+ *   GET   moderation/audit              actor, action, target, reason and time of every action;
+ *                                       "owner" names an item target's owner, else null
  * A tenant ban answers 403 account_banned (scope tenant) on that tenant's routes only; the account
  * still works in every other tenant (DBE-R9.AC4, DBE-R45.AC1). It stops at "expires_at" (AC5).
  * "scope":"deployment" answers 403 operator_required: only operators issue deployment bans (AC3).

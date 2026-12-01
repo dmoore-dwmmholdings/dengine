@@ -123,6 +123,7 @@ struct de_task_system; /* de_task.h */
     X(NOT_FOUND, "not_found") \
     X(NOT_HOST, "not_host") \
     X(NOT_OWNER, "not_owner") \
+    X(NOT_PUBLIC, "not_public") \
     X(NOT_SEATED, "not_seated") \
     X(OPERATOR_ACCOUNT, "operator_account") \
     X(OPERATOR_REQUIRED, "operator_required") \
