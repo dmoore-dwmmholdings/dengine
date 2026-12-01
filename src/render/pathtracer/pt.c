@@ -49,6 +49,10 @@ struct de__pt {
     bool pipelines_attempted, media_pipeline_attempted;
     de_result pipeline_result, media_pipeline_result;
     pt_view views[32];
+    /* DENG-1212: per-view sample targets, kept apart from pt_view (which exists only once the
+     * view has traced) so a target set before the first path-traced frame holds. */
+    de_view target_view[32];
+    u32 target[32];
 };
 f32 de__pt_power(f32 a, f32 b) {
     return a * a / fmaxf(a * a + b * b, 1e-30f);
@@ -92,6 +96,11 @@ void de__pt_destroy(de__pt *p) {
     de_gpu_pipeline_destroy(p->r->dev, p->env);
     de_gpu_buffer_destroy(p->r->dev, p->sampling_table);
     DE_FREE(p->r->alloc, p, sizeof *p);
+}
+bool de__pt_supported(const de_renderer *r) {
+    if (!r || !r->pt || !r->caps.rt_pipelines || !de__render_rt_allowed(&r->caps, &r->report))
+        return false;
+    return !r->pt->pipelines_attempted || (r->pt->pipeline.id && r->pt->env.id);
 }
 bool de__pt_enabled(const de_renderer *r, const de_render_settings *s) {
     return r && r->pt && s->path_tracer && s->tier == DE_TIER_RT && r->caps.rt_pipelines &&
@@ -505,7 +514,10 @@ void de__pt_build(de__view_frame *f, void *user) {
         g->oom = true;
         return;
     }
-    i64 cap = de_cvar_int(p->max_samples);
+    const u32 slot = (f->view.id & 255u) - 1u;
+    i64 cap = p->target_view[slot].id == f->view.id && p->target[slot]
+                  ? (i64)p->target[slot]
+                  : de_cvar_int(p->max_samples);
     bool trace = cap <= 0 || v->samples < (u32)cap;
     *x = (pt_pass){.p = p,
                    .v = v,
@@ -609,6 +621,22 @@ void de_renderer_path_reset(de_renderer *r, de_view view) {
     if (r && r->pt && slot < 32 && r->pt->views[slot].handle.id == view.id)
         ++r->pt->views[slot].reset_serial;
 }
+void de_renderer_path_set_target(de_renderer *r, de_view view, u32 samples) {
+    u32 slot = (view.id & 255u) - 1u;
+    if (!r || !r->pt || slot >= 32 || !de__view_valid(r, view))
+        return;
+    r->pt->target_view[slot] = samples ? view : (de_view){0};
+    r->pt->target[slot] = samples;
+}
+u32 de_renderer_path_target(const de_renderer *r, de_view view) {
+    u32 slot = (view.id & 255u) - 1u;
+    if (!r || !r->pt || slot >= 32)
+        return 0;
+    if (r->pt->target_view[slot].id == view.id && r->pt->target[slot])
+        return r->pt->target[slot];
+    const i64 cap = de_cvar_int(r->pt->max_samples);
+    return cap > 0 ? (u32)cap : 0u;
+}
 bool de__pt_get(const de_renderer *r, de_view view, de__pt_info *out) {
     u32 slot = (view.id & 255u) - 1u;
     if (!r || !r->pt || slot >= 32 || !de__view_valid(r, view) ||
@@ -634,6 +662,10 @@ bool de__pt_get(const de_renderer *r, de_view view, de__pt_info *out) {
 
 void de__pt_forget(de__pt *p, de_view view) {
     u32 slot = (view.id & 255u) - 1u;
+    if (p && slot < 32 && p->target_view[slot].id == view.id) {
+        p->target_view[slot] = (de_view){0};
+        p->target[slot] = 0;
+    }
     if (p && slot < 32 && p->views[slot].handle.id == view.id) {
         release(p, &p->views[slot]);
         de__pt_denoise_forget(p->denoise, view);

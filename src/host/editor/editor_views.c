@@ -193,6 +193,7 @@ typedef struct de__ed_views {
     u32 sig_records, sig_free, scope_ticks;
     de_entity rig[2]; /* the prefab views' neutral lights (ED_RIG_BIT) */
     bool main_masked; /* the main view's light mask lost ED_RIG_BIT for the rig */
+    bool path_traced; /* DENG-1212: views.pathTracedReference is offered (the device can PT) */
     de_component c_camera;
 #if ED_VIEWS
     ed_bridge bridge;
@@ -1306,6 +1307,38 @@ static de_view_display display_policy(de_view_render_mode mode, u32 show) {
                                  ((show & DE__ED_SHOW_POST) ? 0u : DE_VIEW_DISABLE_POST_EFFECTS)};
 }
 
+/* DENG-1212: a path-traced Scene view renders lit with its own settings enabling the path
+ * tracer (the renderer's settings at the switch, at the RT tier) and stops at
+ * DE__ED_VIEW_PATH_TARGET samples. The path tracer restarts its accumulation itself when the
+ * camera, the scene it draws (instances, lights, materials, environment, fog) or the settings
+ * change. Leaving pathTraced drops the view's own settings, so raster resumes on the next frame. */
+static void path_traced_apply(de__editor *ed, const ed_view *v, bool pt) {
+    de_renderer *r = ed->e->renderer;
+    if (v->game || r == NULL || !DE_HANDLE_VALID(v->rv))
+        return;
+    if (pt) {
+        de_render_settings s = de_renderer_get_settings(r);
+        s.tier = DE_TIER_RT;
+        s.path_tracer = true;
+        de_view_set_settings(r, v->rv, &s);
+        de_renderer_path_set_target(r, v->rv, DE__ED_VIEW_PATH_TARGET);
+        de_renderer_path_reset(r, v->rv);
+    } else {
+        de_view_set_settings(r, v->rv, NULL);
+        de_renderer_path_set_target(r, v->rv, 0);
+    }
+}
+
+/* A view never renders above the renderer's tier: pathTraced needs the renderer at the RT tier. */
+static bool path_traced_ready(de__editor *ed) {
+    return ed->e->renderer != NULL && de_renderer_get_settings(ed->e->renderer).tier == DE_TIER_RT;
+}
+
+static bool view_path_traced(const ed_view *v) {
+    return !v->game &&
+           de__ed_view_render_mode_is_path_traced(v->render_mode, strlen(v->render_mode));
+}
+
 #endif
 
 static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
@@ -1319,9 +1352,15 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
         return;
     }
     de_view_render_mode mode;
-    if (!de__ed_view_render_mode_request(q.render_mode.ptr, q.render_mode.len, q.has_game && q.game,
-                                         &mode)) {
+    bool pt = false;
+    if (!de__ed_view_render_mode_request_pt(q.render_mode.ptr, q.render_mode.len,
+                                            q.has_game && q.game, g_views.path_traced, &mode,
+                                            &pt)) {
         de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "render mode is unavailable for this view");
+        return;
+    }
+    if (pt && !path_traced_ready(ed)) {
+        de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "pathTraced needs the RT render tier");
         return;
     }
     char *adapter = q.has_adapter ? de__ed_cstr(a, q.adapter) : NULL;
@@ -1396,6 +1435,7 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
             const de_view_display display = display_policy(mode, view_show(v));
             (void)de_view_set_display(ed->e->renderer, v->rv, &display);
             policy_apply(ed, v);
+            path_traced_apply(ed, v, pt);
             const de_builtin_component_ids b = de_builtin_components(ed->e->world);
             v->cam = de_entity_spawn(ed->e->world);
             (void)de_entity_add(ed->e->world, v->cam, b.transform);
@@ -1572,16 +1612,27 @@ static void on_render_mode(de__editor *ed, const de_ep_request *req, de_ep_arena
     if (v == NULL)
         return;
     de_view_render_mode mode;
-    if (!de__ed_view_render_mode_request(q.render_mode.ptr, q.render_mode.len, v->game, &mode)) {
+    bool pt = false;
+    if (!de__ed_view_render_mode_request_pt(q.render_mode.ptr, q.render_mode.len, v->game,
+                                            g_views.path_traced, &mode, &pt)) {
         de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "render mode is unavailable for this view");
         return;
     }
 #if ED_VIEWS
+    if (pt && !path_traced_ready(ed)) {
+        de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "pathTraced needs the RT render tier");
+        return;
+    }
     const de_view_display display = display_policy(mode, view_show(v));
     if (!v->game && de_view_set_display(ed->e->renderer, v->rv, &display) != DE_OK) {
         de__ed_error(w, req->id, DE_EP_ERR_INTERNAL, "could not apply render mode");
         return;
     }
+    /* Re-selecting pathTraced restarts it; any raster mode drops the path tracer at once. */
+    if (pt || view_path_traced(v))
+        path_traced_apply(ed, v, pt);
+#else
+    (void)pt;
 #endif
     snprintf(v->render_mode, sizeof v->render_mode, "%.*s", (int)q.render_mode.len,
              q.render_mode.ptr);
@@ -2276,6 +2327,24 @@ static void on_exposure_at(de__editor *ed, const de_ep_request *req, de_ep_arena
                            mpack_writer_t *w) {
     exposure_in(ed, req, a, w);
 }
+
+/* ---------- Path-traced reference (DENG-1212, views.pathTracedReference) ---------- */
+static void on_accumulation(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                            mpack_writer_t *w) {
+    DE__ED_PARAMS(view_accumulation, de_ep_view_params, q);
+    ed_view *v = view_or_fail(req, w, q.view);
+    if (v == NULL)
+        return;
+    de_ep_view_accumulation o;
+    memset(&o, 0, sizeof o);
+    o.render_mode = v->render_mode[0] ? de_ep_cstr(v->render_mode) : de_ep_cstr("lit");
+    if (view_path_traced(v) && ed->e->renderer != NULL) {
+        o.samples = de_renderer_path_samples(ed->e->renderer, v->rv);
+        o.target = de_renderer_path_target(ed->e->renderer, v->rv);
+        o.converged = o.target != 0 && o.samples >= o.target;
+    }
+    de_ep_write_response_view_accumulation(w, req->id, &o);
+}
 #endif
 
 static void tick(de__editor *ed) {
@@ -2372,6 +2441,10 @@ void de__ed_views_register(de__editor *ed) {
         de__ed_add_capability(ed, "views.prefabScene");
         /* DENG-1213 (1.38): view.exposureAt. */
         de__ed_add_capability(ed, "views.exposureReadout");
+        /* DENG-1212 (1.38): pathTraced and view.accumulation, where the device can path trace. */
+        g_views.path_traced = de__pt_supported(ed->e->renderer);
+        if (g_views.path_traced)
+            de__ed_add_capability(ed, "views.pathTracedReference");
     }
 #endif
 #if DE_HAS_RENDER
@@ -2390,6 +2463,8 @@ void de__ed_views_register(de__editor *ed) {
     de__ed_on(ed, DE_EP_METHOD_VIEW_SET_HIDDEN, on_set_hidden);
 #if ED_VIEWS
     de__ed_on(ed, DE_EP_METHOD_VIEW_EXPOSURE_AT, on_exposure_at);
+    if (g_views.path_traced)
+        de__ed_on(ed, DE_EP_METHOD_VIEW_ACCUMULATION, on_accumulation);
 #endif
     de__ed_on(ed, DE_EP_METHOD_PICK, on_pick);
     de__ed_on(ed, DE_EP_METHOD_PICK_RECT, on_pick_rect);

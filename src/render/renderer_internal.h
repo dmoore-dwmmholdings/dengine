@@ -213,6 +213,10 @@ struct de_renderer {
 
 /** RT tier allowed on this device: Base met, ray tracing (hardware or API only), ray queries. */
 bool de__render_rt_allowed(const de_gpu_caps *caps, const de_gpu_tier_report *report);
+/** (DENG-1212, pathtracer/pt.c) The device can run the progressive path tracer: the RT tier is
+ * allowed, it has RT pipelines, and building the PT pipelines has not already failed. Main
+ * thread. */
+bool de__pt_supported(const de_renderer *r);
 /** The material samplers' max anisotropy (1..16) of the frame being rendered; 1 for NULL. */
 f32 de__render_material_aniso(const de_renderer *r);
 /**
