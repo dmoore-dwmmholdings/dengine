@@ -10,5 +10,7 @@ In this repo:
 - [`building.md`](building.md): presets, toolchains and how to build and test.
 - [`ios/signing.md`](ios/signing.md) and [`ios/testflight.md`](ios/testflight.md): iOS signing,
   simulator runs, device installs and the TestFlight upload runbook.
+- [`backend/dev-walkthrough.md`](backend/dev-walkthrough.md): backend dev mode, from a new game to a
+  signed-in content upload (the 8 steps, with timings).
 - [`agents/`](agents/): how the agent build loop works (orchestrator, worker, conventions, docs).
 - [`modules/_template.md`](modules/_template.md): the section layout of a Trama `Module:` page.
