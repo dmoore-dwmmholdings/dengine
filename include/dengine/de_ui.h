@@ -232,7 +232,7 @@ typedef struct DeUiStyle {
     de_vec4 background, border_color;
     f32 border_width, corner_radius, opacity;
     de_vec4 text_color;
-    de_texture background_image;
+    de_texture background_image; /**< Asset or runtime texture, as DeUiImage.texture. */
     de_vec4 nine_slice; /**< Left,top,right,bottom source pixel borders; zero = plain image. */
 } DeUiStyle;
 typedef struct DeUiInteractionState {
@@ -323,8 +323,18 @@ typedef struct de_ui_text_overflow {
 DE_API de_result de_ui_find_text_overflow(de_ui *ui, de_entity root, de_ui_text_overflow *out,
                                           u32 capacity, u32 *count);
 
+/**
+ * An image widget. `texture` is a cooked texture asset (de_asset_texture) or, from DENG-1139, a
+ * runtime texture (de_texture_create_from_pixels, de_render.h). The UI resolves the handle again
+ * on every Extract and never caches the GPU texture, so a runtime texture's updates
+ * (de_texture_update_pixels, de_texture_update_pixels_rect) show once their copy is complete, with
+ * no change to this component. A runtime texture whose first copy is not complete, or one that
+ * de_texture_destroy destroyed, draws nothing (and measures as zero size); the frames already
+ * extracted keep their GPU texture alive until they retire. A runtime handle is not an asset:
+ * do not save it in a scene or prefab (the serialized field is an asset reference).
+ */
 typedef struct DeUiImage {
-    de_texture texture;
+    de_texture texture; /**< Asset or runtime texture; zero draws nothing. */
     de_vec4 uv_rect;
     de_vec4 nine_slice;
     de_vec4 tint;
