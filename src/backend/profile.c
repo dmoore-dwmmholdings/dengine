@@ -500,11 +500,12 @@ static void h_patch(de_backend_request *req, de_backend_response *resp, void *us
     }
 
     /* The text filter runs last: it can be the slowest check (DBE-R25 limits apply). */
+    bool filter_parked = false;
     if (name_v && s && s->text_filter && p->content &&
-        !de__content_filter_text(p->content, s->text_filter, s->user, rc.tenant_c, rc.caller,
-                                 name, resp, "display_name_rejected",
-                                 "the display name was refused")) {
-        de_backend_jw_destroy(fw);
+        !de__content_filter_text(p->content, req, s->text_filter, s->user, rc.tenant_c,
+                                 rc.caller, name, resp, "display_name_rejected",
+                                 "the display name was refused", &filter_parked)) {
+        de_backend_jw_destroy(fw); /* refused, or parked on the hook lane (DENG-1030) */
         return;
     }
 
