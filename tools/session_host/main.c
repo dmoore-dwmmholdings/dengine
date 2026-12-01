@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "dengine/de_backend.h"
+#include "dengine/de_session_pool.h"
 #include "dengine/de_session_service.h"
 
 static void usage(void) {
@@ -139,6 +140,9 @@ static int cmd_uninstall(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    int worker_exit = 0; /* Windows: this executable is also the pool's worker process */
+    if (de_session_pool_worker_main(&worker_exit))
+        return worker_exit;
     if (argc >= 2 && strcmp(argv[1], "install") == 0)
         return cmd_install(argc - 2, argv + 2, false);
     if (argc >= 2 && strcmp(argv[1], "reconfigure") == 0)

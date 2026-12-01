@@ -526,8 +526,17 @@ de_result de__secret_keychain_read(const char *keychain_path, const char *name, 
  * synchronous request/reply; the events a request causes come back through de__sw_events before
  * the call returns (sends and disconnects at once, reports after the reply). A call returns
  * DE_ERR_IO when the child died or did not answer within timeout_ms (it is killed); the caller
- * then reads why with de__sw_signal()/de__sw_exit_code() and frees it. POSIX only. */
+ * then reads why with de__sw_signal()/de__sw_exit_code() and frees it. POSIX (fork) and Windows
+ * (CreateProcessW of the same executable, which calls de_session_pool_worker_main(); DENG-1101). */
 #include <dengine/de_session.h>
+
+/* The entry point a plug-in's table came from (session_plugin.c). A Windows worker finds the same
+ * plug-in by it in the child. */
+de_session_plugin_entry_fn de__session_plugin_entry(const de_session_plugin *p);
+
+/* Whether de__sw_start() can start worker processes here: always on POSIX; on Windows only once
+ * de_session_pool_worker_main() ran in this process (the child needs it in main()). */
+bool de__sw_available(void);
 
 typedef struct de__sw de__sw;
 
@@ -561,14 +570,15 @@ typedef struct de__sw_desc {
      * child's own. */
     de_session_host_desc host;
     /* Template for every session: plug-in, config, content version (and a test seed). Its
-     * pointers must stay valid while the worker runs (the child gets a copy at fork). */
+     * pointers must stay valid while the worker runs (the child gets a copy at fork; on Windows in
+     * the START frame). */
     de_session_desc session;
     const char *log_dir; /* NULL = no input logs */
     const char *log_prefix;
     bool forward_log;    /* the child sends its DE_LOG records as LOG events (de__sw_events.log) */
     bool forward_clock;  /* log timestamps from each call's `now` instead of the system clock */
     u32 timeout_ms;      /* 0 = 10000 */
-    u32 max_files;       /* the child's open-file cap */
+    u32 max_files;       /* the child's open-file cap (POSIX; ignored on Windows) */
     /* DENG-1102: de__sw_message, de__sw_disconnect and de__sw_update only write the request and
      * return DE_OK; de__sw_sync (or the next create, admit, close or stop) takes the replies, in
      * order. Their events then come back at that sync: sends and disconnects when they are read
@@ -595,8 +605,8 @@ de_result de__sw_sync(de__sw *w);
 u32 de__sw_inflight(const de__sw *w); /* requests written, replies not yet read */
 bool de__sw_alive(const de__sw *w);
 u32 de__sw_log_rejected(const de__sw *w); /* malformed LOG frames received */
-int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 */
-int de__sw_exit_code(const de__sw *w); /* its exit code, or -1 */
+int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 (Windows: 0) */
+int de__sw_exit_code(const de__sw *w); /* its exit code (Windows: the process exit code), or -1 */
 void de__sw_stop(de__sw *w);           /* asks the child to quit, waits, frees */
 void de__sw_free(de__sw *w);           /* kills a live child, frees */
 

@@ -678,13 +678,14 @@ de_result de_session_pool_create(const de_session_pool_desc *desc, de_session_po
     *out = NULL;
     if (!desc || !desc->transport.send || !desc->transport.disconnect)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "pool needs a transport");
-#if defined(_WIN32)
-    if (desc->isolation == DE_SESSION_POOL_ISOLATION_PROCESS)
-        return DE_FAIL(DE_ERR_UNSUPPORTED, "worker processes are POSIX only");
-    const bool processes = false;
-#else
-    const bool processes = desc->isolation != DE_SESSION_POOL_ISOLATION_IN_PROCESS;
-#endif
+    /* On Windows a worker process is this executable started again: it needs
+     * de_session_pool_worker_main() in main() (DENG-1101). Without it DEFAULT runs the sessions
+     * here and PROCESS is refused, rather than every worker start timing out. */
+    if (desc->isolation == DE_SESSION_POOL_ISOLATION_PROCESS && !de__sw_available())
+        return DE_FAIL(DE_ERR_UNSUPPORTED, "worker processes on Windows need "
+                                           "de_session_pool_worker_main() at the start of main()");
+    const bool processes =
+        desc->isolation != DE_SESSION_POOL_ISOLATION_IN_PROCESS && de__sw_available();
     const de_allocator *a = desc->allocator ? desc->allocator : de_heap_allocator();
     de_session_pool *p = DE_NEW(a, de_session_pool, DE_MEM_NET);
     if (!p)

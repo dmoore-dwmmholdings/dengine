@@ -64,7 +64,8 @@
 # lobby close and an on_result callback. Its workers run in sandboxed child processes (DENG-1099,
 # DBE-R17.AC3): session_worker.c forks each worker and talks to it over a socket pair, so a crashing
 # plug-in ends only its worker, whose sessions the pool reports as aborted before restarting it.
-# POSIX only; on Windows the workers stay in the pool's process.
+# On Windows (DENG-1101) the worker is the host executable started again (CreateProcessW, its
+# de_session_pool_worker_main() hook) over a named pipe, inside a kill-on-close job object.
 #
 # Network transport (DENG-1086, DBE-R16): session_udp.c carries session messages over de_net's
 # encrypted UDP connection layer and reliable-ordered channel (include/dengine/de_session_net.h),

@@ -2,8 +2,9 @@
  * DBE-R16). Lobbies, tickets and leaderboards run over a loopback socket as in test_play.c; game
  * clients reach the pool through the in-process session loopback. The game is count21
  * (tests/unit/session/count21_plugin.c, linked statically), or count21 with a crash on one action
- * (tests/conformance/backend/crashing_plugin.c). Workers are child processes (the POSIX default)
- * unless a test asks for in-process workers.
+ * (tests/conformance/backend/crashing_plugin.c). Workers are child processes (the default: fork()
+ * on POSIX; on Windows this executable started again, DENG-1101, which needs the
+ * de_session_pool_worker_main() hook below) unless a test asks for in-process workers.
  *
  * DBE-R16.AC1 bad_or_used_ticket_is_disconnected_silently,
  *             udp_join_refuses_foreign_forged_or_missing_tokens (DENG-1097)
@@ -34,6 +35,17 @@
 #include "auth_test_support.h"
 #include "backend/backend_internal.h"
 #include "de_test.h"
+
+#if defined(_WIN32)
+/* DENG-1101: a Windows worker process is this test executable started again. The hook runs the
+ * worker before de_test's main() (it never returns there), and in this process it lets the pools
+ * start workers. */
+DE__CONSTRUCTOR(de__test_session_pool_worker_hook) {
+    int code = 0;
+    if (de_session_pool_worker_main(&code))
+        exit(code);
+}
+#endif
 
 #define T0      1700000100
 #define PLAYERS 3
@@ -650,7 +662,6 @@ TEST(session_pool, in_process_workers_play_a_game) {
     env_close(&e);
 }
 
-#if !defined(_WIN32)
 /* DBE-R17.AC3 (DENG-1099): a plug-in crash kills only its worker process. The pool reports that
  * worker's session as aborted (worker_crashed), closes its lobby, disconnects its clients and
  * starts the worker again; the session on the other worker keeps running, and the restarted
@@ -837,7 +848,6 @@ TEST(session_pool, worker_log_flood_is_bounded_and_counted) {
     env_close(&e);
     de_log_shutdown();
 }
-#endif
 
 /* ---------- UDP: lobby assign, then a UDP join with a connect token (DENG-1097) ---------- */
 

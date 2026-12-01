@@ -5,6 +5,8 @@
  * a device links the plug-in statically and passes the entry point. Both paths run the same
  * check, so a plug-in built against another ABI major version is refused before any of its
  * functions runs (DBE-R17.AC1). */
+#include "backend_internal.h"
+
 #include <dengine/de_memory.h>
 #include <dengine/de_platform.h>
 #include <dengine/de_session.h>
@@ -17,6 +19,7 @@
 struct de_session_plugin {
     const de_allocator *alloc;
     de_dylib *lib; /* NULL for a statically linked plug-in */
+    de_session_plugin_entry_fn entry; /* where the table came from (Windows workers, DENG-1101) */
     de_session_plugin_api api; /* copied, so a 1.0 table is padded to our size */
 };
 
@@ -54,7 +57,7 @@ static de_result wrap(de_session_plugin_entry_fn entry, de_dylib *lib, const de_
     de_session_plugin *p = DE_NEW(a, de_session_plugin, DE_MEM_GENERAL);
     if (!p)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "plug-in");
-    *p = (de_session_plugin){.alloc = a, .lib = lib};
+    *p = (de_session_plugin){.alloc = a, .lib = lib, .entry = entry};
     size_t n = api->struct_size < sizeof p->api ? api->struct_size : sizeof p->api;
     const u8 *src = (const u8 *)api;
     u8 *dst = (u8 *)&p->api;
@@ -99,6 +102,10 @@ de_result de_session_plugin_load(const char *path, const de_allocator *alloc,
 
 const de_session_plugin_api *de_session_plugin_get_api(const de_session_plugin *p) {
     return p ? &p->api : NULL;
+}
+
+de_session_plugin_entry_fn de__session_plugin_entry(const de_session_plugin *p) {
+    return p ? p->entry : NULL;
 }
 
 void de_session_plugin_unload(de_session_plugin *p) {
