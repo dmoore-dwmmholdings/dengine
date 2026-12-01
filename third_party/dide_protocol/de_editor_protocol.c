@@ -139,6 +139,160 @@ static de_ep_str de_ep_read_key(mpack_reader_t *r) {
     return k;
 }
 
+const char *de_ep_anim_sm_compare_name(de_ep_anim_sm_compare v) {
+    switch (v) {
+    case DE_EP_ANIM_SM_COMPARE_GT:
+        return "gt";
+    case DE_EP_ANIM_SM_COMPARE_GE:
+        return "ge";
+    case DE_EP_ANIM_SM_COMPARE_LT:
+        return "lt";
+    case DE_EP_ANIM_SM_COMPARE_LE:
+        return "le";
+    case DE_EP_ANIM_SM_COMPARE_EQ:
+        return "eq";
+    case DE_EP_ANIM_SM_COMPARE_NE:
+        return "ne";
+    case DE_EP_ANIM_SM_COMPARE_IS_TRUE:
+        return "isTrue";
+    case DE_EP_ANIM_SM_COMPARE_IS_FALSE:
+        return "isFalse";
+    case DE_EP_ANIM_SM_COMPARE_TRIGGERED:
+        return "triggered";
+    }
+    return "";
+}
+
+bool de_ep_anim_sm_compare_parse(de_ep_str s, de_ep_anim_sm_compare *out) {
+    if (de_ep_str_eq(s, "gt")) {
+        *out = DE_EP_ANIM_SM_COMPARE_GT;
+        return true;
+    }
+    if (de_ep_str_eq(s, "ge")) {
+        *out = DE_EP_ANIM_SM_COMPARE_GE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "lt")) {
+        *out = DE_EP_ANIM_SM_COMPARE_LT;
+        return true;
+    }
+    if (de_ep_str_eq(s, "le")) {
+        *out = DE_EP_ANIM_SM_COMPARE_LE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "eq")) {
+        *out = DE_EP_ANIM_SM_COMPARE_EQ;
+        return true;
+    }
+    if (de_ep_str_eq(s, "ne")) {
+        *out = DE_EP_ANIM_SM_COMPARE_NE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "isTrue")) {
+        *out = DE_EP_ANIM_SM_COMPARE_IS_TRUE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "isFalse")) {
+        *out = DE_EP_ANIM_SM_COMPARE_IS_FALSE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "triggered")) {
+        *out = DE_EP_ANIM_SM_COMPARE_TRIGGERED;
+        return true;
+    }
+    return false;
+}
+
+const char *de_ep_anim_sm_interruption_name(de_ep_anim_sm_interruption v) {
+    switch (v) {
+    case DE_EP_ANIM_SM_INTERRUPTION_NONE:
+        return "none";
+    case DE_EP_ANIM_SM_INTERRUPTION_SOURCE:
+        return "source";
+    case DE_EP_ANIM_SM_INTERRUPTION_DESTINATION:
+        return "destination";
+    case DE_EP_ANIM_SM_INTERRUPTION_SOURCE_THEN_DESTINATION:
+        return "sourceThenDestination";
+    case DE_EP_ANIM_SM_INTERRUPTION_DESTINATION_THEN_SOURCE:
+        return "destinationThenSource";
+    }
+    return "";
+}
+
+bool de_ep_anim_sm_interruption_parse(de_ep_str s, de_ep_anim_sm_interruption *out) {
+    if (de_ep_str_eq(s, "none")) {
+        *out = DE_EP_ANIM_SM_INTERRUPTION_NONE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "source")) {
+        *out = DE_EP_ANIM_SM_INTERRUPTION_SOURCE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "destination")) {
+        *out = DE_EP_ANIM_SM_INTERRUPTION_DESTINATION;
+        return true;
+    }
+    if (de_ep_str_eq(s, "sourceThenDestination")) {
+        *out = DE_EP_ANIM_SM_INTERRUPTION_SOURCE_THEN_DESTINATION;
+        return true;
+    }
+    if (de_ep_str_eq(s, "destinationThenSource")) {
+        *out = DE_EP_ANIM_SM_INTERRUPTION_DESTINATION_THEN_SOURCE;
+        return true;
+    }
+    return false;
+}
+
+const char *de_ep_anim_sm_layer_mode_name(de_ep_anim_sm_layer_mode v) {
+    switch (v) {
+    case DE_EP_ANIM_SM_LAYER_MODE_OVERRIDE:
+        return "override";
+    case DE_EP_ANIM_SM_LAYER_MODE_ADDITIVE:
+        return "additive";
+    }
+    return "";
+}
+
+bool de_ep_anim_sm_layer_mode_parse(de_ep_str s, de_ep_anim_sm_layer_mode *out) {
+    if (de_ep_str_eq(s, "override")) {
+        *out = DE_EP_ANIM_SM_LAYER_MODE_OVERRIDE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "additive")) {
+        *out = DE_EP_ANIM_SM_LAYER_MODE_ADDITIVE;
+        return true;
+    }
+    return false;
+}
+
+const char *de_ep_anim_sm_param_type_name(de_ep_anim_sm_param_type v) {
+    switch (v) {
+    case DE_EP_ANIM_SM_PARAM_TYPE_FLOAT:
+        return "float";
+    case DE_EP_ANIM_SM_PARAM_TYPE_BOOL:
+        return "bool";
+    case DE_EP_ANIM_SM_PARAM_TYPE_TRIGGER:
+        return "trigger";
+    }
+    return "";
+}
+
+bool de_ep_anim_sm_param_type_parse(de_ep_str s, de_ep_anim_sm_param_type *out) {
+    if (de_ep_str_eq(s, "float")) {
+        *out = DE_EP_ANIM_SM_PARAM_TYPE_FLOAT;
+        return true;
+    }
+    if (de_ep_str_eq(s, "bool")) {
+        *out = DE_EP_ANIM_SM_PARAM_TYPE_BOOL;
+        return true;
+    }
+    if (de_ep_str_eq(s, "trigger")) {
+        *out = DE_EP_ANIM_SM_PARAM_TYPE_TRIGGER;
+        return true;
+    }
+    return false;
+}
+
 const char *de_ep_asset_event_kind_name(de_ep_asset_event_kind v) {
     switch (v) {
     case DE_EP_ASSET_EVENT_KIND_LOADED:
@@ -168,6 +322,68 @@ bool de_ep_asset_event_kind_parse(de_ep_str s, de_ep_asset_event_kind *out) {
     }
     if (de_ep_str_eq(s, "EVICTED")) {
         *out = DE_EP_ASSET_EVENT_KIND_EVICTED;
+        return true;
+    }
+    return false;
+}
+
+const char *de_ep_ik_chain_kind_name(de_ep_ik_chain_kind v) {
+    switch (v) {
+    case DE_EP_IK_CHAIN_KIND_TWO_BONE:
+        return "two_bone";
+    case DE_EP_IK_CHAIN_KIND_FABRIK:
+        return "fabrik";
+    case DE_EP_IK_CHAIN_KIND_CCD:
+        return "ccd";
+    case DE_EP_IK_CHAIN_KIND_LOOK_AT:
+        return "look_at";
+    case DE_EP_IK_CHAIN_KIND_FOOT_PLACEMENT:
+        return "foot_placement";
+    }
+    return "";
+}
+
+bool de_ep_ik_chain_kind_parse(de_ep_str s, de_ep_ik_chain_kind *out) {
+    if (de_ep_str_eq(s, "two_bone")) {
+        *out = DE_EP_IK_CHAIN_KIND_TWO_BONE;
+        return true;
+    }
+    if (de_ep_str_eq(s, "fabrik")) {
+        *out = DE_EP_IK_CHAIN_KIND_FABRIK;
+        return true;
+    }
+    if (de_ep_str_eq(s, "ccd")) {
+        *out = DE_EP_IK_CHAIN_KIND_CCD;
+        return true;
+    }
+    if (de_ep_str_eq(s, "look_at")) {
+        *out = DE_EP_IK_CHAIN_KIND_LOOK_AT;
+        return true;
+    }
+    if (de_ep_str_eq(s, "foot_placement")) {
+        *out = DE_EP_IK_CHAIN_KIND_FOOT_PLACEMENT;
+        return true;
+    }
+    return false;
+}
+
+const char *de_ep_ik_handle_kind_name(de_ep_ik_handle_kind v) {
+    switch (v) {
+    case DE_EP_IK_HANDLE_KIND_TARGET:
+        return "target";
+    case DE_EP_IK_HANDLE_KIND_POLE:
+        return "pole";
+    }
+    return "";
+}
+
+bool de_ep_ik_handle_kind_parse(de_ep_str s, de_ep_ik_handle_kind *out) {
+    if (de_ep_str_eq(s, "target")) {
+        *out = DE_EP_IK_HANDLE_KIND_TARGET;
+        return true;
+    }
+    if (de_ep_str_eq(s, "pole")) {
+        *out = DE_EP_IK_HANDLE_KIND_POLE;
         return true;
     }
     return false;
@@ -437,6 +653,34 @@ bool de_ep_physics_asset_kind_parse(de_ep_str s, de_ep_physics_asset_kind *out) 
     return false;
 }
 
+const char *de_ep_shader_target_status_name(de_ep_shader_target_status v) {
+    switch (v) {
+    case DE_EP_SHADER_TARGET_STATUS_OK:
+        return "OK";
+    case DE_EP_SHADER_TARGET_STATUS_ERROR:
+        return "ERROR";
+    case DE_EP_SHADER_TARGET_STATUS_UNSUPPORTED:
+        return "UNSUPPORTED";
+    }
+    return "";
+}
+
+bool de_ep_shader_target_status_parse(de_ep_str s, de_ep_shader_target_status *out) {
+    if (de_ep_str_eq(s, "OK")) {
+        *out = DE_EP_SHADER_TARGET_STATUS_OK;
+        return true;
+    }
+    if (de_ep_str_eq(s, "ERROR")) {
+        *out = DE_EP_SHADER_TARGET_STATUS_ERROR;
+        return true;
+    }
+    if (de_ep_str_eq(s, "UNSUPPORTED")) {
+        *out = DE_EP_SHADER_TARGET_STATUS_UNSUPPORTED;
+        return true;
+    }
+    return false;
+}
+
 const char *de_ep_stream_cell_state_name(de_ep_stream_cell_state v) {
     switch (v) {
     case DE_EP_STREAM_CELL_STATE_UNLOADED:
@@ -627,6 +871,877 @@ bool de_ep_world_mode_parse(de_ep_str s, de_ep_world_mode *out) {
         return true;
     }
     return false;
+}
+
+void de_ep_write_anim_sm_bone_mask(mpack_writer_t *w, const de_ep_anim_sm_bone_mask *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bone");
+    de_ep_write_str(w, v->bone);
+    mpack_write_cstr(w, "weight");
+    mpack_write_float(w, v->weight);
+    mpack_write_cstr(w, "children");
+    mpack_write_bool(w, v->children);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_bone_mask(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_bone_mask *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bone")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->bone);
+        } else if (de_ep_str_eq(k, "weight")) {
+            seen |= (uint64_t)1 << 1;
+            out->weight = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "children")) {
+            seen |= (uint64_t)1 << 2;
+            out->children = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_condition(mpack_writer_t *w, const de_ep_anim_sm_condition *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "param");
+    de_ep_write_str(w, v->param);
+    mpack_write_cstr(w, "op");
+    mpack_write_cstr(w, de_ep_anim_sm_compare_name(v->op));
+    mpack_write_cstr(w, "value");
+    mpack_write_float(w, v->value);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_condition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_condition *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "param")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->param);
+        } else if (de_ep_str_eq(k, "op")) {
+            seen |= (uint64_t)1 << 1;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_anim_sm_compare_parse(s_, &out->op))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 2;
+            out->value = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_debug_open(mpack_writer_t *w, const de_ep_anim_sm_debug_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_write_cstr(w, "mode");
+    de_ep_write_str(w, v->mode);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_debug_open(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "mode")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->mode);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_debug_open_params(mpack_writer_t *w, const de_ep_anim_sm_debug_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "entity");
+    mpack_write_u64(w, v->entity);
+    mpack_write_cstr(w, "asset");
+    de_ep_write_str(w, v->asset);
+    mpack_write_cstr(w, "definition");
+    de_ep_write_anim_sm_definition(w, &v->definition);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_debug_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "entity")) {
+            seen |= (uint64_t)1 << 0;
+            out->entity = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "asset")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->asset);
+        } else if (de_ep_str_eq(k, "definition")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_anim_sm_definition(r, a, &out->definition);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_debug_state(mpack_writer_t *w, const de_ep_anim_sm_debug_state *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "mode");
+    de_ep_write_str(w, v->mode);
+    mpack_write_cstr(w, "layers");
+    mpack_start_array(w, v->layers.count);
+    for (uint32_t i_1 = 0; i_1 < v->layers.count; ++i_1) {
+        de_ep_write_anim_sm_layer_state(w, &v->layers.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "params");
+    mpack_start_array(w, v->params.count);
+    for (uint32_t i_1 = 0; i_1 < v->params.count; ++i_1) {
+        de_ep_write_anim_sm_param_value(w, &v->params.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_debug_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_state *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 0;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "mode")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->mode);
+        } else if (de_ep_str_eq(k, "layers")) {
+            seen |= (uint64_t)1 << 2;
+            out->layers.count = mpack_expect_array(r);
+            out->layers.items = (de_ep_anim_sm_layer_state *)de_ep_arena_array(r, a, out->layers.count, sizeof(*out->layers.items));
+            for (uint32_t i_3 = 0; out->layers.items && i_3 < out->layers.count; ++i_3)
+            {
+                de_ep_read_anim_sm_layer_state(r, a, &out->layers.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "params")) {
+            seen |= (uint64_t)1 << 3;
+            out->params.count = mpack_expect_array(r);
+            out->params.items = (de_ep_anim_sm_param_value *)de_ep_arena_array(r, a, out->params.count, sizeof(*out->params.items));
+            for (uint32_t i_3 = 0; out->params.items && i_3 < out->params.count; ++i_3)
+            {
+                de_ep_read_anim_sm_param_value(r, a, &out->params.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_definition(mpack_writer_t *w, const de_ep_anim_sm_definition *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "params");
+    mpack_start_array(w, v->params.count);
+    for (uint32_t i_1 = 0; i_1 < v->params.count; ++i_1) {
+        de_ep_write_anim_sm_param(w, &v->params.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "machines");
+    mpack_start_array(w, v->machines.count);
+    for (uint32_t i_1 = 0; i_1 < v->machines.count; ++i_1) {
+        de_ep_write_anim_sm_machine(w, &v->machines.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "layers");
+    mpack_start_array(w, v->layers.count);
+    for (uint32_t i_1 = 0; i_1 < v->layers.count; ++i_1) {
+        de_ep_write_anim_sm_layer(w, &v->layers.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_definition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_definition *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "params")) {
+            seen |= (uint64_t)1 << 0;
+            out->params.count = mpack_expect_array(r);
+            out->params.items = (de_ep_anim_sm_param *)de_ep_arena_array(r, a, out->params.count, sizeof(*out->params.items));
+            for (uint32_t i_3 = 0; out->params.items && i_3 < out->params.count; ++i_3)
+            {
+                de_ep_read_anim_sm_param(r, a, &out->params.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "machines")) {
+            seen |= (uint64_t)1 << 1;
+            out->machines.count = mpack_expect_array(r);
+            out->machines.items = (de_ep_anim_sm_machine *)de_ep_arena_array(r, a, out->machines.count, sizeof(*out->machines.items));
+            for (uint32_t i_3 = 0; out->machines.items && i_3 < out->machines.count; ++i_3)
+            {
+                de_ep_read_anim_sm_machine(r, a, &out->machines.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "layers")) {
+            seen |= (uint64_t)1 << 2;
+            out->layers.count = mpack_expect_array(r);
+            out->layers.items = (de_ep_anim_sm_layer *)de_ep_arena_array(r, a, out->layers.count, sizeof(*out->layers.items));
+            for (uint32_t i_3 = 0; out->layers.items && i_3 < out->layers.count; ++i_3)
+            {
+                de_ep_read_anim_sm_layer(r, a, &out->layers.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_layer(mpack_writer_t *w, const de_ep_anim_sm_layer *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_weight_param ? 1u : 0u;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "machine");
+    de_ep_write_str(w, v->machine);
+    mpack_write_cstr(w, "mode");
+    mpack_write_cstr(w, de_ep_anim_sm_layer_mode_name(v->mode));
+    mpack_write_cstr(w, "weight");
+    mpack_write_float(w, v->weight);
+    if (v->has_weight_param) {
+        mpack_write_cstr(w, "weightParam");
+        de_ep_write_str(w, v->weight_param);
+    }
+    mpack_write_cstr(w, "mask");
+    mpack_start_array(w, v->mask.count);
+    for (uint32_t i_1 = 0; i_1 < v->mask.count; ++i_1) {
+        de_ep_write_anim_sm_bone_mask(w, &v->mask.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_layer(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_layer *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "machine")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->machine);
+        } else if (de_ep_str_eq(k, "mode")) {
+            seen |= (uint64_t)1 << 2;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_anim_sm_layer_mode_parse(s_, &out->mode))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "weight")) {
+            seen |= (uint64_t)1 << 3;
+            out->weight = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "weightParam")) {
+            seen |= (uint64_t)1 << 4;
+            out->has_weight_param = true;
+            de_ep_read_str(r, &out->weight_param);
+        } else if (de_ep_str_eq(k, "mask")) {
+            seen |= (uint64_t)1 << 5;
+            out->mask.count = mpack_expect_array(r);
+            out->mask.items = (de_ep_anim_sm_bone_mask *)de_ep_arena_array(r, a, out->mask.count, sizeof(*out->mask.items));
+            for (uint32_t i_3 = 0; out->mask.items && i_3 < out->mask.count; ++i_3)
+            {
+                de_ep_read_anim_sm_bone_mask(r, a, &out->mask.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(47)) != UINT64_C(47))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_layer_state(mpack_writer_t *w, const de_ep_anim_sm_layer_state *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_transition ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "layer");
+    de_ep_write_str(w, v->layer);
+    mpack_write_cstr(w, "state");
+    de_ep_write_str(w, v->state);
+    mpack_write_cstr(w, "path");
+    mpack_start_array(w, v->path.count);
+    for (uint32_t i_1 = 0; i_1 < v->path.count; ++i_1) {
+        de_ep_write_str(w, v->path.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "stateSeconds");
+    mpack_write_float(w, v->state_seconds);
+    mpack_write_cstr(w, "normalizedTime");
+    mpack_write_float(w, v->normalized_time);
+    mpack_write_cstr(w, "weight");
+    mpack_write_float(w, v->weight);
+    if (v->has_transition) {
+        mpack_write_cstr(w, "transition");
+        de_ep_write_anim_sm_transition_state(w, &v->transition);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_layer_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_layer_state *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "layer")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->layer);
+        } else if (de_ep_str_eq(k, "state")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->state);
+        } else if (de_ep_str_eq(k, "path")) {
+            seen |= (uint64_t)1 << 2;
+            out->path.count = mpack_expect_array(r);
+            out->path.items = (de_ep_str *)de_ep_arena_array(r, a, out->path.count, sizeof(*out->path.items));
+            for (uint32_t i_3 = 0; out->path.items && i_3 < out->path.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->path.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "stateSeconds")) {
+            seen |= (uint64_t)1 << 3;
+            out->state_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "normalizedTime")) {
+            seen |= (uint64_t)1 << 4;
+            out->normalized_time = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "weight")) {
+            seen |= (uint64_t)1 << 5;
+            out->weight = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "transition")) {
+            seen |= (uint64_t)1 << 6;
+            out->has_transition = true;
+            de_ep_read_anim_sm_transition_state(r, a, &out->transition);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(63)) != UINT64_C(63))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_machine(mpack_writer_t *w, const de_ep_anim_sm_machine *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "id");
+    de_ep_write_str(w, v->id);
+    mpack_write_cstr(w, "entry");
+    de_ep_write_str(w, v->entry);
+    mpack_write_cstr(w, "states");
+    mpack_start_array(w, v->states.count);
+    for (uint32_t i_1 = 0; i_1 < v->states.count; ++i_1) {
+        de_ep_write_anim_sm_state(w, &v->states.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "transitions");
+    mpack_start_array(w, v->transitions.count);
+    for (uint32_t i_1 = 0; i_1 < v->transitions.count; ++i_1) {
+        de_ep_write_anim_sm_transition(w, &v->transitions.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_machine(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_machine *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "id")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->id);
+        } else if (de_ep_str_eq(k, "entry")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->entry);
+        } else if (de_ep_str_eq(k, "states")) {
+            seen |= (uint64_t)1 << 2;
+            out->states.count = mpack_expect_array(r);
+            out->states.items = (de_ep_anim_sm_state *)de_ep_arena_array(r, a, out->states.count, sizeof(*out->states.items));
+            for (uint32_t i_3 = 0; out->states.items && i_3 < out->states.count; ++i_3)
+            {
+                de_ep_read_anim_sm_state(r, a, &out->states.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "transitions")) {
+            seen |= (uint64_t)1 << 3;
+            out->transitions.count = mpack_expect_array(r);
+            out->transitions.items = (de_ep_anim_sm_transition *)de_ep_arena_array(r, a, out->transitions.count, sizeof(*out->transitions.items));
+            for (uint32_t i_3 = 0; out->transitions.items && i_3 < out->transitions.count; ++i_3)
+            {
+                de_ep_read_anim_sm_transition(r, a, &out->transitions.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_param(mpack_writer_t *w, const de_ep_anim_sm_param *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "type");
+    mpack_write_cstr(w, de_ep_anim_sm_param_type_name(v->type));
+    mpack_write_cstr(w, "default");
+    mpack_write_float(w, v->default_);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_param(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_param *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "type")) {
+            seen |= (uint64_t)1 << 1;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_anim_sm_param_type_parse(s_, &out->type))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "default")) {
+            seen |= (uint64_t)1 << 2;
+            out->default_ = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_param_value(mpack_writer_t *w, const de_ep_anim_sm_param_value *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "value");
+    mpack_write_float(w, v->value);
+    mpack_write_cstr(w, "overridden");
+    mpack_write_bool(w, v->overridden);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_param_value(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_param_value *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 1;
+            out->value = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "overridden")) {
+            seen |= (uint64_t)1 << 2;
+            out->overridden = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_session_params(mpack_writer_t *w, const de_ep_anim_sm_session_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_session_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_session_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_set_param_params(mpack_writer_t *w, const de_ep_anim_sm_set_param_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "value");
+    mpack_write_float(w, v->value);
+    mpack_write_cstr(w, "release");
+    mpack_write_bool(w, v->release);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_set_param_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_set_param_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 2;
+            out->value = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "release")) {
+            seen |= (uint64_t)1 << 3;
+            out->release = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_state(mpack_writer_t *w, const de_ep_anim_sm_state *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "id");
+    de_ep_write_str(w, v->id);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "motion");
+    de_ep_write_str(w, v->motion);
+    mpack_write_cstr(w, "asset");
+    de_ep_write_str(w, v->asset);
+    mpack_write_cstr(w, "speed");
+    mpack_write_float(w, v->speed);
+    mpack_write_cstr(w, "loop");
+    mpack_write_bool(w, v->loop);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_state *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "id")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->id);
+        } else if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "motion")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->motion);
+        } else if (de_ep_str_eq(k, "asset")) {
+            seen |= (uint64_t)1 << 3;
+            de_ep_read_str(r, &out->asset);
+        } else if (de_ep_str_eq(k, "speed")) {
+            seen |= (uint64_t)1 << 4;
+            out->speed = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "loop")) {
+            seen |= (uint64_t)1 << 5;
+            out->loop = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(63)) != UINT64_C(63))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_transition(mpack_writer_t *w, const de_ep_anim_sm_transition *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_exit_time ? 1u : 0u;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "id");
+    de_ep_write_str(w, v->id);
+    mpack_write_cstr(w, "from");
+    de_ep_write_str(w, v->from);
+    mpack_write_cstr(w, "to");
+    de_ep_write_str(w, v->to);
+    mpack_write_cstr(w, "conditions");
+    mpack_start_array(w, v->conditions.count);
+    for (uint32_t i_1 = 0; i_1 < v->conditions.count; ++i_1) {
+        de_ep_write_anim_sm_condition(w, &v->conditions.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "blendSeconds");
+    mpack_write_float(w, v->blend_seconds);
+    mpack_write_cstr(w, "curve");
+    de_ep_write_str(w, v->curve);
+    if (v->has_exit_time) {
+        mpack_write_cstr(w, "exitTime");
+        mpack_write_float(w, v->exit_time);
+    }
+    mpack_write_cstr(w, "interruption");
+    mpack_write_cstr(w, de_ep_anim_sm_interruption_name(v->interruption));
+    mpack_write_cstr(w, "priority");
+    mpack_write_i32(w, v->priority);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_transition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_transition *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "id")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->id);
+        } else if (de_ep_str_eq(k, "from")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->from);
+        } else if (de_ep_str_eq(k, "to")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->to);
+        } else if (de_ep_str_eq(k, "conditions")) {
+            seen |= (uint64_t)1 << 3;
+            out->conditions.count = mpack_expect_array(r);
+            out->conditions.items = (de_ep_anim_sm_condition *)de_ep_arena_array(r, a, out->conditions.count, sizeof(*out->conditions.items));
+            for (uint32_t i_3 = 0; out->conditions.items && i_3 < out->conditions.count; ++i_3)
+            {
+                de_ep_read_anim_sm_condition(r, a, &out->conditions.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "blendSeconds")) {
+            seen |= (uint64_t)1 << 4;
+            out->blend_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "curve")) {
+            seen |= (uint64_t)1 << 5;
+            de_ep_read_str(r, &out->curve);
+        } else if (de_ep_str_eq(k, "exitTime")) {
+            seen |= (uint64_t)1 << 6;
+            out->has_exit_time = true;
+            out->exit_time = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "interruption")) {
+            seen |= (uint64_t)1 << 7;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_anim_sm_interruption_parse(s_, &out->interruption))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "priority")) {
+            seen |= (uint64_t)1 << 8;
+            out->priority = mpack_expect_i32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(447)) != UINT64_C(447))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_anim_sm_transition_state(mpack_writer_t *w, const de_ep_anim_sm_transition_state *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "id");
+    de_ep_write_str(w, v->id);
+    mpack_write_cstr(w, "from");
+    de_ep_write_str(w, v->from);
+    mpack_write_cstr(w, "to");
+    de_ep_write_str(w, v->to);
+    mpack_write_cstr(w, "progress");
+    mpack_write_float(w, v->progress);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_anim_sm_transition_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_transition_state *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "id")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->id);
+        } else if (de_ep_str_eq(k, "from")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->from);
+        } else if (de_ep_str_eq(k, "to")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->to);
+        } else if (de_ep_str_eq(k, "progress")) {
+            seen |= (uint64_t)1 << 3;
+            out->progress = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
 }
 
 void de_ep_write_animation_joint(mpack_writer_t *w, const de_ep_animation_joint *v) {
@@ -1692,6 +2807,329 @@ void de_ep_read_asset_type_params(mpack_reader_t *r, de_ep_arena *a, de_ep_asset
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_blend_preview_clip(mpack_writer_t *w, const de_ep_blend_preview_clip *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "clip");
+    de_ep_write_str(w, v->clip);
+    mpack_write_cstr(w, "durationSeconds");
+    mpack_write_float(w, v->duration_seconds);
+    mpack_write_cstr(w, "sampleRate");
+    mpack_write_float(w, v->sample_rate);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_clip(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_clip *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "clip")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->clip);
+        } else if (de_ep_str_eq(k, "durationSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->duration_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "sampleRate")) {
+            seen |= (uint64_t)1 << 2;
+            out->sample_rate = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_frame(mpack_writer_t *w, const de_ep_blend_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 1;
+            out->frame = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_open(mpack_writer_t *w, const de_ep_blend_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "skeleton");
+    de_ep_write_str(w, v->skeleton);
+    mpack_write_cstr(w, "clips");
+    mpack_start_array(w, v->clips.count);
+    for (uint32_t i_1 = 0; i_1 < v->clips.count; ++i_1) {
+        de_ep_write_blend_preview_clip(w, &v->clips.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "models");
+    mpack_start_array(w, v->models.count);
+    for (uint32_t i_1 = 0; i_1 < v->models.count; ++i_1) {
+        de_ep_write_str(w, v->models.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->skeleton);
+        } else if (de_ep_str_eq(k, "clips")) {
+            seen |= (uint64_t)1 << 2;
+            out->clips.count = mpack_expect_array(r);
+            out->clips.items = (de_ep_blend_preview_clip *)de_ep_arena_array(r, a, out->clips.count, sizeof(*out->clips.items));
+            for (uint32_t i_3 = 0; out->clips.items && i_3 < out->clips.count; ++i_3)
+            {
+                de_ep_read_blend_preview_clip(r, a, &out->clips.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "models")) {
+            seen |= (uint64_t)1 << 3;
+            out->models.count = mpack_expect_array(r);
+            out->models.items = (de_ep_str *)de_ep_arena_array(r, a, out->models.count, sizeof(*out->models.items));
+            for (uint32_t i_3 = 0; out->models.items && i_3 < out->models.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->models.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_open_params(mpack_writer_t *w, const de_ep_blend_preview_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "clips");
+    mpack_start_array(w, v->clips.count);
+    for (uint32_t i_1 = 0; i_1 < v->clips.count; ++i_1) {
+        de_ep_write_str(w, v->clips.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "clips")) {
+            seen |= (uint64_t)1 << 0;
+            out->clips.count = mpack_expect_array(r);
+            out->clips.items = (de_ep_str *)de_ep_arena_array(r, a, out->clips.count, sizeof(*out->clips.items));
+            for (uint32_t i_3 = 0; out->clips.items && i_3 < out->clips.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->clips.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_render_params(mpack_writer_t *w, const de_ep_blend_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_model ? 1u : 0u;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    if (v->has_model) {
+        mpack_write_cstr(w, "model");
+        de_ep_write_str(w, v->model);
+    }
+    mpack_write_cstr(w, "samples");
+    mpack_start_array(w, v->samples.count);
+    for (uint32_t i_1 = 0; i_1 < v->samples.count; ++i_1) {
+        de_ep_write_blend_preview_sample(w, &v->samples.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_write_cstr(w, "skeleton");
+    mpack_write_bool(w, v->skeleton);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_model = true;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "samples")) {
+            seen |= (uint64_t)1 << 2;
+            out->samples.count = mpack_expect_array(r);
+            out->samples.items = (de_ep_blend_preview_sample *)de_ep_arena_array(r, a, out->samples.count, sizeof(*out->samples.items));
+            for (uint32_t i_3 = 0; out->samples.items && i_3 < out->samples.count; ++i_3)
+            {
+                de_ep_read_blend_preview_sample(r, a, &out->samples.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 3;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 4;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 5;
+            out->size = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 6;
+            out->skeleton = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(125)) != UINT64_C(125))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_sample(mpack_writer_t *w, const de_ep_blend_preview_sample *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "clip");
+    mpack_write_u32(w, v->clip);
+    mpack_write_cstr(w, "weight");
+    mpack_write_float(w, v->weight);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_sample *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "clip")) {
+            seen |= (uint64_t)1 << 0;
+            out->clip = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "weight")) {
+            seen |= (uint64_t)1 << 1;
+            out->weight = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 2;
+            out->time_seconds = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_blend_preview_world_params(mpack_writer_t *w, const de_ep_blend_preview_world_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_blend_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_world_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_blob_ref(mpack_writer_t *w, const de_ep_blob_ref *v) {
     uint32_t n = 0;
     ++n;
@@ -1717,6 +3155,40 @@ void de_ep_read_blob_ref(mpack_reader_t *r, de_ep_arena *a, de_ep_blob_ref *out)
     }
     mpack_done_map(r);
     if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_bone_map_entry(mpack_writer_t *w, const de_ep_bone_map_entry *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "source");
+    de_ep_write_str(w, v->source);
+    mpack_write_cstr(w, "target");
+    de_ep_write_str(w, v->target);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_bone_map_entry(mpack_reader_t *r, de_ep_arena *a, de_ep_bone_map_entry *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->source);
+        } else if (de_ep_str_eq(k, "target")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->target);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
@@ -2368,6 +3840,506 @@ void de_ep_read_checksum(mpack_reader_t *r, de_ep_arena *a, de_ep_checksum *out)
     }
     mpack_done_map(r);
     if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_bone_error(mpack_writer_t *w, const de_ep_clip_bone_error *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bone");
+    mpack_write_u32(w, v->bone);
+    mpack_write_cstr(w, "maxError");
+    mpack_write_float(w, v->max_error);
+    mpack_write_cstr(w, "atSeconds");
+    mpack_write_float(w, v->at_seconds);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_bone_error(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_bone_error *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bone")) {
+            seen |= (uint64_t)1 << 0;
+            out->bone = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "maxError")) {
+            seen |= (uint64_t)1 << 1;
+            out->max_error = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "atSeconds")) {
+            seen |= (uint64_t)1 << 2;
+            out->at_seconds = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_curve(mpack_writer_t *w, const de_ep_clip_curve *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "channel");
+    de_ep_write_str(w, v->channel);
+    mpack_write_cstr(w, "source");
+    mpack_start_array(w, v->source.count);
+    for (uint32_t i_1 = 0; i_1 < v->source.count; ++i_1) {
+        mpack_write_float(w, v->source.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "cooked");
+    mpack_start_array(w, v->cooked.count);
+    for (uint32_t i_1 = 0; i_1 < v->cooked.count; ++i_1) {
+        mpack_write_float(w, v->cooked.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_curve(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_curve *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "channel")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->channel);
+        } else if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 1;
+            out->source.count = mpack_expect_array(r);
+            out->source.items = (float *)de_ep_arena_array(r, a, out->source.count, sizeof(*out->source.items));
+            for (uint32_t i_3 = 0; out->source.items && i_3 < out->source.count; ++i_3)
+            {
+                out->source.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "cooked")) {
+            seen |= (uint64_t)1 << 2;
+            out->cooked.count = mpack_expect_array(r);
+            out->cooked.items = (float *)de_ep_arena_array(r, a, out->cooked.count, sizeof(*out->cooked.items));
+            for (uint32_t i_3 = 0; out->cooked.items && i_3 < out->cooked.count; ++i_3)
+            {
+                out->cooked.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_curves(mpack_writer_t *w, const de_ep_clip_curves *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bone");
+    mpack_write_u32(w, v->bone);
+    mpack_write_cstr(w, "channels");
+    mpack_start_array(w, v->channels.count);
+    for (uint32_t i_1 = 0; i_1 < v->channels.count; ++i_1) {
+        de_ep_write_clip_curve(w, &v->channels.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_curves(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_curves *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bone")) {
+            seen |= (uint64_t)1 << 0;
+            out->bone = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "channels")) {
+            seen |= (uint64_t)1 << 1;
+            out->channels.count = mpack_expect_array(r);
+            out->channels.items = (de_ep_clip_curve *)de_ep_arena_array(r, a, out->channels.count, sizeof(*out->channels.items));
+            for (uint32_t i_3 = 0; out->channels.items && i_3 < out->channels.count; ++i_3)
+            {
+                de_ep_read_clip_curve(r, a, &out->channels.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_errors(mpack_writer_t *w, const de_ep_clip_errors *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "tolerance");
+    mpack_write_float(w, v->tolerance);
+    mpack_write_cstr(w, "bones");
+    mpack_start_array(w, v->bones.count);
+    for (uint32_t i_1 = 0; i_1 < v->bones.count; ++i_1) {
+        de_ep_write_clip_bone_error(w, &v->bones.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_errors(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_errors *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "tolerance")) {
+            seen |= (uint64_t)1 << 0;
+            out->tolerance = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "bones")) {
+            seen |= (uint64_t)1 << 1;
+            out->bones.count = mpack_expect_array(r);
+            out->bones.items = (de_ep_clip_bone_error *)de_ep_arena_array(r, a, out->bones.count, sizeof(*out->bones.items));
+            for (uint32_t i_3 = 0; out->bones.items && i_3 < out->bones.count; ++i_3)
+            {
+                de_ep_read_clip_bone_error(r, a, &out->bones.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_curves_params(mpack_writer_t *w, const de_ep_clip_preview_curves_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "bone");
+    mpack_write_u32(w, v->bone);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_curves_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_curves_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "bone")) {
+            seen |= (uint64_t)1 << 1;
+            out->bone = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_frame(mpack_writer_t *w, const de_ep_clip_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 2;
+            out->frame = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_open(mpack_writer_t *w, const de_ep_clip_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "skeleton");
+    de_ep_write_str(w, v->skeleton);
+    mpack_write_cstr(w, "durationSeconds");
+    mpack_write_float(w, v->duration_seconds);
+    mpack_write_cstr(w, "sampleRate");
+    mpack_write_float(w, v->sample_rate);
+    mpack_write_cstr(w, "frames");
+    mpack_write_u32(w, v->frames);
+    mpack_write_cstr(w, "bones");
+    mpack_start_array(w, v->bones.count);
+    for (uint32_t i_1 = 0; i_1 < v->bones.count; ++i_1) {
+        de_ep_write_str(w, v->bones.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "models");
+    mpack_start_array(w, v->models.count);
+    for (uint32_t i_1 = 0; i_1 < v->models.count; ++i_1) {
+        de_ep_write_str(w, v->models.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "rootPath");
+    mpack_start_array(w, v->root_path.count);
+    for (uint32_t i_1 = 0; i_1 < v->root_path.count; ++i_1) {
+        mpack_write_float(w, v->root_path.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->skeleton);
+        } else if (de_ep_str_eq(k, "durationSeconds")) {
+            seen |= (uint64_t)1 << 2;
+            out->duration_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "sampleRate")) {
+            seen |= (uint64_t)1 << 3;
+            out->sample_rate = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "frames")) {
+            seen |= (uint64_t)1 << 4;
+            out->frames = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "bones")) {
+            seen |= (uint64_t)1 << 5;
+            out->bones.count = mpack_expect_array(r);
+            out->bones.items = (de_ep_str *)de_ep_arena_array(r, a, out->bones.count, sizeof(*out->bones.items));
+            for (uint32_t i_3 = 0; out->bones.items && i_3 < out->bones.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->bones.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "models")) {
+            seen |= (uint64_t)1 << 6;
+            out->models.count = mpack_expect_array(r);
+            out->models.items = (de_ep_str *)de_ep_arena_array(r, a, out->models.count, sizeof(*out->models.items));
+            for (uint32_t i_3 = 0; out->models.items && i_3 < out->models.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->models.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "rootPath")) {
+            seen |= (uint64_t)1 << 7;
+            out->root_path.count = mpack_expect_array(r);
+            out->root_path.items = (float *)de_ep_arena_array(r, a, out->root_path.count, sizeof(*out->root_path.items));
+            for (uint32_t i_3 = 0; out->root_path.items && i_3 < out->root_path.count; ++i_3)
+            {
+                out->root_path.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(255)) != UINT64_C(255))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_open_params(mpack_writer_t *w, const de_ep_clip_preview_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_parent ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "clip");
+    de_ep_write_str(w, v->clip);
+    if (v->has_parent) {
+        mpack_write_cstr(w, "parent");
+        de_ep_write_str(w, v->parent);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "clip")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->clip);
+        } else if (de_ep_str_eq(k, "parent")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_parent = true;
+            de_ep_read_str(r, &out->parent);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_render_params(mpack_writer_t *w, const de_ep_clip_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_model ? 1u : 0u;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    if (v->has_model) {
+        mpack_write_cstr(w, "model");
+        de_ep_write_str(w, v->model);
+    }
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_write_cstr(w, "skeleton");
+    mpack_write_bool(w, v->skeleton);
+    mpack_write_cstr(w, "rootPath");
+    mpack_write_bool(w, v->root_path);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_model = true;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 2;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 3;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 4;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 5;
+            out->size = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 6;
+            out->skeleton = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "rootPath")) {
+            seen |= (uint64_t)1 << 7;
+            out->root_path = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(253)) != UINT64_C(253))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_clip_preview_world_params(mpack_writer_t *w, const de_ep_clip_preview_world_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_clip_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_world_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
@@ -4741,6 +6713,460 @@ void de_ep_read_hello_result(mpack_reader_t *r, de_ep_arena *a, de_ep_hello_resu
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_ik_chain(mpack_writer_t *w, const de_ep_ik_chain *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "kind");
+    mpack_write_cstr(w, de_ep_ik_chain_kind_name(v->kind));
+    mpack_write_cstr(w, "root");
+    de_ep_write_str(w, v->root);
+    mpack_write_cstr(w, "tip");
+    de_ep_write_str(w, v->tip);
+    mpack_write_cstr(w, "target");
+    mpack_start_array(w, v->target.count);
+    for (uint32_t i_1 = 0; i_1 < v->target.count; ++i_1) {
+        mpack_write_float(w, v->target.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "pole");
+    mpack_start_array(w, v->pole.count);
+    for (uint32_t i_1 = 0; i_1 < v->pole.count; ++i_1) {
+        mpack_write_float(w, v->pole.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "weight");
+    mpack_write_float(w, v->weight);
+    mpack_write_cstr(w, "iterations");
+    mpack_write_u32(w, v->iterations);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_chain(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_chain *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "kind")) {
+            seen |= (uint64_t)1 << 1;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_ik_chain_kind_parse(s_, &out->kind))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "root")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->root);
+        } else if (de_ep_str_eq(k, "tip")) {
+            seen |= (uint64_t)1 << 3;
+            de_ep_read_str(r, &out->tip);
+        } else if (de_ep_str_eq(k, "target")) {
+            seen |= (uint64_t)1 << 4;
+            out->target.count = mpack_expect_array(r);
+            out->target.items = (float *)de_ep_arena_array(r, a, out->target.count, sizeof(*out->target.items));
+            for (uint32_t i_3 = 0; out->target.items && i_3 < out->target.count; ++i_3)
+            {
+                out->target.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "pole")) {
+            seen |= (uint64_t)1 << 5;
+            out->pole.count = mpack_expect_array(r);
+            out->pole.items = (float *)de_ep_arena_array(r, a, out->pole.count, sizeof(*out->pole.items));
+            for (uint32_t i_3 = 0; out->pole.items && i_3 < out->pole.count; ++i_3)
+            {
+                out->pole.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "weight")) {
+            seen |= (uint64_t)1 << 6;
+            out->weight = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "iterations")) {
+            seen |= (uint64_t)1 << 7;
+            out->iterations = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(255)) != UINT64_C(255))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_chain_result(mpack_writer_t *w, const de_ep_ik_chain_result *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "reached");
+    mpack_write_bool(w, v->reached);
+    mpack_write_cstr(w, "error");
+    mpack_write_float(w, v->error);
+    mpack_write_cstr(w, "tip");
+    mpack_start_array(w, v->tip.count);
+    for (uint32_t i_1 = 0; i_1 < v->tip.count; ++i_1) {
+        mpack_write_float(w, v->tip.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_chain_result(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_chain_result *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "reached")) {
+            seen |= (uint64_t)1 << 1;
+            out->reached = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "error")) {
+            seen |= (uint64_t)1 << 2;
+            out->error = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "tip")) {
+            seen |= (uint64_t)1 << 3;
+            out->tip.count = mpack_expect_array(r);
+            out->tip.items = (float *)de_ep_arena_array(r, a, out->tip.count, sizeof(*out->tip.items));
+            for (uint32_t i_3 = 0; out->tip.items && i_3 < out->tip.count; ++i_3)
+            {
+                out->tip.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_handle(mpack_writer_t *w, const de_ep_ik_handle *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "chain");
+    de_ep_write_str(w, v->chain);
+    mpack_write_cstr(w, "kind");
+    mpack_write_cstr(w, de_ep_ik_handle_kind_name(v->kind));
+    mpack_write_cstr(w, "x");
+    mpack_write_float(w, v->x);
+    mpack_write_cstr(w, "y");
+    mpack_write_float(w, v->y);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_handle(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_handle *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "chain")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->chain);
+        } else if (de_ep_str_eq(k, "kind")) {
+            seen |= (uint64_t)1 << 1;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_ik_handle_kind_parse(s_, &out->kind))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "x")) {
+            seen |= (uint64_t)1 << 2;
+            out->x = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "y")) {
+            seen |= (uint64_t)1 << 3;
+            out->y = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_preview_frame(mpack_writer_t *w, const de_ep_ik_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "chains");
+    mpack_start_array(w, v->chains.count);
+    for (uint32_t i_1 = 0; i_1 < v->chains.count; ++i_1) {
+        de_ep_write_ik_chain_result(w, &v->chains.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "handles");
+    mpack_start_array(w, v->handles.count);
+    for (uint32_t i_1 = 0; i_1 < v->handles.count; ++i_1) {
+        de_ep_write_ik_handle(w, &v->handles.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "metresPerPixel");
+    mpack_write_float(w, v->metres_per_pixel);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 1;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "chains")) {
+            seen |= (uint64_t)1 << 2;
+            out->chains.count = mpack_expect_array(r);
+            out->chains.items = (de_ep_ik_chain_result *)de_ep_arena_array(r, a, out->chains.count, sizeof(*out->chains.items));
+            for (uint32_t i_3 = 0; out->chains.items && i_3 < out->chains.count; ++i_3)
+            {
+                de_ep_read_ik_chain_result(r, a, &out->chains.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "handles")) {
+            seen |= (uint64_t)1 << 3;
+            out->handles.count = mpack_expect_array(r);
+            out->handles.items = (de_ep_ik_handle *)de_ep_arena_array(r, a, out->handles.count, sizeof(*out->handles.items));
+            for (uint32_t i_3 = 0; out->handles.items && i_3 < out->handles.count; ++i_3)
+            {
+                de_ep_read_ik_handle(r, a, &out->handles.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "metresPerPixel")) {
+            seen |= (uint64_t)1 << 4;
+            out->metres_per_pixel = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_preview_open(mpack_writer_t *w, const de_ep_ik_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_write_cstr(w, "model");
+    de_ep_write_str(w, v->model);
+    mpack_write_cstr(w, "skeleton");
+    de_ep_write_str(w, v->skeleton);
+    mpack_write_cstr(w, "bones");
+    mpack_start_array(w, v->bones.count);
+    for (uint32_t i_1 = 0; i_1 < v->bones.count; ++i_1) {
+        de_ep_write_skeleton_bone(w, &v->bones.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->skeleton);
+        } else if (de_ep_str_eq(k, "bones")) {
+            seen |= (uint64_t)1 << 3;
+            out->bones.count = mpack_expect_array(r);
+            out->bones.items = (de_ep_skeleton_bone *)de_ep_arena_array(r, a, out->bones.count, sizeof(*out->bones.items));
+            for (uint32_t i_3 = 0; out->bones.items && i_3 < out->bones.count; ++i_3)
+            {
+                de_ep_read_skeleton_bone(r, a, &out->bones.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_preview_open_params(mpack_writer_t *w, const de_ep_ik_preview_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "entity");
+    mpack_write_u64(w, v->entity);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "entity")) {
+            seen |= (uint64_t)1 << 0;
+            out->entity = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_preview_render_params(mpack_writer_t *w, const de_ep_ik_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_write_cstr(w, "chains");
+    mpack_start_array(w, v->chains.count);
+    for (uint32_t i_1 = 0; i_1 < v->chains.count; ++i_1) {
+        de_ep_write_ik_chain(w, &v->chains.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "enabled");
+    mpack_write_bool(w, v->enabled);
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "chains")) {
+            seen |= (uint64_t)1 << 1;
+            out->chains.count = mpack_expect_array(r);
+            out->chains.items = (de_ep_ik_chain *)de_ep_arena_array(r, a, out->chains.count, sizeof(*out->chains.items));
+            for (uint32_t i_3 = 0; out->chains.items && i_3 < out->chains.count; ++i_3)
+            {
+                de_ep_read_ik_chain(r, a, &out->chains.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "enabled")) {
+            seen |= (uint64_t)1 << 2;
+            out->enabled = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 3;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 4;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 5;
+            out->size = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(63)) != UINT64_C(63))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_ik_preview_session_params(mpack_writer_t *w, const de_ep_ik_preview_session_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "session");
+    mpack_write_u32(w, v->session);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_ik_preview_session_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_session_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "session")) {
+            seen |= (uint64_t)1 << 0;
+            out->session = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_input_action_state(mpack_writer_t *w, const de_ep_input_action_state *v) {
     uint32_t n = 0;
     ++n;
@@ -6454,6 +8880,318 @@ void de_ep_read_material_graph_target_result(mpack_reader_t *r, de_ep_arena *a, 
     }
     mpack_done_map(r);
     if ((seen & UINT64_C(11)) != UINT64_C(11))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_frame(mpack_writer_t *w, const de_ep_material_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "samples");
+    mpack_write_u32(w, v->samples);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "samples")) {
+            seen |= (uint64_t)1 << 1;
+            out->samples = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 2;
+            out->frame = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_open(mpack_writer_t *w, const de_ep_material_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "models");
+    mpack_start_array(w, v->models.count);
+    for (uint32_t i_1 = 0; i_1 < v->models.count; ++i_1) {
+        de_ep_write_str(w, v->models.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "environments");
+    mpack_start_array(w, v->environments.count);
+    for (uint32_t i_1 = 0; i_1 < v->environments.count; ++i_1) {
+        de_ep_write_str(w, v->environments.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "pathTraced");
+    mpack_write_bool(w, v->path_traced);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "models")) {
+            seen |= (uint64_t)1 << 1;
+            out->models.count = mpack_expect_array(r);
+            out->models.items = (de_ep_str *)de_ep_arena_array(r, a, out->models.count, sizeof(*out->models.items));
+            for (uint32_t i_3 = 0; out->models.items && i_3 < out->models.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->models.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "environments")) {
+            seen |= (uint64_t)1 << 2;
+            out->environments.count = mpack_expect_array(r);
+            out->environments.items = (de_ep_str *)de_ep_arena_array(r, a, out->environments.count, sizeof(*out->environments.items));
+            for (uint32_t i_3 = 0; out->environments.items && i_3 < out->environments.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->environments.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "pathTraced")) {
+            seen |= (uint64_t)1 << 3;
+            out->path_traced = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_render_params(mpack_writer_t *w, const de_ep_material_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    n += v->has_mesh ? 1u : 0u;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_samples ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "shape");
+    de_ep_write_str(w, v->shape);
+    if (v->has_mesh) {
+        mpack_write_cstr(w, "mesh");
+        de_ep_write_str(w, v->mesh);
+    }
+    mpack_write_cstr(w, "environment");
+    de_ep_write_str(w, v->environment);
+    mpack_write_cstr(w, "mode");
+    de_ep_write_str(w, v->mode);
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    if (v->has_samples) {
+        mpack_write_cstr(w, "samples");
+        mpack_write_u32(w, v->samples);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "shape")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->shape);
+        } else if (de_ep_str_eq(k, "mesh")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_mesh = true;
+            de_ep_read_str(r, &out->mesh);
+        } else if (de_ep_str_eq(k, "environment")) {
+            seen |= (uint64_t)1 << 3;
+            de_ep_read_str(r, &out->environment);
+        } else if (de_ep_str_eq(k, "mode")) {
+            seen |= (uint64_t)1 << 4;
+            de_ep_read_str(r, &out->mode);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 5;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 6;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 7;
+            out->size = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "samples")) {
+            seen |= (uint64_t)1 << 8;
+            out->has_samples = true;
+            out->samples = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(251)) != UINT64_C(251))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_update(mpack_writer_t *w, const de_ep_material_preview_update *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "ok");
+    mpack_write_bool(w, v->ok);
+    mpack_write_cstr(w, "model");
+    de_ep_write_str(w, v->model);
+    mpack_write_cstr(w, "features");
+    mpack_write_u32(w, v->features);
+    mpack_write_cstr(w, "pipelineRebuilt");
+    mpack_write_bool(w, v->pipeline_rebuilt);
+    mpack_write_cstr(w, "diagnostics");
+    mpack_start_array(w, v->diagnostics.count);
+    for (uint32_t i_1 = 0; i_1 < v->diagnostics.count; ++i_1) {
+        de_ep_write_str(w, v->diagnostics.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_update(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_update *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "ok")) {
+            seen |= (uint64_t)1 << 0;
+            out->ok = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "features")) {
+            seen |= (uint64_t)1 << 2;
+            out->features = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "pipelineRebuilt")) {
+            seen |= (uint64_t)1 << 3;
+            out->pipeline_rebuilt = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "diagnostics")) {
+            seen |= (uint64_t)1 << 4;
+            out->diagnostics.count = mpack_expect_array(r);
+            out->diagnostics.items = (de_ep_str *)de_ep_arena_array(r, a, out->diagnostics.count, sizeof(*out->diagnostics.items));
+            for (uint32_t i_3 = 0; out->diagnostics.items && i_3 < out->diagnostics.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->diagnostics.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_update_params(mpack_writer_t *w, const de_ep_material_preview_update_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "source");
+    de_ep_write_str(w, v->source);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_update_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_update_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->source);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_material_preview_world_params(mpack_writer_t *w, const de_ep_material_preview_world_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_material_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_world_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
@@ -8999,6 +11737,408 @@ void de_ep_read_override_path_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ov
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_particle_emitter_stats(mpack_writer_t *w, const de_ep_particle_emitter_stats *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "particles");
+    mpack_write_u32(w, v->particles);
+    mpack_write_cstr(w, "spawned");
+    mpack_write_u64(w, v->spawned);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_emitter_stats(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_emitter_stats *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "particles")) {
+            seen |= (uint64_t)1 << 1;
+            out->particles = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "spawned")) {
+            seen |= (uint64_t)1 << 2;
+            out->spawned = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_param_value(mpack_writer_t *w, const de_ep_particle_param_value *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "value");
+    mpack_start_array(w, v->value.count);
+    for (uint32_t i_1 = 0; i_1 < v->value.count; ++i_1) {
+        mpack_write_float(w, v->value.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_param_value(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_param_value *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 1;
+            out->value.count = mpack_expect_array(r);
+            out->value.items = (float *)de_ep_arena_array(r, a, out->value.count, sizeof(*out->value.items));
+            for (uint32_t i_3 = 0; out->value.items && i_3 < out->value.count; ++i_3)
+            {
+                out->value.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_frame(mpack_writer_t *w, const de_ep_particle_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "particles");
+    mpack_write_u32(w, v->particles);
+    mpack_write_cstr(w, "emitters");
+    mpack_start_array(w, v->emitters.count);
+    for (uint32_t i_1 = 0; i_1 < v->emitters.count; ++i_1) {
+        de_ep_write_particle_emitter_stats(w, &v->emitters.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "gpuMs");
+    mpack_write_float(w, v->gpu_ms);
+    mpack_write_cstr(w, "boundsMin");
+    mpack_start_array(w, v->bounds_min.count);
+    for (uint32_t i_1 = 0; i_1 < v->bounds_min.count; ++i_1) {
+        mpack_write_float(w, v->bounds_min.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "boundsMax");
+    mpack_start_array(w, v->bounds_max.count);
+    for (uint32_t i_1 = 0; i_1 < v->bounds_max.count; ++i_1) {
+        mpack_write_float(w, v->bounds_max.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 2;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "particles")) {
+            seen |= (uint64_t)1 << 3;
+            out->particles = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "emitters")) {
+            seen |= (uint64_t)1 << 4;
+            out->emitters.count = mpack_expect_array(r);
+            out->emitters.items = (de_ep_particle_emitter_stats *)de_ep_arena_array(r, a, out->emitters.count, sizeof(*out->emitters.items));
+            for (uint32_t i_3 = 0; out->emitters.items && i_3 < out->emitters.count; ++i_3)
+            {
+                de_ep_read_particle_emitter_stats(r, a, &out->emitters.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "gpuMs")) {
+            seen |= (uint64_t)1 << 5;
+            out->gpu_ms = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "boundsMin")) {
+            seen |= (uint64_t)1 << 6;
+            out->bounds_min.count = mpack_expect_array(r);
+            out->bounds_min.items = (float *)de_ep_arena_array(r, a, out->bounds_min.count, sizeof(*out->bounds_min.items));
+            for (uint32_t i_3 = 0; out->bounds_min.items && i_3 < out->bounds_min.count; ++i_3)
+            {
+                out->bounds_min.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "boundsMax")) {
+            seen |= (uint64_t)1 << 7;
+            out->bounds_max.count = mpack_expect_array(r);
+            out->bounds_max.items = (float *)de_ep_arena_array(r, a, out->bounds_max.count, sizeof(*out->bounds_max.items));
+            for (uint32_t i_3 = 0; out->bounds_max.items && i_3 < out->bounds_max.count; ++i_3)
+            {
+                out->bounds_max.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(255)) != UINT64_C(255))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_open(mpack_writer_t *w, const de_ep_particle_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "emitters");
+    mpack_start_array(w, v->emitters.count);
+    for (uint32_t i_1 = 0; i_1 < v->emitters.count; ++i_1) {
+        de_ep_write_str(w, v->emitters.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "params");
+    mpack_start_array(w, v->params.count);
+    for (uint32_t i_1 = 0; i_1 < v->params.count; ++i_1) {
+        de_ep_write_str(w, v->params.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "emitters")) {
+            seen |= (uint64_t)1 << 1;
+            out->emitters.count = mpack_expect_array(r);
+            out->emitters.items = (de_ep_str *)de_ep_arena_array(r, a, out->emitters.count, sizeof(*out->emitters.items));
+            for (uint32_t i_3 = 0; out->emitters.items && i_3 < out->emitters.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->emitters.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "params")) {
+            seen |= (uint64_t)1 << 2;
+            out->params.count = mpack_expect_array(r);
+            out->params.items = (de_ep_str *)de_ep_arena_array(r, a, out->params.count, sizeof(*out->params.items));
+            for (uint32_t i_3 = 0; out->params.items && i_3 < out->params.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->params.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_open_params(mpack_writer_t *w, const de_ep_particle_preview_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "effect");
+    de_ep_write_str(w, v->effect);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "effect")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->effect);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_render_params(mpack_writer_t *w, const de_ep_particle_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "params");
+    mpack_start_array(w, v->params.count);
+    for (uint32_t i_1 = 0; i_1 < v->params.count; ++i_1) {
+        de_ep_write_particle_param_value(w, &v->params.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "params")) {
+            seen |= (uint64_t)1 << 2;
+            out->params.count = mpack_expect_array(r);
+            out->params.items = (de_ep_particle_param_value *)de_ep_arena_array(r, a, out->params.count, sizeof(*out->params.items));
+            for (uint32_t i_3 = 0; out->params.items && i_3 < out->params.count; ++i_3)
+            {
+                de_ep_read_particle_param_value(r, a, &out->params.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 3;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 4;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 5;
+            out->size = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(63)) != UINT64_C(63))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_update_params(mpack_writer_t *w, const de_ep_particle_preview_update_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "effect");
+    de_ep_write_str(w, v->effect);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_update_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_update_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "effect")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->effect);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_particle_preview_world_params(mpack_writer_t *w, const de_ep_particle_preview_world_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_particle_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_world_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_path_result(mpack_writer_t *w, const de_ep_path_result *v) {
     uint32_t n = 0;
     ++n;
@@ -9626,6 +12766,34 @@ void de_ep_read_pick_result(mpack_reader_t *r, de_ep_arena *a, de_ep_pick_result
     (void)seen;
 }
 
+void de_ep_write_prefab_close_params(mpack_writer_t *w, const de_ep_prefab_close_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "scene");
+    mpack_write_u64(w, v->scene);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_prefab_close_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_close_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "scene")) {
+            seen |= (uint64_t)1 << 0;
+            out->scene = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_prefab_error_data(mpack_writer_t *w, const de_ep_prefab_error_data *v) {
     uint32_t n = 0;
     ++n;
@@ -9700,6 +12868,221 @@ void de_ep_read_prefab_instantiate_params(mpack_reader_t *r, de_ep_arena *a, de_
     }
     mpack_done_map(r);
     if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_prefab_open_params(mpack_writer_t *w, const de_ep_prefab_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "asset");
+    de_ep_write_str(w, v->asset);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_prefab_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "asset")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->asset);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_prefab_save_params(mpack_writer_t *w, const de_ep_prefab_save_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_revision ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "scene");
+    mpack_write_u64(w, v->scene);
+    if (v->has_revision) {
+        mpack_write_cstr(w, "revision");
+        mpack_write_u64(w, v->revision);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_prefab_save_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_save_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "scene")) {
+            seen |= (uint64_t)1 << 0;
+            out->scene = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "revision")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_revision = true;
+            out->revision = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_prefab_save_result(mpack_writer_t *w, const de_ep_prefab_save_result *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "revision");
+    mpack_write_u64(w, v->revision);
+    mpack_write_cstr(w, "prefabs");
+    mpack_start_array(w, v->prefabs.count);
+    for (uint32_t i_1 = 0; i_1 < v->prefabs.count; ++i_1) {
+        de_ep_write_str(w, v->prefabs.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "files");
+    mpack_start_array(w, v->files.count);
+    for (uint32_t i_1 = 0; i_1 < v->files.count; ++i_1) {
+        de_ep_write_str(w, v->files.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "entities");
+    mpack_start_array(w, v->entities.count);
+    for (uint32_t i_1 = 0; i_1 < v->entities.count; ++i_1) {
+        mpack_write_u64(w, v->entities.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_prefab_save_result(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_save_result *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "revision")) {
+            seen |= (uint64_t)1 << 0;
+            out->revision = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "prefabs")) {
+            seen |= (uint64_t)1 << 1;
+            out->prefabs.count = mpack_expect_array(r);
+            out->prefabs.items = (de_ep_str *)de_ep_arena_array(r, a, out->prefabs.count, sizeof(*out->prefabs.items));
+            for (uint32_t i_3 = 0; out->prefabs.items && i_3 < out->prefabs.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->prefabs.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "files")) {
+            seen |= (uint64_t)1 << 2;
+            out->files.count = mpack_expect_array(r);
+            out->files.items = (de_ep_str *)de_ep_arena_array(r, a, out->files.count, sizeof(*out->files.items));
+            for (uint32_t i_3 = 0; out->files.items && i_3 < out->files.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->files.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "entities")) {
+            seen |= (uint64_t)1 << 3;
+            out->entities.count = mpack_expect_array(r);
+            out->entities.items = (uint64_t *)de_ep_arena_array(r, a, out->entities.count, sizeof(*out->entities.items));
+            for (uint32_t i_3 = 0; out->entities.items && i_3 < out->entities.count; ++i_3)
+            {
+                out->entities.items[i_3] = mpack_expect_u64(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_prefab_session(mpack_writer_t *w, const de_ep_prefab_session *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "scene");
+    mpack_write_u64(w, v->scene);
+    mpack_write_cstr(w, "root");
+    mpack_write_u64(w, v->root);
+    mpack_write_cstr(w, "asset");
+    de_ep_write_str(w, v->asset);
+    mpack_write_cstr(w, "file");
+    de_ep_write_str(w, v->file);
+    mpack_write_cstr(w, "chain");
+    mpack_start_array(w, v->chain.count);
+    for (uint32_t i_1 = 0; i_1 < v->chain.count; ++i_1) {
+        de_ep_write_str(w, v->chain.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "revision");
+    mpack_write_u64(w, v->revision);
+    mpack_write_cstr(w, "instances");
+    mpack_write_u32(w, v->instances);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_prefab_session(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_session *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "scene")) {
+            seen |= (uint64_t)1 << 0;
+            out->scene = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "root")) {
+            seen |= (uint64_t)1 << 1;
+            out->root = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "asset")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->asset);
+        } else if (de_ep_str_eq(k, "file")) {
+            seen |= (uint64_t)1 << 3;
+            de_ep_read_str(r, &out->file);
+        } else if (de_ep_str_eq(k, "chain")) {
+            seen |= (uint64_t)1 << 4;
+            out->chain.count = mpack_expect_array(r);
+            out->chain.items = (de_ep_str *)de_ep_arena_array(r, a, out->chain.count, sizeof(*out->chain.items));
+            for (uint32_t i_3 = 0; out->chain.items && i_3 < out->chain.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->chain.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "revision")) {
+            seen |= (uint64_t)1 << 5;
+            out->revision = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "instances")) {
+            seen |= (uint64_t)1 << 6;
+            out->instances = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(127)) != UINT64_C(127))
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
@@ -10615,6 +13998,1060 @@ void de_ep_read_set_mode_params(mpack_reader_t *r, de_ep_arena *a, de_ep_set_mod
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_shader_binding(mpack_writer_t *w, const de_ep_shader_binding *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "kind");
+    de_ep_write_str(w, v->kind);
+    mpack_write_cstr(w, "space");
+    mpack_write_u32(w, v->space);
+    mpack_write_cstr(w, "index");
+    mpack_write_u32(w, v->index);
+    mpack_write_cstr(w, "count");
+    mpack_write_u32(w, v->count);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_binding(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_binding *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "kind")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->kind);
+        } else if (de_ep_str_eq(k, "space")) {
+            seen |= (uint64_t)1 << 2;
+            out->space = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "index")) {
+            seen |= (uint64_t)1 << 3;
+            out->index = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "count")) {
+            seen |= (uint64_t)1 << 4;
+            out->count = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_inspect_params(mpack_writer_t *w, const de_ep_shader_inspect_params *v) {
+    uint32_t n = 0;
+    n += v->has_path ? 1u : 0u;
+    n += v->has_source ? 1u : 0u;
+    n += v->has_model ? 1u : 0u;
+    n += v->has_material ? 1u : 0u;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    if (v->has_path) {
+        mpack_write_cstr(w, "path");
+        de_ep_write_str(w, v->path);
+    }
+    if (v->has_source) {
+        mpack_write_cstr(w, "source");
+        de_ep_write_str(w, v->source);
+    }
+    if (v->has_model) {
+        mpack_write_cstr(w, "model");
+        de_ep_write_str(w, v->model);
+    }
+    if (v->has_material) {
+        mpack_write_cstr(w, "material");
+        de_ep_write_str(w, v->material);
+    }
+    mpack_write_cstr(w, "permutation");
+    de_ep_write_str(w, v->permutation);
+    mpack_write_cstr(w, "targets");
+    mpack_start_array(w, v->targets.count);
+    for (uint32_t i_1 = 0; i_1 < v->targets.count; ++i_1) {
+        de_ep_write_str(w, v->targets.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_inspect_params(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_inspect_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "path")) {
+            seen |= (uint64_t)1 << 0;
+            out->has_path = true;
+            de_ep_read_str(r, &out->path);
+        } else if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_source = true;
+            de_ep_read_str(r, &out->source);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_model = true;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "material")) {
+            seen |= (uint64_t)1 << 3;
+            out->has_material = true;
+            de_ep_read_str(r, &out->material);
+        } else if (de_ep_str_eq(k, "permutation")) {
+            seen |= (uint64_t)1 << 4;
+            de_ep_read_str(r, &out->permutation);
+        } else if (de_ep_str_eq(k, "targets")) {
+            seen |= (uint64_t)1 << 5;
+            out->targets.count = mpack_expect_array(r);
+            out->targets.items = (de_ep_str *)de_ep_arena_array(r, a, out->targets.count, sizeof(*out->targets.items));
+            for (uint32_t i_3 = 0; out->targets.items && i_3 < out->targets.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->targets.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(48)) != UINT64_C(48))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_inspection(mpack_writer_t *w, const de_ep_shader_inspection *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "permutation");
+    de_ep_write_shader_permutation(w, &v->permutation);
+    mpack_write_cstr(w, "targets");
+    mpack_start_array(w, v->targets.count);
+    for (uint32_t i_1 = 0; i_1 < v->targets.count; ++i_1) {
+        de_ep_write_shader_target_output(w, &v->targets.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_inspection(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_inspection *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "permutation")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_shader_permutation(r, a, &out->permutation);
+        } else if (de_ep_str_eq(k, "targets")) {
+            seen |= (uint64_t)1 << 1;
+            out->targets.count = mpack_expect_array(r);
+            out->targets.items = (de_ep_shader_target_output *)de_ep_arena_array(r, a, out->targets.count, sizeof(*out->targets.items));
+            for (uint32_t i_3 = 0; out->targets.items && i_3 < out->targets.count; ++i_3)
+            {
+                de_ep_read_shader_target_output(r, a, &out->targets.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_permutation(mpack_writer_t *w, const de_ep_shader_permutation *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "id");
+    de_ep_write_str(w, v->id);
+    mpack_write_cstr(w, "entry");
+    de_ep_write_str(w, v->entry);
+    mpack_write_cstr(w, "stage");
+    de_ep_write_str(w, v->stage);
+    mpack_write_cstr(w, "features");
+    mpack_write_u32(w, v->features);
+    mpack_write_cstr(w, "defines");
+    mpack_start_array(w, v->defines.count);
+    for (uint32_t i_1 = 0; i_1 < v->defines.count; ++i_1) {
+        de_ep_write_str(w, v->defines.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_permutation(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_permutation *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "id")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->id);
+        } else if (de_ep_str_eq(k, "entry")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->entry);
+        } else if (de_ep_str_eq(k, "stage")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->stage);
+        } else if (de_ep_str_eq(k, "features")) {
+            seen |= (uint64_t)1 << 3;
+            out->features = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "defines")) {
+            seen |= (uint64_t)1 << 4;
+            out->defines.count = mpack_expect_array(r);
+            out->defines.items = (de_ep_str *)de_ep_arena_array(r, a, out->defines.count, sizeof(*out->defines.items));
+            for (uint32_t i_3 = 0; out->defines.items && i_3 < out->defines.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->defines.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_permutations(mpack_writer_t *w, const de_ep_shader_permutations *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_model ? 1u : 0u;
+    ++n;
+    n += v->has_selected ? 1u : 0u;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "path");
+    de_ep_write_str(w, v->path);
+    if (v->has_model) {
+        mpack_write_cstr(w, "model");
+        de_ep_write_str(w, v->model);
+    }
+    mpack_write_cstr(w, "permutations");
+    mpack_start_array(w, v->permutations.count);
+    for (uint32_t i_1 = 0; i_1 < v->permutations.count; ++i_1) {
+        de_ep_write_shader_permutation(w, &v->permutations.items[i_1]);
+    }
+    mpack_finish_array(w);
+    if (v->has_selected) {
+        mpack_write_cstr(w, "selected");
+        mpack_write_u32(w, v->selected);
+    }
+    mpack_write_cstr(w, "targets");
+    mpack_start_array(w, v->targets.count);
+    for (uint32_t i_1 = 0; i_1 < v->targets.count; ++i_1) {
+        de_ep_write_str(w, v->targets.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "diagnostics");
+    mpack_start_array(w, v->diagnostics.count);
+    for (uint32_t i_1 = 0; i_1 < v->diagnostics.count; ++i_1) {
+        de_ep_write_str(w, v->diagnostics.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_permutations(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_permutations *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "path")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->path);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_model = true;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "permutations")) {
+            seen |= (uint64_t)1 << 2;
+            out->permutations.count = mpack_expect_array(r);
+            out->permutations.items = (de_ep_shader_permutation *)de_ep_arena_array(r, a, out->permutations.count, sizeof(*out->permutations.items));
+            for (uint32_t i_3 = 0; out->permutations.items && i_3 < out->permutations.count; ++i_3)
+            {
+                de_ep_read_shader_permutation(r, a, &out->permutations.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "selected")) {
+            seen |= (uint64_t)1 << 3;
+            out->has_selected = true;
+            out->selected = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "targets")) {
+            seen |= (uint64_t)1 << 4;
+            out->targets.count = mpack_expect_array(r);
+            out->targets.items = (de_ep_str *)de_ep_arena_array(r, a, out->targets.count, sizeof(*out->targets.items));
+            for (uint32_t i_3 = 0; out->targets.items && i_3 < out->targets.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->targets.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "diagnostics")) {
+            seen |= (uint64_t)1 << 5;
+            out->diagnostics.count = mpack_expect_array(r);
+            out->diagnostics.items = (de_ep_str *)de_ep_arena_array(r, a, out->diagnostics.count, sizeof(*out->diagnostics.items));
+            for (uint32_t i_3 = 0; out->diagnostics.items && i_3 < out->diagnostics.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->diagnostics.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(53)) != UINT64_C(53))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_push_constant(mpack_writer_t *w, const de_ep_shader_push_constant *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "offset");
+    mpack_write_u32(w, v->offset);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_push_constant(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_push_constant *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "offset")) {
+            seen |= (uint64_t)1 << 1;
+            out->offset = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 2;
+            out->size = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_stat(mpack_writer_t *w, const de_ep_shader_stat *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "value");
+    mpack_write_u64(w, v->value);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_stat(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_stat *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 1;
+            out->value = mpack_expect_u64(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_shader_subject_params(mpack_writer_t *w, const de_ep_shader_subject_params *v) {
+    uint32_t n = 0;
+    n += v->has_path ? 1u : 0u;
+    n += v->has_source ? 1u : 0u;
+    n += v->has_model ? 1u : 0u;
+    n += v->has_material ? 1u : 0u;
+    mpack_start_map(w, n);
+    if (v->has_path) {
+        mpack_write_cstr(w, "path");
+        de_ep_write_str(w, v->path);
+    }
+    if (v->has_source) {
+        mpack_write_cstr(w, "source");
+        de_ep_write_str(w, v->source);
+    }
+    if (v->has_model) {
+        mpack_write_cstr(w, "model");
+        de_ep_write_str(w, v->model);
+    }
+    if (v->has_material) {
+        mpack_write_cstr(w, "material");
+        de_ep_write_str(w, v->material);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_subject_params(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_subject_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "path")) {
+            seen |= (uint64_t)1 << 0;
+            out->has_path = true;
+            de_ep_read_str(r, &out->path);
+        } else if (de_ep_str_eq(k, "source")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_source = true;
+            de_ep_read_str(r, &out->source);
+        } else if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_model = true;
+            de_ep_read_str(r, &out->model);
+        } else if (de_ep_str_eq(k, "material")) {
+            seen |= (uint64_t)1 << 3;
+            out->has_material = true;
+            de_ep_read_str(r, &out->material);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    (void)seen;
+}
+
+void de_ep_write_shader_target_output(mpack_writer_t *w, const de_ep_shader_target_output *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_code ? 1u : 0u;
+    ++n;
+    n += v->has_message ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "target");
+    de_ep_write_str(w, v->target);
+    mpack_write_cstr(w, "status");
+    mpack_write_cstr(w, de_ep_shader_target_status_name(v->status));
+    mpack_write_cstr(w, "compileMs");
+    mpack_write_double(w, v->compile_ms);
+    mpack_write_cstr(w, "codeSize");
+    mpack_write_u64(w, v->code_size);
+    mpack_write_cstr(w, "stats");
+    mpack_start_array(w, v->stats.count);
+    for (uint32_t i_1 = 0; i_1 < v->stats.count; ++i_1) {
+        de_ep_write_shader_stat(w, &v->stats.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "threadgroup");
+    mpack_start_array(w, v->threadgroup.count);
+    for (uint32_t i_1 = 0; i_1 < v->threadgroup.count; ++i_1) {
+        mpack_write_u32(w, v->threadgroup.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "pushConstantBytes");
+    mpack_write_u32(w, v->push_constant_bytes);
+    mpack_write_cstr(w, "pushConstants");
+    mpack_start_array(w, v->push_constants.count);
+    for (uint32_t i_1 = 0; i_1 < v->push_constants.count; ++i_1) {
+        de_ep_write_shader_push_constant(w, &v->push_constants.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "bindings");
+    mpack_start_array(w, v->bindings.count);
+    for (uint32_t i_1 = 0; i_1 < v->bindings.count; ++i_1) {
+        de_ep_write_shader_binding(w, &v->bindings.items[i_1]);
+    }
+    mpack_finish_array(w);
+    if (v->has_code) {
+        mpack_write_cstr(w, "code");
+        de_ep_write_str(w, v->code);
+    }
+    mpack_write_cstr(w, "codeTruncated");
+    mpack_write_bool(w, v->code_truncated);
+    if (v->has_message) {
+        mpack_write_cstr(w, "message");
+        de_ep_write_str(w, v->message);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_shader_target_output(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_target_output *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "target")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->target);
+        } else if (de_ep_str_eq(k, "status")) {
+            seen |= (uint64_t)1 << 1;
+            {
+                de_ep_str s_;
+                de_ep_read_str(r, &s_);
+                if (!de_ep_shader_target_status_parse(s_, &out->status))
+                    mpack_reader_flag_error(r, mpack_error_data);
+            }
+        } else if (de_ep_str_eq(k, "compileMs")) {
+            seen |= (uint64_t)1 << 2;
+            out->compile_ms = mpack_expect_double(r);
+        } else if (de_ep_str_eq(k, "codeSize")) {
+            seen |= (uint64_t)1 << 3;
+            out->code_size = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "stats")) {
+            seen |= (uint64_t)1 << 4;
+            out->stats.count = mpack_expect_array(r);
+            out->stats.items = (de_ep_shader_stat *)de_ep_arena_array(r, a, out->stats.count, sizeof(*out->stats.items));
+            for (uint32_t i_3 = 0; out->stats.items && i_3 < out->stats.count; ++i_3)
+            {
+                de_ep_read_shader_stat(r, a, &out->stats.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "threadgroup")) {
+            seen |= (uint64_t)1 << 5;
+            out->threadgroup.count = mpack_expect_array(r);
+            out->threadgroup.items = (uint32_t *)de_ep_arena_array(r, a, out->threadgroup.count, sizeof(*out->threadgroup.items));
+            for (uint32_t i_3 = 0; out->threadgroup.items && i_3 < out->threadgroup.count; ++i_3)
+            {
+                out->threadgroup.items[i_3] = mpack_expect_u32(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "pushConstantBytes")) {
+            seen |= (uint64_t)1 << 6;
+            out->push_constant_bytes = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "pushConstants")) {
+            seen |= (uint64_t)1 << 7;
+            out->push_constants.count = mpack_expect_array(r);
+            out->push_constants.items = (de_ep_shader_push_constant *)de_ep_arena_array(r, a, out->push_constants.count, sizeof(*out->push_constants.items));
+            for (uint32_t i_3 = 0; out->push_constants.items && i_3 < out->push_constants.count; ++i_3)
+            {
+                de_ep_read_shader_push_constant(r, a, &out->push_constants.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "bindings")) {
+            seen |= (uint64_t)1 << 8;
+            out->bindings.count = mpack_expect_array(r);
+            out->bindings.items = (de_ep_shader_binding *)de_ep_arena_array(r, a, out->bindings.count, sizeof(*out->bindings.items));
+            for (uint32_t i_3 = 0; out->bindings.items && i_3 < out->bindings.count; ++i_3)
+            {
+                de_ep_read_shader_binding(r, a, &out->bindings.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "code")) {
+            seen |= (uint64_t)1 << 9;
+            out->has_code = true;
+            de_ep_read_str(r, &out->code);
+        } else if (de_ep_str_eq(k, "codeTruncated")) {
+            seen |= (uint64_t)1 << 10;
+            out->code_truncated = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "message")) {
+            seen |= (uint64_t)1 << 11;
+            out->has_message = true;
+            de_ep_read_str(r, &out->message);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1535)) != UINT64_C(1535))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_bone(mpack_writer_t *w, const de_ep_skeleton_bone *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "parent");
+    mpack_write_i32(w, v->parent);
+    mpack_write_cstr(w, "bindTranslation");
+    mpack_start_array(w, v->bind_translation.count);
+    for (uint32_t i_1 = 0; i_1 < v->bind_translation.count; ++i_1) {
+        mpack_write_float(w, v->bind_translation.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "bindRotation");
+    mpack_start_array(w, v->bind_rotation.count);
+    for (uint32_t i_1 = 0; i_1 < v->bind_rotation.count; ++i_1) {
+        mpack_write_float(w, v->bind_rotation.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_bone(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_bone *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "parent")) {
+            seen |= (uint64_t)1 << 1;
+            out->parent = mpack_expect_i32(r);
+        } else if (de_ep_str_eq(k, "bindTranslation")) {
+            seen |= (uint64_t)1 << 2;
+            out->bind_translation.count = mpack_expect_array(r);
+            out->bind_translation.items = (float *)de_ep_arena_array(r, a, out->bind_translation.count, sizeof(*out->bind_translation.items));
+            for (uint32_t i_3 = 0; out->bind_translation.items && i_3 < out->bind_translation.count; ++i_3)
+            {
+                out->bind_translation.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "bindRotation")) {
+            seen |= (uint64_t)1 << 3;
+            out->bind_rotation.count = mpack_expect_array(r);
+            out->bind_rotation.items = (float *)de_ep_arena_array(r, a, out->bind_rotation.count, sizeof(*out->bind_rotation.items));
+            for (uint32_t i_3 = 0; out->bind_rotation.items && i_3 < out->bind_rotation.count; ++i_3)
+            {
+                out->bind_rotation.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_clip(mpack_writer_t *w, const de_ep_skeleton_preview_clip *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "skeleton");
+    de_ep_write_str(w, v->skeleton);
+    mpack_write_cstr(w, "durationSeconds");
+    mpack_write_float(w, v->duration_seconds);
+    mpack_write_cstr(w, "bones");
+    mpack_start_array(w, v->bones.count);
+    for (uint32_t i_1 = 0; i_1 < v->bones.count; ++i_1) {
+        de_ep_write_str(w, v->bones.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_clip(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_clip *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->skeleton);
+        } else if (de_ep_str_eq(k, "durationSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->duration_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "bones")) {
+            seen |= (uint64_t)1 << 2;
+            out->bones.count = mpack_expect_array(r);
+            out->bones.items = (de_ep_str *)de_ep_arena_array(r, a, out->bones.count, sizeof(*out->bones.items));
+            for (uint32_t i_3 = 0; out->bones.items && i_3 < out->bones.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->bones.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_clip_params(mpack_writer_t *w, const de_ep_skeleton_preview_clip_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "clip");
+    de_ep_write_str(w, v->clip);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_clip_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_clip_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "clip")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->clip);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_frame(mpack_writer_t *w, const de_ep_skeleton_preview_frame *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "image");
+    de_ep_write_blob_ref(w, &v->image);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "sockets");
+    mpack_start_array(w, v->sockets.count);
+    for (uint32_t i_1 = 0; i_1 < v->sockets.count; ++i_1) {
+        de_ep_write_socket_position(w, &v->sockets.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "unmapped");
+    mpack_start_array(w, v->unmapped.count);
+    for (uint32_t i_1 = 0; i_1 < v->unmapped.count; ++i_1) {
+        de_ep_write_str(w, v->unmapped.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_frame *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "image")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_blob_ref(r, a, &out->image);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 2;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "sockets")) {
+            seen |= (uint64_t)1 << 3;
+            out->sockets.count = mpack_expect_array(r);
+            out->sockets.items = (de_ep_socket_position *)de_ep_arena_array(r, a, out->sockets.count, sizeof(*out->sockets.items));
+            for (uint32_t i_3 = 0; out->sockets.items && i_3 < out->sockets.count; ++i_3)
+            {
+                de_ep_read_socket_position(r, a, &out->sockets.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "unmapped")) {
+            seen |= (uint64_t)1 << 4;
+            out->unmapped.count = mpack_expect_array(r);
+            out->unmapped.items = (de_ep_str *)de_ep_arena_array(r, a, out->unmapped.count, sizeof(*out->unmapped.items));
+            for (uint32_t i_3 = 0; out->unmapped.items && i_3 < out->unmapped.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->unmapped.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_open(mpack_writer_t *w, const de_ep_skeleton_preview_open *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_write_cstr(w, "skeleton");
+    de_ep_write_str(w, v->skeleton);
+    mpack_write_cstr(w, "bones");
+    mpack_start_array(w, v->bones.count);
+    for (uint32_t i_1 = 0; i_1 < v->bones.count; ++i_1) {
+        de_ep_write_skeleton_bone(w, &v->bones.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "clips");
+    mpack_start_array(w, v->clips.count);
+    for (uint32_t i_1 = 0; i_1 < v->clips.count; ++i_1) {
+        de_ep_write_str(w, v->clips.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_open *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "skeleton")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->skeleton);
+        } else if (de_ep_str_eq(k, "bones")) {
+            seen |= (uint64_t)1 << 2;
+            out->bones.count = mpack_expect_array(r);
+            out->bones.items = (de_ep_skeleton_bone *)de_ep_arena_array(r, a, out->bones.count, sizeof(*out->bones.items));
+            for (uint32_t i_3 = 0; out->bones.items && i_3 < out->bones.count; ++i_3)
+            {
+                de_ep_read_skeleton_bone(r, a, &out->bones.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "clips")) {
+            seen |= (uint64_t)1 << 3;
+            out->clips.count = mpack_expect_array(r);
+            out->clips.items = (de_ep_str *)de_ep_arena_array(r, a, out->clips.count, sizeof(*out->clips.items));
+            for (uint32_t i_3 = 0; out->clips.items && i_3 < out->clips.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->clips.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_open_params(mpack_writer_t *w, const de_ep_skeleton_preview_open_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "model");
+    de_ep_write_str(w, v->model);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_open_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "model")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->model);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_render_params(mpack_writer_t *w, const de_ep_skeleton_preview_render_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_clip ? 1u : 0u;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_selected_bone ? 1u : 0u;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    if (v->has_clip) {
+        mpack_write_cstr(w, "clip");
+        de_ep_write_str(w, v->clip);
+    }
+    mpack_write_cstr(w, "boneMap");
+    mpack_start_array(w, v->bone_map.count);
+    for (uint32_t i_1 = 0; i_1 < v->bone_map.count; ++i_1) {
+        de_ep_write_bone_map_entry(w, &v->bone_map.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "timeSeconds");
+    mpack_write_float(w, v->time_seconds);
+    mpack_write_cstr(w, "sockets");
+    mpack_start_array(w, v->sockets.count);
+    for (uint32_t i_1 = 0; i_1 < v->sockets.count; ++i_1) {
+        de_ep_write_socket_preview(w, &v->sockets.items[i_1]);
+    }
+    mpack_finish_array(w);
+    if (v->has_selected_bone) {
+        mpack_write_cstr(w, "selectedBone");
+        de_ep_write_str(w, v->selected_bone);
+    }
+    mpack_write_cstr(w, "yaw");
+    mpack_write_float(w, v->yaw);
+    mpack_write_cstr(w, "pitch");
+    mpack_write_float(w, v->pitch);
+    mpack_write_cstr(w, "size");
+    mpack_write_u32(w, v->size);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_render_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "clip")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_clip = true;
+            de_ep_read_str(r, &out->clip);
+        } else if (de_ep_str_eq(k, "boneMap")) {
+            seen |= (uint64_t)1 << 2;
+            out->bone_map.count = mpack_expect_array(r);
+            out->bone_map.items = (de_ep_bone_map_entry *)de_ep_arena_array(r, a, out->bone_map.count, sizeof(*out->bone_map.items));
+            for (uint32_t i_3 = 0; out->bone_map.items && i_3 < out->bone_map.count; ++i_3)
+            {
+                de_ep_read_bone_map_entry(r, a, &out->bone_map.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "timeSeconds")) {
+            seen |= (uint64_t)1 << 3;
+            out->time_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "sockets")) {
+            seen |= (uint64_t)1 << 4;
+            out->sockets.count = mpack_expect_array(r);
+            out->sockets.items = (de_ep_socket_preview *)de_ep_arena_array(r, a, out->sockets.count, sizeof(*out->sockets.items));
+            for (uint32_t i_3 = 0; out->sockets.items && i_3 < out->sockets.count; ++i_3)
+            {
+                de_ep_read_socket_preview(r, a, &out->sockets.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "selectedBone")) {
+            seen |= (uint64_t)1 << 5;
+            out->has_selected_bone = true;
+            de_ep_read_str(r, &out->selected_bone);
+        } else if (de_ep_str_eq(k, "yaw")) {
+            seen |= (uint64_t)1 << 6;
+            out->yaw = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "pitch")) {
+            seen |= (uint64_t)1 << 7;
+            out->pitch = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "size")) {
+            seen |= (uint64_t)1 << 8;
+            out->size = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(477)) != UINT64_C(477))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_skeleton_preview_world_params(mpack_writer_t *w, const de_ep_skeleton_preview_world_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "world");
+    mpack_write_u32(w, v->world);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_skeleton_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_world_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "world")) {
+            seen |= (uint64_t)1 << 0;
+            out->world = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_snap_diff(mpack_writer_t *w, const de_ep_snap_diff *v) {
     uint32_t n = 0;
     ++n;
@@ -10772,6 +15209,131 @@ void de_ep_read_snap_result(mpack_reader_t *r, de_ep_arena *a, de_ep_snap_result
     }
     mpack_done_map(r);
     if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_socket_position(mpack_writer_t *w, const de_ep_socket_position *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "position");
+    mpack_start_array(w, v->position.count);
+    for (uint32_t i_1 = 0; i_1 < v->position.count; ++i_1) {
+        mpack_write_float(w, v->position.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_socket_position(mpack_reader_t *r, de_ep_arena *a, de_ep_socket_position *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "position")) {
+            seen |= (uint64_t)1 << 1;
+            out->position.count = mpack_expect_array(r);
+            out->position.items = (float *)de_ep_arena_array(r, a, out->position.count, sizeof(*out->position.items));
+            for (uint32_t i_3 = 0; out->position.items && i_3 < out->position.count; ++i_3)
+            {
+                out->position.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_socket_preview(mpack_writer_t *w, const de_ep_socket_preview *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_mesh ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "name");
+    de_ep_write_str(w, v->name);
+    mpack_write_cstr(w, "bone");
+    de_ep_write_str(w, v->bone);
+    mpack_write_cstr(w, "translation");
+    mpack_start_array(w, v->translation.count);
+    for (uint32_t i_1 = 0; i_1 < v->translation.count; ++i_1) {
+        mpack_write_float(w, v->translation.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "rotation");
+    mpack_start_array(w, v->rotation.count);
+    for (uint32_t i_1 = 0; i_1 < v->rotation.count; ++i_1) {
+        mpack_write_float(w, v->rotation.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "scale");
+    mpack_write_float(w, v->scale);
+    if (v->has_mesh) {
+        mpack_write_cstr(w, "mesh");
+        de_ep_write_str(w, v->mesh);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_socket_preview(mpack_reader_t *r, de_ep_arena *a, de_ep_socket_preview *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "bone")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->bone);
+        } else if (de_ep_str_eq(k, "translation")) {
+            seen |= (uint64_t)1 << 2;
+            out->translation.count = mpack_expect_array(r);
+            out->translation.items = (float *)de_ep_arena_array(r, a, out->translation.count, sizeof(*out->translation.items));
+            for (uint32_t i_3 = 0; out->translation.items && i_3 < out->translation.count; ++i_3)
+            {
+                out->translation.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "rotation")) {
+            seen |= (uint64_t)1 << 3;
+            out->rotation.count = mpack_expect_array(r);
+            out->rotation.items = (float *)de_ep_arena_array(r, a, out->rotation.count, sizeof(*out->rotation.items));
+            for (uint32_t i_3 = 0; out->rotation.items && i_3 < out->rotation.count; ++i_3)
+            {
+                out->rotation.items[i_3] = mpack_expect_float(r);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "scale")) {
+            seen |= (uint64_t)1 << 4;
+            out->scale = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "mesh")) {
+            seen |= (uint64_t)1 << 5;
+            out->has_mesh = true;
+            de_ep_read_str(r, &out->mesh);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
@@ -16218,6 +20780,10 @@ void de_ep_read_world_delta(mpack_reader_t *r, de_ep_arena *a, de_ep_world_delta
 
 static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "",
+    "animStateMachine.debugClose",
+    "animStateMachine.debugOpen",
+    "animStateMachine.debugSetParam",
+    "animStateMachine.debugState",
     "asset.animationPreview",
     "asset.dependencies",
     "asset.fontAtlas",
@@ -16232,9 +20798,17 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "asset.renderModel",
     "asset.status",
     "asset.thumbnail",
+    "blendPreview.close",
+    "blendPreview.open",
+    "blendPreview.render",
     "cache.clear",
     "cache.stats",
     "capture.request",
+    "clipPreview.close",
+    "clipPreview.curves",
+    "clipPreview.errors",
+    "clipPreview.open",
+    "clipPreview.render",
     "console.complete",
     "console.exec",
     "debugdraw.categories",
@@ -16254,6 +20828,9 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "gizmo.setTool",
     "goodbye",
     "hello",
+    "ikPreview.close",
+    "ikPreview.open",
+    "ikPreview.render",
     "input.events",
     "input.focus",
     "input.loadActionMaps",
@@ -16266,6 +20843,10 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "materialGraph.catalog",
     "materialGraph.compile",
     "materialGraph.generate",
+    "materialPreview.close",
+    "materialPreview.open",
+    "materialPreview.render",
+    "materialPreview.update",
     "nav.bake",
     "nav.cancelBake",
     "nav.configure",
@@ -16277,6 +20858,10 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "nav.tiles",
     "net.checksums",
     "net.sim",
+    "particlePreview.close",
+    "particlePreview.open",
+    "particlePreview.render",
+    "particlePreview.update",
     "physics.drag.begin",
     "physics.drag.end",
     "physics.drag.update",
@@ -16285,9 +20870,12 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "pick.rect",
     "ping",
     "prefab.applyOverride",
+    "prefab.close",
     "prefab.instantiate",
+    "prefab.open",
     "prefab.overrides",
     "prefab.revertOverride",
+    "prefab.save",
     "prefab.unpack",
     "reflect.assetTypes",
     "reflect.cvars",
@@ -16308,6 +20896,12 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "session.restart",
     "session.setMode",
     "session.step",
+    "shader.inspect",
+    "shader.permutations",
+    "skeletonPreview.clip",
+    "skeletonPreview.close",
+    "skeletonPreview.open",
+    "skeletonPreview.render",
     "snapshot.diff",
     "snapshot.release",
     "snapshot.restore",
@@ -16367,6 +20961,10 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
 
 static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
+    "assets.animStateMachineDebug",
+    "assets.animStateMachineDebug",
+    "assets.animStateMachineDebug",
+    "assets.animStateMachineDebug",
     "assets.animationPreview",
     NULL,
     "assets.fontAtlas",
@@ -16381,9 +20979,17 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "assets.blendPreviewWorld",
+    "assets.blendPreviewWorld",
+    "assets.blendPreviewWorld",
     NULL,
     NULL,
     NULL,
+    "assets.clipPreviewWorld",
+    "assets.clipPreviewWorld",
+    "assets.clipPreviewWorld",
+    "assets.clipPreviewWorld",
+    "assets.clipPreviewWorld",
     NULL,
     NULL,
     NULL,
@@ -16403,6 +21009,9 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "anim.ikPreview",
+    "anim.ikPreview",
+    "anim.ikPreview",
     NULL,
     NULL,
     "input.actionMaps",
@@ -16415,6 +21024,10 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     "assets.materialGraph",
     "assets.materialGraph",
     "assets.materialGraph",
+    "assets.materialPreviewWorld",
+    "assets.materialPreviewWorld",
+    "assets.materialPreviewWorld",
+    "assets.materialPreviewWorld",
     "world.nav",
     "world.nav",
     "world.nav",
@@ -16426,6 +21039,10 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     "world.nav",
     "net.multi",
     "net.multi",
+    "assets.particlePreviewWorld",
+    "assets.particlePreviewWorld",
+    "assets.particlePreviewWorld",
+    "assets.particlePreviewWorld",
     "physics.mouseSpring",
     "physics.mouseSpring",
     "physics.mouseSpring",
@@ -16434,9 +21051,12 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "assets.prefabEdit",
+    NULL,
+    "assets.prefabEdit",
     NULL,
     NULL,
-    NULL,
+    "assets.prefabEdit",
     NULL,
     NULL,
     NULL,
@@ -16457,6 +21077,12 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "assets.shaderInspection",
+    "assets.shaderInspection",
+    "assets.skeletonPreviewWorld",
+    "assets.skeletonPreviewWorld",
+    "assets.skeletonPreviewWorld",
+    "assets.skeletonPreviewWorld",
     NULL,
     NULL,
     NULL,
@@ -16612,6 +21238,58 @@ static void de_ep__params_reader(const de_ep_request *req, mpack_reader_t *r) {
         mpack_reader_init_data(r, (const char *)empty_map, 1);
     else
         mpack_reader_init_data(r, req->params.ptr, req->params.len);
+}
+
+bool de_ep_read_params_anim_state_machine_debug_close(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_session_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_anim_sm_session_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_anim_state_machine_debug_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_anim_state_machine_debug_open(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_debug_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_anim_sm_debug_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_anim_state_machine_debug_open(mpack_writer_t *w, uint64_t id, const de_ep_anim_sm_debug_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_anim_sm_debug_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_anim_state_machine_debug_set_param(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_set_param_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_anim_sm_set_param_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_anim_state_machine_debug_set_param(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_anim_state_machine_debug_state(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_session_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_anim_sm_session_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_anim_state_machine_debug_state(mpack_writer_t *w, uint64_t id, const de_ep_anim_sm_debug_state *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_anim_sm_debug_state(w, result);
+    de_ep_write_result_end(w);
 }
 
 bool de_ep_read_params_asset_animation_preview(const de_ep_request *req, de_ep_arena *a, de_ep_animation_preview_params *out) {
@@ -16796,6 +21474,45 @@ void de_ep_write_response_asset_thumbnail(mpack_writer_t *w, uint64_t id, const 
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_blend_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_blend_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_blend_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_blend_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_blend_preview_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_blend_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_blend_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_blend_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_blend_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_blend_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_blend_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_blend_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_blend_preview_frame(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_cache_clear(const de_ep_request *req, de_ep_arena *a, de_ep_cache_clear_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -16832,6 +21549,71 @@ bool de_ep_read_params_capture_request(const de_ep_request *req, de_ep_arena *a,
 void de_ep_write_response_capture_request(mpack_writer_t *w, uint64_t id, const de_ep_path_result *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_path_result(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_clip_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_clip_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_clip_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_clip_preview_curves(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_curves_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_clip_preview_curves_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_clip_preview_curves(mpack_writer_t *w, uint64_t id, const de_ep_clip_curves *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_clip_curves(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_clip_preview_errors(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_clip_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_clip_preview_errors(mpack_writer_t *w, uint64_t id, const de_ep_clip_errors *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_clip_errors(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_clip_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_clip_preview_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_clip_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_clip_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_clip_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_clip_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_clip_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_clip_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_clip_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_clip_preview_frame(w, result);
     de_ep_write_result_end(w);
 }
 
@@ -17082,6 +21864,45 @@ void de_ep_write_response_hello(mpack_writer_t *w, uint64_t id, const de_ep_hell
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_ik_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_session_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_ik_preview_session_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_ik_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_ik_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_ik_preview_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_ik_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_ik_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_ik_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_ik_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_ik_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_ik_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_ik_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_ik_preview_frame(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_input_events(const de_ep_request *req, de_ep_arena *a, de_ep_input_events_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -17238,6 +22059,58 @@ void de_ep_write_response_material_graph_generate(mpack_writer_t *w, uint64_t id
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_material_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_material_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_material_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_material_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_empty(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_material_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_material_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_material_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_material_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_material_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_material_preview_frame(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_material_preview_update(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_update_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_material_preview_update_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_material_preview_update(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_update *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_material_preview_update(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_nav_bake(const de_ep_request *req, de_ep_arena *a, de_ep_nav_bake_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -17381,6 +22254,58 @@ void de_ep_write_response_net_sim(mpack_writer_t *w, uint64_t id, const de_ep_em
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_particle_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_particle_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_particle_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_particle_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_particle_preview_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_particle_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_particle_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_particle_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_particle_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_particle_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_particle_preview_frame(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_particle_preview_update(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_update_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_particle_preview_update_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_particle_preview_update(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_particle_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_physics_drag_begin(const de_ep_request *req, de_ep_arena *a, de_ep_physics_drag_begin_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -17485,6 +22410,19 @@ void de_ep_write_response_prefab_apply_override(mpack_writer_t *w, uint64_t id, 
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_prefab_close(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_close_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_prefab_close_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_prefab_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_prefab_instantiate(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_instantiate_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -17495,6 +22433,19 @@ bool de_ep_read_params_prefab_instantiate(const de_ep_request *req, de_ep_arena 
 void de_ep_write_response_prefab_instantiate(mpack_writer_t *w, uint64_t id, const de_ep_entity_result_one *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_entity_result_one(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_prefab_open(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_prefab_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_prefab_open(mpack_writer_t *w, uint64_t id, const de_ep_prefab_session *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_prefab_session(w, result);
     de_ep_write_result_end(w);
 }
 
@@ -17521,6 +22472,19 @@ bool de_ep_read_params_prefab_revert_override(const de_ep_request *req, de_ep_ar
 void de_ep_write_response_prefab_revert_override(mpack_writer_t *w, uint64_t id, const de_ep_revert_result *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_revert_result(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_prefab_save(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_save_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_prefab_save_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_prefab_save(mpack_writer_t *w, uint64_t id, const de_ep_prefab_save_result *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_prefab_save_result(w, result);
     de_ep_write_result_end(w);
 }
 
@@ -17781,6 +22745,84 @@ bool de_ep_read_params_session_step(const de_ep_request *req, de_ep_arena *a, de
 void de_ep_write_response_session_step(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_shader_inspect(const de_ep_request *req, de_ep_arena *a, de_ep_shader_inspect_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_shader_inspect_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_shader_inspect(mpack_writer_t *w, uint64_t id, const de_ep_shader_inspection *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_shader_inspection(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_shader_permutations(const de_ep_request *req, de_ep_arena *a, de_ep_shader_subject_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_shader_subject_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_shader_permutations(mpack_writer_t *w, uint64_t id, const de_ep_shader_permutations *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_shader_permutations(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_skeleton_preview_clip(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_clip_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_skeleton_preview_clip_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_skeleton_preview_clip(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_clip *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_skeleton_preview_clip(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_skeleton_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_world_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_skeleton_preview_world_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_skeleton_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_skeleton_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_open_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_skeleton_preview_open_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_skeleton_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_open *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_skeleton_preview_open(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_skeleton_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_render_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_skeleton_preview_render_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_skeleton_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_frame *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_skeleton_preview_frame(w, result);
     de_ep_write_result_end(w);
 }
 

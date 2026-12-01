@@ -36,6 +36,13 @@ typedef struct ed_scene {
     u64 id; /* 0: free */
     char path[512];
     bool active, dirty;
+    /* DENG-1206: a prefab's isolated scene (prefab.open). `path` holds the prefab asset. The
+     * scene.* methods don't see it. `local` is one block of ED_LOCAL_CAP * 2: the prefab-local
+     * ids, then the entities they were spawned as. */
+    bool isolated;
+    u64 root;
+    u64 *local;
+    u32 local_count;
 } ed_scene;
 
 typedef struct ed_member {
@@ -134,6 +141,7 @@ void de__ed_scene_member_drop(u64 entity) {
 }
 
 static ed_scene *scene_find(u64 id);
+static ed_scene *scene_slot(u64 id);
 
 void de__ed_scene_adopt(de__editor *ed, de_entity e, u64 scene, de_entity parent) {
     if (scene == 0 && parent.bits != 0 && de_entity_alive(ed->e->world, parent))
@@ -141,7 +149,7 @@ void de__ed_scene_adopt(de__editor *ed, de_entity e, u64 scene, de_entity parent
     for (u32 i = 0; i < ED_MAX_SCENES && scene == 0; ++i)
         if (g_scene.scenes[i].id != 0 && g_scene.scenes[i].active)
             scene = g_scene.scenes[i].id;
-    if (scene_find(scene) == NULL)
+    if (scene_slot(scene) == NULL)
         scene = ED_GAME_SCENE;
     (void)member_add(e.bits, scene, de_scene_id_new());
 }
@@ -152,11 +160,18 @@ u64 de__ed_scene_of(de__editor *ed, de_entity e) {
     return m != NULL ? m->scene : ED_GAME_SCENE;
 }
 
-static ed_scene *scene_find(u64 id) {
+/* Any loaded scene, a prefab's isolated scene included. */
+static ed_scene *scene_slot(u64 id) {
     for (u32 i = 0; i < ED_MAX_SCENES; ++i)
         if (g_scene.scenes[i].id == id && id != 0)
             return &g_scene.scenes[i];
     return NULL;
+}
+
+/* A scene the scene.* methods can name: loaded, and not a prefab's isolated scene (DENG-1206). */
+static ed_scene *scene_find(u64 id) {
+    ed_scene *s = scene_slot(id);
+    return s != NULL && !s->isolated ? s : NULL;
 }
 
 static bool in_scene(de__editor *ed, de_entity e, u64 scene) {
@@ -835,7 +850,8 @@ bool de__ed_scene_active_path(de__editor *ed, char *out, size_t cap) {
     (void)ed;
     for (u32 i = 0; i < ED_MAX_SCENES; ++i) {
         const ed_scene *s = &g_scene.scenes[i];
-        if (s->id == 0 || !s->active || s->id == ED_GAME_SCENE || s->path[0] == '\0')
+        if (s->id == 0 || s->isolated || !s->active || s->id == ED_GAME_SCENE ||
+            s->path[0] == '\0')
             continue;
         const int n = snprintf(out, cap, "%s", s->path);
         return n > 0 && (size_t)n < cap;
@@ -884,7 +900,7 @@ static void on_list(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mp
         (de_ep_scene_info *)de__ed_alloc(a, sizeof(de_ep_scene_info) * ED_MAX_SCENES);
     for (u32 i = 0; i < ED_MAX_SCENES && list.scenes.items != NULL; ++i) {
         const ed_scene *s = &g_scene.scenes[i];
-        if (s->id == 0)
+        if (s->id == 0 || s->isolated)
             continue;
         de_ep_scene_info *o = &list.scenes.items[list.scenes.count++];
         o->scene = s->id;
@@ -910,7 +926,8 @@ static void on_load(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mp
     }
     if (!q.additive)
         for (u32 i = 0; i < ED_MAX_SCENES; ++i)
-            if (g_scene.scenes[i].id != 0 && g_scene.scenes[i].id != ED_GAME_SCENE) {
+            if (g_scene.scenes[i].id != 0 && g_scene.scenes[i].id != ED_GAME_SCENE &&
+                !g_scene.scenes[i].isolated) {
                 despawn_scene(ed, g_scene.scenes[i].id);
                 memset(&g_scene.scenes[i], 0, sizeof g_scene.scenes[i]);
             }
@@ -2054,9 +2071,11 @@ static void link_instances(de__editor *ed, const toml_datum_t *top, const load_m
     }
 }
 
-bool de__ed_prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 scene,
+/* Instantiates `asset` into `scene`. With `iso` (a prefab's isolated scene, DENG-1206) the tree
+ * gets no instance record: `iso` keeps its prefab-local ids instead. */
+static bool prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 scene,
                          de_entity parent, de_entity *root, de_ep_error *code, char *msg,
-                         size_t msg_cap) {
+                         size_t msg_cap, ed_scene *iso) {
     de_asset_system *s = ed->e->assets;
     *root = DE_ENTITY_NULL;
     if (s == NULL || asset == NULL) {
@@ -2064,7 +2083,7 @@ bool de__ed_prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 
         snprintf(msg, msg_cap, "no asset system");
         return false;
     }
-    if (scene_find(scene) == NULL) {
+    if (iso == NULL && scene_find(scene) == NULL) {
         *code = DE_EP_ERR_NOT_FOUND;
         snprintf(msg, msg_cap, "scene %llu", (unsigned long long)scene);
         return false;
@@ -2121,8 +2140,19 @@ bool de__ed_prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 
             all[i] = lent[i].bits;
         ed->foliage->loaded(ed, all, lcount, parent);
     }
+    if (iso != NULL) {
+        /* The same block as an instance keeps: the ids, then the entities. */
+        if (lsid != NULL)
+            for (u32 i = 0; i < lcount; ++i)
+                lsid[ED_LOCAL_CAP + i] = lent[i].bits;
+        iso->local = lsid;
+        iso->local_count = lsid != NULL ? lcount : 0;
+        iso->root = root->bits;
+        lsid = NULL;
+        (void)prefab_def_load(ed, asset, 0);
+    }
     /* Remember the instance and its fields as instantiated. */
-    ed_instance *inst = instance_push();
+    ed_instance *inst = iso == NULL ? instance_push() : NULL;
     if (inst != NULL) {
         inst->root = root->bits;
         snprintf(inst->asset, sizeof inst->asset, "%s", asset);
@@ -2147,6 +2177,12 @@ bool de__ed_prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 
         DE_FREE(de_heap_allocator(), lsid, sizeof(u64) * ED_LOCAL_CAP * 2);
     de__ed_world_touch(ed);
     return true;
+}
+
+bool de__ed_prefab_spawn(de__editor *ed, de_ep_arena *a, const char *asset, u64 scene,
+                         de_entity parent, de_entity *root, de_ep_error *code, char *msg,
+                         size_t msg_cap) {
+    return prefab_spawn(ed, a, asset, scene, parent, root, code, msg, msg_cap, NULL);
 }
 
 const char *de__ed_prefab_instance_asset(u64 root) {
@@ -3128,6 +3164,7 @@ typedef struct pf_dchg {
     u64 sid;
     de_ep_raw old, val;
     bool follow; /* a dependent that inherits the field (DENG-798) */
+    const char *path; /* NULL: the plan's one path; prefab.save mixes paths (DENG-1206) */
 } pf_dchg;
 
 typedef struct pf_bchg {
@@ -3135,6 +3172,7 @@ typedef struct pf_bchg {
     u64 entity;
     de_ep_raw val;
     bool set; /* the instance had the old value: it takes the new one */
+    const char *path; /* as pf_dchg.path */
 } pf_bchg;
 
 #define ED_PLAN_MAX 128u
@@ -3301,13 +3339,10 @@ static bool load_dependents(de__editor *ed, const de_ep_request *req, mpack_writ
  * instance's prefab) and of every level between. The change flows on to the variants and
  * nesting prefabs that did not set the field themselves, and to every instance that had the old
  * value. All of it is one undoable transaction. */
-/* The rest of an apply: the prefab.state op that writes `dc` and `bc` (`path` is the field or
- * the whole component) goes in ops[0], ahead of the instance edits in ops[1..no), and the
- * result lists the prefabs, their files and the instance entities. */
-static void apply_finish(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
-                         mpack_writer_t *w, const de_ep_override_path_params *q, u64 root,
-                         const char *path, const pf_dchg *dc, u32 nd, const pf_bchg *bc, u32 nb,
-                         de_ep_edit_op *ops, u32 no) {
+/* The prefab.state value that writes `dc` and `bc`: an entry without a path of its own has
+ * `path`. */
+static de_ep_raw state_value(de_ep_arena *a, const char *path, const pf_dchg *dc, u32 nd,
+                             const pf_bchg *bc, u32 nb) {
     mpack_writer_t mw;
     de__ed_raw_begin(a, &mw);
     mpack_start_map(&mw, 2);
@@ -3320,7 +3355,7 @@ static void apply_finish(de__editor *ed, const de_ep_request *req, de_ep_arena *
         mpack_write_cstr(&mw, "sid");
         mpack_write_u64(&mw, dc[i].sid);
         mpack_write_cstr(&mw, "path");
-        mpack_write_cstr(&mw, path);
+        mpack_write_cstr(&mw, dc[i].path != NULL ? dc[i].path : path);
         mpack_write_cstr(&mw, "value");
         mpack_write_object_bytes(&mw, dc[i].val.ptr, dc[i].val.len);
         mpack_write_cstr(&mw, "follow");
@@ -3337,16 +3372,26 @@ static void apply_finish(de__editor *ed, const de_ep_request *req, de_ep_arena *
         mpack_write_cstr(&mw, "entity");
         mpack_write_u64(&mw, bc[i].entity);
         mpack_write_cstr(&mw, "path");
-        mpack_write_cstr(&mw, path);
+        mpack_write_cstr(&mw, bc[i].path != NULL ? bc[i].path : path);
         mpack_write_cstr(&mw, "value");
         mpack_write_object_bytes(&mw, bc[i].val.ptr, bc[i].val.len);
         mpack_finish_map(&mw);
     }
     mpack_finish_array(&mw);
     mpack_finish_map(&mw);
+    return de__ed_raw_end(a, &mw);
+}
+
+/* The rest of an apply: the prefab.state op that writes `dc` and `bc` (`path` is the field or
+ * the whole component) goes in ops[0], ahead of the instance edits in ops[1..no), and the
+ * result lists the prefabs, their files and the instance entities. */
+static void apply_finish(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                         mpack_writer_t *w, const de_ep_override_path_params *q, u64 root,
+                         const char *path, const pf_dchg *dc, u32 nd, const pf_bchg *bc, u32 nb,
+                         de_ep_edit_op *ops, u32 no) {
     ops[0].op = de_ep_cstr("prefab.state");
     ops[0].has_value = true;
-    ops[0].value = de__ed_raw_end(a, &mw);
+    ops[0].value = state_value(a, path, dc, nd, bc, nb);
     if (ops[0].value.len == 0) {
         prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
         return;
@@ -3493,7 +3538,7 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
             return;
         }
         if (!raw_eq(old, v))
-            dc[nd++] = (pf_dchg){lv[k].d, lv[k].sid, old, v, false};
+            dc[nd++] = (pf_dchg){lv[k].d, lv[k].sid, old, v, false, NULL};
     }
     /* Dependents that inherit the component as it was follow, level by level. */
     for (u32 i = 0; i < nd; ++i) {
@@ -3521,7 +3566,7 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
                                  "the change reaches too many prefabs");
                     return;
                 }
-                dc[nd++] = (pf_dchg){e, ev->sid, own, next, true};
+                dc[nd++] = (pf_dchg){e, ev->sid, own, next, true, NULL};
             }
         }
     }
@@ -3543,7 +3588,7 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
                 return;
             }
             rm[nb] = !is_nil(cur);
-            bc[nb++] = (pf_bchg){in, e, val, raw_eq(cur, oldb) && !raw_eq(cur, val)};
+            bc[nb++] = (pf_bchg){in, e, val, raw_eq(cur, oldb) && !raw_eq(cur, val), NULL};
         }
     }
     u32 sets = 0;
@@ -4367,6 +4412,62 @@ static void revert_entity(de__editor *ed, const de_ep_request *req, de_ep_arena 
     de_ep_write_response_prefab_revert_override(w, req->id, &res);
 }
 
+/* The field plan of prefab.applyOverride and prefab.save (DENG-1206). dc[from..*nd) are the
+ * levels that take a new value of `path`; the dependents that did not set the field follow, level
+ * by level. False when the plan outgrows ED_PLAN_MAX. */
+static bool plan_follow(de_ep_arena *a, ed_kind entity, const char *path, pf_dchg *dc, u32 from,
+                        u32 *nd) {
+    for (u32 i = from; i < *nd; ++i) {
+        const pf_dchg c = dc[i];
+        for (u32 di = 0; di < g_prefab.count; ++di) {
+            ed_def *e = g_prefab.defs[di];
+            for (u32 vi = 0; vi < e->val_count && e != c.d; ++vi) {
+                const ed_dval *ev = &e->vals[vi];
+                ed_level nx;
+                if (strcmp(ev->path, path) != 0 || !def_next(e, ev->sid, &nx) || nx.d != c.d ||
+                    nx.sid != c.sid || plan_has(dc + from, *nd - from, e, ev->sid))
+                    continue;
+                const ed_nest *via = nx.via;
+                de_ep_raw mine, next;
+                if (!remap(a, entity, dval_raw(e, ev), via ? via->outer : NULL,
+                           via ? via->inner : NULL, via ? via->count : 0, &mine) ||
+                    !raw_eq(mine, c.old) ||
+                    !remap(a, entity, c.val, via ? via->inner : NULL, via ? via->outer : NULL,
+                           via ? via->count : 0, &next))
+                    continue; /* it sets the field itself */
+                if (*nd == ED_PLAN_MAX)
+                    return false;
+                dc[(*nd)++] = (pf_dchg){e, ev->sid, dval_raw(e, ev), next, true, NULL};
+            }
+        }
+    }
+    return true;
+}
+
+/* Every instance of a prefab changed in dc[from..nd): its base of `path`, and its value when it
+ * had the old one. False when the plan outgrows ED_PLAN_MAX. */
+static bool plan_bases(de__editor *ed, de_ep_arena *a, ed_kind entity, const char *path,
+                       const pf_dchg *dc, u32 from, u32 nd, pf_bchg *bc, u32 *nb) {
+    for (u32 ii = 0; ii < g_scene.instance_count; ++ii) {
+        ed_instance *in = &g_scene.instances[ii];
+        for (u32 i = from; i < nd; ++i) {
+            u64 e = 0;
+            if (strcmp(dc[i].d->asset, in->asset) != 0 || !local_ent_of(in, dc[i].sid, &e))
+                continue;
+            ed_base *eb = base_find(in, e, de_ep_cstr(path));
+            de_ep_raw val, now;
+            if (eb == NULL || !remap(a, entity, dc[i].val, in->local_sid, in->local_ent,
+                                     in->local_count, &val))
+                continue;
+            if (*nb == ED_PLAN_MAX)
+                return false;
+            const bool same = current_value(ed, a, e, path, &now) && raw_eq(now, base_raw(in, eb));
+            bc[(*nb)++] = (pf_bchg){in, e, val, same && !raw_eq(now, val), NULL};
+        }
+    }
+    return true;
+}
+
 static void on_apply(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
     de_ep_override_path_params q;
     memset(&q, 0, sizeof q);
@@ -4448,56 +4549,16 @@ static void on_apply(de__editor *ed, const de_ep_request *req, de_ep_arena *a, m
             return;
         }
         dc[nd++] = (pf_dchg){lv[k].d, lv[k].sid, dval_raw(lv[k].d, def_get(lv[k].d, lv[k].sid, path)),
-                             v, false};
+                             v, false, NULL};
     }
-    /* Dependents that did not set the field follow, level by level. */
-    for (u32 i = 0; i < nd; ++i) {
-        const pf_dchg c = dc[i];
-        for (u32 di = 0; di < g_prefab.count; ++di) {
-            ed_def *e = g_prefab.defs[di];
-            for (u32 vi = 0; vi < e->val_count && e != c.d; ++vi) {
-                const ed_dval *ev = &e->vals[vi];
-                ed_level nx;
-                if (strcmp(ev->path, path) != 0 || !def_next(e, ev->sid, &nx) || nx.d != c.d ||
-                    nx.sid != c.sid || plan_has(dc, nd, e, ev->sid))
-                    continue;
-                const ed_nest *via = nx.via;
-                de_ep_raw mine, next;
-                if (!remap(a, entity, dval_raw(e, ev), via ? via->outer : NULL,
-                           via ? via->inner : NULL, via ? via->count : 0, &mine) ||
-                    !raw_eq(mine, c.old) ||
-                    !remap(a, entity, c.val, via ? via->inner : NULL, via ? via->outer : NULL,
-                           via ? via->count : 0, &next))
-                    continue; /* it sets the field itself */
-                if (nd == ED_PLAN_MAX) {
-                    prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
-                                 "the change reaches too many prefabs");
-                    return;
-                }
-                dc[nd++] = (pf_dchg){e, ev->sid, dval_raw(e, ev), next, true};
-            }
-        }
+    if (!plan_follow(a, entity, path, dc, 0, &nd)) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large", "the change reaches too many prefabs");
+        return;
     }
-    /* Every instance of a changed prefab: its base, and its value when it had the old one. */
-    for (u32 ii = 0; ii < g_scene.instance_count; ++ii) {
-        ed_instance *in = &g_scene.instances[ii];
-        for (u32 i = 0; i < nd; ++i) {
-            u64 e = 0;
-            if (strcmp(dc[i].d->asset, in->asset) != 0 || !local_ent_of(in, dc[i].sid, &e))
-                continue;
-            ed_base *eb = base_find(in, e, q.path);
-            de_ep_raw val, now;
-            if (eb == NULL || !remap(a, entity, dc[i].val, in->local_sid, in->local_ent,
-                                     in->local_count, &val))
-                continue;
-            if (nb == ED_PLAN_MAX) {
-                prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
-                             "the change reaches too many instances");
-                return;
-            }
-            const bool same = current_value(ed, a, e, path, &now) && raw_eq(now, base_raw(in, eb));
-            bc[nb++] = (pf_bchg){in, e, val, same && !raw_eq(now, val)};
-        }
+    if (!plan_bases(ed, a, entity, path, dc, 0, nd, bc, &nb)) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
+                     "the change reaches too many instances");
+        return;
     }
     u32 sets = 0;
     for (u32 i = 0; i < nb; ++i)
@@ -5276,6 +5337,390 @@ static void on_unpack(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
     de_ep_write_response_prefab_unpack(w, req->id, &res);
 }
 
+/* ---------- Prefab mode (DENG-1206, protocol 1.37) ----------
+ *
+ * prefab.open spawns a prefab's resolved tree into an isolated scene of the edit world: the
+ * scene.* methods don't see it, but edit.* and the world topics do. prefab.save writes the scene
+ * back into the prefab's source and updates the instances by the applyOverride rule; it is not
+ * undoable. prefab.close drops the scene unsaved. */
+
+static ed_scene *session_find(u64 id) {
+    ed_scene *s = id != 0 ? scene_slot(id) : NULL;
+    return s != NULL && s->isolated ? s : NULL;
+}
+
+static bool session_sid(const ed_scene *s, u64 entity, u64 *sid) {
+    for (u32 i = 0; i < s->local_count; ++i)
+        if (s->local[ED_LOCAL_CAP + i] == entity) {
+            *sid = s->local[i];
+            return true;
+        }
+    return false;
+}
+
+static void session_free(ed_scene *s) {
+    if (s->local != NULL)
+        DE_FREE(de_heap_allocator(), s->local, sizeof(u64) * ED_LOCAL_CAP * 2);
+    memset(s, 0, sizeof *s);
+}
+
+/* Whether `d` is `key`, or a variant or nesting prefab of it. */
+static bool def_reaches(const ed_def *d, const char *key, u32 depth) {
+    if (d == NULL || depth > ED_CHAIN_MAX)
+        return false;
+    if (strcmp(d->asset, key) == 0)
+        return true;
+    if (d->base[0] != '\0' && def_reaches(def_find(d->base), key, depth + 1))
+        return true;
+    for (u32 k = 0; k < d->nest_count; ++k)
+        if (def_reaches(def_find(d->nest[k].asset), key, depth + 1))
+            return true;
+    return false;
+}
+
+/* The prefab key `asset` names: a manifest prefab id, the source path of one, or another prefab
+ * the asset system has. NULL when it names none. */
+static const char *prefab_key(de__editor *ed, de_ep_arena *a, de_ep_str asset) {
+    const char *id = NULL;
+    for (u32 i = 0; (id = de__ed_asset_nth(ed, "prefab", i)) != NULL; ++i)
+        if (de_ep_str_eq(asset, id))
+            return id;
+    for (u32 i = 0; (id = de__ed_asset_nth(ed, "prefab", i)) != NULL; ++i) {
+        const char *src = de__ed_asset_source_path(ed, id);
+        if (src != NULL && de_ep_str_eq(asset, src))
+            return id;
+    }
+    char *key = de__ed_cstr(a, asset);
+    de_asset_system *s = ed->e->assets;
+    if (key == NULL || key[0] == '\0' || s == NULL || strlen(key) >= 256)
+        return NULL;
+    const de_prefab p = de_asset_prefab(s, de_asset_id_from(key));
+    if (!DE_HANDLE_VALID(p)) {
+        de_error_clear();
+        return NULL;
+    }
+    return key;
+}
+
+static void on_prefab_open(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                           mpack_writer_t *w) {
+    de_ep_prefab_open_params q;
+    memset(&q, 0, sizeof q);
+    if (!de_ep_read_params_prefab_open(req, a, &q)) {
+        prefab_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "params", "bad params");
+        return;
+    }
+    if (ed->mode != DE_EP_WORLD_MODE_EDIT) {
+        prefab_error(w, req->id, DE_EP_ERR_WRONG_MODE, "play_mode",
+                     "prefab mode opens only in the edit world");
+        return;
+    }
+    const char *key = prefab_key(ed, a, q.asset);
+    if (key == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_NOT_FOUND, "not_prefab", "%.*s is not a prefab",
+                     (int)q.asset.len, q.asset.ptr);
+        return;
+    }
+    ed_scene *s = NULL;
+    for (u32 i = 0; i < ED_MAX_SCENES && s == NULL; ++i)
+        if (g_scene.scenes[i].isolated && strcmp(g_scene.scenes[i].path, key) == 0)
+            s = &g_scene.scenes[i];
+    if (s == NULL) {
+        for (u32 i = 0; i < ED_MAX_SCENES && s == NULL; ++i)
+            if (g_scene.scenes[i].id == 0)
+                s = &g_scene.scenes[i];
+        if (s == NULL) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large", "too many scenes");
+            return;
+        }
+        memset(s, 0, sizeof *s);
+        s->id = ++g_scene.next_scene;
+        s->isolated = true;
+        snprintf(s->path, sizeof s->path, "%s", key);
+        de_entity root = DE_ENTITY_NULL;
+        de_ep_error code = DE_EP_OK;
+        char msg[256];
+        if (!prefab_spawn(ed, a, key, s->id, DE_ENTITY_NULL, &root, &code, msg, sizeof msg, s)) {
+            session_free(s);
+            prefab_error(w, req->id, code, code == DE_EP_ERR_NOT_FOUND ? "not_prefab" : "edit",
+                         "%s", msg);
+            return;
+        }
+    }
+    const ed_def *d = def_find(s->path);
+    de_ep_str chain[ED_CHAIN_MAX];
+    u32 nc = 0;
+    chain[nc++] = de_ep_cstr(s->path);
+    for (const ed_def *b = d; b != NULL && b->base[0] != '\0' && nc < ED_CHAIN_MAX;
+         b = def_find(b->base))
+        chain[nc++] = de_ep_cstr(b->base);
+    u32 count = 0;
+    for (u32 i = 0; i < g_scene.instance_count; ++i) {
+        const ed_instance *in = &g_scene.instances[i];
+        count += in->root != 0 && de_entity_alive(ed->e->world, (de_entity){in->root}) &&
+                 def_reaches(def_find(in->asset), s->path, 0);
+    }
+    const char *src = de__ed_asset_source_path(ed, s->path);
+    const de_ep_prefab_session res = {
+        .scene = s->id,
+        .root = s->root,
+        .asset = de_ep_cstr(s->path),
+        .file = de_ep_cstr(src != NULL ? src : s->path),
+        .chain = {chain, nc},
+        .revision = g_prefab.revision,
+        .instances = count,
+    };
+    de_ep_write_response_prefab_open(w, req->id, &res);
+}
+
+/* The set of component names of an entity row, or of a definition's "Component" markers, the
+ * same: a save that adds or takes away a component (or an entity) is a structural change. */
+static bool session_shape_ok(de__editor *ed, de_ep_arena *a, const ed_scene *s, const ed_def *d) {
+    u64 tree[ED_LOCAL_CAP];
+    const u32 n = tree_of(ed, (de_entity){s->root}, tree, ED_LOCAL_CAP);
+    u32 sids = 0;
+    for (u32 i = 0; i < s->local_count; ++i)
+        sids += def_has_sid(d, s->local[i]);
+    if (n != sids)
+        return false;
+    for (u32 i = 0; i < n; ++i) {
+        u64 sid = 0;
+        de_ep_entity_row row;
+        if (!session_sid(s, tree[i], &sid) || !def_has_sid(d, sid) ||
+            !de__ed_entity_row(ed, a, (de_entity){tree[i]}, NULL, NULL, &row))
+            return false;
+        u32 have = 0, want = 0;
+        for (u32 k = 0; k < row.components.count; ++k) {
+            const de_ep_kv_raw *kv = &row.components.items[k];
+            char name[128];
+            if (kv->key.len >= sizeof name)
+                continue;
+            memcpy(name, kv->key.ptr, kv->key.len);
+            name[kv->key.len] = '\0';
+            if (!comp_name_ok(name))
+                continue;
+            if (def_get(d, sid, name) == NULL)
+                return false;
+            ++have;
+        }
+        for (u32 k = 0; k < d->val_count; ++k)
+            want += d->vals[k].sid == sid && is_comp_path(d->vals[k].path) &&
+                    comp_name_ok(d->vals[k].path);
+        if (have != want)
+            return false;
+    }
+    return true;
+}
+
+static void on_prefab_save(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                           mpack_writer_t *w) {
+    de_ep_prefab_save_params q;
+    memset(&q, 0, sizeof q);
+    if (!de_ep_read_params_prefab_save(req, a, &q)) {
+        prefab_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "params", "bad params");
+        return;
+    }
+    ed_scene *s = session_find(q.scene);
+    if (s == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_NOT_FOUND, "not_open", "scene %llu is not open in "
+                     "prefab mode", (unsigned long long)q.scene);
+        return;
+    }
+    if (reject_state(ed, req->id, w, q.has_revision, q.revision))
+        return;
+    members_prune(ed);
+    ed_def *d = def_find(s->path);
+    if (d == NULL || !de_entity_alive(ed->e->world, (de_entity){s->root})) {
+        prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "no_definition",
+                     "prefab %s has no definition or its root is gone", s->path);
+        return;
+    }
+    if (!session_shape_ok(ed, a, s, d)) {
+        prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "kind",
+                     "prefab.save writes field changes only: entities and components added or "
+                     "taken away in prefab mode are not saved yet");
+        return;
+    }
+    if (!load_dependents(ed, req, w, s->path))
+        return;
+    pf_dchg *dc = (pf_dchg *)de__ed_alloc(a, sizeof(pf_dchg) * ED_PLAN_MAX);
+    pf_bchg *bc = (pf_bchg *)de__ed_alloc(a, sizeof(pf_bchg) * ED_PLAN_MAX);
+    pf_dchg *own = (pf_dchg *)de__ed_alloc(a, sizeof(pf_dchg) * ED_PLAN_MAX);
+    if (dc == NULL || bc == NULL || own == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+        return;
+    }
+    /* The session's own changes: every field of the definition the scene now holds otherwise. A
+     * level that ends up as the level below it inherits the field again (follow). */
+    u32 no = 0;
+    for (u32 i = 0; i < d->val_count; ++i) {
+        const ed_dval *v = &d->vals[i];
+        ed_kind kind = {0};
+        u64 ent = 0;
+        bool found = false;
+        for (u32 k = 0; k < s->local_count && !found; ++k)
+            if (s->local[k] == v->sid) {
+                ent = s->local[ED_LOCAL_CAP + k];
+                found = true;
+            }
+        de_ep_raw cur, val;
+        if (!found || v->path[0] == '\0' || is_comp_path(v->path) ||
+            !path_field(ed, v->path, &kind) || !current_value(ed, a, ent, v->path, &cur))
+            continue;
+        if (!remap(a, kind, cur, s->local + ED_LOCAL_CAP, s->local, s->local_count, &val)) {
+            prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "outside_prefab",
+                         "%s refers to an entity outside the prefab", v->path);
+            return;
+        }
+        if (raw_eq(val, dval_raw(d, v)))
+            continue;
+        bool follow = false;
+        ed_level nx;
+        const ed_dval *below = def_next(d, v->sid, &nx) ? def_get(nx.d, nx.sid, v->path) : NULL;
+        de_ep_raw down;
+        if (below != NULL &&
+            remap(a, kind, val, nx.via ? nx.via->outer : NULL, nx.via ? nx.via->inner : NULL,
+                  nx.via ? nx.via->count : 0, &down))
+            follow = raw_eq(down, dval_raw(nx.d, below));
+        if (no == ED_PLAN_MAX) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large", "the save changes too many "
+                         "fields");
+            return;
+        }
+        own[no++] = (pf_dchg){d, v->sid, dval_raw(d, v), val, follow, v->path};
+    }
+    /* Path by path: the dependents that follow, then the instance bases. */
+    u32 nd = 0, nb = 0;
+    for (u32 i = 0; i < no; ++i) {
+        bool seen = false;
+        for (u32 k = 0; k < i && !seen; ++k)
+            seen = strcmp(own[k].path, own[i].path) == 0;
+        if (seen)
+            continue;
+        const char *path = own[i].path;
+        ed_kind kind = {0};
+        (void)path_field(ed, path, &kind);
+        const u32 from = nd, bfrom = nb;
+        for (u32 k = i; k < no; ++k)
+            if (strcmp(own[k].path, path) == 0)
+                dc[nd++] = own[k];
+        if (!plan_follow(a, kind, path, dc, from, &nd)) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
+                         "the change reaches too many prefabs");
+            return;
+        }
+        if (!plan_bases(ed, a, kind, path, dc, from, nd, bc, &nb)) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
+                         "the change reaches too many instances");
+            return;
+        }
+        for (u32 k = from; k < nd; ++k)
+            dc[k].path = path;
+        for (u32 k = bfrom; k < nb; ++k)
+            bc[k].path = path;
+    }
+    /* The result: the prefab, then the ones that follow it; the instances whose base changed. */
+    const char *names[ED_PLAN_MAX];
+    u32 np = 0;
+    names[np++] = d->asset;
+    for (u32 i = 0; i < nd; ++i) {
+        bool seen = false;
+        for (u32 k = 0; k < np && !seen; ++k)
+            seen = strcmp(names[k], dc[i].d->asset) == 0;
+        if (!seen && np < ED_PLAN_MAX)
+            names[np++] = dc[i].d->asset;
+    }
+    u64 roots[ED_PLAN_MAX], dirty[ED_PLAN_MAX];
+    u32 nr = 0, ndirty = 0;
+    for (u32 i = 0; i < nb; ++i) {
+        const u64 root = bc[i].inst->root;
+        bool seen = false;
+        for (u32 k = 0; k < nr && !seen; ++k)
+            seen = roots[k] == root;
+        if (seen)
+            continue;
+        roots[nr++] = root;
+        const u64 sc = instance_scene(root);
+        bool dup = false;
+        for (u32 k = 0; k < ndirty && !dup; ++k)
+            dup = dirty[k] == sc;
+        if (!dup)
+            dirty[ndirty++] = sc;
+    }
+    if (nd != 0) {
+        u32 sets = 0;
+        for (u32 i = 0; i < nb; ++i)
+            sets += bc[i].set;
+        de_ep_edit_op *ops = (de_ep_edit_op *)de__ed_alloc(a, sizeof(de_ep_edit_op) * (sets + 1));
+        if (ops == NULL) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+            return;
+        }
+        memset(ops, 0, sizeof(de_ep_edit_op) * (sets + 1));
+        ops[0].op = de_ep_cstr("prefab.state");
+        ops[0].has_value = true;
+        ops[0].value = state_value(a, NULL, dc, nd, bc, nb);
+        if (ops[0].value.len == 0) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+            return;
+        }
+        u32 n = 1;
+        for (u32 i = 0; i < nb; ++i) {
+            if (!bc[i].set)
+                continue;
+            de_ep_edit_op *o = &ops[n++];
+            o->op = de_ep_cstr("set");
+            o->has_entity = true;
+            o->entity = bc[i].entity;
+            o->has_path = true;
+            o->path = de_ep_cstr(bc[i].path);
+            o->has_value = true;
+            o->value = bc[i].val;
+        }
+        de_ep_error code = DE_EP_OK;
+        char msg[256];
+        g_files.reason = NULL;
+        if (!de__ed_edit_once(ed, a, s->id, ops, n, dirty, ndirty, &code, msg, sizeof msg)) {
+            prefab_error(w, req->id, code, g_files.reason ? g_files.reason : "edit", "%s", msg);
+            return;
+        }
+    }
+    de_ep_str pnames[ED_PLAN_MAX], fnames[ED_PLAN_MAX];
+    for (u32 i = 0; i < np; ++i) {
+        const char *src = de__ed_asset_source_path(ed, names[i]);
+        pnames[i] = de_ep_cstr(names[i]);
+        fnames[i] = de_ep_cstr(src != NULL ? src : names[i]);
+    }
+    const de_ep_prefab_save_result res = {
+        .revision = g_prefab.revision,
+        .prefabs = {pnames, np},
+        .files = {fnames, np},
+        .entities = {roots, nr},
+    };
+    de_ep_write_response_prefab_save(w, req->id, &res);
+}
+
+static void on_prefab_close(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                            mpack_writer_t *w) {
+    de_ep_prefab_close_params q;
+    memset(&q, 0, sizeof q);
+    if (!de_ep_read_params_prefab_close(req, a, &q)) {
+        prefab_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "params", "bad params");
+        return;
+    }
+    ed_scene *s = session_find(q.scene);
+    if (s == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_NOT_FOUND, "not_open", "scene %llu is not open in "
+                     "prefab mode", (unsigned long long)q.scene);
+        return;
+    }
+    despawn_scene(ed, s->id);
+    session_free(s);
+    de_ep_empty e;
+    memset(&e, 0, sizeof e);
+    de_ep_write_response_prefab_close(w, req->id, &e);
+}
+
 void de__ed_scene_mark_dirty(u64 scene) {
     ed_scene *s = scene_find(scene);
     if (s != NULL)
@@ -5284,6 +5729,9 @@ void de__ed_scene_mark_dirty(u64 scene) {
 
 void de__ed_scene_register(de__editor *ed) {
     prefab_defs_free();
+    for (u32 i = 0; i < ED_MAX_SCENES; ++i)
+        if (g_scene.scenes[i].isolated)
+            session_free(&g_scene.scenes[i]);
     memset(&g_scene, 0, sizeof g_scene);
     ed->scene = (struct de__ed_scene *)&g_scene;
     g_scene.next_scene = ED_GAME_SCENE;
@@ -5302,4 +5750,8 @@ void de__ed_scene_register(de__editor *ed) {
     de__ed_on(ed, DE_EP_METHOD_PREFAB_APPLY_OVERRIDE, on_apply);
     de__ed_on(ed, DE_EP_METHOD_PREFAB_REVERT_OVERRIDE, on_revert);
     de__ed_on(ed, DE_EP_METHOD_PREFAB_UNPACK, on_unpack);
+    de__ed_on(ed, DE_EP_METHOD_PREFAB_OPEN, on_prefab_open);
+    de__ed_on(ed, DE_EP_METHOD_PREFAB_SAVE, on_prefab_save);
+    de__ed_on(ed, DE_EP_METHOD_PREFAB_CLOSE, on_prefab_close);
+    de__ed_add_capability(ed, "assets.prefabEdit");
 }
