@@ -1379,11 +1379,18 @@ typedef u32 (*de_forward_gather_fn)(const de_forward_context *context, de_forwar
                                     u32 capacity, void *user);
 typedef de_result (*de_forward_build_fn)(de_rg *graph, const de_forward_context *context,
                                          const de_forward_item *item, void *user);
+/** DENG-1219: builds a run of `count` (>= 1) items of one participant that are adjacent in the
+ * shared order (no mesh run or other participant between them), in draw order. A participant can
+ * record the run in fewer passes, provided it keeps the draw order. */
+typedef de_result (*de_forward_build_run_fn)(de_rg *graph, const de_forward_context *context,
+                                             const de_forward_item *const *items, u32 count,
+                                             void *user);
 typedef struct de_forward_participant_desc {
     u32 max_items; /**< 1..65536; total registered capacity cannot exceed 65536. */
     de_forward_gather_fn gather;
     de_forward_build_fn build;
     void *user;
+    de_forward_build_run_fn build_run; /**< Optional; when set, used instead of build. */
 } de_forward_participant_desc;
 /** Main thread; bounded registry (16). Callbacks read immutable packets only, never ECS/assets.
  * Gather returns a count <= capacity; a larger count refuses that participant's whole batch.

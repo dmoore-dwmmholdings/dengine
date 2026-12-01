@@ -66,6 +66,7 @@ struct de_ui_world_state {
     struct de_ui_render *render;
     de_view_frame_info camera;
     bool camera_valid, registered;
+    bool unbatched; /* DENG-1219 test hook: one render pass per panel, as before batching */
 #if DE_HAS_RENDER
     de_gpu_buffer quads[DE_UI_RENDER_GPU_SLOTS], roots[DE_UI_RENDER_GPU_SLOTS];
     de_gpu_pipeline pipeline[2];
@@ -77,6 +78,16 @@ bool de_ui__world_camera(de_ui *ui, de_view_frame_info *out) {
     if (!r || !r->world || !r->world->camera_valid)
         return false;
     *out = r->world->camera;
+    return true;
+}
+/* Test and bench hook (DENG-1219): true restores one render pass per panel. */
+bool de_ui__world_set_unbatched(de_ui *ui, bool unbatched) {
+    struct de_ui_render *r = ui ? ui->render : NULL;
+    if (!r || !r->world)
+        return false;
+    de_mutex_lock(&r->mutex);
+    r->world->unbatched = unbatched;
+    de_mutex_unlock(&r->mutex);
     return true;
 }
 /* Test hook (DENG-1225): install the camera the next extract would have published. */
@@ -119,12 +130,18 @@ void de_ui__world_extract(struct de_ui_render *r, de_ui_draw_list *packet) {
     }
 }
 #if DE_HAS_RENDER
+typedef struct world_draw {
+    u32 first, count, root;
+} world_draw;
+/* DENG-1219: the adjacent panels of one forward run that share a depth mode, in draw order, in
+ * one render pass on the shared forward target. */
 typedef struct world_pass {
     struct de_ui_world_state *owner;
     const de_forward_context *context;
     de_rg_resource quads, roots;
     de_view_frame_info info;
-    u32 first, count, root;
+    const world_draw *draws;
+    u32 draw_count;
     bool depth;
 } world_pass;
 static bool world_upload(struct de_ui_world_state *s, const de_ui_draw_list *packet,
@@ -204,46 +221,26 @@ static void world_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         depth = (de_gpu_attachment){
             .texture = de_rg_texture(pass, de_render_forward_depth(p->context)), .store = true};
     world_push push = {.data = de_gpu_buffer_bindless(r->device, de_rg_buffer(pass, p->quads)),
-                       .roots = de_gpu_buffer_bindless(r->device, de_rg_buffer(pass, p->roots)),
-                       .first = p->first,
-                       .root = p->root};
+                       .roots = de_gpu_buffer_bindless(r->device, de_rg_buffer(pass, p->roots))};
     if (!de_render_forward_bindings(p->context, pass, &push.bindings))
         return;
     de_gpu_cmd_begin_render(cmd, &color, 1, p->depth ? &depth : NULL);
     de_gpu_cmd_set_pipeline(cmd, p->owner->pipeline[p->depth ? 1 : 0]);
     de_gpu_cmd_viewport(cmd, 0, 0, (f32)p->info.internal_width, (f32)p->info.internal_height);
     de_gpu_cmd_scissor(cmd, 0, 0, p->info.internal_width, p->info.internal_height);
-    de_gpu_cmd_push_constants(cmd, &push, sizeof push);
-    de_gpu_cmd_draw(cmd, 6, p->count, 0, 0);
+    for (u32 i = 0; i < p->draw_count; ++i) {
+        push.first = p->draws[i].first;
+        push.root = p->draws[i].root;
+        de_gpu_cmd_push_constants(cmd, &push, sizeof push);
+        de_gpu_cmd_draw(cmd, 6, p->draws[i].count, 0, 0);
+    }
     de_gpu_cmd_end_render(cmd);
 }
-static de_result world_build(de_rg *graph, const de_forward_context *context,
-                             const de_forward_item *item, void *user) {
-    struct de_ui_world_state *s = user;
-    struct de_ui_render *r = s->render;
-    de_view_frame_info info;
-    if (!de_render_forward_view_info(context, &info))
-        return DE_ERR_INVALID_ARGUMENT;
-    world_pass *data = de_render_forward_alloc(context, sizeof *data, _Alignof(world_pass));
-    if (!data)
-        return DE_ERR_OUT_OF_MEMORY;
-    de_mutex_lock(&r->mutex);
-    const de_ui_draw_list *packet = de_ui__packet_for_frame(r, info.extract_frame);
-    if (!packet || item->item_index >= packet->root_count) {
-        de_mutex_unlock(&r->mutex);
-        return DE_OK;
-    }
-    const de_ui_root_list *root = &packet->roots[item->item_index];
-    *data = (world_pass){.owner = s,
-                         .context = context,
-                         .info = info,
-                         .first = root->first,
-                         .count = root->count,
-                         .root = item->item_index,
-                         .depth = root->panel.depth_test};
-    de_mutex_unlock(&r->mutex);
-    data->quads = de_rg_import_buffer(graph, s->quads[info.ring_index], DE_ACCESS_SHADER_READ);
-    data->roots = de_rg_import_buffer(graph, s->roots[info.ring_index], DE_ACCESS_SHADER_READ);
+static de_result world_add_pass(de_rg *graph, const de_forward_context *context,
+                                 world_pass *data) {
+    struct de_ui_world_state *s = data->owner;
+    data->quads = de_rg_import_buffer(graph, s->quads[data->info.ring_index], DE_ACCESS_SHADER_READ);
+    data->roots = de_rg_import_buffer(graph, s->roots[data->info.ring_index], DE_ACCESS_SHADER_READ);
     de_rg_pass *pass =
         de_rg_add_pass(graph, "UI.WorldPanel", DE_QUEUE_GRAPHICS, world_execute, data);
     if (!pass)
@@ -251,10 +248,59 @@ static de_result world_build(de_rg *graph, const de_forward_context *context,
     de_render_forward_declare(pass, context, data->depth);
     de_rg_read(pass, data->quads, DE_ACCESS_SHADER_READ);
     de_rg_read(pass, data->roots, DE_ACCESS_SHADER_READ);
-    de_mutex_lock(&r->mutex);
-    ++r->stats.draw_calls;
-    de_mutex_unlock(&r->mutex);
     return DE_OK;
+}
+/* DENG-1219: the forward pass hands over the panels that are adjacent in the shared transparent
+ * order. Each group of adjacent panels with the same depth mode becomes one render pass with one
+ * draw per panel, in the same order, so the output is unchanged; only the pass boundaries go. */
+static de_result world_build_run(de_rg *graph, const de_forward_context *context,
+                                 const de_forward_item *const *items, u32 count, void *user) {
+    struct de_ui_world_state *s = user;
+    struct de_ui_render *r = s->render;
+    de_view_frame_info info;
+    if (!de_render_forward_view_info(context, &info))
+        return DE_ERR_INVALID_ARGUMENT;
+    world_draw *draws = de_render_forward_alloc(context, count * sizeof *draws, _Alignof(world_draw));
+    bool *depth = de_render_forward_alloc(context, count * sizeof *depth, _Alignof(bool));
+    if (!draws || !depth)
+        return DE_ERR_OUT_OF_MEMORY;
+    u32 n = 0;
+    de_mutex_lock(&r->mutex);
+    const de_ui_draw_list *packet = de_ui__packet_for_frame(r, info.extract_frame);
+    for (u32 i = 0; packet && i < count; ++i) {
+        if (items[i]->item_index >= packet->root_count)
+            continue;
+        const de_ui_root_list *root = &packet->roots[items[i]->item_index];
+        draws[n] = (world_draw){.first = root->first, .count = root->count,
+                                .root = items[i]->item_index};
+        depth[n++] = root->panel.depth_test;
+    }
+    const bool unbatched = s->unbatched;
+    de_mutex_unlock(&r->mutex);
+    for (u32 i = 0; i < n;) {
+        u32 end = i + 1;
+        while (!unbatched && end < n && depth[end] == depth[i])
+            ++end;
+        world_pass *data = de_render_forward_alloc(context, sizeof *data, _Alignof(world_pass));
+        if (!data)
+            return DE_ERR_OUT_OF_MEMORY;
+        *data = (world_pass){.owner = s,
+                             .context = context,
+                             .info = info,
+                             .draws = draws + i,
+                             .draw_count = end - i,
+                             .depth = depth[i]};
+        DE_TRY(world_add_pass(graph, context, data));
+        de_mutex_lock(&r->mutex);
+        r->stats.draw_calls += end - i;
+        de_mutex_unlock(&r->mutex);
+        i = end;
+    }
+    return DE_OK;
+}
+static de_result world_build(de_rg *graph, const de_forward_context *context,
+                             const de_forward_item *item, void *user) {
+    return world_build_run(graph, context, &item, 1, user);
 }
 #endif
 
@@ -308,6 +354,7 @@ de_result de_ui__world_attach(struct de_ui_render *r) {
                                              r->ui->capacity < 65536 ? r->ui->capacity : 65536,
                                          .gather = world_gather,
                                          .build = world_build,
+                                         .build_run = world_build_run,
                                          .user = r->world};
         DE_TRY(de_render_add_forward_participant(r->ui->desc.renderer, &d));
         r->world->registered = true;

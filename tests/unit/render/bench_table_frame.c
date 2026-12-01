@@ -31,6 +31,10 @@
  *   - the same frame time with r.rg_gpu_timers 0 (what the timers themselves cost).
  * By hand, with the load average next to it (Metal only):
  *     uptime; build/<preset>/tests/unit/render/bench_table_frame
+ * DENG-1219: BENCH_WORLD_PANELS=1 also runs perf_world_panels_metal: the same frame plus 8 real
+ * DeUiWorldPanel plates (Playfoil's diegetic HUD plates), timed in interleaved pairs with one
+ * render pass per panel and with the batched passes. Off by default; the numbers above are
+ * unchanged.
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -47,6 +51,7 @@
 #include <dengine/de_memory.h>
 #include <dengine/de_platform.h>
 #include <dengine/de_render.h>
+#include <dengine/de_ui.h>
 
 #include "gpu/gpu_backend.h"
 #include "render/components_internal.h"
@@ -64,6 +69,8 @@
 #include "render/renderer_internal.h"
 #include "render/views_internal.h"
 #include "render/scene/gpu_scene.h"
+#include "ui/render/draw_list.h"
+#include "ui/world/world_internal.h"
 #include "render/world/render_world.h"
 #if DE_HAS_GPU_VULKAN
 #include "gpu/vulkan/vk_internal.h"
@@ -118,6 +125,7 @@ typedef struct tfx {
         struct tfx *f;
         u32 first, count;
     } ui_draw[3];
+    de_ui *world_ui; /* DENG-1219: the world panels (BENCH_WORLD_PANELS=1 only) */
 } tfx;
 
 /* DENG-1174: the GPU scene's texture resolver. A de_texture id k (1-based) is tfx.tex[k - 1]. */
@@ -140,6 +148,8 @@ static void tfx_setup(tfx *f) {
 static void tfx_teardown(tfx *f) {
     if (f->dev)
         de_gpu_wait_idle(f->dev);
+    if (f->world_ui)
+        de_ui_destroy(f->world_ui);
     if (f->r) {
         if (f->r->render_world)
             f->r->render_world->current = f->r->render_world->last = NULL;
@@ -1036,6 +1046,12 @@ static void tf_ui(tfx *f, u32 faces, u32 back, u32 felt) {
 
 static void tf_frame(tfx *f) {
     world_begin(&f->scene);
+    if (f->world_ui) {
+        /* DENG-1219: publish the UI packet for this frame's Extract token (the scene frame). */
+        f->r->render_world->filling = &f->scene.f;
+        de_ui__extract_draw_list(&(de_system_ctx){.world = f->ecs, .user = f->world_ui});
+        f->r->render_world->filling = NULL;
+    }
     f->r->render_world->last = &f->scene.f;
     f->r->render_world->current = &f->scene.f;
     de__renderer_kick_prepare(f->r);
@@ -1204,6 +1220,108 @@ static void tf_hash(tfx *f, const char *what) {
         printf(" output %016llx", (unsigned long long)tf_fnv(m, 0, pitch, TF_WIDTH * 4u, TF_HEIGHT));
     printf("\n");
     de_gpu_buffer_destroy(f->dev, out);
+}
+
+/* DENG-1219: 8 world panels, the HUD plates of Playfoil's seats: 0.36 x 0.12 m at 256 px/m,
+ * translucent, depth-tested, tilted towards the seat camera, over the table. */
+static void tf_world_panels(tfx *f) {
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.renderer = f->r, .reference_height = TF_HEIGHT,
+                                         .max_nodes = 64},
+                           &f->world_ui),
+              DE_OK);
+    de_ui_attach(f->world_ui, f->ecs);
+    de_component panel = de_component_find(f->ecs, "DeUiWorldPanel");
+    ASSERT_TRUE(panel.id);
+    const de_quat tilt = de_quat_axis_angle((de_vec3){1, 0, 0}, 0.88f);
+    for (u32 i = 0; i < 8; ++i) {
+        de_entity e;
+        ASSERT_EQ(de_entity_spawn_with(f->ecs, &f->world_ui->ids.node, 1, &e), DE_OK);
+        *(DeUiWorldPanel *)de_entity_add(f->ecs, e, panel) = (DeUiWorldPanel){
+            .size_m = {0.36f, 0.12f}, .pixels_per_meter = 256, .depth_test = true};
+        *(DeUiStyle *)de_entity_add(f->ecs, e, f->world_ui->ids.style) =
+            (DeUiStyle){.background = {0.08f, 0.1f, 0.14f, 0.72f}, .opacity = 1};
+        DeTransform t = de_transform_identity();
+        t.position = (de_dvec3){-0.95 + 0.27 * (f64)(i % 8), i & 1 ? 0.55 : -0.45, 0.2};
+        t.rotation = tilt;
+        *(DeTransform *)de_entity_add(f->ecs, e, f->world_ui->hierarchy.transform) = t;
+    }
+    for (u32 i = 0; i < 2; ++i)
+        ASSERT_EQ(de_world_run_schedule(f->ecs, DE_SCHEDULE_POST_UPDATE, 1.f / 60, 0), DE_OK);
+}
+
+typedef struct tf_panel_run {
+    f64 gpu, panels, gaps;
+    u32 passes, draws;
+} tf_panel_run;
+
+/* TF_FRAMES frames after TF_WARM: means of gpu_ms, of the UI.WorldPanel passes and of the gaps. */
+static tf_panel_run tf_measure_panels(tfx *f) {
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    tf_panel_run run = {0};
+    for (u32 i = 0; i < TF_FRAMES; ++i) {
+        tf_frame(f);
+        const de_render_stats *st = de_renderer_stats(f->r);
+        run.gpu += st->gpu_ms;
+        run.gaps += st->gpu_gap_ms;
+        run.passes = 0;
+        for (u32 p = 0; p < st->pass_count; ++p)
+            if (strcmp(st->pass_names[p], "UI.WorldPanel") == 0) {
+                run.panels += st->pass_gpu_ms[p];
+                ++run.passes;
+            }
+    }
+    run.gpu /= TF_FRAMES;
+    run.panels /= TF_FRAMES;
+    run.gaps /= TF_FRAMES;
+    run.draws = de_ui_get_render_stats(f->world_ui).draw_calls;
+    return run;
+}
+
+TEST_F(table_frame, perf_world_panels_metal, tfx) {
+    const char *on = getenv("BENCH_WORLD_PANELS");
+    if (!on || strcmp(on, "1") != 0)
+        SKIP("BENCH_WORLD_PANELS=1 not set");
+    tf_open(f, DE_GPU_METAL);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    tf_world_panels(f);
+    tf_settings(f, 1.0f);
+    enum { PAIRS = 7 };
+    f64 gpu[2][PAIRS], panels[2][PAIRS], gaps[2][PAIRS];
+    u32 passes[2] = {0, 0}, draws[2] = {0, 0};
+    for (u32 k = 0; k < PAIRS; ++k)
+        for (u32 j = 0; j < 2; ++j) {
+            const u32 mode = (k & 1) ? 1u - j : j; /* 0 one pass per panel, 1 batched */
+            ASSERT_TRUE(de_ui__world_set_unbatched(f->world_ui, mode == 0));
+            const tf_panel_run run = tf_measure_panels(f);
+            gpu[mode][k] = run.gpu;
+            panels[mode][k] = run.panels;
+            gaps[mode][k] = run.gaps;
+            passes[mode] = run.passes;
+            draws[mode] = run.draws;
+        }
+    static const char *const name[2] = {"one pass per panel", "batched"};
+    for (u32 mode = 0; mode < 2; ++mode) {
+        qsort(gpu[mode], PAIRS, sizeof(f64), cmp_f64);
+        qsort(panels[mode], PAIRS, sizeof(f64), cmp_f64);
+        qsort(gaps[mode], PAIRS, sizeof(f64), cmp_f64);
+        printf("perf note: 8 world panels, scale 1, %s: %u UI.WorldPanel passes, %u draws; "
+               "medians of %u runs: gpu %.3f ms, UI.WorldPanel %.3f ms, gaps %.3f ms\n",
+               name[mode], passes[mode], draws[mode], PAIRS, gpu[mode][PAIRS / 2],
+               panels[mode][PAIRS / 2], gaps[mode][PAIRS / 2]);
+    }
+    for (u32 mode = 0; mode < 2; ++mode) {
+        ASSERT_TRUE(de_ui__world_set_unbatched(f->world_ui, mode == 0));
+        tf_frame(f);
+        tf_hash(f, name[mode]); /* twice: a steady hash makes the two modes comparable */
+        tf_hash(f, name[mode]);
+    }
+    ASSERT_TRUE(de_ui__world_set_unbatched(f->world_ui, false));
+    EXPECT_EQ(draws[0], 8u);
+    EXPECT_EQ(draws[1], 8u);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
 
 TEST_F(table_frame, perf_1280x768_metal, tfx) {

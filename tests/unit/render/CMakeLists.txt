@@ -631,7 +631,7 @@ endif()
 #     uptime; build/<preset>/tests/unit/render/bench_table_frame
 if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     add_executable(bench_table_frame bench_table_frame.c render_d3d12_test.c)
-    target_link_libraries(bench_table_frame PRIVATE de_test_framework de_build_flags ${_de_vis_libs})
+    target_link_libraries(bench_table_frame PRIVATE de_test_framework de_build_flags ${_de_vis_libs} de_ui)
     target_include_directories(bench_table_frame PRIVATE "${DE_ROOT_DIR}/src")
     set_target_properties(bench_table_frame PROPERTIES FOLDER "dengine/tests")
     add_test(NAME perf.render_table_frame COMMAND bench_table_frame)

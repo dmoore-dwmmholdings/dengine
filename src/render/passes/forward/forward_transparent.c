@@ -507,11 +507,26 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
      * the single shared order, including the existing per-mesh RT refraction capture path. */
     for (u32 i = 0; i < nd;) {
         if (draws[i].participant) {
+            const u32 participant = draws[i].participant;
             const de_forward_participant_desc *d =
-                &participant_context->participants[draws[i].participant - 1];
-            DE_TRY(d->build(g, participant_context,
-                            &participant_context->items[draws[i].participant_item], d->user));
-            ++i;
+                &participant_context->participants[participant - 1];
+            if (!d->build_run) {
+                DE_TRY(d->build(g, participant_context,
+                                &participant_context->items[draws[i].participant_item], d->user));
+                ++i;
+                continue;
+            }
+            /* DENG-1219: the participant's adjacent items in one call, in the same order. */
+            u32 first = i;
+            while (i < nd && draws[i].participant == participant)
+                ++i;
+            const de_forward_item **run = de_arena_push(
+                vc->arena, (i - first) * sizeof *run, _Alignof(const de_forward_item *));
+            if (!run)
+                return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward participant run");
+            for (u32 j = first; j < i; ++j)
+                run[j - first] = &participant_context->items[draws[j].participant_item];
+            DE_TRY(d->build_run(g, participant_context, run, i - first, d->user));
         } else {
             u32 first = i;
             while (i < nd && !draws[i].participant)
