@@ -511,6 +511,12 @@ typedef struct de__gpu_scene_stats {
     /** DENG-302: the resolve permutation each model's tiles use this frame: the largest of its
      * READY referenced materials' (0 without any). */
     u32 material_permutation[DE__GS_MATERIAL_MODELS];
+    /** DENG-1184: a bit per material model (1 << model) whose tiles classification may fill
+     * this frame: the models of the READY referenced materials, as classify.slang entry_model
+     * reads them. Until a frame uploads every change (deferred_frames), the models of the earlier
+     * frames stay in, so the bits cover whatever the GPU tables hold. Standard (the fallback of
+     * classification) is not always in it; the resolve adds it. */
+    u32 material_models;
 } de__gpu_scene_stats;
 
 /** A table as readers see it. */
@@ -619,6 +625,9 @@ void de__gpu_scene_material_changed(de__gpu_scene *gs, de_material m);
 /** DENG-302: the resolve permutation the tiles of `model` use this frame (index into
  * de__material_permutations), as the last update chose it. Thread that renders. */
 u32 de__gpu_scene_material_permutation(const de__gpu_scene *gs, u32 model);
+/** DENG-1184: the material models whose tile lists may hold tiles this frame
+ * (de__gpu_scene_stats.material_models); every bit for a NULL `gs`. Thread that renders. */
+u32 de__gpu_scene_material_models(const de__gpu_scene *gs);
 /** True when the scene was created with scatter pipelines. */
 bool de__gpu_scene_has_scatter(const de__gpu_scene *gs);
 

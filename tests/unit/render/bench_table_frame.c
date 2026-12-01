@@ -438,6 +438,8 @@ static void tf_measure(tfx *f, const char *what, bool breakdown) {
            ms[TF_FRAMES * 95 / 100], gpu / TF_FRAMES, wait / TF_FRAMES);
     if (!breakdown)
         return;
+    /* DENG-1184: one indirect dispatch per material model that may have tiles. */
+    printf("  vis.resolve dispatches: %u\n", de__vis_resolve_dispatches(de__views_vis(f->r)));
     const de_render_stats *st = de_renderer_stats(f->r);
     f64 passes = 0.0;
     for (u32 i = 0; i < st->pass_count; ++i) {

@@ -13,8 +13,10 @@
  *   vis.resolve.clear      the other G-buffer targets to 0            targets: SHADER_WRITE
  *   vis.resolve.feedback   feedback to "none", tile counters to 0     feedback, counters: WRITE
  *   vis.resolve            one indirect dispatch per material model   ID buffer, tile lists,
- *                          on its tile list (classify_args, byte      tables, visible list: READ;
- *                          16 m): a registered game model         args: INDIRECT + READ;
+ *                          that may have tiles (DENG-1184: the GPU    tables, visible list: READ;
+ *                          scene's material models and Standard) on   args: INDIRECT + READ;
+ *                          its tile list (classify_args, byte
+ *                          16 m): a registered game model
  *                          (DENG-298) through its own kernel,         targets, feedback, counters:
  *                          Unlit (model 1) through cs_resolve_unlit,  READ + WRITE
  *                          every other model through the Standard
@@ -37,6 +39,8 @@
  */
 #include "render/passes/vis/vis_stages.h"
 #include "render/renderer_internal.h"
+
+#include "core/de_bitset.h"
 
 #include "render/materials/material_models.h"
 #include "render/materials/material_params.h"
@@ -94,6 +98,7 @@ typedef struct rs_state {
     rs_view views[DE__VIEW_MAX];
     de__vis_resolve_debug debug;
     de_cvar cv_feedback; /**< r.texture_feedback */
+    u32 dispatches;      /**< DENG-1184: vis.resolve dispatches of the last resolve built */
 } rs_state;
 
 static const de__vis_layout_const k_consts[] = {
@@ -215,6 +220,11 @@ de__vis_resolve_stats de__vis_view_resolve_stats(const de__vis_shared *s, u32 sl
     return st->views[slot].stats;
 }
 
+u32 de__vis_resolve_dispatches(const de__vis_shared *s) {
+    const rs_state *st = s != NULL ? (const rs_state *)s->stage[DE__VIS_STAGE_RESOLVE] : NULL;
+    return st != NULL ? st->dispatches : 0u;
+}
+
 void de__vis_resolve_set_debug(de__vis_shared *s, const de__vis_resolve_debug *d) {
     rs_state *st = s != NULL ? (rs_state *)s->stage[DE__VIS_STAGE_RESOLVE] : NULL;
     if (st != NULL)
@@ -276,6 +286,7 @@ typedef struct rs_pass {
     const de__material_models
         *models;                     /**< game models' resolve pipelines (DENG-298); may be NULL */
     u8 perm[DE__GS_MATERIAL_MODELS]; /**< DENG-302: each built-in model's Standard permutation */
+    u32 model_mask; /**< DENG-1184: the models dispatched (1 << m): the others have no tiles */
     rs_params pc;
     u32 groups_x, groups_y;
     de_rg_resource ids, lists, args, scene, visible, feedback, counters, debug_pos, debug_uv;
@@ -338,7 +349,12 @@ static void resolve_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user)
     const rs_pass *p = (const rs_pass *)user;
     rs_params pc = params(p, pass);
     const de_gpu_buffer args = de_rg_buffer(pass, p->args);
-    for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
+    de_gpu_pipeline bound = {0};
+    /* DENG-1184: only the models classification can give tiles to. A model without a READY
+     * material has an empty list: its dispatch had no groups, but cost a pipeline switch and an
+     * indirect dispatch on every backend (32 of them on Playfoil's table, which uses 3). */
+    for (u32 bits = p->model_mask; bits != 0; bits &= bits - 1u) {
+        const u32 m = de__bitset_ctz64(bits);
         /* DENG-298: a game model's own kernel (de_material_model_register), Unlit's, else the
          * Standard one (Standard and the built-ins not implemented yet). */
         de_gpu_pipeline pipe = de__material_models_resolve_pipeline(p->models, m);
@@ -350,7 +366,10 @@ static void resolve_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user)
                                                     : p->st->standard[k].pipeline;
         }
         pc.model = m;
-        de_gpu_cmd_set_pipeline(cmd, pipe);
+        if (pipe.id != bound.id) { /* models sharing a kernel keep it bound */
+            de_gpu_cmd_set_pipeline(cmd, pipe);
+            bound = pipe;
+        }
         de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
         de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
     }
@@ -471,6 +490,11 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
         base.perm[m] =
             (u8)(vc->gpu_scene != NULL ? de__gpu_scene_material_permutation(vc->gpu_scene, m)
                                        : (st->standard_count != 0 ? st->standard_count - 1u : 0u));
+    /* DENG-1184: the models whose tile lists may hold tiles (every model without a GPU scene);
+     * Standard always, as classification's fallback (default material, materials not loaded). */
+    base.model_mask = (vc->gpu_scene != NULL ? de__gpu_scene_material_models(vc->gpu_scene) : ~0u) |
+                      1u << DE__GS_MATERIAL_MODEL_STANDARD;
+    st->dispatches = de__bitset_popcount64(base.model_mask);
     /* Each pass names only the resources it declares (de_rg_* need a declared access). */
     rs_pass b_clear = base;
     memcpy(b_clear.targets, vc->gbuffer, sizeof b_clear.targets);

@@ -708,6 +708,15 @@ TEST_F(materials, material_permutation_switch_counted, mfx) {
     EXPECT_EQ(b.features & DE__MATERIAL_FEATURE_UNLIT, (u32)DE__MATERIAL_FEATURE_UNLIT);
     EXPECT_EQ(de_renderer_stats(f->r)->material_permutation_switches, 1u); /* a model change */
     EXPECT_EQ(live_pipelines(f), pipes);
+    /* DENG-1184: the resolve dispatches only the models with READY materials (and Standard). */
+    EXPECT_EQ(de__gpu_scene_material_models(f->r->gpu_scene),
+              (1u << DE__GS_MATERIAL_MODEL_STANDARD) | (1u << DE__GS_MATERIAL_MODEL_UNLIT));
+    p.unlit = false;
+    ASSERT_EQ(de_material_set_params(f->r, f->mats[2], &p), DE_OK);
+    frame(f);
+    EXPECT_EQ(de__gpu_scene_material_models(f->r->gpu_scene),
+              1u << DE__GS_MATERIAL_MODEL_STANDARD);
+    EXPECT_EQ(de__gpu_scene_material_models(NULL), ~0u);
 }
 
 /* ================================================================================================
