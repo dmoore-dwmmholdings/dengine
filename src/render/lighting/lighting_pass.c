@@ -25,11 +25,14 @@
  */
 #include "render/lighting/lighting.h"
 
+#include "core/de_bitset.h"
+
 #include "render/graph/rg_internal.h"
 
 #include "render/materials/brdf_luts.h"
 #include "render/passes/vis/gbuffer.h"
 #include "render/renderer_internal.h"
+#include "render/scene/gpu_scene.h"
 #include "render/world/render_world.h"
 
 #include <math.h>
@@ -191,7 +194,8 @@ static void kernels_free(de__lighting *lt) {
     de__vis_kernel *k[] = {&lt->cluster_build, &lt->light_clear, &lt->light_prep,
                            &lt->light_count,   &lt->light_scan,  &lt->light_fill,
                            &lt->deferred,      &lt->deferred_direct, &lt->clear_split,
-                           &lt->heatmap};
+                           &lt->heatmap,       &lt->deferred_standard[0],
+                           &lt->deferred_standard[1]};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
 }
@@ -244,9 +248,13 @@ static de_result kernels_load(de__lighting *lt) {
     if (r != DE_OK)
         return r;
 
-    static const char *const k_def[4] = {"cs_lighting_standard", "cs_lighting_clear_split",
-                                         "cs_cluster_heatmap", "cs_lighting_standard_direct"};
-    r = de__vis_shader_load(s, "lighting_deferred", k_def, 4, &code);
+    static const char *const k_def[6] = {"cs_lighting_standard",
+                                         "cs_lighting_clear_split",
+                                         "cs_cluster_heatmap",
+                                         "cs_lighting_standard_direct",
+                                         "cs_lighting_standard_direct_only",
+                                         "cs_lighting_standard_only"};
+    r = de__vis_shader_load(s, "lighting_deferred", k_def, 6, &code);
     if (r != DE_OK)
         return r;
     const u32 pb = (u32)sizeof(lp_params);
@@ -258,6 +266,12 @@ static de_result kernels_load(de__lighting *lt) {
     if (r == DE_OK)
         r = de__vis_kernel_create(s, &code, 3, "lighting deferred direct", g64, pb,
                                   &lt->deferred_direct);
+    if (r == DE_OK)
+        r = de__vis_kernel_create(s, &code, 4, "lighting deferred direct standard", g64, pb,
+                                  &lt->deferred_standard[0]);
+    if (r == DE_OK)
+        r = de__vis_kernel_create(s, &code, 5, "lighting deferred standard only", g64, pb,
+                                  &lt->deferred_standard[1]);
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -493,6 +507,7 @@ typedef struct lp_pass {
     u32 probe_entry, probe_sampler;
     f32 probe_view_z[4];
     u8 *inputs_dst;  /**< the inputs of this frame's constants entry (the deferred pass) */
+    u32 model_mask;  /**< DENG-1218: the models whose tile lists may hold tiles (DENG-1184) */
     u32 input_flags; /**< DENG-339: bit 0 is an opaque-only indirect specular override. */
     de_gpu_buffer rb;
     u64 rb_offset;
@@ -582,13 +597,23 @@ static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
     /* DENG-1209: two variants over the same tiles. The light count is on the GPU, so both are
      * dispatched and each group of the one that does not apply returns at once: the direct
      * variant (no local light loop, fewer registers) lights the view when it has no local lights
-     * or uses ReSTIR DI, the full one otherwise. */
+     * or uses ReSTIR DI, the full one otherwise.
+     * DENG-1218: the Standard model's tiles through the kernels for that model only
+     * (deferred_standard: no other model's paths); only the models whose tile lists may hold
+     * tiles are dispatched (the others' indirect arguments are 0 groups). */
     const de_gpu_pipeline *k[2] = {&p->lt->deferred_direct.pipeline, &p->lt->deferred.pipeline};
     for (u32 v = 0; v < 2; ++v) {
-        de_gpu_cmd_set_pipeline(cmd, *k[v]);
-        for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
-            if (m == DE__GS_MATERIAL_MODEL_UNLIT)
-                continue; /* emission only: the resolve wrote it */
+        /* UNLIT is emission only: the resolve wrote it. */
+        const u32 mask = p->model_mask & ~(1u << DE__GS_MATERIAL_MODEL_UNLIT);
+        bool generic = false; /* *k[v] bound (the models after the Standard one) */
+        for (u32 bits = mask; bits != 0u; bits &= bits - 1u) {
+            const u32 m = (u32)de__bitset_ctz64(bits);
+            if (m == DE__GS_MATERIAL_MODEL_STANDARD) {
+                de_gpu_cmd_set_pipeline(cmd, p->lt->deferred_standard[v].pipeline);
+            } else if (!generic) {
+                de_gpu_cmd_set_pipeline(cmd, *k[v]);
+                generic = true;
+            }
             pc.model = m;
             de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
             de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
@@ -778,6 +803,11 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
                .height = vc->height,
                .sampler = lt->sampler_bindless},
     };
+    /* DENG-1218: the models the resolve dispatches (DENG-1184, resolve.c): the same tile lists,
+     * so no other model has a lit G-buffer pixel. No GPU scene: every model; Standard always,
+     * as classification's fallback. */
+    base.model_mask = (vc->gpu_scene != NULL ? de__gpu_scene_material_models(vc->gpu_scene) : ~0u) |
+                      1u << DE__GS_MATERIAL_MODEL_STANDARD;
     /* The LTC tables (uploaded at create). */
     const de_rg_resource ltc1 = de_rg_import_texture(g, lt->ltc1, DE_ACCESS_SHADER_READ);
     const de_rg_resource ltc2 = de_rg_import_texture(g, lt->ltc2, DE_ACCESS_SHADER_READ);

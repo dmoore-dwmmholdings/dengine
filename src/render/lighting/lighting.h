@@ -439,6 +439,9 @@ struct de__lighting {
     de__vis_kernel light_clear, light_prep, light_count, light_scan, light_fill; /* lighting_cull */
     de__vis_kernel deferred, clear_split, heatmap; /* lighting_deferred */
     de__vis_kernel deferred_direct; /* lighting_deferred, no local light loop (DENG-1209) */
+    /* DENG-1218: deferred_direct and deferred for the Standard model's tiles only ([0] direct,
+     * [1] full; without the other models' paths). */
+    de__vis_kernel deferred_standard[2];
     /* The LTC tables: RGBA32F and RG32F, DE__LTC_SIZE square, uploaded at create (one blocking
      * copy), DE_ACCESS_SHADER_READ ever after. */
     de_gpu_texture ltc1, ltc2;
