@@ -1,0 +1,110 @@
+# Backend dev mode: from a new game to a signed-in content upload
+
+DENG-1045. Disegno DBE-R26.AC1 (the 8 steps of DBE section 7). Target: 30 minutes or less, on one
+machine, with no account, no network and no server. Everything here uses `127.0.0.1` only.
+
+The code is `examples/backend_dev/` (one file, `main.c`, and its `game.toml`). Copy it into your
+game; the numbers below are the steps of the spec.
+
+## What dev mode is today
+
+`de_backend_dev_create` (`de_backend.h`) runs the server, rate limits, auth with the fake `dev`
+sign-in provider, tenancy and content in one process. It binds loopback only (any other address
+is `DE_ERR_INVALID_ARGUMENT`), keeps SQLite in memory unless you pass `db_path`, and has no TLS.
+Your program calls `de_backend_server_poll` in its loop.
+
+Not there yet (so not in this walkthrough): the `de backend dev` command (dev mode is a library
+call; `examples/backend_dev` is the small host), the hook worker and the session host with hot
+reload (DENG-1043, DENG-1044), and a two-seat session.
+
+## Prerequisites
+
+A configured dev build (`docs/building.md`). One build target is enough:
+
+```sh
+cmake --preset dev
+cmake --build --preset dev --target backend_dev
+B=build/dev/examples/backend_dev/backend_dev
+```
+
+## The 8 steps
+
+**1. Add `[backend]` to `game.toml`.** Copy `examples/backend_dev/game.toml`. Set `tenant`
+(`^[a-z][a-z0-9_-]{1,31}$`), `providers` and the `[backend.hooks]` limits. Dev mode forces
+`environment = "dev"` and adds the `dev` provider; a production tenant config that lists `dev` is
+refused (DBE-R26.AC3). Check the file at once:
+
+```sh
+$B export path/to/game.toml
+```
+
+An unknown key or a value out of range fails with `file:line: backend.<key>: <why>`.
+
+**2. Describe each content type as a reflected struct.** `DeckMeta` in `main.c`: a struct, a
+`de_field_info` array (`DE_FIELD_SERIALIZE`, plus `DE_FIELD_SEARCHABLE` or `DE_FIELD_FILTER` for
+fields that appear in search filters), then `de_type_register` into a `de_type_registry`. Put the
+registry and the type name in a `de_backend_content_type_desc` (`id`, `registry`, `schema_type`).
+Dev mode registers it for you from `de_backend_dev_desc.types`.
+
+**3. Write the validator hook.** `validate_deck` in `main.c`: it gets the uploaded bytes and the
+metadata, and returns allow, or deny with reasons. Set it in `de_backend_content_type_desc.validate`.
+With no publish hook, the tenant's `publish_default` applies.
+
+**4. Session plug-in.** Skipped: this sample has no online session (DENG-1044).
+
+**5. Start dev mode.** `de_backend_dev_create` with the parsed `[backend]` block, then poll. In
+the sample:
+
+```sh
+rm -f stop
+$B serve path/to/game.toml --port 21083 --stop-file stop &    # prints: listening 127.0.0.1:21083 ...
+```
+
+Pick any free port above 1024 (`[backend.dev] port` is the default; without it the port is
+ephemeral and `serve` prints it). Use a fresh `--stop-file` name each time: an old file stops the
+server at once. **Shut down** with `touch stop`; `serve` prints `stopped` and exits.
+
+**6. Sign in and use content.** The game side is `de_backend_client_create`, `de_backend_client_sign_in`
+(provider `dev`, body `{"user":"alice"}`; any name works) and `de_backend_client_call`. Every call
+returns a handle at once; a game polls `de_backend_call_done`, the sample waits. The task system
+needs `de_fp_env_init_thread()` on the creating thread first. Run it:
+
+```sh
+$B client path/to/game.toml --port 21083 --user alice
+```
+
+Expected: `sign in as alice: ok`, `POST items: 201`, `POST items/1/versions: 201`,
+`POST items/1/publish: 200` (`"state":"public"`), then one `422 invalid_content` with the reason
+from your hook (the sample uploads a bad file on purpose), then `upload ok` and exit 0.
+
+**7. Conformance suite.** Not possible in dev mode yet: `de-backend-conformance` needs two tenants
+and dev mode serves one (it answers "the suite could not run"). UNVERIFIED. Follow-up filed under
+DENG-922. Run it against a real deployment of the same hooks.
+
+**8. Tenant config for the operator.** `$B export path/to/game.toml` prints the production tenant
+config (`environment` production, no `dev` provider). Give it to the operator.
+
+## Timing (macOS, Apple silicon, local loopback, warm compiler cache)
+
+See the table in the PR for the run. Machine time is the dominant measured part; reading and
+editing your own types in steps 2 and 3 is not measured.
+
+| Step | What | Seconds |
+| :- | :- | -: |
+| 0 | `cmake --preset dev` | 20 |
+| 0 | build `backend_dev` | 16 |
+| 1 | copy `game.toml`, `export` | under 1 |
+| 5 | start `serve` | under 1 |
+| 6 | `client`: sign in, upload, publish, refused upload | under 1 |
+| 8 | `export` | under 1 |
+| | Total machine time | about 40 |
+
+A build with a cold compiler cache takes longer (not measured). That still leaves most of the 30
+minutes for writing your own types and hooks.
+
+## Verified and not verified
+
+- Verified here, 2026-12-01: steps 1, 2, 3, 5, 6 and 8 on macOS, loopback only; shut down with the
+  stop file.
+- UNVERIFIED: step 4 (no plug-in yet), step 7 (needs two tenants), the `de backend dev` command,
+  hot reload, and any real Apple, Steam or device sign-in. A manual run on Windows and Linux.

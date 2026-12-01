@@ -1,0 +1,17 @@
+# The sample game's game.toml. Only [backend] matters here (DBE-R23); a real game also has
+# [window] and the other blocks.
+[game]
+name = "Cards"
+
+[backend]
+tenant = "cards"                 # ^[a-z][a-z0-9_-]{1,31}$
+environment = "dev"              # "production" is the default; dev mode forces "dev" anyway
+providers = ["device"]           # dev mode adds the "dev" provider itself
+
+[backend.hooks]
+timeout_ms = 250
+memory_bytes = 1048576
+publish_default = "allow"        # no publish hook: the tenant default applies (DBE-R25.AC3)
+
+[backend.dev]
+port = 8787                      # `serve --port` overrides it; no key = an ephemeral port
