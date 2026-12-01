@@ -8,6 +8,7 @@
  * DBE-R39.AC2 plugin_part_passes_count21, leaking_plugin_fails (DENG-953, DENG-1065): the plug-in
  * part passes the count21 sample game, and fails variants that leak a seat's secret, are not
  * deterministic, lose state in restore() or change state on a rejected action. */
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ typedef struct seen_check {
     char part[16];
     char name[48];
     char target[160];
+    char detail[200];
     de_backend_conformance_status status;
 } seen_check;
 
@@ -45,6 +47,7 @@ static void collect(const de_backend_conformance_check *c, void *user) {
     snprintf(s->part, sizeof s->part, "%s", c->part);
     snprintf(s->name, sizeof s->name, "%s", c->name);
     snprintf(s->target, sizeof s->target, "%s", c->target);
+    snprintf(s->detail, sizeof s->detail, "%s", c->detail);
     s->status = c->status;
 }
 
@@ -56,6 +59,17 @@ static bool has(const collector *col, de_backend_conformance_status st, const ch
         const seen_check *s = &col->checks[i];
         if (s->status == st && strcmp(s->name, name) == 0 &&
             (!target_part || strstr(s->target, target_part)))
+            return true;
+    }
+    return false;
+}
+
+/* True when a skipped check `name` has `part` in its detail. */
+static bool skip_detail_has(const collector *col, const char *name, const char *part) {
+    for (u32 i = 0; i < col->count; ++i) {
+        const seen_check *s = &col->checks[i];
+        if (s->status == DE_BACKEND_CONFORMANCE_SKIP && strcmp(s->name, name) == 0 &&
+            strstr(s->detail, part))
             return true;
     }
     return false;
@@ -462,7 +476,18 @@ TEST(backend_conformance, hooks_pass_for_a_good_type) {
     for (u32 i = 0; i < sizeof names / sizeof names[0]; ++i)
         EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, names[i], NULL));
     EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "rate_eligible", NULL));
-    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", NULL));
+    if (de__hook_worker_available()) {
+        /* DBE-R39, DENG-1066: the hooks ran in workers, and the sandbox limits held. */
+        static const char *const sb[] = {"sandbox.time_limit", "sandbox.memory_limit",
+                                         "sandbox.files", "sandbox.network"};
+        for (u32 i = 0; i < sizeof sb / sizeof sb[0]; ++i)
+            EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, sb[i], NULL));
+        EXPECT_FALSE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", NULL));
+    } else {
+        /* Windows: hooks still run in-process (DENG-1157), reported as skipped with the reason. */
+        EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", NULL));
+        EXPECT_TRUE(skip_detail_has(col, "sandbox", "DENG-1157"));
+    }
     /* Bad arguments. */
     d.valid_count = 0;
     EXPECT_EQ(de_backend_conformance_hooks(&d, &t), DE_ERR_INVALID_ARGUMENT);
@@ -530,11 +555,13 @@ static de_backend_hook_result garbage_result(const de_backend_content_ctx *c,
 }
 
 /* Runs the hook part with `validate` swapped in; true when `check` failed. */
-static bool validator_fails(de_backend_content_hook_fn validate, const char *check) {
+static bool validator_fails_in(de_backend_content_hook_fn validate, const char *check,
+                               de_backend_hook_isolation iso) {
     de_backend_content_type_desc type = level_type();
     type.validate = validate;
     collector *col = new_collector(false);
     de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    d.isolation = iso;
     d.timeout_ms = 20;
     d.mutations = 14;
     de_backend_conformance_totals t = {0};
@@ -545,6 +572,53 @@ static bool validator_fails(de_backend_content_hook_fn validate, const char *che
     return t.failed > 0 && has(col, DE_BACKEND_CONFORMANCE_FAIL, check, NULL);
 }
 
+static bool validator_fails(de_backend_content_hook_fn validate, const char *check) {
+    return validator_fails_in(validate, check, DE_BACKEND_HOOK_ISOLATION_DEFAULT);
+}
+
+#if !defined(_WIN32)
+static de_backend_hook_result crashing(const de_backend_content_ctx *c, de_backend_hook_reasons *r,
+                                       void *u) {
+    (void)u;
+    if (c->data.len == 0)
+        (void)raise(SIGSEGV);
+    return level_validate(c, r, NULL);
+}
+
+/* A hook that burns its CPU time or dies is stopped in its worker: the suite reports it and goes
+ * on (before the sandbox, such a hook stopped the suite). */
+TEST(backend_conformance, hook_crash_is_a_failure_not_a_stop) {
+    if (!de__hook_worker_available()) {
+        SKIP("no hook worker");
+        return;
+    }
+    de_backend_content_type_desc type = level_type();
+    type.validate = crashing;
+    collector *col = new_collector(false);
+    de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    d.mutations = 14;
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_hooks(&d, &t), DE_OK);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_FAIL, "validate.malformed", NULL));
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_PASS, "sandbox.files", NULL));
+}
+#endif
+
+/* In-process runs report the sandbox as skipped, and a hook with state between calls is still
+ * found there (in a worker, each call is a fresh process). */
+TEST(backend_conformance, in_process_hooks_skip_the_sandbox) {
+    de_backend_content_type_desc type = level_type();
+    collector *col = new_collector(false);
+    de_backend_conformance_hooks_desc d = hooks_desc(&type, col);
+    d.isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS;
+    de_backend_conformance_totals t = {0};
+    ASSERT_EQ(de_backend_conformance_hooks(&d, &t), DE_OK);
+    EXPECT_EQ(t.failed, 0u);
+    EXPECT_TRUE(has(col, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", NULL));
+    EXPECT_TRUE(skip_detail_has(col, "sandbox", "IN_PROCESS"));
+    EXPECT_FALSE(has(col, DE_BACKEND_CONFORMANCE_PASS, "sandbox.time_limit", NULL));
+}
+
 TEST(backend_conformance, faulty_hooks_fail) {
     EXPECT_TRUE(validator_fails(allow_all, "validate.invalid"));
     EXPECT_TRUE(validator_fails(deny_silent, "validate.invalid"));
@@ -552,7 +626,7 @@ TEST(backend_conformance, faulty_hooks_fail) {
     EXPECT_TRUE(validator_fails(greedy, "validate.valid"));
     EXPECT_TRUE(validator_fails(leaky, "validate.valid"));
     EXPECT_TRUE(validator_fails(failing, "validate.malformed"));
-    EXPECT_TRUE(validator_fails(flaky, "validate.invalid"));
+    EXPECT_TRUE(validator_fails_in(flaky, "validate.invalid", DE_BACKEND_HOOK_ISOLATION_IN_PROCESS));
     EXPECT_TRUE(validator_fails(garbage_result, "validate.valid"));
     /* A text filter that lets the bad text through. */
     de_backend_content_type_desc type = level_type();

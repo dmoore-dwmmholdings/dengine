@@ -18,6 +18,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define RESP_CAP        (8u * 1024u * 1024u)
@@ -1238,6 +1239,8 @@ typedef struct hook_call {
     u64 elapsed_ns;
     bool refused;
     u64 leaked;
+    de__hook_fault fault; /* sandbox runs: why the worker stopped the call */
+    int signal;           /* sandbox runs: the signal that ended a crashed worker */
 } hook_call;
 
 typedef struct hook_run {
@@ -1246,13 +1249,29 @@ typedef struct hook_run {
     const char *tenant;
     u32 timeout_ms;
     u64 memory_bytes;
+    bool sandboxed; /* each call runs in a hook worker (DENG-1066) */
 } hook_run;
 
-static void call_hook(hook_run *h, de_backend_content_hook_fn fn, de_str data, de_str meta,
-                      de_str text, de_backend_listing target, hook_call *out) {
-    memset(out, 0, sizeof *out);
-    meter m = {{meter_alloc, meter_realloc, meter_free, NULL}, de_heap_allocator(), 0,
-               h->memory_bytes, false};
+/* One call's inputs, for the body that runs in the worker child (or here, in-process). */
+typedef struct hook_args {
+    const hook_run *h;
+    de_backend_content_hook_fn fn;
+    de_str data, meta, text;
+    de_backend_listing target;
+    hook_call *out;
+} hook_args;
+
+/* The worker child can only send result, fault and reasons back. A value out of range, or memory
+ * kept after the return, travels as a marked ERROR reason; the parent decodes it. */
+#define HOOK_MARK_RAW  "\x01raw:"
+#define HOOK_MARK_LEAK "\x01leak:"
+
+/* Runs the hook under the metering allocator, in this process (in the worker child when
+ * sandboxed). Fills `c` (result, raw, reasons, elapsed, refused, leaked). */
+static void hook_exec(const hook_args *a, bool in_worker, hook_call *c) {
+    const hook_run *h = a->h;
+    meter m = {{meter_alloc, meter_realloc, meter_free, NULL},
+               in_worker ? de__hook_worker_heap() : de_heap_allocator(), 0, h->memory_bytes, false};
     m.a.user = &m;
     de_backend_content_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
@@ -1261,28 +1280,98 @@ static void call_hook(hook_run *h, de_backend_content_hook_fn fn, de_str data, d
     ctx.item_id = 1;
     ctx.account_id = 1;
     ctx.version = 1;
-    ctx.data = data;
+    ctx.data = a->data;
     ctx.changelog = DE_STR("conformance");
-    ctx.target = target;
-    ctx.text = text;
-    ctx.metadata = meta.ptr ? meta : DE_STR("{}");
+    ctx.target = a->target;
+    ctx.text = a->text;
+    ctx.metadata = a->meta.ptr ? a->meta : DE_STR("{}");
     ctx.alloc = &m.a;
     ctx.timeout_ms = h->timeout_ms;
     ctx.memory_bytes = h->memory_bytes;
     const u64 t0 = de_time_now_ns();
-    const de_backend_hook_result res = fn(&ctx, &out->reasons, h->d->type->user);
-    out->elapsed_ns = de_time_now_ns() - t0;
-    out->raw = (u32)res;
-    out->result = (u32)res > (u32)DE_BACKEND_HOOK_ERROR ? DE_BACKEND_HOOK_ERROR : res;
-    out->refused = m.refused;
-    out->leaked = m.used;
+    const de_backend_hook_result res = a->fn(&ctx, &c->reasons, h->d->type->user);
+    c->elapsed_ns = de_time_now_ns() - t0;
+    c->raw = (u32)res;
+    c->result = (u32)res > (u32)DE_BACKEND_HOOK_ERROR ? DE_BACKEND_HOOK_ERROR : res;
+    c->refused = m.refused;
+    c->leaked = m.used;
+}
+
+static void hook_worker_body(void *user, de__hook_outcome *out) {
+    const hook_args *a = user;
+    hook_call c;
+    memset(&c, 0, sizeof c);
+    hook_exec(a, true, &c);
+    memset(&out->reasons, 0, sizeof out->reasons);
+    out->fault = DE__HOOK_FAULT_NONE;
+    out->result = c.result;
+    out->reasons = c.reasons;
+    if (c.elapsed_ns > (u64)a->h->timeout_ms * 1000000ull)
+        out->fault = DE__HOOK_FAULT_TIMEOUT;
+    else if (c.refused)
+        out->fault = DE__HOOK_FAULT_MEMORY;
+    else if (c.raw > (u32)DE_BACKEND_HOOK_ERROR || c.leaked) {
+        out->result = DE_BACKEND_HOOK_ERROR;
+        out->reasons.count = 1;
+        snprintf(out->reasons.text[0], sizeof out->reasons.text[0], "%s%llu",
+                 c.raw > (u32)DE_BACKEND_HOOK_ERROR ? HOOK_MARK_RAW : HOOK_MARK_LEAK,
+                 c.raw > (u32)DE_BACKEND_HOOK_ERROR ? (unsigned long long)c.raw
+                                                    : (unsigned long long)c.leaked);
+    }
+    if (out->fault != DE__HOOK_FAULT_NONE)
+        out->result = DE_BACKEND_HOOK_ERROR;
+}
+
+static void call_hook(hook_run *h, de_backend_content_hook_fn fn, de_str data, de_str meta,
+                      de_str text, de_backend_listing target, hook_call *out) {
+    memset(out, 0, sizeof *out);
+    hook_args a = {h, fn, data, meta, text, target, out};
+    if (!h->sandboxed) {
+        hook_exec(&a, false, out);
+        de_error_clear();
+        return;
+    }
+    /* One fresh sandboxed worker per call, with the limits the service gives a hook. */
+    const de__hook_job job = {h->tenant, h->timeout_ms, h->timeout_ms, h->memory_bytes,
+                              hook_worker_body, &a, NULL, NULL};
+    de__hook_outcome o;
+    memset(&o, 0, sizeof o);
+    de__hook_worker_run(&job, &o);
+    out->fault = o.fault;
+    out->signal = o.signal;
+    out->result = o.result;
+    out->raw = (u32)o.result;
+    out->reasons = o.reasons;
+    if (o.fault == DE__HOOK_FAULT_NONE && o.result == DE_BACKEND_HOOK_ERROR &&
+        o.reasons.count == 1) {
+        const char *t = o.reasons.text[0];
+        if (strncmp(t, HOOK_MARK_RAW, sizeof HOOK_MARK_RAW - 1) == 0) {
+            out->raw = (u32)strtoul(t + sizeof HOOK_MARK_RAW - 1, NULL, 10);
+            out->reasons.count = 0;
+        } else if (strncmp(t, HOOK_MARK_LEAK, sizeof HOOK_MARK_LEAK - 1) == 0) {
+            out->leaked = strtoull(t + sizeof HOOK_MARK_LEAK - 1, NULL, 10);
+            out->reasons.count = 0;
+        }
+    }
     de_error_clear();
 }
 
 /* Why a call breaks the rules, or NULL. `allowed` is a bit mask of (1u << result). */
 static const char *call_fault(const hook_run *h, const hook_call *c, u32 allowed, char *why,
                               size_t cap) {
-    if (c->raw > (u32)DE_BACKEND_HOOK_ERROR)
+    if (c->fault == DE__HOOK_FAULT_TIMEOUT || c->fault == DE__HOOK_FAULT_CPU)
+        snprintf(why, cap, "was stopped at the %u ms %s limit", h->timeout_ms,
+                 c->fault == DE__HOOK_FAULT_CPU ? "CPU-time" : "time");
+    else if (c->fault == DE__HOOK_FAULT_MEMORY)
+        snprintf(why, cap, "was stopped at the %llu-byte memory limit",
+                 (unsigned long long)h->memory_bytes);
+    else if (c->fault == DE__HOOK_FAULT_CRASH)
+        snprintf(why, cap, "crashed its worker (signal %d)", c->signal);
+    else if (c->fault == DE__HOOK_FAULT_SANDBOX)
+        snprintf(why, cap, "ran in no worker: the sandbox could not start");
+    else if (c->fault != DE__HOOK_FAULT_NONE)
+        snprintf(why, cap, "ran in no worker (fault %d)", (int)c->fault);
+    else if (c->raw > (u32)DE_BACKEND_HOOK_ERROR)
         snprintf(why, cap, "returned %u, not a de_backend_hook_result", c->raw);
     else if (c->elapsed_ns > (u64)h->timeout_ms * 1000000ull)
         snprintf(why, cap, "took %llu ms, over the %u ms limit",
@@ -1576,6 +1665,34 @@ static void hooks_rate(hook_run *h) {
              d->valid_count);
 }
 
+/* The sandbox checks (DBE-R39, DENG-1066): probe hooks of the suite's own run in the same worker
+ * and with the same limits as the type's hooks, so the checks show what the sandbox does to any
+ * hook. The type's own hooks have already run in the sandbox above. */
+static void hooks_sandbox(hook_run *h) {
+    char target[96];
+    snprintf(target, sizeof target, "%s", h->d->type->id);
+    static const char *const names[DE__SANDBOX_CHECKS] = {"sandbox.time_limit",
+                                                          "sandbox.memory_limit",
+                                                          "sandbox.files", "sandbox.network"};
+    if (!h->sandboxed) {
+        emit(&h->s, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", target, "%s",
+             de__hook_worker_available()
+                 ? "hooks were asked to run in-process (hook isolation IN_PROCESS)"
+                 : "hooks run in-process on this platform (no hook worker yet: DENG-1157)");
+        return;
+    }
+    de__sandbox_verdict v[DE__SANDBOX_CHECKS];
+    memset(v, 0, sizeof v);
+    de__conformance_sandbox_probes(h->tenant, h->timeout_ms, h->memory_bytes, v);
+    for (u32 i = 0; i < DE__SANDBOX_CHECKS; ++i) {
+        const de_backend_conformance_status st =
+            v[i].verdict == DE__SANDBOX_PASS   ? DE_BACKEND_CONFORMANCE_PASS
+            : v[i].verdict == DE__SANDBOX_FAIL ? DE_BACKEND_CONFORMANCE_FAIL
+                                               : DE_BACKEND_CONFORMANCE_SKIP;
+        emit(&h->s, st, names[i], target, "%s", v[i].detail);
+    }
+}
+
 de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *d,
                                        de_backend_conformance_totals *totals) {
     if (!d || !totals || !d->type || !d->type->id || !d->valid || d->valid_count == 0 ||
@@ -1590,15 +1707,16 @@ de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *
     h.tenant = d->tenant ? d->tenant : "conformance";
     h.timeout_ms = d->timeout_ms ? d->timeout_ms : 1000u;
     h.memory_bytes = d->memory_bytes ? d->memory_bytes : 64ull * 1024u * 1024u;
+    const bool worker = de__hook_worker_available();
+    if (d->isolation == DE_BACKEND_HOOK_ISOLATION_PROCESS && !worker)
+        return DE_FAIL(DE_ERR_UNSUPPORTED,
+                       "de_backend_conformance_hooks: no hook workers on this platform");
+    h.sandboxed = worker && d->isolation != DE_BACKEND_HOOK_ISOLATION_IN_PROCESS;
     hooks_validate(&h);
     hooks_publish(&h);
     hooks_text(&h);
     hooks_rate(&h);
-    char target[96];
-    snprintf(target, sizeof target, "%s", d->type->id);
-    emit(&h.s, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", target,
-         "needs the hook sandbox: no file, network or process access, and a hard stop at the "
-         "time limit (DENG-1030, DENG-1043)");
+    hooks_sandbox(&h);
     return DE_OK;
 }
 

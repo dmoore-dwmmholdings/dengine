@@ -145,6 +145,7 @@ de_add_module(
         client.c
         secrets.c
         conformance.c
+        conformance_sandbox.c
         conformance_crash.c
         backup.c
         service.c
