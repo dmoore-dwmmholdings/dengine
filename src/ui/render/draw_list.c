@@ -243,7 +243,11 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
         r->build.roots[ordinal] =
             (de_ui_root_list){.entity = record->entity,
                               .world = panel.id && de_entity_has(ui->world, record->entity, panel)};
-        const u32 layer = de_ui__panel_layer(ui, record->entity);
+        /* Raised panels form a band above normal roots; popups, menus, modals and tooltips (nodes
+         * with DeUiPopup, and what is under them) form a band above that. Without a raised panel
+         * every layer is 0 and the order is the plain root order. */
+        const bool raised = ui->advanced && ui->advanced->panel_stack;
+        const u32 root_layer = de_ui__panel_layer(ui, record->entity);
         u32 index = root;
         for (;;) {
             de_ui_record *v = &ui->records[index];
@@ -267,7 +271,7 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
                 u32 tree = r->node_count;
                 r->nodes[r->node_count++] =
                     (de_ui_draw_node){index, ordinal, inherited.popup, tree, v->node.z_order,
-                                      layer};
+                                      raised && inherited.popup ? UINT32_MAX : root_layer};
             }
             if (v->first_child != DE_UI_NONE_INDEX) {
                 index = v->first_child;

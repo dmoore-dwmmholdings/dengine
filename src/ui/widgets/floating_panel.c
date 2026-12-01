@@ -266,7 +266,7 @@ static bool raise(de_ui *ui, de_entity panel) {
         return false;
     if (s->stack == a->panel_stack && s->stack)
         return true;
-    if (a->panel_stack == UINT32_MAX)
+    if (a->panel_stack >= UINT32_MAX - 1) /* the top value is the popup band */
         return true; /* 4 billion raises: keep the last order rather than wrap */
     s->stack = ++a->panel_stack;
     return true;

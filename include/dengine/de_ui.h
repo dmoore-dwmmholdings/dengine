@@ -1060,8 +1060,9 @@ DE_API bool de_ui_floating_panel_get(const de_ui *ui, de_entity panel, de_ui_pan
 DE_API bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_panel_rect *state);
 /** Draw `panel` above the other floating panels (DENG-1160). The player does the same by pressing
  * anywhere in a panel or by moving focus into it. A raised panel draws and takes the pointer
- * above every root that was never raised, so a raise changes only the order of floating panels
- * among themselves and above the rest; the order of other roots does not change. Raising the top
+ * above every root that was never raised, and below popups, menus, modals and tooltips (nodes
+ * with DeUiPopup). Once any panel was raised, those popups draw and take the pointer above all
+ * roots. The order of other roots does not change. Raising the top
  * panel again does nothing. Not saved: the order starts again at the creation order on a restart.
  * Main thread. False when `panel` has no DeUiFloatingPanel. */
 DE_API bool de_ui_floating_panel_raise(de_ui *ui, de_entity panel);

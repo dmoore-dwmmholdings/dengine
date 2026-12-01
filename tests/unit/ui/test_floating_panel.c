@@ -472,3 +472,39 @@ TEST_F(ui_floating_panel, raising_leaves_other_roots_in_order, nav_fx) {
     EXPECT_EQ(top_at(f, 350, 50).bits, b.panel.bits);
     EXPECT_EQ(top_at(f, 50, 50).bits, y.bits);
 }
+
+TEST_F(ui_floating_panel, popup_and_modal_stay_above_a_raised_panel, nav_fx) {
+    de_ui *ui = f->base.ui;
+    panel_parts a = make_panel(f), b = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    place(f, b.panel, 300.f / 600.f, 0, 0);
+    EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+    settle(f);
+    EXPECT_EQ(top_at(f, 50, 100).bits, a.panel.bits);
+    for (u32 modal = 0; modal < 2; ++modal) {
+        /* The popup opens after the raise, as a root created later and as a node under a root. */
+        de_entity pu = ui_node(&f->base, DE_ENTITY_NULL);
+        DeUiNode *n = ui_node_edit(&f->base, pu);
+        n->width = (de_ui_len){DE_UI_PX, 100};
+        n->height = (de_ui_len){DE_UI_PX, 100};
+        de_ui__advanced_tag(ui, pu, DE_UI_WIDGET_PANEL);
+        DeUiPopup *p = de_entity_add(f->base.world, pu, ui->ids.popup);
+        p->placement = DE_UI_POPUP_OVERLAY;
+        p->modal = modal != 0;
+        settle(f);
+        de_vec4 r = ui_rect(&f->base, pu);
+        de_vec2 c = {r.x + r.z / 2, r.y + r.w / 2};
+        /* Put both panels under the popup, then raise the one that was raised first again. */
+        place(f, a.panel, (c.x - 50) / 600.f, (c.y - 50) / 400.f, 0);
+        place(f, b.panel, (c.x - 50) / 600.f, (c.y - 50) / 400.f, 0);
+        EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+        settle(f);
+        EXPECT_EQ(top_at(f, c.x, c.y).bits, pu.bits);
+        /* The press goes to the popup, and the panel stays below it. */
+        click_at(f, c.x, c.y);
+        EXPECT_EQ(top_at(f, c.x, c.y).bits, pu.bits);
+        de_entity_despawn_recursive(f->base.world, pu);
+        settle(f);
+        EXPECT_EQ(top_at(f, c.x, c.y).bits, a.panel.bits);
+    }
+}

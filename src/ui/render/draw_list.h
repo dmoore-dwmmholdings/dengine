@@ -34,7 +34,7 @@ typedef struct de_ui_draw_list {
 typedef struct de_ui_draw_node {
     u32 index, root, popup, tree;
     i32 z;
-    u32 layer; /* root stacking: raised floating panels (DENG-1160); 0 for every other root */
+    u32 layer; /* band: raised panels by raise order, popups on top, else 0 (DENG-1160) */
 } de_ui_draw_node;
 typedef struct de_ui_inherited {
     de_vec4 clip;
