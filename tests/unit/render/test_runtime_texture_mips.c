@@ -12,6 +12,8 @@
  *   box_channels       RGBA8 and RG8 average every channel on its own; the pitch is honoured
  *   box_srgb           sRGB colour averages in linear light, alpha as stored
  *   chain_to_1x1       a whole chain of an odd size ends at one texel: the mean of the image
+ *   region_rebuild     DENG-1131: rebuilding only the dirty box of each level equals a full
+ *                      rebuild, on random data, odd and non-power-of-two sizes, sRGB
  */
 #include "de_test.h"
 
@@ -19,6 +21,7 @@
 
 #include "render/loaders/runtime_texture_mips.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static u32 sz(u32 w, u32 h, u32 l, bool want_w) {
@@ -181,4 +184,96 @@ TEST(mips, chain_to_1x1) {
     }
     const u32 last = (de__mip_count(W, H) - 1u) % 3u;
     EXPECT_TRUE(lv[last][0] >= 65u && lv[last][0] <= 75u);
+}
+
+/* DENG-1131: a chain in one buffer (tight pitches), rebuilt in full or from a dirty box. */
+static u32 g_rng = 12345u;
+static u32 rnd(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+static size_t chain_bytes(u32 W, u32 H, u32 texel) {
+    size_t n = 0;
+    for (u32 l = 0; l < de__mip_count(W, H); ++l) {
+        u32 w, h;
+        de__mip_level_size(W, H, l, &w, &h);
+        n += (size_t)w * h * texel;
+    }
+    return n;
+}
+
+/* box == NULL: full rebuild; else only the dirty box of mip 0 (x, y, w, h). */
+static void chain_build(u8 *buf, u32 W, u32 H, u32 texel, bool srgb, const u32 *box) {
+    u32 x = 0, y = 0, bw = 0, bh = 0;
+    if (box != NULL) {
+        x = box[0];
+        y = box[1];
+        bw = box[2];
+        bh = box[3];
+    }
+    size_t off = 0;
+    u32 sw, sh;
+    de__mip_level_size(W, H, 0, &sw, &sh);
+    for (u32 l = 1; l < de__mip_count(W, H); ++l) {
+        u32 dw, dh;
+        de__mip_level_size(W, H, l, &dw, &dh);
+        const size_t doff = off + (size_t)sw * sh * texel;
+        if (box == NULL) {
+            de__mip_downsample(texel, srgb, buf + off, sw, sh, sw * texel, buf + doff, dw, dh,
+                               dw * texel);
+        } else {
+            de__mip_dirty_box(&x, &y, &bw, &bh, sw, sh, dw, dh);
+            EXPECT_TRUE(bw >= 1u && bh >= 1u && x + bw <= dw && y + bh <= dh);
+            de__mip_downsample_rect(texel, srgb, buf + off, sw, sh, sw * texel, buf + doff, dw, dh,
+                                    dw * texel, x, y, bw, bh);
+        }
+        off = doff;
+        sw = dw;
+        sh = dh;
+    }
+}
+
+TEST(mips, region_rebuild) {
+    static const u32 sizes[][2] = {{1, 1},  {2, 1},  {1, 9},   {3, 3},   {7, 5},   {13, 13},
+                                   {33, 17}, {64, 64}, {255, 3}, {100, 37}, {129, 130}};
+    static const u32 texels[] = {1, 2, 4, 4};
+    static const bool srgbs[] = {false, false, false, true};
+    for (u32 si = 0; si < sizeof sizes / sizeof sizes[0]; ++si) {
+        const u32 W = sizes[si][0], H = sizes[si][1];
+        for (u32 ti = 0; ti < 4; ++ti) {
+            const u32 texel = texels[ti];
+            const size_t n = chain_bytes(W, H, texel);
+            u8 *a = (u8 *)malloc(n), *b = (u8 *)malloc(n);
+            ASSERT_TRUE(a != NULL && b != NULL);
+            for (size_t i = 0; i < (size_t)W * H * texel; ++i)
+                a[i] = (u8)rnd();
+            chain_build(a, W, H, texel, srgbs[ti], NULL);
+            for (u32 iter = 0; iter < 24; ++iter) {
+                u32 box[4];
+                box[0] = rnd() % W;
+                box[1] = rnd() % H;
+                box[2] = 1u + rnd() % (W - box[0]);
+                box[3] = 1u + rnd() % (H - box[1]);
+                if (iter == 0) { /* the last texel only */
+                    box[0] = W - 1u;
+                    box[1] = H - 1u;
+                    box[2] = box[3] = 1u;
+                }
+                for (u32 j = 0; j < box[3]; ++j)
+                    for (u32 i = 0; i < box[2] * texel; ++i)
+                        a[(size_t)(box[1] + j) * W * texel + (size_t)box[0] * texel + i] =
+                            (u8)rnd();
+                memcpy(b, a, n);
+                chain_build(a, W, H, texel, srgbs[ti], box); /* region rebuild */
+                /* the reference: a full rebuild from the same mip 0 */
+                chain_build(b, W, H, texel, srgbs[ti], NULL);
+                EXPECT_TRUE(memcmp(a, b, n) == 0);
+            }
+            free(a);
+            free(b);
+        }
+    }
 }
