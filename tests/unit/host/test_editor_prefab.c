@@ -3122,6 +3122,264 @@ TEST_F(editor_prefab_mode, exposure_at_names_unknown_views, safety_fx) {
     EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
 }
 
+/* ---------- DENG-1236: prefab.save writes structural changes and propagates them ---------- */
+
+/* Saves session `scene` with no revision check; the result node, or a failed test. */
+static mpack_node_t pm_save_ok(safety_fx *f, u64 scene, mpack_tree_t *tree, char response[2048]) {
+    const mpack_node_t root = pm_save(f, scene, false, 0, tree, response);
+    EXPECT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    return mpack_node_map_cstr(root, "result");
+}
+
+/* A second save of an unchanged session writes nothing and leaves the session as it is. */
+static void pm_save_again_is_a_no_op(safety_fx *f, u64 scene, de_entity session_root) {
+    const text crate = read_text(CRATE), heavy = read_text(HEAVY), stack = read_text(STACK);
+    const u32 kids = children(f, session_root);
+    char response[2048];
+    mpack_tree_t tree;
+    (void)pm_save_ok(f, scene, &tree, response);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate));
+    EXPECT_TRUE(text_eq(read_text(HEAVY), heavy));
+    EXPECT_TRUE(text_eq(read_text(STACK), stack));
+    EXPECT_EQ(children(f, session_root), kids);
+}
+
+TEST_F(editor_prefab_mode, save_adds_entities_to_dependents_and_instances, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const text crate = read_text(CRATE), heavy = read_text(HEAVY), stack = read_text(STACK);
+    const de_entity a = spawn_prefab(f, "props/crate");
+    const de_entity v = spawn_prefab(f, "props/crate_heavy");
+    const de_entity st = spawn_prefab(f, "props/stack");
+    const de_entity ca = first_child(f, a), inner = first_child(f, st);
+    ASSERT_TRUE(ca.bits != 0 && inner.bits != 0);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    const de_entity sr = {s.root};
+    de_entity g = DE_ENTITY_NULL;
+    (void)add_subtree(f, &p, sr, first_child(f, sr), &g);
+
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t r = pm_save_ok(f, s.scene, &tree, response);
+    const mpack_node_t files = mpack_node_map_cstr(r, "files");
+    EXPECT_TRUE(files_has(files, "crate.prefab.toml"));
+    EXPECT_TRUE(files_has(files, "crate_heavy.prefab.toml"));
+    EXPECT_TRUE(files_has(files, "stack.prefab.toml"));
+    const mpack_node_t ents = mpack_node_map_cstr(r, "entities");
+    EXPECT_TRUE(u64s_has(ents, a.bits));
+    EXPECT_TRUE(u64s_has(ents, v.bits));
+    EXPECT_TRUE(u64s_has(ents, st.bits));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+
+    /* The same bytes as an applied entity_added override: new ids past every written prefab's
+     * ids, the variant follows, and the nesting prefab links the new ids. */
+    const text crate1 = read_text(CRATE);
+    EXPECT_TRUE(has_added(crate1, crate, "0x13", "0x1", "0x14"));
+    EXPECT_TRUE(text_eq(read_text(HEAVY), plus(heavy, crate1.s + crate.n)));
+    const text stack_linked = replaced(stack, "[\"0x2\", \"0x12\"]]",
+                                       "[\"0x2\", \"0x12\"], [\"0x13\", \"0x13\"], "
+                                       "[\"0x14\", \"0x14\"]]");
+    EXPECT_TRUE(has_added(read_text(STACK), stack_linked, "0x13", "0x11", "0x14"));
+
+    /* Instances of the prefab, the variant and the nesting prefab gain the subtree, with the
+     * entity field mapped to their own entities; the session itself spawns nothing more. */
+    ASSERT_EQ(children(f, a), 2u);
+    const de_entity na = other_child(f, a, ca);
+    ASSERT_TRUE(na.bits != 0 && has_comp(f, na, p.health));
+    EXPECT_FLOAT_EQ(((const THealth *)de_entity_get(f->engine.world, na, p.health))->max, 9.0f,
+                    1e-6f);
+    const de_entity ga = first_child(f, na);
+    ASSERT_TRUE(ga.bits != 0 && has_comp(f, ga, p.target));
+    EXPECT_EQ(((const TTarget *)de_entity_get(f->engine.world, ga, p.target))->target.bits,
+              na.bits);
+    EXPECT_EQ(children(f, v), 2u);
+    EXPECT_EQ(children(f, inner), 2u);
+    EXPECT_EQ(children(f, sr), 2u);
+    EXPECT_EQ(overrides_of(f, a, a, "").count, 0u);
+    EXPECT_EQ(overrides_of(f, st, st, "").count, 0u);
+    pm_save_again_is_a_no_op(f, s.scene, sr);
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, save_removes_entities_and_drops_overrides_under_them, safety_fx) {
+    (void)prefab_world(f);
+    const text crate = read_text(CRATE), heavy = read_text(HEAVY), stack = read_text(STACK);
+    const de_entity v = spawn_prefab(f, "props/crate_heavy");
+    const de_entity st = spawn_prefab(f, "props/stack");
+    const de_entity a = spawn_prefab(f, "props/crate"), b = spawn_prefab(f, "props/crate");
+    const de_entity ca = first_child(f, a), cb = first_child(f, b), cv = first_child(f, v);
+    const de_entity leaf = first_child(f, first_child(f, st));
+    ASSERT_TRUE(ca.bits != 0 && cb.bits != 0 && cv.bits != 0 && leaf.bits != 0);
+    const de_entity extra = add_child(f, cb); /* b's own entity_added override under 0x2 */
+    EXPECT_EQ(overrides_of(f, b, b, "").count, 1u);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    const de_entity sr = {s.root};
+    de_entity_despawn(f->engine.world, first_child(f, sr));
+
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t r = pm_save_ok(f, s.scene, &tree, response);
+    EXPECT_TRUE(files_has(mpack_node_map_cstr(r, "files"), "crate.prefab.toml"));
+    EXPECT_TRUE(files_has(mpack_node_map_cstr(r, "files"), "crate_heavy.prefab.toml"));
+    EXPECT_FALSE(files_has(mpack_node_map_cstr(r, "files"), "stack.prefab.toml"));
+    const mpack_node_t ents = mpack_node_map_cstr(r, "entities");
+    EXPECT_TRUE(u64s_has(ents, a.bits));
+    EXPECT_TRUE(u64s_has(ents, b.bits)); /* b's override under 0x2 was dropped */
+    EXPECT_TRUE(u64s_has(ents, v.bits));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+
+    /* The block leaves the prefab and the variant; the nesting prefab changed that entity
+     * (speed 2.0), so it keeps it, as an applied entity_removed override does. */
+    EXPECT_TRUE(text_eq(read_text(CRATE), replaced(crate, CRATE_CHILD, "")));
+    EXPECT_TRUE(text_eq(read_text(HEAVY), replaced(heavy, CRATE_CHILD, "")));
+    EXPECT_TRUE(text_eq(read_text(STACK), stack));
+    EXPECT_FALSE(alive(f, ca));
+    EXPECT_FALSE(alive(f, cb));
+    EXPECT_FALSE(alive(f, extra));
+    EXPECT_FALSE(alive(f, cv));
+    EXPECT_TRUE(alive(f, leaf));
+    EXPECT_EQ(overrides_of(f, b, b, "").count, 0u);
+    EXPECT_EQ(children(f, sr), 0u);
+    pm_save_again_is_a_no_op(f, s.scene, sr);
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, save_adds_a_component_to_dependents_and_instances, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const text crate = read_text(CRATE), heavy = read_text(HEAVY), stack = read_text(STACK);
+    const de_entity st = spawn_prefab(f, "props/stack");
+    const de_entity a = spawn_prefab(f, "props/crate");
+    const de_entity ca = first_child(f, a), leaf = first_child(f, first_child(f, st));
+    ASSERT_TRUE(ca.bits != 0 && leaf.bits != 0);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    const de_entity sc = first_child(f, (de_entity){s.root});
+    THealth *h = de_entity_add(f->engine.world, sc, p.health);
+    h->current = 7;
+    h->max = 9;
+
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t r = pm_save_ok(f, s.scene, &tree, response);
+    EXPECT_TRUE(files_has(mpack_node_map_cstr(r, "files"), "stack.prefab.toml"));
+    EXPECT_TRUE(u64s_has(mpack_node_map_cstr(r, "entities"), a.bits));
+    EXPECT_TRUE(u64s_has(mpack_node_map_cstr(r, "entities"), st.bits));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+
+    const text crate1 = read_text(CRATE);
+    EXPECT_TRUE(strncmp(crate1.s + crate.n, ADDED_HEALTH, strlen(ADDED_HEALTH)) == 0);
+    EXPECT_TRUE(memcmp(crate1.s, crate.s, crate.n) == 0);
+    EXPECT_TRUE(appended(read_text(HEAVY), heavy, crate1.s + crate.n));
+    EXPECT_TRUE(appended(read_text(STACK), stack, crate1.s + crate.n));
+    ASSERT_TRUE(has_comp(f, ca, p.health));
+    EXPECT_FLOAT_EQ(((THealth *)de_entity_get(f->engine.world, ca, p.health))->max, 9.0f, 1e-6f);
+    EXPECT_TRUE(has_comp(f, leaf, p.health));
+    EXPECT_EQ(overrides_of(f, a, ca, "THealth").count, 0u);
+    pm_save_again_is_a_no_op(f, s.scene, (de_entity){s.root});
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, save_removes_a_component_and_drops_its_overrides, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const text crate = read_text(CRATE), heavy = read_text(HEAVY), stack = read_text(STACK);
+    const de_entity st = spawn_prefab(f, "props/stack");
+    const de_entity a = spawn_prefab(f, "props/crate"), b = spawn_prefab(f, "props/crate");
+    const de_entity ca = first_child(f, a), cb = first_child(f, b);
+    const de_entity leaf = first_child(f, first_child(f, st));
+    ASSERT_TRUE(ca.bits != 0 && cb.bits != 0 && leaf.bits != 0);
+    ((TTarget *)de_entity_get(f->engine.world, cb, p.target))->speed = 3; /* b's override */
+    EXPECT_EQ(overrides_of(f, b, cb, "TTarget.speed").count, 1u);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    de_entity_remove(f->engine.world, first_child(f, (de_entity){s.root}), p.target);
+
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t r = pm_save_ok(f, s.scene, &tree, response);
+    EXPECT_FALSE(files_has(mpack_node_map_cstr(r, "files"), "stack.prefab.toml"));
+    EXPECT_TRUE(u64s_has(mpack_node_map_cstr(r, "entities"), b.bits));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+
+    /* The table leaves the prefab and the variant; the nesting prefab sets its own TTarget
+     * and keeps it. b's speed override is dropped with the component. */
+    EXPECT_TRUE(text_eq(read_text(CRATE), replaced(crate, CRATE_TARGET, "")));
+    EXPECT_TRUE(text_eq(read_text(HEAVY), replaced(heavy, CRATE_TARGET, "")));
+    EXPECT_TRUE(text_eq(read_text(STACK), stack));
+    EXPECT_FALSE(has_comp(f, ca, p.target));
+    EXPECT_FALSE(has_comp(f, cb, p.target));
+    EXPECT_TRUE(has_comp(f, leaf, p.target));
+    EXPECT_EQ(overrides_of(f, b, cb, "TTarget").count, 0u);
+    pm_save_again_is_a_no_op(f, s.scene, (de_entity){s.root});
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, save_reparents_in_the_prefab_dependents_and_instances, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const de_entity st = spawn_prefab(f, "props/stack");
+    const de_entity a = spawn_prefab(f, "props/crate");
+    const de_entity ca = first_child(f, a), inner = first_child(f, st);
+    const de_entity leaf = first_child(f, inner);
+    ASSERT_TRUE(ca.bits != 0 && leaf.bits != 0);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    const de_entity sr = {s.root}, sc = first_child(f, sr);
+    de_entity g = DE_ENTITY_NULL;
+    const de_entity n = add_subtree(f, &p, sr, sc, &g);
+    ASSERT_EQ(de_entity_set_parent(f->engine.world, sc, n), DE_OK);
+
+    char response[2048];
+    mpack_tree_t tree;
+    (void)pm_save_ok(f, s.scene, &tree, response);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+
+    /* 0x2 moves under the added 0x13 in the prefab, and its nested copy 0x12 moves under the
+     * nesting prefab's linked 0x13. Instances move the same entity, keeping its values. */
+    EXPECT_TRUE(strstr(read_text(CRATE).s, "id = \"0x2\"\nparent = \"0x13\"\n") != NULL);
+    EXPECT_TRUE(strstr(read_text(CRATE).s, "0x15") == NULL); /* 0x2 was moved, not copied */
+    EXPECT_TRUE(strstr(read_text(STACK).s, "id = \"0x12\"\nparent = \"0x13\"\n") != NULL);
+    ASSERT_TRUE(alive(f, ca));
+    const de_entity na = de_entity_parent(f->engine.world, ca);
+    EXPECT_NE(na.bits, a.bits);
+    EXPECT_EQ(de_entity_parent(f->engine.world, na).bits, a.bits);
+    EXPECT_TRUE(has_comp(f, na, p.health));
+    EXPECT_EQ(((const TTarget *)de_entity_get(f->engine.world, ca, p.target))->target.bits, a.bits);
+    ASSERT_TRUE(alive(f, leaf));
+    const de_entity nl = de_entity_parent(f->engine.world, leaf);
+    EXPECT_NE(nl.bits, inner.bits);
+    EXPECT_EQ(de_entity_parent(f->engine.world, nl).bits, inner.bits);
+    EXPECT_FLOAT_EQ(((const TTarget *)de_entity_get(f->engine.world, leaf, p.target))->speed, 2.0f,
+                    1e-6f);
+    EXPECT_EQ(overrides_of(f, a, a, "").count, 0u);
+    EXPECT_EQ(overrides_of(f, st, st, "").count, 0u);
+    pm_save_again_is_a_no_op(f, s.scene, sr);
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, a_structural_save_stays_out_of_the_undo_history, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const de_entity a = spawn_prefab(f, "props/crate"), b = spawn_prefab(f, "props/crate");
+    ((THealth *)de_entity_get(f->engine.world, b, p.health))->current = 7;
+    const u32 rt =
+        prefab_ok(f, DE_EP_METHOD_PREFAB_REVERT_OVERRIDE, b, (pf_call){.path = "THealth.current"});
+    EXPECT_FLOAT_EQ(health_current(f, &p, b), 50, 0);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    de_entity g = DE_ENTITY_NULL;
+    const de_entity sr = {s.root};
+    (void)add_subtree(f, &p, sr, first_child(f, sr), &g);
+    char response[2048];
+    mpack_tree_t tree;
+    (void)pm_save_ok(f, s.scene, &tree, response);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    const text saved = read_text(CRATE);
+    ASSERT_EQ(children(f, a), 2u);
+
+    /* The transaction before the save is still the one to undo, and undoing it reverts only
+     * itself: the saved bytes and the added instance entities stay. */
+    transaction(f, DE_EP_METHOD_EDIT_UNDO, rt);
+    EXPECT_FLOAT_EQ(health_current(f, &p, b), 7, 0);
+    EXPECT_TRUE(text_eq(read_text(CRATE), saved));
+    EXPECT_EQ(children(f, a), 2u);
+    EXPECT_EQ(children(f, b), 2u);
+    pm_close_ok(f, s.scene);
+}
+
 #endif /* DE_HAS_COOKER */
 
 #endif /* !DE_SHIPPING */

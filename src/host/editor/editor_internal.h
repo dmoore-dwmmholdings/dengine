@@ -287,7 +287,8 @@ const char *de__ed_asset_nth(de__editor *ed, const char *type, u32 i);
  * the source already sets, and only drops a component the source has. Path "" is the whole
  * entity (DENG-811): `val` nil drops its block, or {parent: id, components: {Comp: map}} appends
  * one. Path "@nest" appends {root, inner, outer} to the ids of the [[prefab.nested]] entry whose
- * root is `root`. */
+ * root is `root`. Path "@parent" sets (u64) or drops (nil) the entity's parent line
+ * (DENG-1236). */
 typedef struct de__ed_src_edit {
     u64 sid;
     const char *path;

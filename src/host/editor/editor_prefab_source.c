@@ -985,6 +985,77 @@ static const char *entity_edit(const de_type_registry *types, const sbuf *cur, s
     return why;
 }
 
+/* Path "@parent" (DENG-1236): `val` a u64 sets the `parent = ` line of entity `sid`, nil takes
+ * it away (a root). Only the entity's own keys are looked at, not its component tables. */
+static const char *parent_edit(const sbuf *cur, scan *c, const de__ed_src_edit *ed, const char *eol,
+                               sbuf *next, char *msg, size_t msg_cap) {
+    if (!scan_all(c, cur->p, cur->len))
+        return failf(msg, msg_cap, c->oom ? "memory" : "source_layout",
+                     c->oom ? "out of memory" : "the source is not TOML the editor can edit");
+    bool array = false;
+    for (u32 i = 0; i < c->count; ++i)
+        array |= c->items[i].kind == IT_ARRAY && c->items[i].nseg == 1 &&
+                 seg_is(&c->items[i], 0, "entity");
+    size_t start = 0, end = 0;
+    if (!locate_entity(c, ed->sid, &start, &end))
+        return failf(msg, msg_cap, "source_layout",
+                     "the source does not hold entity 0x%llx as one block",
+                     (unsigned long long)ed->sid);
+    mpack_tree_t tree;
+    mpack_tree_init_data(&tree, (const char *)ed->val, ed->val_len);
+    mpack_tree_parse(&tree);
+    const mpack_node_t root = mpack_tree_root(&tree);
+    const mpack_type_t t =
+        mpack_tree_error(&tree) == mpack_ok ? mpack_node_type(root) : mpack_type_missing;
+    const u64 parent = t == mpack_type_uint ? mpack_node_u64(root) : 0;
+    (void)mpack_tree_destroy(&tree);
+    if (t != mpack_type_uint && t != mpack_type_nil)
+        return failf(msg, msg_cap, "value", "entity 0x%llx has a malformed parent",
+                     (unsigned long long)ed->sid);
+    /* The entity's own keys sit under its first header, before any component table. */
+    const item *key = NULL;
+    size_t after = 0;
+    bool own = false;
+    for (u32 i = 0; i < c->count; ++i) {
+        const item *it = &c->items[i];
+        if (it->line_start < start || it->line_start >= end)
+            continue;
+        if (it->kind != IT_KEY) {
+            own = it->line_start == start;
+            if (own)
+                after = it->line_end;
+            continue;
+        }
+        if (!own || it->nseg != 1)
+            continue;
+        if (seg_is(it, 0, "parent"))
+            key = it;
+        else if (array && seg_is(it, 0, "id"))
+            after = it->line_end;
+    }
+    if (key != NULL) {
+        if (t == mpack_type_nil) {
+            sb_put(next, cur->p, key->line_start);
+            sb_put(next, cur->p + key->line_end, cur->len - key->line_end);
+        } else {
+            sb_put(next, cur->p, key->vs);
+            put_id(next, parent);
+            sb_put(next, cur->p + key->ve, cur->len - key->ve);
+        }
+    } else if (t == mpack_type_nil) {
+        sb_put(next, cur->p, cur->len);
+    } else {
+        sb_put(next, cur->p, after);
+        if (after > 0 && cur->p[after - 1] != '\n')
+            sb_puts(next, eol);
+        sb_puts(next, "parent = ");
+        put_id(next, parent);
+        sb_puts(next, eol);
+        sb_put(next, cur->p + after, cur->len - after);
+    }
+    return NULL;
+}
+
 /* Path "@nest": `val` {root, inner, outer} appends the pair to the ids of the
  * [[prefab.nested]] entry whose root is `root`. */
 static const char *nest_edit(const sbuf *cur, scan *c, const de__ed_src_edit *ed, sbuf *next,
@@ -1077,11 +1148,13 @@ const char *de__ed_prefab_source_edit(const de_type_registry *types, const char 
     const char *why = NULL;
     for (u32 e = 0; e < count && why == NULL; ++e) {
         const de__ed_src_edit *ed = &edits[e];
-        if (ed->path[0] == '\0' || strcmp(ed->path, "@nest") == 0) {
+        if (ed->path[0] == '\0' || strcmp(ed->path, "@nest") == 0 ||
+            strcmp(ed->path, "@parent") == 0) {
             sbuf next = {0};
             why = ed->path[0] == '\0'
                       ? entity_edit(types, &cur, &c, ed, eol, &next, msg, msg_cap)
-                      : nest_edit(&cur, &c, ed, &next, msg, msg_cap);
+                  : ed->path[1] == 'n' ? nest_edit(&cur, &c, ed, &next, msg, msg_cap)
+                                       : parent_edit(&cur, &c, ed, eol, &next, msg, msg_cap);
             if (why == NULL && next.oom)
                 why = failf(msg, msg_cap, "memory", "out of memory");
             if (why != NULL) {

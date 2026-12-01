@@ -3390,6 +3390,39 @@ static de_ep_raw state_value(de_ep_arena *a, const char *path, const pf_dchg *dc
     return de__ed_raw_end(a, &mw);
 }
 
+/* DENG-1236: prefab.save runs the applyOverride planners with its isolated scene standing in for
+ * the instance. The stand-in is not in g_scene.instances, so the planners treat it as the
+ * instance that already holds the change. A planner given a sink leaves its ops there instead of
+ * running them. The ops and `sids`/`ents` live in the scratch arena, which the edit reuses. */
+typedef struct pf_sink {
+    de_ep_edit_op *ops;
+    u32 no;
+    const char *names[ED_PLAN_MAX]; /* the prefabs the step writes */
+    u32 nn;
+    u64 roots[ED_PLAN_MAX]; /* the instances it reaches */
+    u32 nr;
+    u64 dropped[ED_PLAN_MAX]; /* the instances whose own overrides it drops */
+    u32 ndrop;
+    u64 *sids, *ents; /* entity_added: new ids and their entities; removed: the ids (ents NULL) */
+    u32 nsids;
+} pf_sink;
+
+static void sink_u64(u64 *list, u32 *n, u64 v) {
+    for (u32 i = 0; i < *n; ++i)
+        if (list[i] == v)
+            return;
+    if (*n < ED_PLAN_MAX)
+        list[(*n)++] = v;
+}
+
+static void sink_name(pf_sink *k, const char *name) {
+    for (u32 i = 0; i < k->nn; ++i)
+        if (strcmp(k->names[i], name) == 0)
+            return;
+    if (k->nn < ED_PLAN_MAX)
+        k->names[k->nn++] = name;
+}
+
 /* The rest of an apply: the prefab.state op that writes `dc` and `bc` (`path` is the field or
  * the whole component) goes in ops[0], ahead of the instance edits in ops[1..no), and the
  * result lists the prefabs, their files and the instance entities. */
@@ -3496,54 +3529,44 @@ static bool structural_check(de__editor *ed, const de_ep_request *req, de_ep_are
     return true;
 }
 
-static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
-                             mpack_writer_t *w, const de_ep_override_path_params *q) {
-    pf_sreq s;
-    if (!structural_check(ed, req, a, w, q, &s))
-        return;
-    ed_instance *inst = s.inst;
-    const char *comp = s.comp;
-    const ed_level *lv = s.lv;
-    u32 t = 0;
-    if (q->has_target && q->target.len > 0) {
-        while (t < s.levels && !de_ep_str_eq(q->target, lv[t].d->asset))
-            ++t;
-        if (t == s.levels) {
-            prefab_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "target",
-                         "%.*s is not in the prefab chain of %llu", (int)q->target.len,
-                         q->target.ptr, (unsigned long long)q->entity);
-            return;
-        }
-    }
+/* The component plan of prefab.applyOverride, down to level `t` of the chain, and of prefab.save
+ * (`out`, DENG-1236). Save drops an instance's own fields of a component the prefab takes away,
+ * and reports the instance. False when it wrote an error. */
+static bool structural_run(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                           mpack_writer_t *w, const de_ep_override_path_params *q,
+                           const pf_sreq *sp, u32 t, pf_sink *out) {
+    ed_instance *inst = sp->inst;
+    const char *comp = sp->comp;
+    const ed_level *lv = sp->lv;
     if (!load_dependents(ed, req, w, lv[t].d->asset))
-        return;
+        return false;
     pf_dchg *dc = (pf_dchg *)de__ed_alloc(a, sizeof(pf_dchg) * ED_PLAN_MAX);
     pf_bchg *bc = (pf_bchg *)de__ed_alloc(a, sizeof(pf_bchg) * ED_PLAN_MAX);
     bool *rm = (bool *)de__ed_alloc(a, sizeof(bool) * ED_PLAN_MAX);
     if (dc == NULL || bc == NULL || rm == NULL) {
         prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
-        return;
+        return false;
     }
     /* The levels down to the target take the instance's component, in each level's own ids;
      * a level that already matches stays as it is. */
     u32 nd = 0, nb = 0;
     de_ep_raw v;
-    if (!comp_remap(ed, a, comp, s.cur, inst->local_ent, inst->local_sid, inst->local_count,
+    if (!comp_remap(ed, a, comp, sp->cur, inst->local_ent, inst->local_sid, inst->local_count,
                     &v)) {
         prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "outside_prefab",
                      "%s refers to an entity outside the prefab", comp);
-        return;
+        return false;
     }
     for (u32 k = 0; k <= t; ++k) {
         if (k > 0 && !comp_down_one(ed, a, comp, lv, k - 1, v, &v)) {
             prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "outside_prefab",
                          "%s refers to an entity outside %s", comp, lv[k].d->asset);
-            return;
+            return false;
         }
         de_ep_raw old;
         if (!def_comp_map(a, lv[k].d, lv[k].sid, comp, &old)) {
             prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
-            return;
+            return false;
         }
         if (!raw_eq(old, v))
             dc[nd++] = (pf_dchg){lv[k].d, lv[k].sid, old, v, false, NULL};
@@ -3572,7 +3595,7 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
                 if (nd == ED_PLAN_MAX) {
                     prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
                                  "the change reaches too many prefabs");
-                    return;
+                    return false;
                 }
                 dc[nd++] = (pf_dchg){e, ev->sid, own, next, true, NULL};
             }
@@ -3593,10 +3616,16 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
             if (nb == ED_PLAN_MAX) {
                 prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
                              "the change reaches too many instances");
-                return;
+                return false;
             }
             rm[nb] = !is_nil(cur);
-            bc[nb++] = (pf_bchg){in, e, val, raw_eq(cur, oldb) && !raw_eq(cur, val), NULL};
+            bool set = raw_eq(cur, oldb) && !raw_eq(cur, val);
+            if (out != NULL && is_nil(val) && !is_nil(cur)) {
+                set = true;
+                if (!raw_eq(cur, oldb))
+                    sink_u64(out->dropped, &out->ndrop, in->root);
+            }
+            bc[nb++] = (pf_bchg){in, e, val, set, NULL};
         }
     }
     u32 sets = 0;
@@ -3605,7 +3634,7 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
     de_ep_edit_op *ops = (de_ep_edit_op *)de__ed_alloc(a, sizeof(de_ep_edit_op) * (2 * sets + 1));
     if (ops == NULL) {
         prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
-        return;
+        return false;
     }
     memset(ops, 0, sizeof(de_ep_edit_op) * (2 * sets + 1));
     u32 no = 1;
@@ -3631,7 +3660,44 @@ static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_are
             o->value = bc[i].val;
         }
     }
-    apply_finish(ed, req, a, w, q, inst->root, comp, dc, nd, bc, nb, ops, no);
+    if (out == NULL) {
+        apply_finish(ed, req, a, w, q, inst->root, comp, dc, nd, bc, nb, ops, no);
+        return true;
+    }
+    ops[0].op = de_ep_cstr("prefab.state");
+    ops[0].has_value = true;
+    ops[0].value = state_value(a, comp, dc, nd, bc, nb);
+    if (ops[0].value.len == 0) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+        return false;
+    }
+    out->ops = ops;
+    out->no = no;
+    for (u32 i = 0; i < nd; ++i)
+        sink_name(out, dc[i].d->asset);
+    for (u32 i = 0; i < nb; ++i)
+        sink_u64(out->roots, &out->nr, bc[i].inst->root);
+    return true;
+}
+
+static void apply_structural(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                             mpack_writer_t *w, const de_ep_override_path_params *q) {
+    pf_sreq s;
+    if (!structural_check(ed, req, a, w, q, &s))
+        return;
+    const ed_level *lv = s.lv;
+    u32 t = 0;
+    if (q->has_target && q->target.len > 0) {
+        while (t < s.levels && !de_ep_str_eq(q->target, lv[t].d->asset))
+            ++t;
+        if (t == s.levels) {
+            prefab_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "target",
+                         "%.*s is not in the prefab chain of %llu", (int)q->target.len,
+                         q->target.ptr, (unsigned long long)q->entity);
+            return;
+        }
+    }
+    (void)structural_run(ed, req, a, w, q, &s, t, NULL);
 }
 
 /* Revert puts the prefab's component back (removed) or takes the instance's away (added). */
@@ -3990,7 +4056,7 @@ static u64 g_count[ED_LOCAL_CAP]; /* scratch for counting a tree */
  * prefabs spawn it too. */
 static void apply_entity_added(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
                                mpack_writer_t *w, const de_ep_override_path_params *q,
-                               const pf_ereq *s) {
+                               const pf_ereq *s, pf_sink *out) {
     ed_instance *inst = s->inst;
     if (!load_dependents(ed, req, w, s->lv[0].d->asset))
         return;
@@ -4135,21 +4201,25 @@ static void apply_entity_added(de__editor *ed, const de_ep_request *req, de_ep_a
         }
     /* The instance links its subtree; the other instances spawn theirs. */
     u32 nl = 0, ns = 0;
-    for (u32 i = 0; i < tn; ++i) {
+    for (u32 i = 0; i < tn && out == NULL; ++i) {
         links[nl++] = (pf_slink){inst->root, nid[i], tree[i]};
         spawned[ns++] = tree[i];
     }
-    u32 no = 1;
+    /* Every instance's ids in one reservation: separate ones would hand out the same free
+     * slots again, since nothing is spawned until the ops run (DENG-1236). */
+    u32 no = 1, used = 0;
+    ids_reserve(ed, spawned + ns, nmatch * tn);
     for (u32 ii = 0; ii < g_scene.instance_count; ++ii) {
         ed_instance *in = &g_scene.instances[ii];
         if (in == inst)
             continue;
         for (u32 j = 0; j < np; ++j) {
             u64 pe = 0;
-            if (strcmp(in->asset, pl[j].d->asset) != 0 || !linked_alive(ed, in, pl[j].sid, &pe))
+            if (strcmp(in->asset, pl[j].d->asset) != 0 || !linked_alive(ed, in, pl[j].sid, &pe) ||
+                used == nmatch)
                 continue;
+            ++used;
             u64 *bits = spawned + ns;
-            ids_reserve(ed, bits, tn);
             const u32 il = in->local_count;
             u64 *f2 = (u64 *)de__ed_alloc(a, sizeof(u64) * (tn + il + 1));
             u64 *t2 = (u64 *)de__ed_alloc(a, sizeof(u64) * (tn + il + 1));
@@ -4176,6 +4246,8 @@ static void apply_entity_added(de__editor *ed, const de_ep_request *req, de_ep_a
                 links[nl++] = (pf_slink){in->root, nid[i], bits[i]};
             }
             ns += tn;
+            if (out != NULL)
+                sink_u64(out->roots, &out->nr, in->root);
         }
     }
     if (!state_op(a, defs, nd, NULL, 0, &ops[0]) || !state_op(a, NULL, 0, links, nl, &ops[no])) {
@@ -4183,14 +4255,31 @@ static void apply_entity_added(de__editor *ed, const de_ep_request *req, de_ep_a
         return;
     }
     ++no;
-    entity_finish(ed, req, a, w, q, inst->root, pl, np, spawned, ns, ops, no);
+    if (out == NULL) {
+        entity_finish(ed, req, a, w, q, inst->root, pl, np, spawned, ns, ops, no);
+        return;
+    }
+    out->ops = ops;
+    out->no = no;
+    for (u32 j = 0; j < np; ++j)
+        sink_name(out, pl[j].d->asset);
+    out->sids = (u64 *)de__ed_alloc(a, sizeof(u64) * tn);
+    out->ents = (u64 *)de__ed_alloc(a, sizeof(u64) * tn);
+    if (out->sids == NULL || out->ents == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+        out->ops = NULL;
+        return;
+    }
+    memcpy(out->sids, nid, sizeof(u64) * tn);
+    memcpy(out->ents, tree, sizeof(u64) * tn);
+    out->nsids = tn;
 }
 
 /* entity_removed: the entity's subtree leaves the instance's prefab, and every variant and
  * nesting prefab that holds it unchanged; the instances of those prefabs lose it too. */
 static void apply_entity_removed(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
                                  mpack_writer_t *w, const de_ep_override_path_params *q,
-                                 const pf_ereq *s) {
+                                 const pf_ereq *s, pf_sink *out) {
     ed_instance *inst = s->inst;
     if (!load_dependents(ed, req, w, s->lv[0].d->asset))
         return;
@@ -4298,7 +4387,13 @@ static void apply_entity_removed(de__editor *ed, const de_ep_request *req, de_ep
                     continue;
                 u64 t[ED_SUB_MAX];
                 const u32 n = tree_of(ed, (de_entity){e}, t, ED_SUB_MAX);
+                if (out != NULL)
+                    sink_u64(out->roots, &out->nr, in->root);
                 for (u32 m = 0; m < n; ++m) {
+                    u64 own = 0;
+                    /* An entity the instance added under the removed one goes with it. */
+                    if (out != NULL && !local_sid_of(in, t[m], &own))
+                        sink_u64(out->dropped, &out->ndrop, in->root);
                     bool seen = false;
                     for (u32 x = 0; x < ng && !seen; ++x)
                         seen = gone[x] == t[m];
@@ -4322,7 +4417,17 @@ static void apply_entity_removed(de__editor *ed, const de_ep_request *req, de_ep
         prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
         return;
     }
-    entity_finish(ed, req, a, w, q, inst->root, pl, np, gone, ng, ops, no);
+    if (out == NULL) {
+        entity_finish(ed, req, a, w, q, inst->root, pl, np, gone, ng, ops, no);
+        return;
+    }
+    out->ops = ops;
+    out->no = no;
+    for (u32 j = 0; j < np; ++j)
+        sink_name(out, pl[j].d->asset);
+    out->sids = pl[0].sub;
+    out->ents = NULL;
+    out->nsids = pl[0].subn;
 }
 
 static void apply_entity(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
@@ -4331,9 +4436,9 @@ static void apply_entity(de__editor *ed, const de_ep_request *req, de_ep_arena *
     if (!entity_check(ed, req, w, q, true, &s))
         return;
     if (s.added)
-        apply_entity_added(ed, req, a, w, q, &s);
+        apply_entity_added(ed, req, a, w, q, &s, NULL);
     else
-        apply_entity_removed(ed, req, a, w, q, &s);
+        apply_entity_removed(ed, req, a, w, q, &s, NULL);
 }
 
 /* Revert takes the added subtree away, or spawns the removed one back from the prefab. */
@@ -5096,6 +5201,8 @@ bool de__ed_prefab_state(de__editor *ed, de_ep_arena *a, de_ep_raw value, de_ep_
         bool there = d != NULL;
         if (there && defs[i].path[0] == '\0') {
             there = true;
+        } else if (there && strcmp(defs[i].path, "@parent") == 0) {
+            there = def_has_sid(d, defs[i].sid);
         } else if (there && defs[i].path[0] == '@') {
             u64 root = 0, inner = 0, outer = 0;
             const ed_nest *n = nest_read(defs[i].val, &root, &inner, &outer) ? nest_of(d, root)
@@ -5156,6 +5263,8 @@ bool de__ed_prefab_state(de__editor *ed, de_ep_arena *a, de_ep_raw value, de_ep_
         const ed_def *d = def_find(defs[i].asset);
         if (defs[i].path[0] == '\0')
             olds = entity_vals(a, d, defs[i].sid, &dold[i]);
+        else if (strcmp(defs[i].path, "@parent") == 0)
+            dold[i] = dval_raw(d, def_get(d, defs[i].sid, ""));
         else if (defs[i].path[0] == '@')
             dold[i] = defs[i].val;
         else if (is_comp_path(defs[i].path))
@@ -5274,6 +5383,8 @@ bool de__ed_prefab_state(de__editor *ed, de_ep_arena *a, de_ep_raw value, de_ep_
         ed_def *d = def_find(defs[i].asset);
         if (defs[i].path[0] == '\0') {
             ok &= entity_set(d, defs[i].sid, defs[i].val);
+        } else if (strcmp(defs[i].path, "@parent") == 0) {
+            ok &= def_put(d, defs[i].sid, "", defs[i].val.ptr, defs[i].val.len);
         } else if (defs[i].path[0] == '@') {
             u64 root = 0, inner = 0, outer = 0;
             ed_nest *n = nest_read(defs[i].val, &root, &inner, &outer) ? nest_of(d, root) : NULL;
@@ -5509,43 +5620,362 @@ static void on_prefab_open(de__editor *ed, const de_ep_request *req, de_ep_arena
     de_ep_write_response_prefab_open(w, req->id, &res);
 }
 
-/* The set of component names of an entity row, or of a definition's "Component" markers, the
- * same: a save that adds or takes away a component (or an entity) is a structural change. */
-static bool session_shape_ok(de__editor *ed, de_ep_arena *a, const ed_scene *s, const ed_def *d) {
-    u64 tree[ED_LOCAL_CAP];
-    const u32 n = tree_of(ed, (de_entity){s->root}, tree, ED_LOCAL_CAP);
-    u32 sids = 0;
-    for (u32 i = 0; i < s->local_count; ++i)
-        sids += def_has_sid(d, s->local[i]);
-    if (n != sids)
+/* ---------- prefab.save: structural changes (DENG-1236) ---------- */
+
+/* `id` of the nested prefab's space in the nesting prefab's (inner -> outer); a new id is the
+ * same in every level. */
+static u64 via_outer(const ed_nest *via, u64 id) {
+    for (u32 i = 0; via != NULL && i < via->count; ++i)
+        if (via->inner[i] == id)
+            return via->outer[i];
+    return id;
+}
+
+static bool u64_value(de_ep_arena *a, u64 v, de_ep_raw *out) {
+    mpack_writer_t mw;
+    de__ed_raw_begin(a, &mw);
+    mpack_write_u64(&mw, v);
+    *out = de__ed_raw_end(a, &mw);
+    return out->len != 0;
+}
+
+/* A moved entity: the prefab, and each dependent that still has the old parent, take the new one.
+ * An instance whose entity is still under the old parent moves it, keeping its local transform:
+ * the prefab's transform is a field, written by the field plan after. */
+static bool save_reparent(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                          mpack_writer_t *w, ed_def *d, u64 sid, u64 parent, pf_sink *out) {
+    pf_elv *pl = (pf_elv *)de__ed_alloc(a, sizeof(pf_elv) * ED_PLAN_MAX);
+    u64 *olds = (u64 *)de__ed_alloc(a, sizeof(u64) * ED_PLAN_MAX);
+    u64 *news = (u64 *)de__ed_alloc(a, sizeof(u64) * ED_PLAN_MAX);
+    if (pl == NULL || olds == NULL || news == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
         return false;
-    for (u32 i = 0; i < n; ++i) {
-        u64 sid = 0;
-        de_ep_entity_row row;
-        if (!session_sid(s, tree[i], &sid) || !def_has_sid(d, sid) ||
-            !de__ed_entity_row(ed, a, (de_entity){tree[i]}, NULL, NULL, &row))
-            return false;
-        u32 have = 0, want = 0;
-        for (u32 k = 0; k < row.components.count; ++k) {
-            const de_ep_kv_raw *kv = &row.components.items[k];
-            char name[128];
-            if (kv->key.len >= sizeof name)
-                continue;
-            memcpy(name, kv->key.ptr, kv->key.len);
-            name[kv->key.len] = '\0';
-            if (!comp_name_ok(name))
-                continue;
-            if (def_get(d, sid, name) == NULL)
-                return false;
-            ++have;
+    }
+    u32 np = 0;
+    olds[0] = 0;
+    (void)def_parent(d, sid, &olds[0]);
+    news[0] = parent;
+    pl[np++] = (pf_elv){d, sid, NULL, 0, NULL, 0};
+    for (u32 i = 0; i < np; ++i)
+        for (u32 di = 0; di < g_prefab.count; ++di) {
+            ed_def *e = g_prefab.defs[di];
+            for (u32 vi = 0; vi < e->val_count && e != pl[i].d; ++vi) {
+                const ed_dval *ev = &e->vals[vi];
+                ed_level nx;
+                u64 pe = 0;
+                if (ev->path[0] != '\0' || !def_next(e, ev->sid, &nx) || nx.d != pl[i].d ||
+                    nx.sid != pl[i].sid || elv_has(pl, np, e, ev->sid) ||
+                    !def_parent(e, ev->sid, &pe) || via_inner(nx.via, pe) != olds[i])
+                    continue; /* it moved the entity itself */
+                if (np == ED_PLAN_MAX) {
+                    prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
+                                 "the change reaches too many prefabs");
+                    return false;
+                }
+                olds[np] = pe;
+                news[np] = via_outer(nx.via, news[i]);
+                pl[np++] = (pf_elv){e, ev->sid, nx.via, i, NULL, 0};
+            }
         }
-        for (u32 k = 0; k < d->val_count; ++k)
-            want += d->vals[k].sid == sid && is_comp_path(d->vals[k].path) &&
-                    comp_name_ok(d->vals[k].path);
-        if (have != want)
+    pf_sdef *defs = (pf_sdef *)de__ed_alloc(a, sizeof(pf_sdef) * np);
+    de_ep_edit_op *ops =
+        (de_ep_edit_op *)de__ed_alloc(a, sizeof(de_ep_edit_op) * (g_scene.instance_count + 1));
+    if (defs == NULL || ops == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+        return false;
+    }
+    memset(ops, 0, sizeof(de_ep_edit_op) * (g_scene.instance_count + 1));
+    for (u32 j = 0; j < np; ++j) {
+        if (!u64_value(a, news[j], &defs[j].val)) {
+            prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+            return false;
+        }
+        defs[j].asset = pl[j].d->asset;
+        defs[j].sid = pl[j].sid;
+        defs[j].path = "@parent";
+        sink_name(out, pl[j].d->asset);
+    }
+    u32 no = 1;
+    for (u32 ii = 0; ii < g_scene.instance_count; ++ii) {
+        ed_instance *in = &g_scene.instances[ii];
+        for (u32 j = 0; j < np; ++j) {
+            u64 e = 0, oe = 0, ne = 0;
+            if (strcmp(in->asset, pl[j].d->asset) != 0 || !linked_alive(ed, in, pl[j].sid, &e))
+                continue;
+            sink_u64(out->roots, &out->nr, in->root);
+            if (!linked_alive(ed, in, olds[j], &oe) || !linked_alive(ed, in, news[j], &ne) ||
+                de_entity_parent(ed->e->world, (de_entity){e}).bits != oe)
+                continue; /* the instance moved it itself */
+            de_ep_edit_op *o = &ops[no++];
+            o->op = de_ep_cstr("reparent");
+            o->has_entity = true;
+            o->entity = e;
+            o->has_parent = true;
+            o->parent = ne;
+            o->has_keep_world = true;
+            o->keep_world = false;
+            break;
+        }
+    }
+    if (!state_op(a, defs, np, NULL, 0, &ops[0])) {
+        prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+        return false;
+    }
+    out->ops = ops;
+    out->no = no;
+    return true;
+}
+
+/* The session links `sid` to `entity` (0: not at all). */
+static bool session_link(ed_scene *s, u64 sid, u64 entity) {
+    u32 k = 0;
+    for (u32 i = 0; i < s->local_count; ++i)
+        if (s->local[i] != sid) {
+            s->local[k] = s->local[i];
+            s->local[ED_LOCAL_CAP + k] = s->local[ED_LOCAL_CAP + i];
+            ++k;
+        }
+    s->local_count = k;
+    if (entity == 0)
+        return true;
+    if (s->local == NULL) {
+        s->local =
+            (u64 *)DE_ALLOC(de_heap_allocator(), sizeof(u64) * ED_LOCAL_CAP * 2, 8, DE_MEM_GENERAL);
+        if (s->local == NULL)
             return false;
     }
+    if (s->local_count == ED_LOCAL_CAP)
+        return false;
+    s->local[s->local_count] = sid;
+    s->local[ED_LOCAL_CAP + s->local_count] = entity;
+    ++s->local_count;
     return true;
+}
+
+/* `entity` is a session entity of the prefab: its id, which the definition still has. */
+static bool session_known(const ed_scene *s, const ed_def *d, u64 entity, u64 *sid) {
+    return entity != 0 && session_sid(s, entity, sid) && def_has_sid(d, *sid);
+}
+
+/* The prefab's entity `sid` is in the session tree. */
+static bool session_has(const ed_scene *s, const u64 *tree, u32 n, u64 sid) {
+    for (u32 i = 0; i < s->local_count; ++i)
+        if (s->local[i] == sid)
+            for (u32 k = 0; k < n; ++k)
+                if (tree[k] == s->local[ED_LOCAL_CAP + i])
+                    return true;
+    return false;
+}
+
+static bool row_has(const de_ep_entity_row *row, const char *comp) {
+    for (u32 k = 0; k < row->components.count; ++k)
+        if (de_ep_str_eq(row->components.items[k].key, comp))
+            return true;
+    return false;
+}
+
+/* The first component of session entity `e` (id `sid`) added or taken away, into `comp`. */
+static bool comp_diff(de__editor *ed, de_ep_arena *a, const ed_def *d, u64 e, u64 sid, char *comp,
+                      size_t cap) {
+    de_ep_entity_row row;
+    if (!de__ed_entity_row(ed, a, (de_entity){e}, NULL, NULL, &row))
+        return false;
+    for (u32 k = 0; k < row.components.count; ++k) {
+        const de_ep_kv_raw *kv = &row.components.items[k];
+        if (kv->key.len >= cap)
+            continue;
+        memcpy(comp, kv->key.ptr, kv->key.len);
+        comp[kv->key.len] = '\0';
+        if (comp_name_ok(comp) && def_get(d, sid, comp) == NULL)
+            return true;
+    }
+    for (u32 k = 0; k < d->val_count; ++k) {
+        const char *p = d->vals[k].path;
+        if (d->vals[k].sid == sid && is_comp_path(p) && comp_name_ok(p) && !row_has(&row, p) &&
+            strlen(p) < cap) {
+            memcpy(comp, p, strlen(p) + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Puts each of `e[0..n)` back under `parent[i]`. */
+static void put_back(de_world *w, const u64 *e, const u64 *parent, u32 n) {
+    for (u32 i = 0; i < n; ++i)
+        if (de_entity_set_parent(w, (de_entity){e[i]}, (de_entity){parent[i]}) != DE_OK)
+            de_error_clear();
+}
+
+/* The structural changes of a prefab.save, one step at a time: an added subtree, a moved entity,
+ * a removed subtree, an added or removed component. Each step is the applyOverride plan with the
+ * session as the instance, and runs at once (all or nothing), so the next step plans against the
+ * written prefabs. A failing step leaves the earlier ones saved; its error names it, and the next
+ * save picks up the rest. Dropped instance overrides are logged and listed in `all->dropped`. */
+static bool save_structure(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                           mpack_writer_t *w, ed_scene *s, pf_sink *all) {
+    static u64 tree[ED_LOCAL_CAP], keep_sid[ED_SUB_MAX], keep_ent[ED_SUB_MAX];
+    static u64 sub[ED_SUB_MAX], moved[ED_SUB_MAX], moved_from[ED_SUB_MAX];
+    de_world *world = ed->e->world;
+    for (u32 step = 0; step < ED_LOCAL_CAP; ++step) {
+        /* Each step plans from scratch; what it hands on is copied out before the reset. */
+        const size_t mark = a->used;
+        ed_def *d = def_find(s->path);
+        const u32 n = tree_of(ed, (de_entity){s->root}, tree, ED_LOCAL_CAP);
+        if (d == NULL || n == ED_LOCAL_CAP) {
+            prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED,
+                         d == NULL ? "no_definition" : "too_large",
+                         "prefab %s has no definition or too many entities", s->path);
+            return false;
+        }
+        ed_instance self;
+        memset(&self, 0, sizeof self);
+        self.root = s->root;
+        snprintf(self.asset, sizeof self.asset, "%s", s->path);
+        self.local_sid = s->local;
+        self.local_ent = s->local != NULL ? s->local + ED_LOCAL_CAP : NULL;
+        self.local_count = s->local_count;
+        pf_sink out;
+        memset(&out, 0, sizeof out);
+        u32 nmoved = 0;
+        de_ep_override_path_params q;
+        memset(&q, 0, sizeof q);
+        const char *what = NULL;
+        u64 sid = 0, psid = 0, dp = 0;
+        /* An added subtree: an entity without an id under one with an id. */
+        for (u32 i = 1; i < n && what == NULL; ++i) {
+            const u64 p = de_entity_parent(ed->e->world, (de_entity){tree[i]}).bits;
+            if (session_known(s, d, tree[i], &sid) || !session_known(s, d, p, &psid))
+                continue;
+            /* Entities of the prefab moved under the added one leave it while it is planned
+             * and written, so they are not added twice; they come back after, and the next
+             * step records the move. */
+            const u32 m = tree_of(ed, (de_entity){tree[i]}, sub, ED_SUB_MAX);
+            for (u32 k = 1; k < m; ++k) {
+                u64 ksid = 0, kp = 0;
+                const de_entity up = de_entity_parent(world, (de_entity){sub[k]});
+                if (!session_known(s, d, sub[k], &ksid) || session_known(s, d, up.bits, &kp))
+                    continue;
+                de_entity to = {s->root};
+                for (u32 j = 0; def_parent(d, ksid, &kp) && j < s->local_count; ++j)
+                    if (s->local[j] == kp)
+                        to.bits = s->local[ED_LOCAL_CAP + j];
+                if (de_entity_set_parent(world, (de_entity){sub[k]}, to) != DE_OK &&
+                    de_entity_set_parent(world, (de_entity){sub[k]}, (de_entity){s->root}) !=
+                        DE_OK) {
+                    de_error_clear();
+                    continue;
+                }
+                moved[nmoved] = sub[k];
+                moved_from[nmoved++] = up.bits;
+            }
+            pf_ereq es;
+            memset(&es, 0, sizeof es);
+            es.inst = &self;
+            es.added = true;
+            es.sid = psid;
+            es.levels = chain_of(d, psid, "", es.lv);
+            q.entity = tree[i];
+            what = "entity_added";
+            apply_entity_added(ed, req, a, w, &q, &es, &out);
+        }
+        /* A moved entity: its parent in the session is not its parent in the prefab. */
+        for (u32 i = 1; i < n && what == NULL; ++i) {
+            const u64 p = de_entity_parent(ed->e->world, (de_entity){tree[i]}).bits;
+            if (!session_known(s, d, tree[i], &sid) || !session_known(s, d, p, &psid) ||
+                (def_parent(d, sid, &dp) && dp == psid))
+                continue;
+            what = "reparent";
+            if (!save_reparent(ed, req, a, w, d, sid, psid, &out))
+                return false;
+        }
+        /* A removed subtree: an entity of the prefab gone from the session, its parent not. */
+        for (u32 i = 0; i < d->val_count && what == NULL; ++i) {
+            const ed_dval *v = &d->vals[i];
+            if (v->path[0] != '\0' || session_has(s, tree, n, v->sid) ||
+                !def_parent(d, v->sid, &dp) || !session_has(s, tree, n, dp))
+                continue;
+            u64 sub[ED_SUB_MAX];
+            const u32 m = def_subtree(d, v->sid, sub, ED_SUB_MAX);
+            for (u32 k = 0; k < m; ++k)
+                if (session_has(s, tree, n, sub[k])) {
+                    prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "kind",
+                                 "entity 0x%llx was removed but 0x%llx under it was not",
+                                 (unsigned long long)v->sid, (unsigned long long)sub[k]);
+                    return false;
+                }
+            pf_ereq es;
+            memset(&es, 0, sizeof es);
+            es.inst = &self;
+            es.sid = v->sid;
+            es.levels = chain_of(d, v->sid, "", es.lv);
+            what = "entity_removed";
+            apply_entity_removed(ed, req, a, w, &q, &es, &out);
+        }
+        /* An added or removed component. */
+        for (u32 i = 0; i < n && what == NULL; ++i) {
+            pf_sreq cs;
+            memset(&cs, 0, sizeof cs);
+            if (!session_known(s, d, tree[i], &sid) ||
+                !comp_diff(ed, a, d, tree[i], sid, cs.comp, sizeof cs.comp))
+                continue;
+            cs.inst = &self;
+            cs.levels = chain_of(d, sid, "", cs.lv);
+            if (!current_comp(ed, a, tree[i], cs.comp, &cs.cur)) {
+                prefab_error(w, req->id, DE_EP_ERR_BUSY, "memory", "out of scratch memory");
+                return false;
+            }
+            what = is_nil(cs.cur) ? "component_removed" : "component_added";
+            if (!structural_run(ed, req, a, w, &q, &cs, 0, &out))
+                return false;
+        }
+        if (what == NULL)
+            return true;
+        if (out.ops == NULL) {
+            put_back(world, moved, moved_from, nmoved);
+            return false; /* the planner wrote the error */
+        }
+        /* The edit reuses the scratch arena: keep what the session links after it. */
+        const u32 nk = out.nsids < ED_SUB_MAX ? out.nsids : ED_SUB_MAX;
+        const bool added = out.ents != NULL;
+        if (nk != 0)
+            memcpy(keep_sid, out.sids, sizeof(u64) * nk);
+        if (added && nk != 0)
+            memcpy(keep_ent, out.ents, sizeof(u64) * nk);
+        u64 dirty[ED_PLAN_MAX];
+        u32 ndirty = 0;
+        for (u32 i = 0; i < out.nr; ++i)
+            sink_u64(dirty, &ndirty, instance_scene(out.roots[i]));
+        de_ep_error code = DE_EP_OK;
+        char msg[256];
+        g_files.reason = NULL;
+        const bool done =
+            de__ed_edit_once(ed, a, s->id, out.ops, out.no, dirty, ndirty, &code, msg, sizeof msg);
+        put_back(world, moved, moved_from, nmoved);
+        if (!done) {
+            prefab_error(w, req->id, code, g_files.reason ? g_files.reason : "edit", "%s: %s", what,
+                         msg);
+            return false;
+        }
+        for (u32 k = 0; k < nk; ++k)
+            if (!session_link(s, keep_sid[k], added ? keep_ent[k] : 0)) {
+                prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large",
+                             "the prefab has too many entities");
+                return false;
+            }
+        for (u32 i = 0; i < out.nn; ++i)
+            sink_name(all, out.names[i]);
+        for (u32 i = 0; i < out.nr; ++i)
+            sink_u64(all->roots, &all->nr, out.roots[i]);
+        for (u32 i = 0; i < out.ndrop; ++i) {
+            sink_u64(all->dropped, &all->ndrop, out.dropped[i]);
+            DE_WARN(ed->log, "editor: prefab.save of %s (%s) dropped overrides of instance %llu",
+                    s->path, what, (unsigned long long)out.dropped[i]);
+        }
+        a->used = mark;
+    }
+    prefab_error(w, req->id, DE_EP_ERR_BUSY, "too_large", "the save changes too many entities");
+    return false;
 }
 
 static void on_prefab_save(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
@@ -5571,14 +6001,20 @@ static void on_prefab_save(de__editor *ed, const de_ep_request *req, de_ep_arena
                      "prefab %s has no definition or its root is gone", s->path);
         return;
     }
-    if (!session_shape_ok(ed, a, s, d)) {
-        prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "kind",
-                     "prefab.save writes field changes only: entities and components added or "
-                     "taken away in prefab mode are not saved yet");
-        return;
-    }
     if (!load_dependents(ed, req, w, s->path))
         return;
+    /* Entities and components added, taken away or moved go first (DENG-1236); the fields after,
+     * against the prefabs as written. */
+    static pf_sink all;
+    memset(&all, 0, sizeof all);
+    if (!save_structure(ed, req, a, w, s, &all))
+        return;
+    d = def_find(s->path);
+    if (d == NULL) {
+        prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "no_definition",
+                     "prefab %s has no definition", s->path);
+        return;
+    }
     pf_dchg *dc = (pf_dchg *)de__ed_alloc(a, sizeof(pf_dchg) * ED_PLAN_MAX);
     pf_bchg *bc = (pf_bchg *)de__ed_alloc(a, sizeof(pf_bchg) * ED_PLAN_MAX);
     pf_dchg *own = (pf_dchg *)de__ed_alloc(a, sizeof(pf_dchg) * ED_PLAN_MAX);
@@ -5659,6 +6095,9 @@ static void on_prefab_save(de__editor *ed, const de_ep_request *req, de_ep_arena
     const char *names[ED_PLAN_MAX];
     u32 np = 0;
     names[np++] = d->asset;
+    for (u32 i = 0; i < all.nn; ++i)
+        if (strcmp(all.names[i], d->asset) != 0 && np < ED_PLAN_MAX)
+            names[np++] = all.names[i];
     for (u32 i = 0; i < nd; ++i) {
         bool seen = false;
         for (u32 k = 0; k < np && !seen; ++k)
@@ -5668,6 +6107,8 @@ static void on_prefab_save(de__editor *ed, const de_ep_request *req, de_ep_arena
     }
     u64 roots[ED_PLAN_MAX], dirty[ED_PLAN_MAX];
     u32 nr = 0, ndirty = 0;
+    for (u32 i = 0; i < all.nr; ++i)
+        sink_u64(roots, &nr, all.roots[i]);
     for (u32 i = 0; i < nb; ++i) {
         const u64 root = bc[i].inst->root;
         bool seen = false;
