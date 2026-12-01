@@ -146,6 +146,13 @@ typedef struct de_session_pool_desc {
     /** A worker process that does not answer a call within this is killed and handled as
      * crashed (a hung plug-in). 0 = 10000 ms. */
     u32 worker_timeout_ms;
+    /** PROCESS isolation only (DENG-1102): write messages, disconnects and updates to the worker
+     * processes without waiting for each answer, so the workers run in parallel. The pool takes
+     * the answers at the next update (or create, admit or close), in worker order, so results,
+     * log records, input logs and client bytes are the same as without it. Replies to clients
+     * then go out at that point, not during the message call. Creates, admits and closes still
+     * wait. false = one round trip per call (the default). Ignored by IN_PROCESS workers. */
+    bool pipeline;
 } de_session_pool_desc;
 
 /** A tenant's pool settings (tenant config). */

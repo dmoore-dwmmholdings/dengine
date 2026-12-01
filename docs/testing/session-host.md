@@ -66,6 +66,36 @@ finds a connection through a hash index over its ordered array (`find_conn` was 
 Before, `peak_alloc_mb` in a 20 s run was about 640 MB; it now follows the session count, so a
 long run is as meaningful as a short one. The rate is the same as after DENG-1108.
 
+## Pool with worker processes: `bench_session_pool` (DENG-1102)
+
+`tests/perf/session/bench_session_pool.c` measures the session pool (DENG-1087, DENG-1099) with
+`--workers W` worker processes of one tenant (PROCESS isolation, POSIX only). Every round, each
+session takes one `count21` action, the pool is updated once, and every seat reads its replies. A
+finished game is replaced by a new lobby at once. `sessions_per_s` counts games played to the end.
+
+```sh
+cmake --build --preset dev --target bench_session_pool
+./build/dev/tests/perf/session/bench_session_pool --sessions 200 --workers 4 --ms 5000
+./build/dev/tests/perf/session/bench_session_pool --sessions 200 --workers 4 --ms 5000 --pipeline
+```
+
+`de_session_pool_desc.pipeline` (opt-in, default false) writes messages, disconnects and updates
+to the workers without waiting, and takes the answers at the next update in worker order. Results,
+log records, input logs and client bytes are the same as without it
+(`tests/unit/backend/test_session_pool_pipeline.c`). Client replies then go out at the next update.
+
+Apple Silicon, dev preset, 4 seats, 5 s runs, sync and pipeline run back to back (load 3 to 4):
+
+| Sessions | Workers | Sync actions/s | Sync games/s | Pipeline actions/s | Pipeline games/s |
+| :- | -: | -: | -: | -: | -: |
+| 200 | 4 | 53,510 | 4,839 | 84,476 | 7,680 |
+| 1,000 | 4 | 54,794 | 4,799 | 67,568 | 6,143 |
+| 1,000 | 8 | 54,141 | 4,795 | 72,117 | 6,393 |
+
+The synchronous path already meets the DBE NFRs with a wide margin: 200 tables per process
+(PFL-R58.AC2, DBE-R16.AC3) take about 3.7 ms per round, far below the 150 ms p95 of DBE-R7. So the
+pipeline stays opt-in. Under heavy load (load 13) the sync rate fell to about 24,500 actions/s.
+
 ## Windows (x64, clang-cl or MSVC)
 
 Run in a Developer PowerShell (or any shell with `cmake`, `ninja` and `clang-cl` on the path):
