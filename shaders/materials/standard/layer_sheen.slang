@@ -89,3 +89,17 @@ public float de_sheen_pdf(float3 wi)
 {
     return de_cosine_hemisphere_pdf(wi.z);
 }
+
+/// DENG-1182: de_sheen_resolve for the thin G-buffer (the vis resolve), which keeps none of the
+/// sheen (lighting takes it from the material record): only the texture feedback of its samples.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_sheen_resolve_feedback(DeGpuMaterial m, VertexAttribs v, TextureLodInfo lod)
+{
+    float3 c = max(m.sheen.rgb, float3(0.0, 0.0, 0.0));
+    if (!(max(c.x, max(c.y, c.z)) > 0.0))
+        return;
+    de_resolve_feedback(m, DE_STD_TEX_SHEEN_COLOR, v, lod);
+    de_resolve_feedback(m, DE_STD_TEX_SHEEN_ROUGHNESS, v, lod);
+}
