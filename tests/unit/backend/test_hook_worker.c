@@ -4,7 +4,9 @@
  * is forked at the call, so it sees the value): it behaves, spins, sleeps, grows, crashes, or tries
  * to reach a file and a loopback socket. Each test runs the same requests against a stack with the
  * default isolation (a worker per call) and, where it compares, one with IN_PROCESS. POSIX only:
- * Windows has no hook worker yet, so these tests skip there. Networking is loopback only. */
+ * Windows has no hook worker yet, so these tests skip there. Networking is loopback only.
+ * The tenant isolation tests (DENG-1030, DBE-R12.AC1) add a second tenant and check that a hook
+ * that hangs, crashes or grows in one tenant does not delay or fail the other. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* clock_gettime, nanosleep */
 #endif
@@ -50,10 +52,22 @@ static i64 now_ms(void) {
 }
 #endif
 
+/* The data picks the mode too, for calls that run while the test sends other requests
+ * (DENG-1030): "slp" sleeps, "sgv" crashes, "grw" grows. */
+static hw_mode mode_of(const de_backend_content_ctx *x) {
+    if (x->data.len == 3 && memcmp(x->data.ptr, "slp", 3) == 0)
+        return MODE_SLEEP;
+    if (x->data.len == 3 && memcmp(x->data.ptr, "sgv", 3) == 0)
+        return MODE_SEGV;
+    if (x->data.len == 3 && memcmp(x->data.ptr, "grw", 3) == 0)
+        return MODE_GROW;
+    return g_mode;
+}
+
 static de_backend_hook_result h_validate(const de_backend_content_ctx *x,
                                          de_backend_hook_reasons *r, void *user) {
     (void)user;
-    switch (g_mode) {
+    switch (mode_of(x)) {
     case MODE_GOOD:
         if (x->data.len == 3 && memcmp(x->data.ptr, "bad", 3) == 0) {
             de_backend_hook_reason(r, "too_short");
@@ -126,6 +140,8 @@ typedef struct stack {
     char token[1024];
     bt_resp r;
     i64 item;
+    char token_b[1024]; /* tenant "arcade" (stack_add_arcade) */
+    i64 item_b;
 } stack;
 
 static void stack_close(stack *s) {
@@ -405,4 +421,222 @@ TEST(backend_hook_worker, cpu_ms_config_checked) {
               DE_OK);
     de_error_clear();
     stack_close(&s);
+}
+
+/* ---------- Per-tenant isolation (DENG-1030, Disegno DBE-R12.AC1) ----------
+ * A second tenant, "arcade", on the same server: a hook that hangs, crashes or grows in tenant
+ * "cards" must not delay or fail arcade's requests. */
+
+#if !defined(_WIN32) /* the tenant-isolation tests below are POSIX-only */
+static int treq(stack *s, const char *tenant, const char *token, const char *method,
+                const char *path, const char *json) {
+    char full[512];
+    snprintf(full, sizeof full, "/v1/%s/%s", tenant, path);
+    if (!at_request(s->srv, method, full, token, json, &s->r))
+        return 0;
+    return s->r.status;
+}
+
+/* Adds tenant "arcade" with the `hooks` config, alice signed in and one item. */
+static de_result stack_add_arcade(stack *s, const char *hooks) {
+    char cfg[512];
+    snprintf(cfg, sizeof cfg,
+             "{\"id\":\"arcade\",\"version\":1,\"environment\":\"dev\","
+             "\"auth\":{\"providers\":[\"dev\"]},\"hooks\":%s}",
+             hooks);
+    if (de_backend_tenancy_apply(s->tc, de_str_from_cstr(cfg), false, NULL) != DE_OK)
+        return DE_ERR_INTERNAL;
+    if (treq(s, "arcade", NULL, "POST", "auth/dev", "{\"user\":\"alice\"}") != 200)
+        return DE_ERR_INTERNAL;
+    at_str(s->r.body, "access_token", s->token_b, sizeof s->token_b);
+    if (treq(s, "arcade", s->token_b, "POST", "items",
+             "{\"type\":\"cards.level\",\"title\":\"A\"}") != 201)
+        return DE_ERR_INTERNAL;
+    s->item_b = at_int(s->r.body, "id");
+    return DE_OK;
+}
+
+static int post_b(stack *s, const char *b64) {
+    char path[96], body[128];
+    snprintf(path, sizeof path, "items/%lld/versions", (long long)s->item_b);
+    snprintf(body, sizeof body, "{\"data\":\"%s\"}", b64);
+    return treq(s, "arcade", s->token_b, "POST", path, body);
+}
+
+/* Sends a version post to cards' item on `c` without reading the answer, then polls the server
+ * a little, so the request is parked on its hook call. */
+static bool send_cards_version(stack *s, bt_conn *c, const char *b64) {
+    char body[128], head[2048];
+    const int bl = snprintf(body, sizeof body, "{\"data\":\"%s\"}", b64);
+    const int hl = snprintf(head, sizeof head,
+                            "POST /v1/cards/items/%lld/versions HTTP/1.1\r\nHost: x\r\n"
+                            "Authorization: Bearer %s\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %d\r\n\r\n%s",
+                            (long long)s->item, s->token, bl, body);
+    if (hl <= 0 || (size_t)hl >= sizeof head || !bt_open(s->srv, c) ||
+        !bt_send(s->srv, c, head, (size_t)hl))
+        return false;
+    for (int i = 0; i < 25; ++i)
+        de_backend_server_poll(s->srv, 2);
+    return true;
+}
+#endif
+
+/* A hook that hangs in tenant cards does not delay tenant arcade's hook calls, nor cards'
+ * requests without hooks; the hung call still ends at its own timeout. */
+TEST(backend_hook_worker, hang_in_one_tenant_does_not_delay_another) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    stack s;
+    char code[64];
+    ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":1500}"), DE_OK);
+    ASSERT_EQ(stack_add_arcade(&s, "{\"timeout_ms\":5000}"), DE_OK);
+    bt_conn *hung = calloc(1, sizeof *hung);
+    bt_resp *r = calloc(1, sizeof *r);
+    ASSERT_TRUE(hung != NULL && r != NULL);
+    const i64 t0 = now_ms();
+    ASSERT_TRUE(send_cards_version(&s, hung, "c2xw")); /* "slp": sleeps 10 s */
+    EXPECT_EQ(post_b(&s, "YWFh"), 201);
+    EXPECT_EQ(post_b(&s, "YmFk"), 422); /* arcade's hook still answers, reasons and all */
+    EXPECT_TRUE(strstr(s.r.body, "too_short") != NULL);
+    char path[64];
+    snprintf(path, sizeof path, "items/%lld", (long long)s.item);
+    EXPECT_EQ(req(&s, "GET", path, NULL), 200); /* cards without a hook */
+    EXPECT_TRUE(now_ms() - t0 < 1000);          /* all while the cards call hangs */
+    EXPECT_TRUE(bt_read(s.srv, hung, r, 5000));
+    EXPECT_EQ(r->status, 503);
+    EXPECT_STREQ(at_str(r->body, "code", code, sizeof code), "hook_timeout");
+    EXPECT_TRUE(now_ms() - t0 >= 1500);
+    EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201);
+    bt_close(hung);
+    free(r);
+    free(hung);
+    stack_close(&s);
+    de_error_clear();
+#endif
+}
+
+/* A hook that crashes or grows past its memory in tenant cards fails only cards' requests:
+ * arcade's same hook answers as usual, before and after. */
+TEST(backend_hook_worker, crash_and_memory_in_one_tenant_leave_another_alone) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    stack s;
+    char code[64];
+    ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT,
+                         "{\"timeout_ms\":20000,\"memory_bytes\":1048576}"),
+              DE_OK);
+    ASSERT_EQ(stack_add_arcade(&s, "{\"timeout_ms\":5000}"), DE_OK);
+    EXPECT_EQ(post_b(&s, "YWFh"), 201);
+    EXPECT_EQ(post_version(&s, MODE_GOOD, "c2d2"), 503); /* "sgv" */
+    EXPECT_STREQ(code_of(&s, code), "hook_failed");
+    EXPECT_EQ(post_b(&s, "YmFk"), 422); /* "bad": arcade's hook still answers DENY */
+    EXPECT_TRUE(strstr(s.r.body, "too_short") != NULL);
+    EXPECT_EQ(post_version(&s, MODE_GOOD, "Z3J3"), 503); /* "grw" */
+    EXPECT_STREQ(code_of(&s, code), "hook_memory_limit");
+    EXPECT_EQ(post_b(&s, "YWFi"), 201);
+    EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201); /* cards goes on too */
+    stack_close(&s);
+    de_error_clear();
+#endif
+}
+
+#if !defined(_WIN32)
+static void lane_sleep_body(void *user, de__hook_outcome *out) {
+    (void)user;
+    const struct timespec ts = {10, 0};
+    (void)nanosleep(&ts, NULL);
+    out->result = DE_BACKEND_HOOK_ALLOW;
+}
+
+static void lane_good_body(void *user, de__hook_outcome *out) {
+    (void)user;
+    out->result = DE_BACKEND_HOOK_ALLOW;
+}
+
+static void lane_count_free(void *user, void *free_user) {
+    (void)user;
+    ++*(u32 *)free_user;
+}
+
+static bool lane_wait(de__hook_task *t, de__hook_outcome *out, i64 max_ms) {
+    const i64 end = now_ms() + max_ms;
+    while (now_ms() < end) {
+        if (de__hook_task_poll(t, out))
+            return true;
+        const struct timespec ts = {0, 2000000};
+        (void)nanosleep(&ts, NULL);
+    }
+    return false;
+}
+#endif
+
+/* The lanes themselves: a tenant that fills its own lane gets BUSY, the other tenant's call runs
+ * at once, a released running call is killed, and every task's inputs are freed once. */
+TEST(backend_hook_worker, lanes_full_queue_is_busy_per_tenant) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    de__hook_lanes *l = NULL;
+    ASSERT_EQ(de__hook_lanes_create(de_heap_allocator(), 0, &l), DE_OK);
+    u32 freed = 0;
+    enum { N = 1 + DE__HOOK_LANE_QUEUE_MAX }; /* one running, the rest queued */
+    de__hook_task *tasks[N + 1];
+    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL};
+    for (int i = 0; i < N + 1; ++i) {
+        tasks[i] = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
+        ASSERT_TRUE(tasks[i] != NULL);
+    }
+    de__hook_outcome o;
+    EXPECT_TRUE(de__hook_task_poll(tasks[N], &o)); /* past the queue: done at once */
+    EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_BUSY);
+    EXPECT_EQ(o.result, DE_BACKEND_HOOK_ERROR);
+    EXPECT_FALSE(de__hook_task_poll(tasks[0], &o));
+    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL};
+    de__hook_task *b = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
+    ASSERT_TRUE(b != NULL);
+    const i64 t0 = now_ms();
+    EXPECT_TRUE(lane_wait(b, &o, 3000));
+    EXPECT_TRUE(now_ms() - t0 < 2000);
+    EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_NONE);
+    EXPECT_EQ(o.result, DE_BACKEND_HOOK_ALLOW);
+    EXPECT_EQ(de__hook_lanes_live(l), 2u);
+    de__hook_task_release(b);
+    /* Release the queued calls, then the running one: its worker is killed, the lane goes on. */
+    for (int i = N; i >= 1; --i)
+        de__hook_task_release(tasks[i]);
+    de__hook_task_release(tasks[0]);
+    de__hook_task *next = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
+    ASSERT_TRUE(next != NULL);
+    const de__hook_job cards_good = {"cards", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL,
+                                     NULL};
+    de__hook_task *c2 = de__hook_lanes_submit(l, &cards_good, lane_count_free, &freed);
+    ASSERT_TRUE(c2 != NULL);
+    const i64 t1 = now_ms();
+    EXPECT_TRUE(lane_wait(c2, &o, 3000));
+    EXPECT_TRUE(now_ms() - t1 < 2000); /* not the 10 s of the released call */
+    EXPECT_EQ(o.result, DE_BACKEND_HOOK_ALLOW);
+    de__hook_task_release(c2);
+    de__hook_task_release(next);
+    de__hook_lanes_destroy(l);
+    EXPECT_EQ(freed, (u32)N + 4u);
+    de_error_clear();
+#endif
+}
+
+/* Destroying the content service with a hook call running kills its worker at once. */
+TEST(backend_hook_worker, destroy_with_a_running_hook_is_fast) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    stack s;
+    ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":20000}"), DE_OK);
+    bt_conn *hung = calloc(1, sizeof *hung);
+    ASSERT_TRUE(hung != NULL);
+    ASSERT_TRUE(send_cards_version(&s, hung, "c2xw"));
+    const i64 t0 = now_ms();
+    stack_close(&s);
+    EXPECT_TRUE(now_ms() - t0 < 2000);
+    bt_close(hung);
+    free(hung);
+    de_error_clear();
+#endif
 }

@@ -302,7 +302,10 @@ typedef enum de__hook_fault {
     DE__HOOK_FAULT_MEMORY,
     DE__HOOK_FAULT_CPU,
     DE__HOOK_FAULT_CRASH,
-    DE__HOOK_FAULT_SANDBOX
+    DE__HOOK_FAULT_SANDBOX,
+    /* The tenant's hook lane was full or did not start the call in time (DENG-1030). Never sent
+     * by a worker. */
+    DE__HOOK_FAULT_BUSY
 } de__hook_fault;
 
 /* What one hook call answered. The worker sends `result`, `fault` and `reasons` back; `signal`
@@ -318,14 +321,17 @@ typedef struct de__hook_outcome {
 typedef void (*de__hook_body_fn)(void *user, de__hook_outcome *out);
 
 typedef struct de__hook_job {
-    /* The worker key: the tenant. One call runs in one fresh worker today; DENG-1030 (DBE-R12.AC1)
-     * keeps warm workers per key behind the same call. Never shared across keys. */
+    /* The worker key: the tenant. Each call runs in one fresh worker; with lanes (DENG-1030,
+     * DBE-R12.AC1) each key has its own lane, so one tenant's calls never wait on another's. */
     const char *key;
     u32 timeout_ms;    /* wall time, from the start of the hook */
     u32 cpu_ms;        /* CPU time (RLIMIT_CPU: whole seconds, rounded up) */
     u64 memory_bytes;  /* memory the worker may add over its size at the start of the hook */
     de__hook_body_fn body;
     void *user;
+    /* Optional: polled while the worker runs; true kills it (the call answers CRASH, unused). */
+    bool (*cancelled)(void *cancel_user);
+    void *cancel_user;
 } de__hook_job;
 
 /* Whether de__hook_worker_run() runs hooks out of process here (POSIX: yes; Windows: not yet). */
@@ -338,8 +344,48 @@ bool de__hook_worker_available(void);
  * never runs the hook itself. Without de__hook_worker_available(), runs the body in-process. */
 void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out);
 
+/* A fork-safe heap for the body in a worker child (the C library's); NULL on Windows. */
+const de_allocator *de__hook_worker_heap(void);
+
 /* Room for the worker's stack, page tables and runtime over the hook's memory_bytes. */
 #define DE__HOOK_WORKER_HEADROOM (16ull * 1024ull * 1024ull)
+
+/* ---------- Per-tenant hook lanes (hook_lane.c, DENG-1030, DBE-R12.AC1) ----------
+ * Each tenant (job key) gets its own lane: a thread that supervises that tenant's hook calls, one
+ * at a time, each in its own worker process (de__hook_worker_run). The poll thread queues a call
+ * and parks the request (de__backend_request_defer), so a tenant whose hook hangs, spins, crashes
+ * or grows holds only its own lane: other tenants' calls run on their own lanes at once, and the
+ * poll thread keeps serving every tenant. A lane holds at most DE__HOOK_LANE_QUEUE_MAX waiting
+ * calls; a call that is not started within DE__HOOK_QUEUE_WAIT_MS, or finds the queue full or no
+ * free lane, answers DE__HOOK_FAULT_BUSY. A lane idle for DE__HOOK_LANE_IDLE_MS ends its thread.
+ * Every allocation and free happens on the poll thread; lane threads only run calls. */
+typedef struct de__hook_lanes de__hook_lanes;
+typedef struct de__hook_task de__hook_task;
+
+/* Frees a task's job->user (the call's copied inputs); on the poll thread, after the call ended. */
+typedef void (*de__hook_free_fn)(void *user, void *free_user);
+
+#define DE__HOOK_LANES_MAX      64u    /* tenants with a live lane at once */
+#define DE__HOOK_LANE_QUEUE_MAX 16u    /* calls waiting on one lane */
+#define DE__HOOK_QUEUE_WAIT_MS  10000u /* longest wait for a call to start */
+#define DE__HOOK_LANE_IDLE_MS   30000u /* an idle lane ends its thread after this */
+#define DE__HOOK_KEY_MAX        64u    /* bytes of a key, without the NUL */
+
+de_result de__hook_lanes_create(const de_allocator *alloc, u32 tag, de__hook_lanes **out);
+/* Kills every running worker, drops queued calls, joins the lanes and frees every task (the
+ * caller must hold none: release them first). */
+void de__hook_lanes_destroy(de__hook_lanes *l);
+/* Queues `job` (copied; job->user stays the caller's until free_fn) on the lane of job->key.
+ * NULL when it cannot (no memory, a key past DE__HOOK_KEY_MAX): free job->user yourself. A full
+ * lane, no free lane or no thread still returns a task, already done with BUSY. */
+de__hook_task *de__hook_lanes_submit(de__hook_lanes *l, const de__hook_job *job,
+                                     de__hook_free_fn free_fn, void *free_user);
+/* True when the call has ended (or waited past DE__HOOK_QUEUE_WAIT_MS): fills `out`. */
+bool de__hook_task_poll(de__hook_task *t, de__hook_outcome *out);
+/* The caller is done with `t`. A call still queued is dropped; a running one is killed. */
+void de__hook_task_release(de__hook_task *t);
+/* Lanes with a live thread (tests). */
+u32 de__hook_lanes_live(de__hook_lanes *l);
 
 #if !defined(_WIN32)
 /* Shared by the session and hook workers in a fork()ed child: closes every descriptor but
@@ -547,9 +593,12 @@ bool de__meta_valid(const de__meta_field *fields, u32 count, const de_backend_js
 /* Runs a text filter hook under the tenant's hook limits (DBE-R25) with ctx->text = `text`. True
  * when it allows the text; otherwise answers `resp` (422 `code` with the reasons, or 503) and
  * returns false. NULL `fn` allows everything. */
-bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn fn, void *user,
-                             const char *tenant, i64 account, de_str text,
-                             de_backend_response *resp, const char *code, const char *msg);
+/* False when the text is refused (answered) or, with *deferred, when `req` is parked on the
+ * tenant's hook lane (DENG-1030): return; the handler runs again and gets the outcome. */
+bool de__content_filter_text(de_backend_content *c, de_backend_request *req,
+                             de_backend_content_hook_fn fn, void *user, const char *tenant,
+                             i64 account, de_str text, de_backend_response *resp, const char *code,
+                             const char *msg, bool *deferred);
 /* Owner, type and listing state of a content item of `tenant`; `*found` false when none. */
 de_result de__content_item_brief(de_backend_content *c, de_str tenant, i64 id, bool *found,
                                  i64 *owner, char type[33], de_backend_listing *state);

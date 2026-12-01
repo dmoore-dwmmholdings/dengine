@@ -1070,8 +1070,9 @@ DE_API de_result de_backend_service_uninstall(const char *name);
  * with de_backend_tenancy_add_data(), so removing a tenant exports, then deletes all of it.
  *
  * Content hooks run in sandboxed worker processes with CPU, memory and time limits (DBE-R25,
- * DENG-1043; see de_backend_content_desc.hook_isolation). Keeping warm workers per tenant
- * (DBE-R12.AC1) is DENG-1030.
+ * DENG-1043; see de_backend_content_desc.hook_isolation), each tenant on its own hook lane
+ * (DBE-R12.AC1, DENG-1030): a hook that crashes, hangs or grows in one tenant never delays or
+ * fails another tenant's requests.
  */
 
 typedef struct de_backend_tenancy de_backend_tenancy;
@@ -1501,6 +1502,16 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * (no worker yet). de_backend_content_desc.hook_isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS
  * runs them in-process everywhere (for debugging a hook). A hook that returns
  * DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as accepted.
+ *
+ * Tenant isolation (DBE-R12.AC1, DENG-1030): with worker processes, each tenant has its own hook
+ * lane, a thread that runs that tenant's hook calls one at a time, each in its own worker. The
+ * request waits for its call without holding the server: other tenants' requests, and requests
+ * without hooks, go on at once. So a tenant takes at most one worker (one CPU, one memory_bytes)
+ * at a time. A tenant with 16 calls waiting, or a call not started within 10 s, or more than 64
+ * tenants with hook calls at once, gets 503 hook_busy with Retry-After: 1. If the client closes
+ * the connection while its request waits, the hook call still runs to its end or its timeout.
+ * Stopping the content service kills running workers. The server may run a request's handler
+ * again when its hook call ends; it calls the hook only once for the same inputs.
  *
  * Hook limits (DBE-R25): each call gets the limits of the tenant's "hooks" config section:
  * timeout_ms (wall time, default 1000), cpu_ms (CPU time, default timeout_ms; rounded up to whole

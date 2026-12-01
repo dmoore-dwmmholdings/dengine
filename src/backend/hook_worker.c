@@ -67,6 +67,10 @@ void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out) {
     job->body(job->user, out);
 }
 
+const de_allocator *de__hook_worker_heap(void) {
+    return NULL;
+}
+
 #else
 
 #include <errno.h>
@@ -75,6 +79,7 @@ void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out) {
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -400,6 +405,40 @@ static bool take_frame(const hw_frame *fr, de__hook_outcome *out) {
     return true;
 }
 
+/* The C library heap, for code in a worker child. A lane thread forks the worker while the poll
+ * thread may hold the engine heap's lock (de_heap_allocator() is a mutex around TLSF); the child
+ * would then wait on that lock for ever. malloc() is fork-safe on macOS and glibc (both reset
+ * their locks in the child), so the child allocates from it. DENG-1030. */
+static void *wh_alloc(void *user, size_t size, size_t align, u32 tag) {
+    (void)user;
+    (void)tag;
+    void *p = NULL;
+    if (align < sizeof(void *))
+        align = sizeof(void *);
+    return posix_memalign(&p, align, size ? size : 1) == 0 ? p : NULL;
+}
+
+static void wh_free(void *user, void *ptr, size_t size) {
+    (void)user;
+    (void)size;
+    free(ptr);
+}
+
+static void *wh_realloc(void *user, void *ptr, size_t old_size, size_t new_size, size_t align,
+                        u32 tag) {
+    void *p = wh_alloc(user, new_size, align, tag);
+    if (p != NULL && ptr != NULL) {
+        memcpy(p, ptr, old_size < new_size ? old_size : new_size);
+        free(ptr);
+    }
+    return p;
+}
+
+const de_allocator *de__hook_worker_heap(void) {
+    static const de_allocator heap = {wh_alloc, wh_realloc, wh_free, NULL};
+    return &heap;
+}
+
 bool de__hook_worker_available(void) {
 #if defined(__APPLE__) || (defined(__linux__) && defined(HW_AUDIT_ARCH))
     return true;
@@ -450,6 +489,10 @@ void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out) {
     bool done = false;
     for (;;) {
         const i64 now = mono_ms();
+        /* The lane dropped the call (its request went away, or the server stops): end it now.
+         * DENG-1030. */
+        if (job->cancelled != NULL && job->cancelled(job->cancel_user))
+            break;
         if (started && mem_sample(pid, &cur, &peak) && (peak > base ? peak - base : 0) > allowance) {
             fault = DE__HOOK_FAULT_MEMORY;
             break;
@@ -459,7 +502,9 @@ void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out) {
             break;
         }
         struct pollfd pf = {.fd = fd, .events = POLLIN};
-        const int pr = poll(&pf, 1, started ? 1 : (int)(deadline - now));
+        /* Before GO, wake every 10 ms anyway so a cancel is seen. */
+        const i64 setup_wait = deadline - now < 10 ? deadline - now : 10;
+        const int pr = poll(&pf, 1, started ? 1 : (int)setup_wait);
         if (pr < 0 && errno != EINTR)
             break;
         if (pr <= 0)

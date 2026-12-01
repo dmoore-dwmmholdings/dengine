@@ -117,6 +117,7 @@ struct de_backend_content {
     de_backend_mono_clock_fn hook_clock;
     void *hook_clock_user;
     bool hook_process; /* hooks run in sandboxed workers (DENG-1043, DBE-R25.AC2) */
+    de__hook_lanes *lanes; /* per-tenant hook lanes, made on first use (DENG-1030, DBE-R12.AC1) */
     de_log_category log_cat;
     ctype types[TYPES_MAX];
     u32 type_count;
@@ -1605,14 +1606,18 @@ typedef struct hook_call {
     const de_backend_content_ctx *ctx;
     void *user;
     hook_limits lim;
+    /* The body runs in a worker child forked by a lane thread: allocate from the fork-safe heap,
+     * not c->alloc, whose lock the poll thread may have held at the fork (DENG-1030). */
+    bool in_worker;
 } hook_call;
 
 /* Runs the hook with ctx->alloc capped at memory_bytes, and times it with hook_clock. */
 static void hook_body(void *user, de__hook_outcome *out) {
     const hook_call *k = user;
     de_backend_content *c = k->c;
-    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL}, c->alloc, 0,
-                    k->lim.memory_bytes, false};
+    const de_allocator *parent = k->in_worker ? de__hook_worker_heap() : NULL;
+    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL},
+                    parent != NULL ? parent : c->alloc, 0, k->lim.memory_bytes, false};
     mem.a.user = &mem;
     de_backend_content_ctx x = *k->ctx;
     x.alloc = &mem.a;
@@ -1641,42 +1646,253 @@ static const char *hook_fault_name(de__hook_fault f) {
     case DE__HOOK_FAULT_CPU: return "CPU-time limit";
     case DE__HOOK_FAULT_CRASH: return "crash";
     case DE__HOOK_FAULT_SANDBOX: return "sandbox setup failure";
+    case DE__HOOK_FAULT_BUSY: return "busy hook lane";
     default: return "fault";
     }
+}
+
+/* ---------- Hook calls on the tenant's lane (DENG-1030, DBE-R12.AC1) ----------
+ * In PROCESS isolation a call is queued on its tenant's lane (hook_lane.c) and the request is
+ * parked (de__backend_request_defer). When the call ends, the server runs the handler again
+ * from the top; run_hook() then finds the outcome in the resumed wait by the call's fingerprint
+ * (a SHA-256 of the hook and every input) and returns it. The handlers write nothing before their
+ * hooks, so the rerun is safe; a rerun whose inputs changed (another request moved the item on)
+ * has a new fingerprint and simply calls the hook again. A wait keeps the outcomes of the
+ * request's earlier calls, so a handler with two hooks (validate, then publish) runs each once. */
+
+#define HOOK_WAIT_MAGIC    0x44454e4731303330ull /* "DENG1030": tells our wait from others */
+#define HOOK_WAIT_DONE_MAX 4u
+
+typedef struct hook_done {
+    u8 fp[32];
+    hook_run out;
+} hook_done;
+
+typedef struct hook_wait {
+    u64 magic;
+    de_backend_content *c;
+    de__hook_task *task;
+    u8 fp[32];
+    char tenant[TENANT_ID_MAX + 1];
+    char type[TYPE_ID_MAX + 1];
+    u32 done_count;
+    hook_done done[HOOK_WAIT_DONE_MAX];
+} hook_wait;
+
+/* The inputs of one queued call, copied into one block (the request's buffers are gone by the
+ * time the lane runs it): the call, its ctx, then the strings and bytes the ctx points at. */
+typedef struct hook_owned {
+    hook_call k;
+    de_backend_content_ctx ctx;
+    size_t size;
+} hook_owned;
+
+static void hook_log_fault(de_backend_content *c, const char *tenant, const char *type,
+                           const hook_run *out) {
+    if (out->fault >= DE__HOOK_FAULT_CPU)
+        DE_WARN(c->log_cat, "content hook of tenant %s, type %s: stopped by its %s (signal %d)",
+                tenant, type && type[0] ? type : "?", hook_fault_name(out->fault), out->signal);
+}
+
+static void hook_wait_add(hook_wait *w, const u8 fp[32], const hook_run *out) {
+    if (w->done_count == HOOK_WAIT_DONE_MAX) { /* keep the newest */
+        memmove(&w->done[0], &w->done[1], sizeof w->done[0] * (HOOK_WAIT_DONE_MAX - 1));
+        w->done_count--;
+    }
+    memcpy(w->done[w->done_count].fp, fp, 32);
+    w->done[w->done_count].out = *out;
+    w->done_count++;
+}
+
+static bool hook_wait_ready(void *wait, u64 now_ns) {
+    (void)now_ns;
+    hook_wait *w = wait;
+    if (w->task == NULL)
+        return true;
+    hook_run out;
+    if (!de__hook_task_poll(w->task, &out))
+        return false;
+    de__hook_task_release(w->task);
+    w->task = NULL;
+    hook_log_fault(w->c, w->tenant, w->type, &out);
+    hook_wait_add(w, w->fp, &out);
+    return true;
+}
+
+static void hook_wait_release(void *wait) {
+    hook_wait *w = wait;
+    de__hook_task_release(w->task); /* kills the worker of a call nobody waits for */
+    DE_FREE(w->c->alloc, w, sizeof *w);
+}
+
+static const de__backend_wait_ops k_hook_wait_ops = {hook_wait_ready, hook_wait_release};
+
+static void fp_bytes(de__sha256_ctx *s, const void *p, size_t n) {
+    const u64 len = (u64)n;
+    de__sha256_update(s, &len, sizeof len);
+    if (n)
+        de__sha256_update(s, p, n);
+}
+
+static void fp_cstr(de__sha256_ctx *s, const char *p) {
+    fp_bytes(s, p ? p : "", p ? strlen(p) : 0);
+}
+
+static void hook_fingerprint(de_backend_content_hook_fn fn, void *user, bool publish,
+                             const de_backend_content_ctx *x, u8 out[32]) {
+    de__sha256_ctx s;
+    de__sha256_init(&s);
+    fp_bytes(&s, &fn, sizeof fn);
+    fp_bytes(&s, &user, sizeof user);
+    const u8 pb = publish ? 1u : 0u;
+    fp_bytes(&s, &pb, 1);
+    fp_cstr(&s, x->tenant);
+    fp_cstr(&s, x->type);
+    const i64 nums[4] = {x->item_id, x->account_id, x->version, (i64)x->target};
+    fp_bytes(&s, nums, sizeof nums);
+    fp_bytes(&s, x->data.ptr, x->data.len);
+    fp_bytes(&s, x->changelog.ptr, x->changelog.len);
+    fp_bytes(&s, x->text.ptr, x->text.len);
+    fp_bytes(&s, x->metadata.ptr, x->metadata.len);
+    de__sha256_final(&s, out);
+}
+
+static void hook_owned_free(void *user, void *free_user) {
+    de_backend_content *c = free_user;
+    hook_owned *o = user;
+    DE_FREE(c->alloc, o, o->size);
+}
+
+static char *own_bytes(char **at, const void *p, size_t n, bool nul) {
+    char *dst = *at;
+    if (n)
+        memcpy(dst, p, n);
+    if (nul)
+        dst[n] = '\0';
+    *at += n + (nul ? 1 : 0);
+    return dst;
+}
+
+/* Copies the call into one block. NULL when out of memory. */
+static hook_owned *hook_own(de_backend_content *c, const hook_call *k,
+                            const de_backend_content_ctx *x) {
+    const char *tenant = x->tenant ? x->tenant : "";
+    const char *type = x->type ? x->type : "";
+    const size_t tl = strlen(tenant), yl = strlen(type);
+    const size_t size = sizeof(hook_owned) + tl + 1 + yl + 1 + x->data.len + x->changelog.len +
+                        x->text.len + x->metadata.len;
+    hook_owned *o = DE_ALLOC(c->alloc, size, DE_ALIGNOF(hook_owned), c->tag);
+    if (!o)
+        return NULL;
+    memset(o, 0, sizeof *o);
+    o->size = size;
+    o->k = *k;
+    o->k.ctx = &o->ctx;
+    o->k.in_worker = true;
+    o->ctx = *x;
+    char *at = (char *)(o + 1);
+    o->ctx.tenant = own_bytes(&at, tenant, tl, true);
+    o->ctx.type = own_bytes(&at, type, yl, true);
+    o->ctx.data.ptr = own_bytes(&at, x->data.ptr, x->data.len, false);
+    o->ctx.changelog.ptr = own_bytes(&at, x->changelog.ptr, x->changelog.len, false);
+    o->ctx.text.ptr = own_bytes(&at, x->text.ptr, x->text.len, false);
+    o->ctx.metadata.ptr = own_bytes(&at, x->metadata.ptr, x->metadata.len, false);
+    return o;
+}
+
+static void hook_busy(hook_run *out) {
+    memset(out, 0, sizeof *out);
+    out->result = DE_BACKEND_HOOK_ERROR;
+    out->fault = DE__HOOK_FAULT_BUSY;
 }
 
 /* Runs one hook under the tenant's limits (DBE-R25). With no hook, the answer is ALLOW, or
  * the tenant's publish_default when `publish` is set (DBE-R25.AC3). A run past timeout_ms is
  * refused (hook_timeout); so is one that asked for more than memory_bytes. In PROCESS isolation
- * (DENG-1043, DBE-R25.AC2) the hook runs in a sandboxed worker that is killed at the limits. */
-static void run_hook(de_backend_content *c, de_backend_content_hook_fn fn,
-                     const de_backend_content_ctx *ctx, void *user, bool publish, hook_run *out) {
+ * (DENG-1043, DBE-R25.AC2) the hook runs in a sandboxed worker that is killed at the limits, on
+ * the tenant's own lane (DENG-1030, DBE-R12.AC1).
+ * Returns true with `out` filled. Returns false when the call went to the lane and `req` is
+ * parked: the handler frees what it holds and returns; the server runs it again when the call
+ * ends, and this call then returns its outcome. With `req` NULL the call runs here, blocking. */
+static bool run_hook(de_backend_content *c, de_backend_request *req,
+                     de_backend_content_hook_fn fn, const de_backend_content_ctx *ctx, void *user,
+                     bool publish, hook_run *out) {
     memset(out, 0, sizeof *out);
     out->result = DE_BACKEND_HOOK_ALLOW;
     if (!fn && !publish)
-        return;
-    hook_call k = {c, fn, ctx, user, {0}};
+        return true;
+    hook_call k = {c, fn, ctx, user, {0}, false};
     if (hook_limits_of(c, de_str_from_cstr(ctx->tenant), &k.lim) != DE_OK) {
         de_error_clear();
         out->result = DE_BACKEND_HOOK_ERROR;
-        return;
+        return true;
     }
     if (!fn) {
         out->result = k.lim.publish_default;
-        return;
+        return true;
     }
     if (!c->hook_process) {
         hook_body(&k, out);
-        return;
+        return true;
     }
-    const de__hook_job job = {ctx->tenant, k.lim.timeout_ms,
-                              k.lim.cpu_ms ? k.lim.cpu_ms : k.lim.timeout_ms,
-                              k.lim.memory_bytes, hook_body, &k};
-    de__hook_worker_run(&job, out);
-    if (out->fault >= DE__HOOK_FAULT_CPU)
-        DE_WARN(c->log_cat, "content hook of tenant %s, type %s: stopped by its %s (signal %d)",
-                ctx->tenant, ctx->type ? ctx->type : "?", hook_fault_name(out->fault),
-                out->signal);
+    const u32 cpu_ms = k.lim.cpu_ms ? k.lim.cpu_ms : k.lim.timeout_ms;
+    if (!req) {
+        const de__hook_job job = {ctx->tenant, k.lim.timeout_ms, cpu_ms, k.lim.memory_bytes,
+                                  hook_body, &k, NULL, NULL};
+        de__hook_worker_run(&job, out);
+        hook_log_fault(c, ctx->tenant, ctx->type, out);
+        return true;
+    }
+    u8 fp[32];
+    hook_fingerprint(fn, user, publish, ctx, fp);
+    hook_wait *prev = de__backend_request_wait(req);
+    if (prev && prev->magic != HOOK_WAIT_MAGIC)
+        prev = NULL;
+    if (prev) {
+        for (u32 i = 0; i < prev->done_count; ++i) {
+            if (memcmp(prev->done[i].fp, fp, 32) == 0) {
+                *out = prev->done[i].out;
+                return true;
+            }
+        }
+    }
+    if (!c->lanes && de__hook_lanes_create(c->alloc, c->tag, &c->lanes) != DE_OK) {
+        de_error_clear();
+        hook_busy(out);
+        return true;
+    }
+    hook_owned *o = hook_own(c, &k, ctx);
+    if (!o) {
+        hook_busy(out);
+        return true;
+    }
+    const de__hook_job job = {o->ctx.tenant, k.lim.timeout_ms, cpu_ms, k.lim.memory_bytes,
+                              hook_body, &o->k, NULL, NULL};
+    de__hook_task *task = de__hook_lanes_submit(c->lanes, &job, hook_owned_free, c);
+    if (!task) {
+        hook_owned_free(o, c);
+        hook_busy(out);
+        return true;
+    }
+    hook_wait *w = DE_ALLOC(c->alloc, sizeof *w, DE_ALIGNOF(hook_wait), c->tag);
+    if (!w) {
+        de__hook_task_release(task);
+        hook_busy(out);
+        return true;
+    }
+    memset(w, 0, sizeof *w);
+    w->magic = HOOK_WAIT_MAGIC;
+    w->c = c;
+    w->task = task;
+    memcpy(w->fp, fp, sizeof fp);
+    snprintf(w->tenant, sizeof w->tenant, "%s", ctx->tenant ? ctx->tenant : "");
+    snprintf(w->type, sizeof w->type, "%s", ctx->type ? ctx->type : "");
+    if (prev) {
+        w->done_count = prev->done_count;
+        memcpy(w->done, prev->done, sizeof w->done);
+    }
+    de__backend_request_defer(req, &k_hook_wait_ops, w, c);
+    return false;
 }
 
 /* Answers a refused hook: 503 for an error, else `status` `code` with {"reasons":[...]}. */
@@ -1696,6 +1912,12 @@ static void fail_hook(de_backend_content *c, de_backend_response *resp, const ho
     }
     if (h->fault == DE__HOOK_FAULT_CRASH) {
         fail(resp, 503, "hook_failed", "the game's content hook crashed");
+        return;
+    }
+    if (h->fault == DE__HOOK_FAULT_BUSY) {
+        /* The tenant's own hook calls fill its lane (DENG-1030): try again soon. */
+        fail(resp, 503, "hook_busy", "the game's content hooks are busy; try again");
+        de_backend_response_header(resp, "Retry-After", "1");
         return;
     }
     if (h->result == DE_BACKEND_HOOK_ERROR) {
@@ -1722,9 +1944,11 @@ static void fail_hook(de_backend_content *c, de_backend_response *resp, const ho
 
 /* ---------- Shared with profiles (DENG-950, DBE-R3) ---------- */
 
-bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn fn, void *user,
-                             const char *tenant, i64 account, de_str text,
-                             de_backend_response *resp, const char *code, const char *msg) {
+bool de__content_filter_text(de_backend_content *c, de_backend_request *req,
+                             de_backend_content_hook_fn fn, void *user, const char *tenant,
+                             i64 account, de_str text, de_backend_response *resp, const char *code,
+                             const char *msg, bool *deferred) {
+    *deferred = false;
     if (!fn)
         return true;
     de_backend_content_ctx x;
@@ -1735,7 +1959,10 @@ bool de__content_filter_text(de_backend_content *c, de_backend_content_hook_fn f
     x.text = text;
     x.metadata = DE_STR("{}");
     hook_run h;
-    run_hook(c, fn, &x, user, false, &h);
+    if (!run_hook(c, req, fn, &x, user, false, &h)) {
+        *deferred = true;
+        return false;
+    }
     if (h.result == DE_BACKEND_HOOK_ALLOW)
         return true;
     fail_hook(c, resp, &h, 422, code, msg);
@@ -2567,7 +2794,10 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
     x.data = (de_str){(const char *)data, size};
     x.changelog = changelog;
     hook_run h;
-    run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
+    if (!run_hook(rc.c, req, t->d.validate, &x, t->d.user, false, &h)) {
+        DE_FREE(rc.c->alloc, data, cap); /* parked: the handler runs again (DENG-1030) */
+        return;
+    }
     if (h.result != DE_BACKEND_HOOK_ALLOW) {
         DE_FREE(rc.c->alloc, data, cap);
         fail_hook(rc.c, resp, &h, 422, "invalid_content",
@@ -2960,7 +3190,10 @@ static void h_upload_complete(de_backend_request *req, de_backend_response *resp
     x.data = (de_str){(const char *)data, cap};
     x.changelog = changelog;
     hook_run h;
-    run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
+    if (!run_hook(rc.c, req, t->d.validate, &x, t->d.user, false, &h)) {
+        DE_FREE(rc.c->alloc, data, cap); /* parked: the handler runs again (DENG-1030) */
+        return;
+    }
     if (h.result != DE_BACKEND_HOOK_ALLOW) {
         DE_FREE(rc.c->alloc, data, cap);
         if (h.result == DE_BACKEND_HOOK_DENY && h.fault == DE__HOOK_FAULT_NONE &&
@@ -3222,14 +3455,20 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
         x.changelog = de_backend_stmt_column_text(st, 1);
         x.target = target;
         hook_run h;
-        run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
+        if (!run_hook(rc.c, req, t->d.validate, &x, t->d.user, false, &h)) {
+            de_backend_stmt_finalize(st); /* parked: the handler runs again (DENG-1030) */
+            return;
+        }
         if (h.result != DE_BACKEND_HOOK_ALLOW) {
             de_backend_stmt_finalize(st);
             fail_hook(rc.c, resp, &h, 422, "invalid_content",
                       "the content type's validator refused it");
             return;
         }
-        run_hook(rc.c, t->d.publish, &x, t->d.user, true, &h);
+        if (!run_hook(rc.c, req, t->d.publish, &x, t->d.user, true, &h)) {
+            de_backend_stmt_finalize(st);
+            return;
+        }
         if (h.result == DE_BACKEND_HOOK_DENY || h.result == DE_BACKEND_HOOK_ERROR) {
             de_backend_stmt_finalize(st);
             /* The deny reasons go back in the error details (DBE-R6.AC3). */
@@ -3332,7 +3571,8 @@ static void h_rate_put(de_backend_request *req, de_backend_response *resp, void 
     x.version = it.listed;
     hook_run h;
     if (pol.rating == RATE_HOOK) {
-        run_hook(rc.c, t->d.rate_eligible, &x, t->d.user, false, &h);
+        if (!run_hook(rc.c, req, t->d.rate_eligible, &x, t->d.user, false, &h))
+            return; /* parked: the handler runs again (DENG-1030) */
         if (h.result != DE_BACKEND_HOOK_ALLOW && h.result != DE_BACKEND_HOOK_REVIEW) {
             fail_hook(rc.c, resp, &h, 403, "not_eligible", "you cannot rate this item yet");
             return;
@@ -3340,7 +3580,8 @@ static void h_rate_put(de_backend_request *req, de_backend_response *resp, void 
     }
     if (review.len) {
         x.text = review;
-        run_hook(rc.c, t->d.text_filter, &x, t->d.user, false, &h);
+        if (!run_hook(rc.c, req, t->d.text_filter, &x, t->d.user, false, &h))
+            return;
         if (h.result != DE_BACKEND_HOOK_ALLOW) {
             fail_hook(rc.c, resp, &h, 422, "review_rejected", "the review text was refused");
             return;
@@ -4321,5 +4562,8 @@ void de_backend_content_destroy(de_backend_content *c) {
     if (!c)
         return;
     de__auth_set_ban_check(c->auth, NULL, NULL);
+    /* Requests parked on a hook call answer now; then the lanes kill their workers and end. */
+    de__backend_server_cancel_waits(c->srv, c, "hook_failed", "the content service stopped");
+    de__hook_lanes_destroy(c->lanes);
     DE_FREE(c->alloc, c, sizeof *c);
 }

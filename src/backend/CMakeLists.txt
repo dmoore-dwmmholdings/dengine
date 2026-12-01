@@ -11,6 +11,11 @@
 # The Apple JWKS and Steam Web API fetches run on auth worker threads (de_thread, at most 4);
 # a request that needs one is parked by server.c and run again when the fetch ends (DENG-1005).
 #
+# Hook isolation (DENG-1043, DENG-1030): hook_worker.c runs each content hook call in a forked,
+# sandboxed worker process (POSIX), and hook_lane.c gives each tenant its own lane thread that
+# runs that tenant's calls one at a time (DBE-R12.AC1, DBE-R25). Content requests wait for their
+# call parked (DENG-1005).
+#
 # Rate limits (DENG-940, DBE-R35): ratelimit.c keeps token buckets per IP, account and tenant
 # for each route class and refuses with 429 before the auth hook or the body run.
 #
@@ -127,6 +132,7 @@ de_add_module(
         admin.c
         content.c
         hook_worker.c
+        hook_lane.c
         play_common.h
         lobby.c
         leaderboard.c

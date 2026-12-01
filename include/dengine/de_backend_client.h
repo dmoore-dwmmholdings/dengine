@@ -48,6 +48,7 @@ struct de_task_system; /* de_task.h */
     X(FORBIDDEN, "forbidden") \
     X(HASH_MISMATCH, "hash_mismatch") \
     X(HEADERS_TOO_LARGE, "headers_too_large") \
+    X(HOOK_BUSY, "hook_busy") \
     X(HOOK_FAILED, "hook_failed") \
     X(HOOK_MEMORY_LIMIT, "hook_memory_limit") \
     X(HOOK_TIMEOUT, "hook_timeout") \
