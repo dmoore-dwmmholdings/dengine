@@ -314,6 +314,9 @@ de_result de_backend_server_create(const de_backend_server_desc *desc, de_backen
     L.body_timeout_ms = limit_or(L.body_timeout_ms, 30000);
     L.idle_timeout_ms = limit_or(L.idle_timeout_ms, 60000);
     L.max_connections = limit_or(L.max_connections, 256);
+    L.max_json_string_bytes = limit_or(L.max_json_string_bytes, DE_BACKEND_JSON_STRING_DEFAULT);
+    L.max_json_array_len = limit_or(L.max_json_array_len, DE_BACKEND_JSON_ARRAY_DEFAULT);
+    L.max_json_members = limit_or(L.max_json_members, DE_BACKEND_JSON_MEMBERS_DEFAULT);
     if (L.max_header_bytes < 64)
         L.max_header_bytes = 64;
     srv->limits = L;
@@ -1120,8 +1123,11 @@ de_result de_backend_request_json(de_backend_request *req, de_backend_response *
     }
     de_backend_json_error err = {0, NULL};
     de_backend_json *root = NULL;
+    const de_backend_limits *L = &req->srv->limits;
+    const de__json_limits caps = {L->max_json_string_bytes, L->max_json_array_len,
+                                  L->max_json_members, true};
     const de_result r =
-        de__json_parse(&req->arena, req->body, req->srv->limits.max_json_depth, &root, &err);
+        de__json_parse_capped(&req->arena, req->body, L->max_json_depth, &caps, &root, &err);
     if (r != DE_OK) {
         if (r == DE_ERR_OUT_OF_MEMORY)
             de_error_clear();

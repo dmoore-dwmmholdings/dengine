@@ -92,8 +92,6 @@ static size_t utf8_encode(u32 cp, char *out) {
 
 /* ---------- Parser ---------- */
 
-/* ---------- Parser ---------- */
-
 typedef struct jparser {
     const char *p;
     size_t n;
@@ -104,6 +102,7 @@ typedef struct jparser {
     size_t err_pos;
     const char *reason; /* first failure */
     bool oom;
+    de__json_limits lim; /* zero fields = no cap */
 } jparser;
 
 static bool jfail(jparser *jp, const char *reason) {
@@ -161,23 +160,44 @@ static bool read_hex4(jparser *jp, u32 *out) {
 /* At the opening quote. Decodes into the arena. */
 static bool parse_string(jparser *jp, const char **out, size_t *out_len) {
     jp->pos++; /* '"' */
-    /* First pass: find the end and the decoded length bound (decoded <= raw). */
+    /* First pass: find the end, and the decoded length so the string cap (DBE-R30) is checked
+     * before allocating. The buffer is still sized by the raw span (decoded <= raw); the decoder
+     * below re-checks the cap, so a wrong count can only refuse, never overrun. A "\uXXXX" counts
+     * its UTF-8 length; a surrogate half counts 2, so a valid pair counts 4. Malformed escapes
+     * count 1 per byte and fail in the second pass. */
     size_t end = jp->pos;
+    size_t decoded = 0;
     while (end < jp->n && jp->p[end] != '"') {
+        if (jp->p[end] == '\\' && end + 1 < jp->n && jp->p[end + 1] == 'u' && jp->n - end >= 6 &&
+            hexval(jp->p[end + 2]) >= 0 && hexval(jp->p[end + 3]) >= 0 &&
+            hexval(jp->p[end + 4]) >= 0 && hexval(jp->p[end + 5]) >= 0) {
+            const u32 cp = ((u32)hexval(jp->p[end + 2]) << 12) |
+                           ((u32)hexval(jp->p[end + 3]) << 8) |
+                           ((u32)hexval(jp->p[end + 4]) << 4) | (u32)hexval(jp->p[end + 5]);
+            const bool half = cp >= 0xD800u && cp <= 0xDFFFu;
+            decoded += cp < 0x80u ? 1u : (cp < 0x800u || half) ? 2u : 3u;
+            end += 6;
+            continue;
+        }
         if (jp->p[end] == '\\')
             end++;
         end++;
+        decoded++;
     }
     if (end >= jp->n) {
         jp->pos = jp->n;
         return jfail(jp, "unterminated_string");
     }
+    if (jp->lim.max_string && decoded > jp->lim.max_string)
+        return jfail(jp, "string_too_long");
     char *buf = (char *)jalloc(jp, (end - jp->pos) + 1, 1);
     if (!buf)
         return jfail(jp, "out_of_memory");
     size_t o = 0;
     while (jp->pos < jp->n) {
         const unsigned char c = (unsigned char)jp->p[jp->pos];
+        if (jp->lim.max_string && o > jp->lim.max_string)
+            return jfail(jp, "string_too_long");
         if (c == '"') {
             jp->pos++;
             buf[o] = 0;
@@ -219,6 +239,11 @@ static bool parse_string(jparser *jp, const char **out, size_t *out_len) {
                         return jfail(jp, "lone_surrogate");
                     cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
                 }
+                /* A decoded NUL would cut the string short for every C-string consumer (keys
+                 * looked up by const char *, SQLite text, logs), so untrusted input may refuse it
+                 * (DENG-1025). The offset points just after the escape. */
+                if (cp == 0 && jp->lim.reject_nul)
+                    return jfail(jp, "nul_in_string");
                 /* "\uXXXX" is 6 raw bytes, its UTF-8 at most 3; a pair is 12 raw, 4 UTF-8. */
                 o += utf8_encode(cp, buf + o);
                 break;
@@ -335,11 +360,15 @@ static bool parse_container(jparser *jp, de_json *out, u32 depth, bool object) {
         jp->pos++;
         return true;
     }
+    const u32 cap = object ? jp->lim.max_members : jp->lim.max_array;
     for (;;) {
+        skip_ws(jp);
+        /* The element cap (DBE-R30) is checked before the node for the next element exists. */
+        if (cap && count >= cap)
+            return jfail(jp, object ? "too_many_members" : "too_many_elements");
         jnode *nd = (jnode *)jalloc(jp, sizeof(jnode), DE_ALIGNOF(jnode));
         if (!nd)
             return jfail(jp, "out_of_memory");
-        skip_ws(jp);
         if (object) {
             if (jp->pos >= jp->n || jp->p[jp->pos] != '"')
                 return jfail(jp, "expected_key");
@@ -456,11 +485,20 @@ static void set_error(de_json_error *err, de_str text, size_t off, const char *r
 
 de_result de__json_parse_with(de__json_push_fn push, void *user, de_str text, u32 max_depth,
                               de_json **out, de_json_error *err) {
+    return de__json_parse_limited(push, user, text, max_depth, NULL, out, err);
+}
+
+de_result de__json_parse_limited(de__json_push_fn push, void *user, de_str text, u32 max_depth,
+                                 const de__json_limits *limits, de_json **out,
+                                 de_json_error *err) {
     de_json_error local;
     if (!err)
         err = &local;
     memset(err, 0, sizeof *err);
-    jparser jp = {text.ptr ? text.ptr : "", text.len, 0, max_depth, push, user, 0, NULL, false};
+    jparser jp = {text.ptr ? text.ptr : "", text.len, 0, max_depth, push, user, 0, NULL, false,
+                  {0, 0, 0, false}};
+    if (limits)
+        jp.lim = *limits;
     de_json *root = (de_json *)jalloc(&jp, sizeof *root, DE_ALIGNOF(de_json));
     bool ok = root != NULL;
     if (!ok)

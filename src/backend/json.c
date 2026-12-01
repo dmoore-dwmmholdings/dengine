@@ -4,7 +4,8 @@
  * this file keeps the backend's public names (de_backend_json_*, de_backend_jw_*) as thin
  * wrappers, and parses request bodies into the request arena. Same rules as before: strict
  * RFC 8259, UTF-8 and surrogate checks, no duplicate keys, an explicit depth limit; a parse error
- * fills de_backend_json_error and never sets the thread error context. */
+ * fills de_backend_json_error and never sets the thread error context. Untrusted text also gets
+ * per-value caps and "\u0000" refused (DENG-1025, DBE-R30); de_backend_json_parse does not. */
 #include "backend/backend_internal.h"
 
 #include <string.h>
@@ -26,11 +27,23 @@ static void *barena_push(void *user, size_t size, size_t align) {
     return de__barena_push((de__barena *)user, size, align);
 }
 
+const de__json_limits de__backend_json_limits_default = {
+    DE_BACKEND_JSON_STRING_DEFAULT, DE_BACKEND_JSON_ARRAY_DEFAULT, DE_BACKEND_JSON_MEMBERS_DEFAULT,
+    true};
+
 de_result de__json_parse(de__barena *arena, de_str text, u32 max_depth, de_backend_json **out,
                          de_backend_json_error *err) {
+    return de__json_parse_capped(arena, text, max_depth, NULL, out, err);
+}
+
+de_result de__json_parse_capped(de__barena *arena, de_str text, u32 max_depth,
+                                const de__json_limits *limits, de_backend_json **out,
+                                de_backend_json_error *err) {
     de_json_error e;
     de_json *root = NULL;
-    const de_result r = de__json_parse_with(barena_push, arena, text, max_depth, &root, &e);
+    const de_result r = de__json_parse_limited(barena_push, arena, text, max_depth,
+                                               limits ? limits : &de__backend_json_limits_default,
+                                               &root, &e);
     if (err) {
         err->offset = e.offset;
         err->reason = e.reason;
@@ -66,7 +79,10 @@ de_result de_backend_json_parse(const de_allocator *allocator, de_str text, u32 
     memset(doc, 0, sizeof *doc);
     doc->alloc = a;
     de__barena_init(&doc->arena, a, 0, tag);
-    const de_result r = de__json_parse(&doc->arena, text, max_depth, &doc->root, err);
+    /* Trusted text (stored rows, configuration): no per-value caps, "\u0000" allowed. */
+    static const de__json_limits k_none = {0, 0, 0, false};
+    const de_result r =
+        de__json_parse_capped(&doc->arena, text, max_depth, &k_none, &doc->root, err);
     if (r != DE_OK) {
         de_backend_json_doc_destroy(doc);
         return r;

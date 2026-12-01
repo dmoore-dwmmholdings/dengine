@@ -273,7 +273,10 @@ static void check_output(de_str out) {
             de__barena_init(&a, de_heap_allocator(), 0, de__backend_tag());
             de_backend_json *root = NULL;
             de_backend_json_error err;
-            check(de__json_parse(&a, (de_str){p + head_len, body_len}, 64, &root, &err) == DE_OK,
+            /* A response may echo request bytes, "\u0000" included: parse it without caps. */
+            static const de__json_limits k_none = {0, 0, 0, false};
+            check(de__json_parse_capped(&a, (de_str){p + head_len, body_len}, 64, &k_none, &root,
+                                        &err) == DE_OK,
                   "a response body is not JSON");
             de__barena_reset(&a);
         }
