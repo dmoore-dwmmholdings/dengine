@@ -123,6 +123,50 @@ TEST(audio_sources, resident_loop_points_are_sample_accurate) {
     EXPECT_TRUE(de_audio_playing(a, v));
     de_audio_destroy(a);
 }
+/* DENG-1222: the editor preview's own loop region and start frame override the asset's. */
+TEST(audio_sources, resident_region_overrides_loop_points_and_start) {
+    de_audio *a = test_audio_manual(4, 0);
+    de__sound_asset *asset = source_pcm(DE__DSND_PCM_F32, 1, 10);
+    asset->view.flags = DE__DSND_LOOP;
+    asset->view.loop_start = 6;
+    asset->view.loop_end = 9;
+    const de__sound_region region = {.start = 1, .loop_start = 2, .loop_end = 5};
+    de__audio_source *source = NULL;
+    ASSERT_EQ(de__source_resident_region(a, asset, &region, &source), DE_OK);
+    de__sound_asset_release(asset);
+    de_play_desc d = {0};
+    d.loop = true;
+    de_voice v = de__voice_play_source(a, source, &d);
+    f32 out[512];
+    de__audio_null_pump(a, 256, out);
+    for (u32 i = 0; i < 256; ++i) {
+        u32 frame = i < 4 ? 1 + i : 2 + (i - 4) % 3;
+        EXPECT_FLOAT_EQ(out[2 * i], frame * 100 / 32768.0f * 0.70710678118f, 1e-7);
+    }
+    EXPECT_TRUE(de_audio_playing(a, v));
+    de_audio_destroy(a);
+}
+TEST(audio_sources, resident_region_out_of_range_keeps_the_asset_loop) {
+    de_audio *a = test_audio_manual(4, 0);
+    de__sound_asset *asset = source_pcm(DE__DSND_PCM_F32, 1, 10);
+    asset->view.flags = DE__DSND_LOOP;
+    asset->view.loop_start = 3;
+    asset->view.loop_end = 7;
+    const de__sound_region region = {.start = 0, .loop_start = 4, .loop_end = 11};
+    de__audio_source *source = NULL;
+    ASSERT_EQ(de__source_resident_region(a, asset, &region, &source), DE_OK);
+    de__sound_asset_release(asset);
+    de_play_desc d = {0};
+    d.loop = true;
+    (void)de__voice_play_source(a, source, &d);
+    f32 out[512];
+    de__audio_null_pump(a, 256, out);
+    for (u32 i = 0; i < 256; ++i) {
+        u32 frame = i < 7 ? i : 3 + (i - 7) % 4;
+        EXPECT_FLOAT_EQ(out[2 * i], frame * 100 / 32768.0f * 0.70710678118f, 1e-7);
+    }
+    de_audio_destroy(a);
+}
 TEST(audio_sources, manifest_sound_cooks_loads_and_plays) {
     source_mount();
     u64 n;

@@ -4,6 +4,7 @@ typedef struct resident_source {
     de_audio *audio;
     de__sound_asset *asset;
     u64 frame, cached_block;
+    u64 loop_start, loop_end; /* the looped region (DENG-1222: a preview may override it) */
     bool cache_valid;
     f32 decoded[1017 * 8];
 } resident_source;
@@ -41,12 +42,12 @@ static u32 read(de__audio_source *base, f32 *out, u32 frames, u32 channels) {
     const de__sound_view *v = &s->asset->view;
     u32 n = 0;
     bool loop = de_atomic_load_u32(&base->loop_enabled, DE_ATOMIC_RELAXED) != 0;
-    u64 end = loop && (v->flags & DE__DSND_LOOP) ? v->loop_end : v->frames;
+    u64 end = loop ? s->loop_end : v->frames;
     while (n < frames) {
         if (s->frame >= end) {
             if (!loop)
                 break;
-            s->frame = (v->flags & DE__DSND_LOOP) ? v->loop_start : 0;
+            s->frame = s->loop_start;
         }
         for (u32 c = 0; c < channels; ++c)
             out[(size_t)n * channels + c] = sample(s, s->frame, c);
@@ -69,7 +70,8 @@ static void close(de__audio_source *base) {
     DE_FREE(a, s, sizeof *s);
 }
 static const de__audio_source_vtbl vt = {read, seek, close};
-de_result de__source_resident(de_audio *a, de__sound_asset *asset, de__audio_source **out) {
+de_result de__source_resident_region(de_audio *a, de__sound_asset *asset,
+                                    const de__sound_region *region, de__audio_source **out) {
     resident_source *s = DE_ALLOC(&a->alloc, sizeof *s, DE_ALIGNOF(resident_source), DE_MEM_AUDIO);
     if (!s)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "resident sound source");
@@ -80,10 +82,13 @@ de_result de__source_resident(de_audio *a, de__sound_asset *asset, de__audio_sou
     s->base.length_frames = asset->view.frames;
     s->base.flags = DE__SOURCE_SEEKABLE | DE__SOURCE_LOOP_AWARE;
     de_atomic_init_u32(&s->base.loop_enabled, 0);
-    de_atomic_init_u32(&s->base.loop_enabled, 0);
     s->audio = a;
     s->asset = asset;
+    de__sound_region_resolve(&asset->view, region, &s->loop_start, &s->loop_end, &s->frame);
     de__sound_asset_ref(asset);
     *out = &s->base;
     return DE_OK;
+}
+de_result de__source_resident(de_audio *a, de__sound_asset *asset, de__audio_source **out) {
+    return de__source_resident_region(a, asset, NULL, out);
 }

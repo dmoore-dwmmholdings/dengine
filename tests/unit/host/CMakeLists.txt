@@ -839,3 +839,18 @@ de_add_test(NAME app_args SOURCES test_app_args.c LIBS de_host)
 if(TARGET test_app_args)
     target_include_directories(test_app_args PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-1222: audio.preview / audio.previewStop (DIDE protocol 1.39) on the hand-pumped null audio
+# backend, with a sound cooked in-process (Debug and Dev only: they link the cooker).
+if(NOT DE_IS_SHIPPING AND DE_BUILD_TOOLS AND DE_HAS_AUDIO AND TARGET de_audio
+        AND TARGET de_tp_dide_protocol)
+    de_add_test(NAME editor_audio SOURCES test_editor_audio.c
+        LIBS de_host de_audio de_tp_dide_protocol LABELS unit host CONFIGURATIONS Debug Dev)
+    target_include_directories(test_editor_audio PRIVATE "${DE_ROOT_DIR}/src")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/editor-audio-tmp")
+    target_compile_definitions(test_editor_audio PRIVATE
+        DE_EDITOR_AUDIO_TMP="${CMAKE_CURRENT_BINARY_DIR}/editor-audio-tmp")
+    if(WIN32)
+        target_compile_definitions(test_editor_audio PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()

@@ -17,8 +17,34 @@ void de__sound_asset_ref(de__sound_asset *s);
 void de__sound_asset_release(de__sound_asset *s);
 de_result de__sound_asset_create(const de_allocator *a, const void *bytes, u64 size,
                                  const char *cache_dir, de__sound_asset **out);
+/* DENG-1222: an optional loop region and start frame for a sound source (audio.preview). A NULL
+ * region, or loop_end 0, keeps the asset's own loop points (or the whole sound). The caller
+ * validated it against the sound: loop_start < loop_end <= frames, start <= frames. */
+typedef struct de__sound_region {
+    u64 start;
+    u64 loop_start, loop_end;
+} de__sound_region;
+/* The looped region and start frame a source plays for `region` (NULL: the asset's). */
+static inline void de__sound_region_resolve(const de__sound_view *v, const de__sound_region *r,
+                                            u64 *loop_start, u64 *loop_end, u64 *start) {
+    const bool own = (v->flags & DE__DSND_LOOP) != 0;
+    *loop_start = own ? v->loop_start : 0;
+    *loop_end = own ? v->loop_end : v->frames;
+    *start = 0;
+    if (r == NULL)
+        return;
+    if (r->loop_end != 0 && r->loop_start < r->loop_end && r->loop_end <= v->frames) {
+        *loop_start = r->loop_start;
+        *loop_end = r->loop_end;
+    }
+    *start = r->start <= v->frames ? r->start : v->frames;
+}
 de_result de__source_resident(de_audio *a, de__sound_asset *asset, de__audio_source **out);
 de_result de__source_stream(de_audio *a, de__sound_asset *asset, de__audio_source **out);
+de_result de__source_resident_region(de_audio *a, de__sound_asset *asset,
+                                    const de__sound_region *region, de__audio_source **out);
+de_result de__source_stream_region(de_audio *a, de__sound_asset *asset,
+                                  const de__sound_region *region, de__audio_source **out);
 void de__stream_service(de_audio *a);
 void de__stream_shutdown(de_audio *a);
 void de__stream_test_starve(de_audio *a, bool starve);

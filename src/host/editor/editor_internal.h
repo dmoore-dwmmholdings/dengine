@@ -408,6 +408,10 @@ void de__ed_nav_shutdown(de__editor *ed);
 /* DENG-831: world.streaming (the ten stream.* methods and the topics stream.cells and
  * stream.proxy; protocol 1.26), on an editor-owned world partition (editor_stream.c). */
 void de__ed_stream_register(de__editor *ed);
+#if DE_HAS_AUDIO
+/** DENG-1222: audio.preview (DIDE 1.39). Offered only when the game created a mixer. */
+void de__ed_audio_register(de__editor *ed);
+#endif
 void de__ed_stream_shutdown(de__editor *ed);
 bool de__ed_input_unsubscribe(u32 id);
 /* The sample input monitor subscription `id` would send now (one-frame phases it holds are
