@@ -434,7 +434,7 @@ static bool raise(de_ui *ui, de_entity panel) {
         return false;
     if (s->stack == a->panel_stack && s->stack)
         return true;
-    if (a->panel_stack >= UINT32_MAX - 1) /* the top value is the popup band */
+    if (a->panel_stack >= UINT32_MAX - 2) /* the top two values are the overlay and popup bands */
         return true; /* 4 billion raises: keep the last order rather than wrap */
     s->stack = ++a->panel_stack;
     return true;
@@ -443,8 +443,41 @@ bool de_ui__panel_raise_at(de_ui *ui, de_entity e) {
     de_entity panel = panel_of(ui, e);
     return panel.bits && raise(ui, panel);
 }
+bool de_ui__overlay_root(const de_ui *ui, de_entity root) {
+    const de_ui_advanced *a = ui->advanced;
+    if (!a || !a->overlay_state.id)
+        return false;
+    const de_ui_overlay_state *s = de_entity_get_const(ui->world, root, a->overlay_state);
+    return s && s->above;
+}
+bool de_ui_overlay_root_set(de_ui *ui, de_entity root, bool above) {
+    if (!ui || !ui->world || !ui->advanced || !ui->advanced->overlay_state.id ||
+        !de_entity_alive(ui->world, root) || !de_entity_has(ui->world, root, ui->ids.node) ||
+        de_entity_parent(ui->world, root).bits)
+        return false;
+    de_ui_advanced *a = ui->advanced;
+    if (!above) {
+        if (de_entity_has(ui->world, root, a->overlay_state))
+            de_entity_remove(ui->world, root, a->overlay_state);
+        return true;
+    }
+    if (!de_entity_has(ui->world, root, a->overlay_state) &&
+        !de_entity_add(ui->world, root, a->overlay_state))
+        return false;
+    de_ui_overlay_state *s = de_entity_get(ui->world, root, a->overlay_state);
+    if (!s)
+        return false;
+    s->above = true;
+    return true;
+}
+bool de_ui_overlay_root_get(const de_ui *ui, de_entity root) {
+    return ui && ui->world && ui->advanced && de_entity_alive(ui->world, root) &&
+           de_ui__overlay_root(ui, root);
+}
 u32 de_ui__panel_layer(const de_ui *ui, de_entity root) {
     const de_ui_advanced *a = ui->advanced;
+    if (de_ui__overlay_root(ui, root))
+        return UINT32_MAX - 1; /* above every raised panel, below the popup band */
     if (!a || !a->panel_state.id)
         return 0;
     const de_ui_panel_state *s = de_entity_get_const(ui->world, root, a->panel_state);

@@ -235,6 +235,12 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
     r->build.count = r->build.root_count = r->node_count = 0;
     r->stats.truncated = 0;
     de_component panel = de_component_find(ui->world, "DeUiWorldPanel");
+    /* An overlay root (DENG-1229) also puts popups in the top band, as a raised panel does. */
+    bool overlays = false;
+    if (ui->advanced && ui->advanced->overlay_state.id)
+        for (u32 i = 0; i < ui->record_count && !overlays; ++i)
+            overlays = ui->records[i].alive && de_ui__find(ui, ui->records[i].parent) == DE_UI_NONE_INDEX &&
+                       de_ui__overlay_root(ui, ui->records[i].entity);
     for (u32 root = 0; root < ui->record_count; ++root) {
         de_ui_record *record = &ui->records[root];
         if (!record->alive || de_ui__find(ui, record->parent) != DE_UI_NONE_INDEX)
@@ -246,7 +252,7 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
         /* Raised panels form a band above normal roots; popups, menus, modals and tooltips (nodes
          * with DeUiPopup, and what is under them) form a band above that. Without a raised panel
          * every layer is 0 and the order is the plain root order. */
-        const bool raised = ui->advanced && ui->advanced->panel_stack;
+        const bool raised = (ui->advanced && ui->advanced->panel_stack) || overlays;
         const u32 root_layer = de_ui__panel_layer(ui, record->entity);
         u32 index = root;
         for (;;) {

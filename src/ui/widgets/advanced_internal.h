@@ -23,6 +23,9 @@ typedef struct de_ui_scroll_state {
     i32 dragging;
     f32 drag_start, offset_start;
 } de_ui_scroll_state;
+typedef struct de_ui_overlay_state { /* DENG-1229: present = the root draws above floating panels */
+    bool above;
+} de_ui_overlay_state;
 typedef struct de_ui_popup_state {
     de_entity popup;
     bool open;
@@ -168,7 +171,7 @@ typedef struct de_ui_advanced {
     de_component node_graph, graph_state, graph_label;
     de_component form_field, field_state, field_mark, context_menu, menu_state;
     de_component sheet, sheet_state, autocomplete, complete_state, form_part;
-    de_component floating_panel, panel_state, panel_part;
+    de_component floating_panel, panel_state, panel_part, overlay_state;
     u32 *graph_scratch; /* Edit index arrays for every canvas; grown with ui->alloc. */
     u32 graph_scratch_capacity;
     de_action_map grid_map;
@@ -281,6 +284,8 @@ void de_ui__panel_release_map(de_ui *ui);
 bool de_ui__panel_raise_at(de_ui *ui, de_entity e);
 /* Draw layer of root `root`: its raise order when it is a raised floating panel, else 0. */
 u32 de_ui__panel_layer(const de_ui *ui, de_entity root);
+/* True when `root` was put above floating panels with de_ui_overlay_root_set() (DENG-1229). */
+bool de_ui__overlay_root(const de_ui *ui, de_entity root);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {
