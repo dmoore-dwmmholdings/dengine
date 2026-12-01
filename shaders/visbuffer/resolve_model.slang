@@ -155,6 +155,23 @@ public float4 de_resolve_sample(DeGpuMaterial m, uint s, VertexAttribs v, Textur
     return de_material_sample(lod, v, t, set, fallback);
 }
 
+/// DENG-1182: the texture-streaming feedback de_resolve_sample would record for slot `s` of `m`,
+/// without the sample: for an input the thin G-buffer does not keep (lighting rebuilds it from
+/// the material record), so the resolve drops the sample but keeps the mips the streamer sees.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_resolve_feedback(DeGpuMaterial m, uint s, VertexAttribs v, TextureLodInfo lod)
+{
+    uint set;
+    uint t = de_resolve_texture(m, s, set);
+    if (!lod.record || t == DE_BINDLESS_INVALID ||
+        (m.textures[s >> 2][s & 3] & DE_GPU_MATERIAL_TEXTURE_POINT) != 0)
+        return;
+    uint i = set != 0u ? 1u : 0u;
+    de_feedback_record(lod.feedback, lod.feedback_capacity, t, lod.dx[i], lod.dy[i]);
+}
+
 /// The vertex data of resolve point `r` seen from `eye`; `time` is the view's frame time.
 #if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
 [ForceInline]

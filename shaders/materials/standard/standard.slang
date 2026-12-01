@@ -80,13 +80,16 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
         return material;
     }
 
-    // DENG-1162: on Metal the resolve kernel (DE_VIS_RESOLVE_INLINE) inlines this and the
-    // material helpers it calls; as calls, the by-value DeGpuMaterial and SurfaceData went
-    // through thread memory and doubled vis.resolve. Other targets and the math are unchanged.
+    // The glTF inputs; resolve_gbuffer and resolve_thin_gbuffer add the layers, with `v` and
+    // `lod` as this leaves them (a sprite's frame UV and footprint). DENG-1162: on Metal the
+    // resolve kernel (DE_VIS_RESOLVE_INLINE) inlines this and the material helpers it calls; as
+    // calls, the by-value DeGpuMaterial and SurfaceData went through thread memory and doubled
+    // vis.resolve. Other targets and the math are unchanged.
 #if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
     [ForceInline]
 #endif
-    public static SurfaceData resolve_gbuffer(Params m, VertexAttribs v, TextureLodInfo lod)
+    public static SurfaceData resolve_base(Params m, inout VertexAttribs v,
+                                           inout TextureLodInfo lod)
     {
         if (m.model == DE_GPU_MATERIAL_MODEL_SPRITE) {
             v.uv[0] = de_sprite_uv(m,v.uv[0]);
@@ -144,6 +147,17 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
             s.features |= DE_MATERIAL_FEATURE_SUBSURFACE;
         if (m.clearcoat.x > 0.0)
             s.features |= DE_MATERIAL_FEATURE_CLEARCOAT;
+        return s;
+    }
+
+    /// The glTF inputs of resolve_gbuffer, then each layer's (each sets or clears its feature
+    /// bit): the full surface (RT, path tracing, forward).
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
+    public static SurfaceData resolve_gbuffer(Params m, VertexAttribs v, TextureLodInfo lod)
+    {
+        SurfaceData s = resolve_base(m, v, lod);
         // DENG-300: the layers' inputs (each sets or clears its feature bit).
         if ((FEATURES & DE_MATERIAL_FEATURE_IRIDESCENCE) != 0u)
             de_iridescence_resolve(s, m, v, lod);
@@ -153,6 +167,32 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
             de_sheen_resolve(s, m, v, lod); // insertion point S
         if ((FEATURES & DE_MATERIAL_FEATURE_CLEARCOAT) != 0u)
             de_clearcoat_resolve(s, m, v, lod); // insertion point C
+        if (HAS_TRANSMISSION || HAS_DIFFUSE_TRANSMISSION)
+            de_transmission_resolve(s, m, v, lod); // insertion point T
+        // insertion point SSS
+        return s;
+    }
+
+    /// DENG-1182: what the vis resolve's thin G-buffer (de_surface_to_gb) keeps of
+    /// resolve_gbuffer: the glTF inputs, the CLEARCOAT flag and transmission as there, and of
+    /// the sheen, anisotropy and iridescence only the texture feedback. Deferred lighting rebuilds
+    /// the layers from the material record (layers_from_material), so their samples, the
+    /// clearcoat normal's TBN and normalize were dead work. The G-buffer and the feedback are
+    /// bit-identical to resolve_gbuffer's; the other SurfaceData layer fields are not set.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
+    public static SurfaceData resolve_thin_gbuffer(Params m, VertexAttribs v, TextureLodInfo lod)
+    {
+        SurfaceData s = resolve_base(m, v, lod);
+        if ((FEATURES & DE_MATERIAL_FEATURE_IRIDESCENCE) != 0u)
+            de_iridescence_resolve_feedback(m, v, lod);
+        if ((FEATURES & DE_MATERIAL_FEATURE_ANISOTROPY) != 0u)
+            de_anisotropy_resolve_feedback(m, v, lod);
+        if ((FEATURES & DE_MATERIAL_FEATURE_SHEEN) != 0u)
+            de_sheen_resolve_feedback(m, v, lod); // insertion point S
+        if ((FEATURES & DE_MATERIAL_FEATURE_CLEARCOAT) != 0u)
+            de_clearcoat_resolve_flag(s, m, v, lod); // insertion point C
         if (HAS_TRANSMISSION || HAS_DIFFUSE_TRANSMISSION)
             de_transmission_resolve(s, m, v, lod); // insertion point T
         // insertion point SSS
@@ -391,3 +431,41 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
 
 /// The Standard model with every lobe.
 public typealias StandardModel = StandardModelT<DE_STANDARD_FEATURES_ALL>;
+
+/// DENG-1182: StandardModelT<FEATURES> for the vis resolve kernels (resolve_standard.slang),
+/// whose output is the thin G-buffer: resolve_gbuffer is StandardModelT.resolve_thin_gbuffer
+/// (the same G-buffer and feedback without the dead layer work); the BSDF is StandardModelT's.
+public struct StandardGbufferModelT<let FEATURES : uint> : IMaterialModel
+{
+    public typealias Params = DeGpuMaterial;
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
+    public static Params load_params(DeGpuMaterial material)
+    {
+        return material;
+    }
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
+    public static SurfaceData resolve_gbuffer(Params m, VertexAttribs v, TextureLodInfo lod)
+    {
+        return StandardModelT<FEATURES>.resolve_thin_gbuffer(m, v, lod);
+    }
+    public static float3 evaluate(SurfaceData s, float3 wo, float3 wi)
+    {
+        return StandardModelT<FEATURES>.evaluate(s, wo, wi);
+    }
+    public static BsdfSample sample(SurfaceData s, float3 wo, float3 u)
+    {
+        return StandardModelT<FEATURES>.sample(s, wo, u);
+    }
+    public static float pdf(SurfaceData s, float3 wo, float3 wi)
+    {
+        return StandardModelT<FEATURES>.pdf(s, wo, wi);
+    }
+    public static uint lobes(SurfaceData s)
+    {
+        return StandardModelT<FEATURES>.lobes(s);
+    }
+};

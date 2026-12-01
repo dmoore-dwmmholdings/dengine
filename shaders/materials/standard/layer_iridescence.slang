@@ -49,3 +49,16 @@ public void de_iridescence_resolve(inout SurfaceData s, DeGpuMaterial m, VertexA
     else
         s.features &= ~DE_MATERIAL_FEATURE_IRIDESCENCE;
 }
+
+/// DENG-1182: de_iridescence_resolve for the thin G-buffer (the vis resolve), which keeps none of
+/// the iridescence (lighting takes it from the material record): only the texture feedback.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_iridescence_resolve_feedback(DeGpuMaterial m, VertexAttribs v, TextureLodInfo lod)
+{
+    if (!(saturate(m.iridescence.x) > 0.0))
+        return;
+    de_resolve_feedback(m, DE_STD_TEX_IRIDESCENCE, v, lod);
+    de_resolve_feedback(m, DE_STD_TEX_IRIDESCENCE_THICKNESS, v, lod);
+}

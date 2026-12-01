@@ -7,8 +7,8 @@
 //                        (resolve.c clears it as a render target first: DENG-305)
 //   cs_feedback_clear    64 threads per group: the feedback buffer to DE_FEEDBACK_NONE, the
 //                        processed-tile counters to 0
-//   cs_resolve_standard  de_resolve_tiles<StandardModel> (resolve_model.slang, the model in
-//                        materials/standard/standard.slang; DENG-299): one
+//   cs_resolve_standard  de_resolve_tiles<StandardGbufferModelT<all> > (resolve_model.slang; the
+//                        model in materials/standard/standard.slang; DENG-299): one
 //                        64-thread group per tile of a model's tile list, for every model with no
 //                        kernel of its own (Standard, and the built-in ids not implemented yet)
 //   cs_resolve_unlit     de_resolve_tiles<UnlitModel> (materials/unlit/unlit.slang; DENG-301),
@@ -21,6 +21,10 @@
 //                        cs_resolve_standard: all), and
 //                        the resolve pass runs each model's tiles with the smallest one that covers
 //                        the features of the model's materials this frame
+//
+//   DENG-1182: the layered kernels resolve through StandardGbufferModelT, which writes the same
+//   thin G-buffer and texture feedback as StandardModelT without the layer samples the G-buffer
+//   does not keep (deferred lighting takes the layers from the material record).
 //
 // A game's material model (de_material_model_register) brings its own cs_resolve_model, the same
 // generic kernel specialised for its type. The kernel, the ResolveParams push constants and the
@@ -69,7 +73,7 @@ void cs_feedback_clear(uint3 id : SV_DispatchThreadID, uniform ResolveParams pc)
 void cs_resolve_standard(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                          uniform ResolveParams pc)
 {
-    de_resolve_tiles<StandardModel>(group, thread.x, pc);
+    de_resolve_tiles<StandardGbufferModelT<DE_STANDARD_FEATURES_ALL> >(group, thread.x, pc);
 }
 
 [shader("compute")]
@@ -94,7 +98,7 @@ void cs_resolve_standard_base(uint3 group : SV_GroupID, uint3 thread : SV_GroupT
 void cs_resolve_standard_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                    uniform ResolveParams pc)
 {
-    de_resolve_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT> >(group, thread.x, pc);
+    de_resolve_tiles<StandardGbufferModelT<DE_MATERIAL_FEATURE_CLEARCOAT> >(group, thread.x, pc);
 }
 
 [shader("compute")]
@@ -102,6 +106,7 @@ void cs_resolve_standard_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_G
 void cs_resolve_standard_sheen_clearcoat(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                          uniform ResolveParams pc)
 {
-    de_resolve_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN> >(
+    de_resolve_tiles<
+        StandardGbufferModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN> >(
         group, thread.x, pc);
 }

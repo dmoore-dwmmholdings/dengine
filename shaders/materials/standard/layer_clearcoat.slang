@@ -77,6 +77,30 @@ public void de_clearcoat_resolve(inout SurfaceData s, DeGpuMaterial m, VertexAtt
     s.clearcoat_normal = n;
 }
 
+/// DENG-1182: de_clearcoat_resolve for the thin G-buffer (the vis resolve), which keeps only the
+/// CLEARCOAT flag: the flag as de_clearcoat_resolve sets it (factor x clearcoat texture > 0) and
+/// the texture feedback of the clearcoat roughness and normal samples, without the samples, the
+/// coat's TBN and normalize (deferred lighting takes the coat from the material record and the
+/// shading normal: layers_from_material).
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_clearcoat_resolve_flag(inout SurfaceData s, DeGpuMaterial m, VertexAttribs v,
+                                      TextureLodInfo lod)
+{
+    float4 white = float4(1.0, 1.0, 1.0, 1.0);
+    float c = saturate(m.clearcoat.x) * de_resolve_sample(m, DE_STD_TEX_CLEARCOAT, v, lod, white).r;
+    de_resolve_feedback(m, DE_STD_TEX_CLEARCOAT_ROUGHNESS, v, lod);
+    if (!(c > 0.0))
+    {
+        s.features &= ~DE_MATERIAL_FEATURE_CLEARCOAT;
+        return;
+    }
+    s.features |= DE_MATERIAL_FEATURE_CLEARCOAT;
+    if (v.has_tangent)
+        de_resolve_feedback(m, DE_STD_TEX_CLEARCOAT_NORMAL, v, lod);
+}
+
 /// What evaluate, sample and pdf share for the coat of one surface and view direction.
 public struct ClearcoatLayer
 {

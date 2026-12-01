@@ -76,3 +76,15 @@ public float3 de_anisotropy_bent_normal(float3 n, float3 t, float3 b, float3 v, 
     a *= a;
     return normalize(lerp(bent, n, a));
 }
+
+/// DENG-1182: de_anisotropy_resolve for the thin G-buffer (the vis resolve), which keeps none of
+/// the anisotropy (lighting takes it from the material record): only the texture feedback.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_anisotropy_resolve_feedback(DeGpuMaterial m, VertexAttribs v, TextureLodInfo lod)
+{
+    if (!(saturate(m.extra.w) > 0.0))
+        return;
+    de_resolve_feedback(m, DE_STD_TEX_ANISOTROPY, v, lod);
+}
