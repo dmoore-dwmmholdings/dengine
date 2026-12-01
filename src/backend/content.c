@@ -3791,6 +3791,111 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
         respond_state(resp, 200, target, v, 0);
 }
 
+/* POST items/{id}/withdraw (DENG-1253): the owner, or an admin of the tenant, pulls an item out
+ * of pending_review. It becomes private, its open listing review entry is resolved "withdrawn"
+ * and the action is audited with the owner; an admin's withdraw also notifies the owner. Open
+ * player reports stay open: a withdraw must not clear reports against the owner's own item.
+ * Moderators without admin are refused, as is every other player. 200 the item; 409
+ * not_pending_review in any other state (so a repeated withdraw is 409, not a no-op). */
+static void h_withdraw(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    if (!start(user, req, resp, &rc) || !load_item(&rc, req, resp, &it))
+        return;
+    const bool owner = is_owner(&rc, &it);
+    if (!owner) {
+        bool admin = false;
+        if (de_backend_tenancy_has_role(rc.c->tc, rc.tenant_c, rc.caller, DE_BACKEND_ROLE_ADMIN,
+                                        &admin) != DE_OK) {
+            fail_db(rc.c, resp, false);
+            return;
+        }
+        if (!admin) {
+            fail(resp, 403, "not_owner", "only the item's owner can withdraw it");
+            return;
+        }
+    }
+    if (it.state != DE_BACKEND_LISTING_PENDING_REVIEW) {
+        fail(resp, 409, "not_pending_review", "only an item in review can be withdrawn");
+        return;
+    }
+    const de_str reason =
+        owner ? DE_STR("withdrawn by the owner") : DE_STR("withdrawn by an admin");
+    const i64 now = now_s(rc.c);
+    if (de_backend_db_begin(rc.c->db) != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    /* The state guard makes a concurrent approve or takedown win cleanly: no row, 409. */
+    const arg a_item[] = {AI(it.id), AI(DE_BACKEND_LISTING_PRIVATE), AI(now),
+                          AI(DE_BACKEND_LISTING_PENDING_REVIEW)};
+    bool ok = tq(rc.c->db,
+                 "UPDATE content_item SET state = ?3, prev_state = 0, updated_at = ?4"
+                 " WHERE tenant = ?1 AND id = ?2 AND state = ?5",
+                 rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+    if (ok && de_backend_db_changes(rc.c->db) != 1) {
+        (void)de_backend_db_rollback(rc.c->db);
+        fail(resp, 409, "not_pending_review", "only an item in review can be withdrawn");
+        return;
+    }
+    const arg a_q[] = {AI(it.id), AI(rc.caller), AI(now)};
+    ok = ok && tq(rc.c->db,
+                  "UPDATE moderation_queue SET status = 'resolved', resolution = 'withdrawn',"
+                  " resolved_by = ?3, resolved_at = ?4"
+                  " WHERE tenant = ?1 AND item_id = ?2 AND kind = 'listing' AND status = 'open'",
+                  rc.tenant, a_q, 3, NULL, NULL) == DE_OK;
+    ok = ok && (owner || notice(rc.c, rc.tenant, it.owner, it.id, "withdrawn", reason) == DE_OK);
+    ok = ok && mod_audit_owner(rc.c, rc.tenant, rc.caller, "withdraw", "item", it.id, it.owner,
+                               reason) == DE_OK;
+    ok = ok && de_backend_db_commit(rc.c->db) == DE_OK;
+    if (!ok) {
+        fail_db(rc.c, resp, true);
+        return;
+    }
+    respond_item(&rc, resp, 200, it.id);
+}
+
+/* POST items/{id}/share-code/rotate (DENG-1254): the owner replaces the item's share code with a
+ * new random one (SHARE_BYTES from the CSPRNG, base64url). The old code stops resolving at once;
+ * the state does not change. Owner only, in any state (a new code only narrows access); audited
+ * with the owner, never with either code. 200 the item, which carries the new "share_code". */
+static void h_share_rotate(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    if (!start(user, req, resp, &rc) || !load_item(&rc, req, resp, &it))
+        return;
+    if (!is_owner(&rc, &it)) {
+        fail(resp, 403, "not_owner", "only the item's owner can change its share code");
+        return;
+    }
+    u8 raw[SHARE_BYTES];
+    char share[32];
+    do {
+        if (de__backend_random(raw, sizeof raw) != DE_OK) {
+            fail_db(rc.c, resp, false);
+            return;
+        }
+        share[de__b64url_encode(raw, sizeof raw, share)] = '\0';
+    } while (strcmp(share, it.share) == 0);
+    if (de_backend_db_begin(rc.c->db) != DE_OK) {
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    const arg args[] = {AI(it.id), AC(share), AI(now_s(rc.c))};
+    const bool ok =
+        tq(rc.c->db,
+           "UPDATE content_item SET share_code = ?3, updated_at = ?4 WHERE tenant = ?1 AND id = ?2",
+           rc.tenant, args, 3, NULL, NULL) == DE_OK &&
+        mod_audit_owner(rc.c, rc.tenant, rc.caller, "rotate_share_code", "item", it.id, it.owner,
+                        DE_STR("share code rotated by the owner")) == DE_OK &&
+        de_backend_db_commit(rc.c->db) == DE_OK;
+    if (!ok) {
+        fail_db(rc.c, resp, true);
+        return;
+    }
+    respond_item(&rc, resp, 200, it.id);
+}
+
 /* ---------- Ratings and reports ---------- */
 
 static void h_rate_put(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -4918,6 +5023,8 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         {DE_BACKEND_GET, "items/{id}/versions", h_versions, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "items/{id}/versions/{v}", h_version, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "items/{id}/publish", h_publish, 0, DE_BACKEND_CLASS_API},
+        {DE_BACKEND_POST, "items/{id}/withdraw", h_withdraw, 0, DE_BACKEND_CLASS_API},
+        {DE_BACKEND_POST, "items/{id}/share-code/rotate", h_share_rotate, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_PUT, "items/{id}/rating", h_rate_put, SMALL_BODY, DE_BACKEND_CLASS_API},
         {DE_BACKEND_DELETE, "items/{id}/rating", h_rate_delete, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "items/{id}/ratings", h_ratings, 0, DE_BACKEND_CLASS_API},

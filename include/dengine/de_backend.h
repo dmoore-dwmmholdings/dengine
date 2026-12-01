@@ -1609,6 +1609,16 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *                                       "version"?}  200 {"state","version"} or 202 pending_review;
  *                                       422 publish_denied / invalid_content {"reasons":[...]},
  *                                       422 state_not_allowed, 409 taken_down
+ *   POST  items/{id}/withdraw           owner or tenant admin (not a moderator alone): no body;
+ *                                       pending_review -> private, the open listing review entry
+ *                                       resolved "withdrawn" (player reports stay open), audited
+ *                                       "withdraw"; an admin's withdraw sends the owner a
+ *                                       "withdrawn" notice. 200 the item; 403 not_owner,
+ *                                       409 not_pending_review in any other state (DENG-1253)
+ *   POST  items/{id}/share-code/rotate  owner only: no body; a new random share code, the old one
+ *                                       stops resolving at once, the state is unchanged, audited
+ *                                       "rotate_share_code". 200 the item with the new
+ *                                       "share_code"; 403 not_owner (DENG-1254)
  *   PUT   items/{id}/rating             {"stars":1..5,"review"?}  one per account per item
  *   DELETE items/{id}/rating            204
  *   GET   items/{id}/ratings            {"average","count","ratings":[...]}
