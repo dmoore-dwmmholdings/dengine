@@ -79,6 +79,10 @@ static void reflect(de_ui *ui) {
                                           F(DeUiModalSheet, dismissible, DE_FK_BOOL),
                                           F(DeUiModalSheet, scrim, DE_FK_VEC4)};
     static const de_field_info complete[] = {F(DeUiAutocomplete, max_visible, DE_FK_U32)};
+    static const de_field_info floating[] = {F(DeUiFloatingPanel, title_bar, DE_FK_ENTITY),
+                                             F(DeUiFloatingPanel, snap_distance, DE_FK_F32),
+                                             F(DeUiFloatingPanel, key_step, DE_FK_F32),
+                                             F(DeUiFloatingPanel, collapsed, DE_FK_BOOL)};
     static const de_field_info focus[] = {
         F(DeUiFocusable, tab_index, DE_FK_I32), F(DeUiFocusable, up, DE_FK_ENTITY),
         F(DeUiFocusable, down, DE_FK_ENTITY), F(DeUiFocusable, left, DE_FK_ENTITY),
@@ -109,6 +113,9 @@ static void reflect(de_ui *ui) {
     REG(autocomplete, DeUiAutocomplete, complete, true);
     RUN(complete_state, de_ui_complete_state);
     RUN(form_part, de_ui_form_part);
+    REG(floating_panel, DeUiFloatingPanel, floating, true);
+    RUN(panel_state, de_ui_panel_state);
+    RUN(panel_part, de_ui_panel_part);
     RUN(color_state, de_ui_color_state);
     RUN(color_part, de_ui_color_part);
     RUN(editor, de_ui_editor);
@@ -178,7 +185,7 @@ static void collect(const de_query_chunk *c, void *user) {
                                      a->color_picker, a->data_grid, a->node_graph,
                                      a->form_field, a->field_state, a->context_menu,
                                      a->menu_state, a->sheet, a->sheet_state, a->autocomplete,
-                                     a->complete_state};
+                                     a->complete_state, a->floating_panel};
     bool found = false;
     for (u32 i = 0; i < sizeof relevant / sizeof relevant[0]; ++i)
         if (relevant[i].id && de_entity_has(a->ui->world, c->entities[0], relevant[i])) {
@@ -226,6 +233,8 @@ static void prepare(de_system_ctx *ctx) {
             de_ui__sheet_prepare(ui, e);
         if (de_entity_has(ui->world, e, a->complete_state))
             de_ui__complete_prepare(ui, e);
+        if (de_entity_has(ui->world, e, a->floating_panel))
+            de_ui__panel_prepare(ui, e);
     }
     const de_ui_event *event;
     while ((event = de_event_next(ui->world, &a->events))) {
@@ -265,6 +274,7 @@ static void input_frame(de_system_ctx *ctx) {
             de_ui__menu_frame(ui, e);
     }
     de_ui__grid_release_map(ui);
+    de_ui__panel_frame(ui);
     if (ui->desc.input && !a->ui->widgets->table.request_focus &&
         de_key_pressed(ui->desc.input, DE_KEY_ESCAPE))
         for (u32 i = 0; i < a->count; ++i)
@@ -274,7 +284,7 @@ static void input_frame(de_system_ctx *ctx) {
 /* One drag hook serves every draggable advanced widget: each returns false for a foreign entity. */
 static bool pointer_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase) {
     return de_ui__color_drag(ui, e, position, phase) || de_ui__grid_drag(ui, e, position, phase) ||
-           de_ui__graph_drag(ui, e, position, phase);
+           de_ui__graph_drag(ui, e, position, phase) || de_ui__panel_drag(ui, e, position, phase);
 }
 static void draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em, void *user) {
     de_ui_advanced *a = user;
@@ -358,6 +368,7 @@ void de_ui__advanced_detach(de_ui *ui) {
     if (a->grid_map_owner.bits && ui->desc.input)
         de_action_map_pop(ui->desc.input, a->grid_map);
     a->grid_map_owner = (de_entity){0};
+    de_ui__panel_release_map(ui);
     if (ui->desc.input)
         de_text_input_stop(ui->desc.input);
 }
@@ -414,6 +425,24 @@ void de_ui__advanced_attach(de_ui *ui) {
             }
         }
         de_action_map_set_flags(ui->desc.input, a->grid_map, DE_INPUT_CONTEXT_BLOCKS_LOWER);
+        /* "ui.panel" (DENG-1153): while a floating panel's title bar has focus, the arrows move
+         * the panel and Return or Space collapses it, instead of moving focus or submitting. */
+        a->panel_map = de_action_map_find(ui->desc.input, "ui.panel");
+        if (!a->panel_map.id) {
+            a->panel_map = de_action_map_create(ui->desc.input, "ui.panel");
+            static const de_key keys[] = {DE_KEY_LEFT, DE_KEY_RIGHT,  DE_KEY_UP,
+                                          DE_KEY_DOWN, DE_KEY_RETURN, DE_KEY_SPACE};
+            for (u32 i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+                de_binding b = {
+                    .source = DE_BIND_KEY, .code = keys[i], .composite_slot = DE_COMPOSITE_NONE};
+                de_action_add(ui->desc.input, a->panel_map,
+                              &(de_action_desc){.name = de_key_name(keys[i]),
+                                                .type = DE_ACTION_BUTTON,
+                                                .bindings = &b,
+                                                .binding_count = 1});
+            }
+        }
+        de_action_map_set_flags(ui->desc.input, a->panel_map, DE_INPUT_CONTEXT_BLOCKS_LOWER);
     }
     a->events = de_event_reader_create(ui->world, ui->event);
     de_ui_widget_table *t = de_ui__widget_table(ui);

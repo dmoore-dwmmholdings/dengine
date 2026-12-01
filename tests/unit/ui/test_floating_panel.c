@@ -1,0 +1,368 @@
+/* DENG-1153: DeUiFloatingPanel drag, safe-area clamp, edge docking, collapse, keyboard and
+ * saved-rect restore. All driven by synthetic input (headless). */
+#include "nav_test_util.h"
+#include "ui/widgets/advanced_internal.h"
+
+#define PANEL_W 200.f
+#define PANEL_H 150.f
+#define TITLE_H 24.f
+
+typedef struct panel_parts {
+    de_entity panel, title, body;
+} panel_parts;
+static panel_parts make_panel(nav_fx *f) {
+    de_ui *ui = f->base.ui;
+    panel_parts p = {0};
+    p.panel = ui_node(&f->base, DE_ENTITY_NULL);
+    p.title = ui_node(&f->base, p.panel);
+    p.body = ui_node(&f->base, p.panel);
+    DeUiNode *n = ui_node_edit(&f->base, p.panel);
+    n->direction = DE_UI_COLUMN;
+    n->width = (de_ui_len){DE_UI_PX, PANEL_W};
+    n->height = (de_ui_len){DE_UI_PX, PANEL_H};
+    n = ui_node_edit(&f->base, p.title);
+    n->width = (de_ui_len){DE_UI_PX, PANEL_W};
+    n->height = (de_ui_len){DE_UI_PX, TITLE_H};
+    n->shrink = 0;
+    n = ui_node_edit(&f->base, p.body);
+    n->width = (de_ui_len){DE_UI_PX, PANEL_W};
+    n->height = (de_ui_len){DE_UI_PX, PANEL_H - TITLE_H};
+    n->shrink = 0;
+    DeUiFloatingPanel *fp = de_entity_add(f->base.world, p.panel, ui->advanced->floating_panel);
+    fp->title_bar = p.title;
+    nav_frame(f);
+    nav_frame(f);
+    return p;
+}
+static void rect_is(de_vec4 r, de_vec4 want) {
+    expect_rect(r, want.x, want.y, want.z, want.w);
+}
+static void settle(nav_fx *f) {
+    for (u32 i = 0; i < 3; ++i)
+        nav_frame(f);
+}
+static void mouse_button(nav_fx *f, de_vec2 p, bool down) {
+    de__input_event event = input_test_event(DE_RAW_MOUSE_BUTTON);
+    event.mouse_button.button = (u8)DE_MOUSE_LEFT;
+    event.mouse_button.down = down;
+    event.mouse_button.x = p.x;
+    event.mouse_button.y = p.y;
+    event.mouse_button.clicks = 1;
+    de__input_inject(f->input, &event);
+    nav_frame(f);
+}
+/* A mouse drag from `from` to `to` in three moves. */
+static void drag(nav_fx *f, de_vec2 from, de_vec2 to) {
+    input_test_mouse_move(f->input, from.x, from.y, 0, 0);
+    nav_frame(f);
+    mouse_button(f, from, true);
+    for (u32 i = 1; i <= 3; ++i) {
+        f32 t = (f32)i / 3;
+        de_vec2 p = {from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t};
+        input_test_mouse_move(f->input, p.x, p.y, 0, 0);
+        nav_frame(f);
+    }
+    mouse_button(f, to, false);
+    settle(f);
+}
+static de_vec2 top_left(nav_fx *f, de_entity e) {
+    de_vec4 r = ui_rect(&f->base, e);
+    return (de_vec2){r.x, r.y};
+}
+/* Drag the title bar so that the panel's top-left corner moves to `to`. */
+static void drag_to(nav_fx *f, panel_parts *p, de_vec2 to) {
+    de_vec2 at = top_left(f, p->panel);
+    de_vec2 grab = {at.x + 20, at.y + 10};
+    drag(f, grab, (de_vec2){to.x + 20, to.y + 10});
+}
+typedef struct panel_events {
+    u32 rects, clicks;
+    f32 value;
+} panel_events;
+static panel_events drain(nav_fx *f, de_entity panel) {
+    panel_events s = {0};
+    const de_ui_event *e;
+    while ((e = de_event_next(f->base.world, &f->events))) {
+        if (e->kind == DE_UI_EV_PANEL_RECT && e->target.bits == panel.bits)
+            ++s.rects, s.value = e->value;
+        if (e->kind == DE_UI_EV_CLICK)
+            ++s.clicks;
+    }
+    return s;
+}
+static de_ui_panel_rect get(nav_fx *f, de_entity panel) {
+    de_ui_panel_rect r = {0};
+    EXPECT_TRUE(de_ui_floating_panel_get(f->base.ui, panel, &r));
+    return r;
+}
+static void place(nav_fx *f, de_entity panel, f32 x, f32 y, u32 dock) {
+    de_ui_panel_rect r = {.rect = {x, y, 0, 0}, .dock = dock};
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, panel, &r));
+    settle(f);
+}
+
+TEST_F(ui_floating_panel, starts_at_safe_origin_and_owns_its_anchor, nav_fx) {
+    panel_parts p = make_panel(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){0, 0, PANEL_W, PANEL_H});
+    EXPECT_TRUE(de_entity_has(f->base.world, p.panel, f->base.ui->ids.anchor));
+    EXPECT_TRUE(de_entity_has(f->base.world, p.title, f->base.ui->focus->focusable));
+    de_ui_panel_rect r = get(f, p.panel);
+    EXPECT_FLOAT_EQ(r.rect.z, PANEL_W / 600.f, 1e-4f);
+    EXPECT_FLOAT_EQ(r.rect.w, PANEL_H / 400.f, 1e-4f);
+    EXPECT_FALSE(r.collapsed);
+    de_entity bare = ui_node(&f->base, DE_ENTITY_NULL);
+    EXPECT_FALSE(de_ui_floating_panel_get(f->base.ui, bare, &r));
+    EXPECT_FALSE(de_ui_floating_panel_set(f->base.ui, bare, &r));
+    EXPECT_FALSE(de_ui_floating_panel_get(f->base.ui, p.panel, NULL));
+    de_ui_panel_rect bad = {.rect = {NAN, 0, 0, 0}};
+    EXPECT_FALSE(de_ui_floating_panel_set(f->base.ui, p.panel, &bad));
+}
+
+TEST_F(ui_floating_panel, mouse_drag_moves_panel_and_sends_one_rect_event, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, PANEL_W, PANEL_H});
+    (void)drain(f, p.panel);
+    drag(f, (de_vec2){160, 110}, (de_vec2){260, 160});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){250, 150, PANEL_W, PANEL_H});
+    panel_events ev = drain(f, p.panel);
+    EXPECT_EQ(ev.rects, 1u);
+    EXPECT_EQ(ev.clicks, 0u);
+    EXPECT_FLOAT_EQ(ev.value, 0.f, 1e-6f);
+    de_ui_panel_rect r = get(f, p.panel);
+    EXPECT_FLOAT_EQ(r.rect.x, 250.f / 600.f, 1e-4f);
+    EXPECT_FLOAT_EQ(r.rect.y, 150.f / 400.f, 1e-4f);
+    EXPECT_EQ(r.dock, 0u);
+    /* A press on the body does not drag. */
+    drag(f, (de_vec2){300, 250}, (de_vec2){200, 200});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){250, 150, PANEL_W, PANEL_H});
+    EXPECT_EQ(drain(f, p.panel).rects, 0u);
+    /* A click without a move is not a drag. */
+    drag(f, (de_vec2){260, 160}, (de_vec2){261, 161});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){250, 150, PANEL_W, PANEL_H});
+    EXPECT_EQ(drain(f, p.panel).rects, 0u);
+}
+
+TEST_F(ui_floating_panel, drag_clamps_to_the_safe_area, nav_fx) {
+    de_ui_set_viewport(f->base.ui, 600, 400,
+                       (de_window_insets){.left = 30, .top = 20, .right = 40, .bottom = 10});
+    panel_parts p = make_panel(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){30, 20, PANEL_W, PANEL_H});
+    place(f, p.panel, .3f, .3f, 0);
+    drag_to(f, &p, (de_vec2){900, 900});
+    /* Safe area 30,20 530x370: the panel stops at its bottom-right corner. */
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){360, 240, PANEL_W, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)(DE_UI_DOCK_RIGHT | DE_UI_DOCK_BOTTOM));
+    drag_to(f, &p, (de_vec2){-300, -300});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){30, 20, PANEL_W, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)(DE_UI_DOCK_LEFT | DE_UI_DOCK_TOP));
+}
+
+TEST_F(ui_floating_panel, snaps_to_each_edge_within_snap_distance, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .3f, .3f, 0);
+    struct {
+        de_vec2 to, want;
+        u32 dock;
+    } cases[] = {
+        {{10, 120}, {0, 120}, DE_UI_DOCK_LEFT},
+        {{390, 120}, {400, 120}, DE_UI_DOCK_RIGHT},
+        {{150, 8}, {150, 0}, DE_UI_DOCK_TOP},
+        {{150, 245}, {150, 250}, DE_UI_DOCK_BOTTOM},
+        {{392, 6}, {400, 0}, DE_UI_DOCK_RIGHT | DE_UI_DOCK_TOP},
+        {{150, 120}, {150, 120}, DE_UI_DOCK_NONE},
+        {{30, 120}, {30, 120}, DE_UI_DOCK_NONE}, /* outside the 16 px snap */
+    };
+    for (u32 i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        drag_to(f, &p, cases[i].to);
+        rect_is(ui_rect(&f->base, p.panel),
+                    (de_vec4){cases[i].want.x, cases[i].want.y, PANEL_W, PANEL_H});
+        EXPECT_EQ(get(f, p.panel).dock, cases[i].dock);
+        panel_events ev = drain(f, p.panel);
+        EXPECT_EQ(ev.rects, 1u);
+        EXPECT_FLOAT_EQ(ev.value, (f32)cases[i].dock, 1e-6f);
+    }
+    /* A larger snap distance, and no snapping. */
+    DeUiFloatingPanel *fp = de_entity_get(f->base.world, p.panel, f->base.ui->advanced->floating_panel);
+    fp->snap_distance = 40;
+    drag_to(f, &p, (de_vec2){150, 120});
+    drag_to(f, &p, (de_vec2){30, 120});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_LEFT);
+    fp = de_entity_get(f->base.world, p.panel, f->base.ui->advanced->floating_panel);
+    fp->snap_distance = -1;
+    drag_to(f, &p, (de_vec2){150, 120});
+    drag_to(f, &p, (de_vec2){5, 120});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){5, 120, PANEL_W, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, 0u);
+}
+
+TEST_F(ui_floating_panel, docked_edge_stays_attached_on_resize_and_orientation, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .3f, .3f, 0);
+    drag_to(f, &p, (de_vec2){395, 120});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){400, 120, PANEL_W, PANEL_H});
+    /* Landscape to portrait, with a notch inset. */
+    de_ui_set_viewport(f->base.ui, 400, 600, (de_window_insets){.top = 30, .right = 10});
+    settle(f);
+    de_vec4 r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.x + r.z, 390.f, .5f);
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_RIGHT);
+    /* y keeps its fraction of the safe area: 120/400 of 570, below the 30 px inset. */
+    EXPECT_FLOAT_EQ(r.y, 30.f + 570.f * .3f, 1.f);
+}
+
+TEST_F(ui_floating_panel, collapse_hides_body_and_restores_height, nav_fx) {
+    de_ui_advanced *a = f->base.ui->advanced;
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, DE_UI_DOCK_BOTTOM);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 250, PANEL_W, PANEL_H});
+    DeUiFloatingPanel *fp = de_entity_get(f->base.world, p.panel, a->floating_panel);
+    fp->collapsed = true;
+    settle(f);
+    EXPECT_EQ(ui_node_edit(&f->base, p.body)->display, DE_UI_NONE);
+    EXPECT_EQ(ui_node_edit(&f->base, p.title)->display, DE_UI_FLEX);
+    /* Bottom-docked: the title bar stays on the bottom edge. */
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 400 - TITLE_H, PANEL_W, TITLE_H});
+    EXPECT_TRUE(get(f, p.panel).collapsed);
+    fp = de_entity_get(f->base.world, p.panel, a->floating_panel);
+    fp->collapsed = false;
+    settle(f);
+    EXPECT_EQ(ui_node_edit(&f->base, p.body)->display, DE_UI_FLEX);
+    EXPECT_FALSE(de_entity_has(f->base.world, p.body, a->panel_part));
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 250, PANEL_W, PANEL_H});
+    /* A child that was already hidden stays hidden. */
+    ui_node_edit(&f->base, p.body)->display = DE_UI_NONE;
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel,
+                                         &(de_ui_panel_rect){.rect = {.25f, .25f, 0, 0}, .collapsed = true}));
+    settle(f);
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel,
+                                         &(de_ui_panel_rect){.rect = {.25f, .25f, 0, 0}}));
+    settle(f);
+    EXPECT_EQ(ui_node_edit(&f->base, p.body)->display, DE_UI_NONE);
+}
+
+TEST_F(ui_floating_panel, keyboard_moves_docks_and_toggles_collapse, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    de_ui_set_focus(f->base.ui, p.title);
+    nav_frame(f);
+    ASSERT_EQ(de_ui_focused(f->base.ui).bits, p.title.bits);
+    (void)drain(f, p.panel);
+    nav_key(f, DE_KEY_RIGHT);
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){166, 100, PANEL_W, PANEL_H});
+    nav_key(f, DE_KEY_DOWN);
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){166, 116, PANEL_W, PANEL_H});
+    EXPECT_EQ(drain(f, p.panel).rects, 2u);
+    /* Focus stays on the title bar: the arrows did not navigate. */
+    EXPECT_EQ(de_ui_focused(f->base.ui).bits, p.title.bits);
+    for (u32 i = 0; i < 12; ++i)
+        nav_key(f, DE_KEY_LEFT);
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){0, 116, PANEL_W, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_LEFT);
+    nav_key(f, DE_KEY_RIGHT); /* a key press leaves the edge */
+    settle(f);
+    EXPECT_EQ(get(f, p.panel).dock, 0u);
+    (void)drain(f, p.panel);
+    nav_key(f, DE_KEY_RETURN);
+    settle(f);
+    EXPECT_TRUE(get(f, p.panel).collapsed);
+    panel_events ev = drain(f, p.panel);
+    EXPECT_EQ(ev.rects, 1u);
+    EXPECT_FLOAT_EQ(ev.value, 16.f, 1e-6f);
+    nav_key(f, DE_KEY_SPACE);
+    settle(f);
+    EXPECT_FALSE(get(f, p.panel).collapsed);
+    /* Focus leaves the title bar: the "ui.panel" map comes off. */
+    de_ui_set_focus(f->base.ui, DE_ENTITY_NULL);
+    nav_frame(f);
+    EXPECT_EQ(f->base.ui->advanced->panel_map_owner.bits, 0u);
+}
+
+TEST_F(ui_floating_panel, injected_touch_and_pen_drag, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    (void)drain(f, p.panel);
+    de_ui *ui = f->base.ui;
+    de_ui_pointer_input in = {.kind = DE_UI_POINTER_TOUCH, .phase = DE_UI_POINTER_DOWN,
+                              .position = {160, 110}};
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    in.phase = DE_UI_POINTER_MOVE;
+    in.position = (de_vec2){200, 140};
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    in.position = (de_vec2){210, 150};
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    in.phase = DE_UI_POINTER_UP;
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){200, 140, PANEL_W, PANEL_H});
+    panel_events ev = drain(f, p.panel);
+    EXPECT_EQ(ev.rects, 1u);
+    EXPECT_EQ(ev.clicks, 0u);
+    /* A cancelled pen drag keeps the panel where it is and sends nothing. */
+    in = (de_ui_pointer_input){.kind = DE_UI_POINTER_PEN, .phase = DE_UI_POINTER_DOWN,
+                               .position = {210, 150}};
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    in.phase = DE_UI_POINTER_MOVE;
+    in.position = (de_vec2){250, 150};
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    in.phase = DE_UI_POINTER_CANCEL;
+    EXPECT_TRUE(de_ui_pointer_inject(ui, &in));
+    settle(f);
+    EXPECT_EQ(drain(f, p.panel).rects, 0u);
+    EXPECT_FALSE(f->base.ui->advanced->panel_state.id == 0);
+}
+
+TEST_F(ui_floating_panel, restore_saved_rect_after_viewport_resize, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    drag_to(f, &p, (de_vec2){300, 200});
+    de_ui_panel_rect saved = get(f, p.panel);
+    EXPECT_FLOAT_EQ(saved.rect.x, .5f, 1e-4f);
+    EXPECT_FLOAT_EQ(saved.rect.y, .5f, 1e-4f);
+    /* The next run: a new, larger viewport; the panel starts at the origin and is restored. */
+    place(f, p.panel, 0, 0, 0);
+    de_ui_set_viewport(f->base.ui, 1000, 800, (de_window_insets){0});
+    settle(f);
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){500, 400, PANEL_W * 2, PANEL_H * 2});
+    /* A saved corner dock wins over the saved position. */
+    saved.dock = DE_UI_DOCK_RIGHT | DE_UI_DOCK_BOTTOM;
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){600, 500, PANEL_W * 2, PANEL_H * 2});
+    /* A saved position that no longer fits is clamped into the safe area. */
+    saved.rect.x = .95f, saved.rect.y = .95f, saved.dock = 0;
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){600, 500, PANEL_W * 2, PANEL_H * 2});
+}
+
+TEST_F(ui_floating_panel, any_scale_keeps_normalized_rect_and_scales_snap, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .5f, .25f, 0);
+    de_ui_panel_rect at1 = get(f, p.panel);
+    ASSERT_EQ(de_cvar_set(f->base.ui->scale_cvar, "1.5"), DE_OK);
+    settle(f);
+    de_ui_panel_rect at15 = get(f, p.panel);
+    EXPECT_FLOAT_EQ(at15.rect.x, at1.rect.x, 1e-3f);
+    EXPECT_FLOAT_EQ(at15.rect.y, at1.rect.y, 1e-3f);
+    de_vec4 r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.z, PANEL_W * 1.5f, .5f);
+    EXPECT_FLOAT_EQ(r.x, 300.f, .5f);
+    /* 16 reference px is 24 output px at 1.5: 20 px from the edge snaps. */
+    drag_to(f, &p, (de_vec2){20, 100});
+    EXPECT_FLOAT_EQ(ui_rect(&f->base, p.panel).x, 0.f, .5f);
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_LEFT);
+    /* Arrow steps scale too. */
+    de_ui_set_focus(f->base.ui, p.title);
+    nav_frame(f);
+    nav_key(f, DE_KEY_RIGHT);
+    settle(f);
+    EXPECT_FLOAT_EQ(ui_rect(&f->base, p.panel).x, 24.f, .5f);
+    ASSERT_EQ(de_cvar_set(f->base.ui->scale_cvar, "1"), DE_OK);
+    settle(f);
+}

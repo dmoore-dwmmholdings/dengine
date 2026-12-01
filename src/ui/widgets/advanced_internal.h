@@ -136,6 +136,21 @@ typedef struct de_ui_form_part {
     de_entity owner;
     u32 kind, index;
 } de_ui_form_part;
+/* DeUiFloatingPanel (DENG-1153). Positions are UI (physical) pixels. */
+typedef struct de_ui_panel_state {
+    de_vec2 position;           /* top-left corner */
+    de_vec2 normalized;         /* position as fractions of the safe area: survives resizes */
+    de_vec2 grab, press_at;     /* drag: pointer minus position; press point */
+    de_vec4 bounds;             /* safe area of the last frame */
+    de_ui_len height, min_height; /* authored heights while collapsed */
+    u32 dock;
+    bool placed, dragging, moved, collapsed;
+} de_ui_panel_state;
+typedef struct de_ui_panel_part {
+    de_entity owner; /* title bar: the panel. Hidden child: the panel. */
+    u32 display;     /* hidden child: its display before the collapse */
+    bool hidden;
+} de_ui_panel_part;
 typedef struct de_ui_advanced {
     de_ui *ui;
     de_component input, editor, dropdown, popup, scroll, scroll_state, list, list_state;
@@ -145,10 +160,13 @@ typedef struct de_ui_advanced {
     de_component node_graph, graph_state, graph_label;
     de_component form_field, field_state, field_mark, context_menu, menu_state;
     de_component sheet, sheet_state, autocomplete, complete_state, form_part;
+    de_component floating_panel, panel_state, panel_part;
     u32 *graph_scratch; /* Edit index arrays for every canvas; grown with ui->alloc. */
     u32 graph_scratch_capacity;
     de_action_map grid_map;
     de_entity grid_map_owner; /* The focused grid whose "ui.grid" map is pushed. */
+    de_action_map panel_map;
+    de_entity panel_map_owner; /* The focused title bar whose "ui.panel" map is pushed. */
     de_entity active_input;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
@@ -245,6 +263,10 @@ bool de_ui__complete_keys(de_ui *ui, de_entity e, de_input *input);
 void de_ui__complete_close(de_ui *ui, de_entity e);
 /* True when `hit` is inside the suggestion list of input `e`. */
 bool de_ui__complete_contains(de_ui *ui, de_entity e, de_entity hit);
+void de_ui__panel_prepare(de_ui *ui, de_entity e);
+void de_ui__panel_frame(de_ui *ui);
+bool de_ui__panel_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
+void de_ui__panel_release_map(de_ui *ui);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {
