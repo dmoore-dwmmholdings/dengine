@@ -58,6 +58,12 @@ typedef void (*de_ui_text_geometry_fn)(de_ui *ui, de_entity entity, de_vec2 *phy
 void de_ui__set_text_geometry(de_ui *ui, de_ui_text_geometry_fn fn, void *user);
 void de_ui__text_geometry(de_ui *ui, de_entity entity, f32 default_width, de_vec2 *offset,
                           f32 *wrap_width);
+/** The box a DeUiText node's text is laid out in (DENG-1234): `rect` itself for
+ * DE_UI_VALIGN_DEFAULT, otherwise `rect` less the record's padding and border at ui->scale. */
+de_vec4 de_ui__text_box(const de_ui *ui, const de_ui_record *record, de_vec4 rect,
+                        de_ui_valign valign);
+/** The top-left origin of text of `text_size` placed in `box` by `valign`. */
+de_vec2 de_ui__text_origin(de_vec4 box, de_vec2 text_size, de_ui_valign valign);
 typedef void (*de_ui_widget_draw_fn)(de_ui *ui, de_entity entity, de_vec4 physical_rect,
                                      de_ui_draw_emitter *emitter, void *user);
 /** Main thread, after render_attach; re-register on reattach. Geometry/insets are physical pixels.
