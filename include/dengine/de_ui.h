@@ -1031,9 +1031,20 @@ typedef enum de_ui_dock {
  *   the keys docks the panel there.
  * - Stacking (DENG-1160): a press anywhere in a panel, or focus moving into it, raises it above the
  *   other floating panels. See de_ui_floating_panel_raise().
- * - DE_UI_EV_PANEL_RECT is sent when a drag ends, an arrow key moves the panel, or Return or
- *   Space toggles it. Read the state with de_ui_floating_panel_get(), save it, and give it back
- *   to de_ui_floating_panel_set() on the next run.
+ * - Resize (DENG-1159, opt-in): with `resizable` false (the default) the content sizes the
+ *   panel. With `resizable` true, a drag on `resize_grip` (a node inside the panel, usually in
+ *   its bottom-right corner) moves the panel's right and bottom edges, and Shift with the arrow
+ *   keys does the same by `key_step` while the title bar has focus. The size stays between
+ *   `min_size` and `max_size` and inside the safe area. The panel then owns the width and height
+ *   of its DeUiNode; it gives the authored values back when `resizable` goes false. While the
+ *   panel is collapsed only the width changes. A resize keeps a docked left or top edge; a docked
+ *   right or bottom edge stays docked only while that edge stays on the safe-area edge, and an
+ *   edge resized to within `snap_distance` of the safe-area edge docks there.
+ * - The size is kept in reference pixels, so it follows the UI scale. When the safe area becomes
+ *   too small, the panel shrinks, and it goes back to the saved size when there is room again.
+ * - DE_UI_EV_PANEL_RECT is sent when a drag or resize ends, an arrow key moves or resizes the
+ *   panel, or Return or Space toggles it. Read the state with de_ui_floating_panel_get(), save
+ *   it, and give it back to de_ui_floating_panel_set() on the next run.
  *
  * Positions are UI (output) pixels, so the panel behaves the same at every render scale. */
 typedef struct DeUiFloatingPanel {
@@ -1041,22 +1052,31 @@ typedef struct DeUiFloatingPanel {
     f32 snap_distance;   /**< reference pixels; 0 = 16, negative = no snapping */
     f32 key_step;        /**< reference pixels per arrow key press; 0 = 16 */
     bool collapsed;
+    bool resizable;        /**< the player can resize the panel (DENG-1159); false = content size */
+    de_entity resize_grip; /**< optional node inside the panel whose drag resizes it */
+    de_vec2 min_size;      /**< reference pixels; an axis at 0 = 48 */
+    de_vec2 max_size;      /**< reference pixels; an axis at 0 = only the safe area limits it */
 } DeUiFloatingPanel;
 /** The saved state of a floating panel. `rect` is x, y, width, height as fractions of the safe
- * area (0..1, origin at its top-left corner). `dock` is de_ui_dock bits. */
+ * area (0..1, origin at its top-left corner). `dock` is de_ui_dock bits. A width or height of 0
+ * means "the content's size" (a resizable panel that was never resized on that axis). */
 typedef struct de_ui_panel_rect {
     de_vec4 rect;
     u32 dock;
     bool collapsed;
 } de_ui_panel_rect;
 /** Read the state of `panel`. The size is the last laid-out size (zero before the first layout).
- * False when `panel` has no DeUiFloatingPanel or `out` is NULL. */
+ * For a resizable panel it is the size the player chose (also while collapsed), or 0 on an axis
+ * that was never resized and is collapsed. False when `panel` has no DeUiFloatingPanel or `out`
+ * is NULL. */
 DE_API bool de_ui_floating_panel_get(const de_ui *ui, de_entity panel, de_ui_panel_rect *out);
 /** Restore a state from de_ui_floating_panel_get(), for example after a restart or with another
- * viewport size. The position comes from rect.x and rect.y; rect.z and rect.w are ignored,
- * because the panel's content sets its size. Docked edges win over the position, and the panel
- * is then kept inside the safe area. Sends no event. Main thread. False when `panel` has no
- * DeUiFloatingPanel, `state` is NULL or a value is not finite. */
+ * viewport size. The position comes from rect.x and rect.y. A resizable panel takes its size
+ * from rect.z and rect.w (DENG-1159; an axis at 0 or not finite keeps the content's size), then
+ * applies min_size, max_size and the safe area. A panel that is not resizable ignores them: its
+ * content sets its size. Docked edges win over the position, and the panel is then kept inside
+ * the safe area. Sends no event. Main thread. False when `panel` has no DeUiFloatingPanel,
+ * `state` is NULL or rect.x or rect.y is not finite. */
 DE_API bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_panel_rect *state);
 /** Draw `panel` above the other floating panels (DENG-1160). The player does the same by pressing
  * anywhere in a panel or by moving focus into it. A raised panel draws and takes the pointer

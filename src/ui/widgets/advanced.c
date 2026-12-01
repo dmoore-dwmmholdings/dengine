@@ -82,7 +82,11 @@ static void reflect(de_ui *ui) {
     static const de_field_info floating[] = {F(DeUiFloatingPanel, title_bar, DE_FK_ENTITY),
                                              F(DeUiFloatingPanel, snap_distance, DE_FK_F32),
                                              F(DeUiFloatingPanel, key_step, DE_FK_F32),
-                                             F(DeUiFloatingPanel, collapsed, DE_FK_BOOL)};
+                                             F(DeUiFloatingPanel, collapsed, DE_FK_BOOL),
+                                             F(DeUiFloatingPanel, resizable, DE_FK_BOOL),
+                                             F(DeUiFloatingPanel, resize_grip, DE_FK_ENTITY),
+                                             F(DeUiFloatingPanel, min_size, DE_FK_VEC2),
+                                             F(DeUiFloatingPanel, max_size, DE_FK_VEC2)};
     static const de_field_info focus[] = {
         F(DeUiFocusable, tab_index, DE_FK_I32), F(DeUiFocusable, up, DE_FK_ENTITY),
         F(DeUiFocusable, down, DE_FK_ENTITY), F(DeUiFocusable, left, DE_FK_ENTITY),

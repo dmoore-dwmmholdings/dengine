@@ -508,3 +508,212 @@ TEST_F(ui_floating_panel, popup_and_modal_stay_above_a_raised_panel, nav_fx) {
         EXPECT_EQ(top_at(f, c.x, c.y).bits, a.panel.bits);
     }
 }
+
+/* DENG-1159: resizable panels. The grip is a 20x20 node at the top-left corner of the body, so
+ * it stays inside the panel at every size. */
+static de_entity add_grip(nav_fx *f, panel_parts *p) {
+    de_entity grip = ui_node(&f->base, p->body);
+    DeUiNode *n = ui_node_edit(&f->base, grip);
+    n->width = (de_ui_len){DE_UI_PX, 20};
+    n->height = (de_ui_len){DE_UI_PX, 20};
+    n->shrink = 0;
+    DeUiFloatingPanel *fp =
+        de_entity_get(f->base.world, p->panel, f->base.ui->advanced->floating_panel);
+    fp->resizable = true;
+    fp->resize_grip = grip;
+    settle(f);
+    return grip;
+}
+static de_vec2 center(nav_fx *f, de_entity e) {
+    de_vec4 r = ui_rect(&f->base, e);
+    return (de_vec2){r.x + r.z / 2, r.y + r.w / 2};
+}
+/* Drag the grip by (dx, dy). */
+static void drag_grip(nav_fx *f, de_entity grip, f32 dx, f32 dy) {
+    de_vec2 c = center(f, grip);
+    drag(f, c, (de_vec2){c.x + dx, c.y + dy});
+}
+static DeUiFloatingPanel *panel_of_fx(nav_fx *f, de_entity panel) {
+    return de_entity_get(f->base.world, panel, f->base.ui->advanced->floating_panel);
+}
+static void shift_key(nav_fx *f, de_key key) {
+    input_test_key(f->input, DE_KEY_LSHIFT, true);
+    nav_key(f, key);
+    input_test_key(f->input, DE_KEY_LSHIFT, false);
+    settle(f);
+}
+
+TEST_F(ui_floating_panel, not_resizable_keeps_the_content_size, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    de_entity grip = add_grip(f, &p);
+    panel_of_fx(f, p.panel)->resizable = false;
+    settle(f);
+    (void)drain(f, p.panel);
+    drag_grip(f, grip, 60, 40);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, PANEL_W, PANEL_H});
+    EXPECT_EQ(drain(f, p.panel).rects, 0u);
+    /* A saved size is ignored, and Shift with an arrow key moves the panel as before. */
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel,
+                                         &(de_ui_panel_rect){.rect = {.25f, .25f, .5f, .5f}}));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, PANEL_W, PANEL_H});
+    de_ui_set_focus(f->base.ui, p.title);
+    nav_frame(f);
+    shift_key(f, DE_KEY_RIGHT);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){166, 100, PANEL_W, PANEL_H});
+}
+
+TEST_F(ui_floating_panel, grip_resizes_within_min_max_and_safe_area, nav_fx) {
+    panel_parts p = make_panel(f);
+    place(f, p.panel, .25f, .25f, 0);
+    de_entity grip = add_grip(f, &p);
+    (void)drain(f, p.panel);
+    drag_grip(f, grip, 60, 40);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, PANEL_W + 60, PANEL_H + 40});
+    panel_events ev = drain(f, p.panel);
+    EXPECT_EQ(ev.rects, 1u);
+    EXPECT_EQ(ev.clicks, 0u);
+    de_ui_panel_rect r = get(f, p.panel);
+    EXPECT_FLOAT_EQ(r.rect.z, 260.f / 600.f, 1e-4f);
+    EXPECT_FLOAT_EQ(r.rect.w, 190.f / 400.f, 1e-4f);
+    /* The default minimum is 48 reference px; min_size and max_size override it. */
+    drag_grip(f, grip, -500, -500);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, 48, 48});
+    DeUiFloatingPanel *fp = panel_of_fx(f, p.panel);
+    fp->min_size = (de_vec2){120, 80};
+    fp->max_size = (de_vec2){220, 0};
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, 120, 80});
+    drag_grip(f, grip, 300, 100);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, 220, 180});
+    /* The safe area stops the far edges: 450 x 300 of room from (150, 100). */
+    fp = panel_of_fx(f, p.panel);
+    fp->max_size = (de_vec2){0, 0};
+    drag_grip(f, grip, 900, 900);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, 450, 300});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)(DE_UI_DOCK_RIGHT | DE_UI_DOCK_BOTTOM));
+    /* A cancelled resize goes back to the size before the press. */
+    de_vec2 c = center(f, grip);
+    de_ui_pointer_input in = {.kind = DE_UI_POINTER_TOUCH, .phase = DE_UI_POINTER_DOWN,
+                              .position = c};
+    EXPECT_TRUE(de_ui_pointer_inject(f->base.ui, &in));
+    in.phase = DE_UI_POINTER_MOVE;
+    in.position = (de_vec2){c.x - 100, c.y - 100};
+    EXPECT_TRUE(de_ui_pointer_inject(f->base.ui, &in));
+    in.phase = DE_UI_POINTER_CANCEL;
+    EXPECT_TRUE(de_ui_pointer_inject(f->base.ui, &in));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, 450, 300});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)(DE_UI_DOCK_RIGHT | DE_UI_DOCK_BOTTOM));
+    /* Turning resizing off gives the authored size back. */
+    fp = panel_of_fx(f, p.panel);
+    fp->resizable = false;
+    settle(f);
+    EXPECT_FLOAT_EQ(ui_rect(&f->base, p.panel).z, PANEL_W, .5f);
+    EXPECT_FLOAT_EQ(ui_rect(&f->base, p.panel).w, PANEL_H, .5f);
+    EXPECT_FLOAT_EQ(ui_node_edit(&f->base, p.panel)->width.value, PANEL_W, 1e-6f);
+}
+
+TEST_F(ui_floating_panel, grip_resize_keeps_docking_correct, nav_fx) {
+    panel_parts p = make_panel(f);
+    de_entity grip = add_grip(f, &p);
+    place(f, p.panel, .25f, .25f, DE_UI_DOCK_RIGHT);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){400, 100, PANEL_W, PANEL_H});
+    /* Pulling the far edge off the docked edge undocks it; the left edge stays. */
+    drag_grip(f, grip, -50, 0);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){400, 100, PANEL_W - 50, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, 0u);
+    /* A far edge that ends within the snap distance of the safe-area edge docks there. */
+    drag_grip(f, grip, 40, 0);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){400, 100, PANEL_W, PANEL_H});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_RIGHT);
+    /* The docked edge stays on the safe-area edge when the viewport changes. */
+    de_ui_set_viewport(f->base.ui, 600, 400, (de_window_insets){.right = 30});
+    settle(f);
+    de_vec4 r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.x + r.z, 570.f, .5f);
+    EXPECT_FLOAT_EQ(r.z, PANEL_W, .5f);
+}
+
+TEST_F(ui_floating_panel, keyboard_resizes_with_shift_and_keeps_docked_edges, nav_fx) {
+    panel_parts p = make_panel(f);
+    (void)add_grip(f, &p);
+    place(f, p.panel, .25f, .25f, 0);
+    de_ui_set_focus(f->base.ui, p.title);
+    nav_frame(f);
+    (void)drain(f, p.panel);
+    shift_key(f, DE_KEY_RIGHT);
+    shift_key(f, DE_KEY_DOWN);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){150, 100, PANEL_W + 16, PANEL_H + 16});
+    EXPECT_EQ(drain(f, p.panel).rects, 2u);
+    EXPECT_EQ(de_ui_focused(f->base.ui).bits, p.title.bits);
+    /* Docked right: Shift+Left moves the free (left) edge, and the panel stays docked. */
+    de_ui_panel_rect cur = get(f, p.panel);
+    cur.dock = DE_UI_DOCK_RIGHT;
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &cur));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel),
+            (de_vec4){600 - PANEL_W - 16, 100, PANEL_W + 16, PANEL_H + 16});
+    shift_key(f, DE_KEY_LEFT);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){600 - PANEL_W, 100, PANEL_W, PANEL_H + 16});
+    EXPECT_EQ(get(f, p.panel).dock, (u32)DE_UI_DOCK_RIGHT);
+    /* Collapsed: only the width changes, and the chosen height comes back on expand. */
+    nav_key(f, DE_KEY_RETURN);
+    settle(f);
+    shift_key(f, DE_KEY_DOWN);
+    shift_key(f, DE_KEY_RIGHT);
+    de_vec4 r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.z, PANEL_W + 16, .5f);
+    EXPECT_FLOAT_EQ(r.w, TITLE_H, .5f);
+    de_ui_panel_rect saved = get(f, p.panel);
+    EXPECT_FLOAT_EQ(saved.rect.w, (PANEL_H + 16) / 400.f, 1e-4f);
+    nav_key(f, DE_KEY_RETURN);
+    settle(f);
+    r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.w, PANEL_H + 16, .5f);
+    EXPECT_FLOAT_EQ(r.x + r.z, 600.f, .5f);
+}
+
+TEST_F(ui_floating_panel, restores_saved_size_across_viewports_and_scales, nav_fx) {
+    panel_parts p = make_panel(f);
+    (void)add_grip(f, &p);
+    /* A saved state from the last run: 300 x 200 at (60, 40) in a 600 x 400 safe area. */
+    de_ui_panel_rect saved = {.rect = {.1f, .1f, .5f, .5f}};
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){60, 40, 300, 200});
+    /* A narrow safe area shrinks the panel; the size comes back when there is room again. */
+    de_ui_set_viewport(f->base.ui, 600, 400, (de_window_insets){.left = 400});
+    settle(f);
+    de_vec4 r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.z, 200.f, .5f);
+    EXPECT_FLOAT_EQ(r.x, 400.f, .5f);
+    de_ui_set_viewport(f->base.ui, 600, 400, (de_window_insets){0});
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){60, 40, 300, 200});
+    /* The size is reference pixels: at UI scale 1.5 it is 450 x 300 output pixels. */
+    ASSERT_EQ(de_cvar_set(f->base.ui->scale_cvar, "1.5"), DE_OK);
+    settle(f);
+    r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.z, 450.f, .5f);
+    EXPECT_FLOAT_EQ(r.w, 300.f, .5f);
+    ASSERT_EQ(de_cvar_set(f->base.ui->scale_cvar, "1"), DE_OK);
+    settle(f);
+    /* A larger viewport (UI scale 2): the saved fractions give the same share of the screen. */
+    de_ui_set_viewport(f->base.ui, 1000, 800, (de_window_insets){0});
+    settle(f);
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){100, 80, 500, 400});
+    de_ui_panel_rect back = get(f, p.panel);
+    EXPECT_FLOAT_EQ(back.rect.z, .5f, 1e-4f);
+    EXPECT_FLOAT_EQ(back.rect.w, .5f, 1e-4f);
+    /* A zero size gives the axis back to the content. */
+    saved.rect.z = saved.rect.w = 0;
+    ASSERT_TRUE(de_ui_floating_panel_set(f->base.ui, p.panel, &saved));
+    settle(f);
+    r = ui_rect(&f->base, p.panel);
+    EXPECT_FLOAT_EQ(r.z, PANEL_W * 2, .5f);
+    EXPECT_FLOAT_EQ(r.w, PANEL_H * 2, .5f);
+}

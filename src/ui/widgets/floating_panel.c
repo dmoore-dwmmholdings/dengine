@@ -1,5 +1,6 @@
 /* DeUiFloatingPanel (DENG-1153): a root panel the player drags by its title bar, docks to the
- * safe-area edges, collapses to the title bar and moves with the arrow keys. It reads the shared
+ * safe-area edges, collapses to the title bar and moves with the arrow keys. A resizable panel
+ * (DENG-1159) also takes a resize grip drag and Shift with the arrow keys. It reads the shared
  * pointer route (mouse, touch and injected pointers) and the focus system, so it runs headless.
  * Positions are UI (output) pixels: the panel does not depend on the render scale (DENG-1140). */
 #include "advanced_internal.h"
@@ -8,6 +9,7 @@
 #define SNAP_DEFAULT 16.f /* reference pixels */
 #define STEP_DEFAULT 16.f /* reference pixels per arrow key */
 #define DRAG_SLOP 4.f     /* reference pixels before a press becomes a drag */
+#define MIN_SIZE_DEFAULT 48.f /* reference pixels */
 #define DOCK_MASK 15u
 #define COLLAPSED_BIT 16u
 
@@ -29,6 +31,46 @@ static de_vec2 node_size(const de_ui *ui, de_entity e) {
 }
 static f32 clampf(f32 v, f32 lo, f32 hi) {
     return hi < lo ? lo : v < lo ? lo : v > hi ? hi : v;
+}
+static f32 ui_scale(const de_ui *ui) {
+    return ui->scale > 0 ? ui->scale : 1;
+}
+/* One axis of a chosen size (UI pixels) after the min and max size and `room`, the space the
+ * safe area leaves. The safe area wins over the minimum, so the panel always fits. */
+static f32 fit_axis(f32 want, f32 min_ref, f32 max_ref, f32 scale, f32 room) {
+    f32 lo = (min_ref > 0 ? min_ref : MIN_SIZE_DEFAULT) * scale;
+    f32 hi = max_ref > 0 ? max_ref * scale : INFINITY;
+    return fminf(clampf(want, lo, hi), fmaxf(room, 0));
+}
+/* The panel's size this frame (UI pixels): the fitted chosen size on each axis a resizable panel
+ * owns, else the last laid-out size. A collapsed panel's height is always its laid-out height. */
+static de_vec2 panel_size(const de_ui *ui, de_entity panel, const DeUiFloatingPanel *fp,
+                          const de_ui_panel_state *s, de_vec4 b) {
+    de_vec2 size = node_size(ui, panel);
+    if (!fp || !s || !fp->resizable)
+        return size;
+    f32 scale = ui_scale(ui);
+    if (s->wanted.x > 0)
+        size.x = fit_axis(s->wanted.x * scale, fp->min_size.x, fp->max_size.x, scale, b.z);
+    if (s->wanted.y > 0 && !fp->collapsed)
+        size.y = fit_axis(s->wanted.y * scale, fp->min_size.y, fp->max_size.y, scale, b.w);
+    return size;
+}
+/* Give the panel's width or height to the resize (`active`), or give the authored value back. */
+static void own_axis(de_ui_len *len, de_ui_len *authored, bool *own, bool active, f32 px,
+                     f32 scale) {
+    if (active) {
+        if (!*own) {
+            *authored = *len;
+            *own = true;
+        }
+        de_ui_len value = {DE_UI_PX, px / scale};
+        if (len->unit != value.unit || len->value != value.value)
+            *len = value;
+    } else if (*own) {
+        *len = *authored;
+        *own = false;
+    }
 }
 /* Attach the docked edges, then keep the panel inside the bounds. */
 static void place(de_ui_panel_state *s, de_vec2 size, de_vec4 b) {
@@ -66,14 +108,58 @@ static u32 near_edges(const de_ui_panel_state *s, de_vec2 size, de_vec4 b, f32 d
 }
 /* Move to `to` (UI pixels): clamp, dock to the edges within `snap` pixels, and remember. */
 static void move_to(de_ui *ui, de_entity panel, de_ui_panel_state *s, de_vec2 to, f32 snap) {
-    de_vec2 size = node_size(ui, panel);
     de_vec4 b = safe_bounds(ui);
+    de_vec2 size = panel_size(
+        ui, panel, de_entity_get_const(ui->world, panel, ui->advanced->floating_panel), s, b);
     s->bounds = b;
     s->position = to;
     s->dock = 0;
     place(s, size, b);
     s->dock = near_edges(s, size, b, fmaxf(snap, .5f));
     place(s, size, b);
+    remember(s, b);
+}
+/* Resize one axis to `want` (UI pixels). Normally the near (left or top) edge stays put and the
+ * far edge moves: a docked far edge stays docked only while it stays on the safe-area edge, and a
+ * far edge that ends within `snap` pixels of it docks there. With `keep_far` (the keyboard), a
+ * docked far edge stays put and the near edge moves instead. Returns the new size. */
+static f32 resize_axis(f32 *pos, u32 *dock, u32 near, u32 far, f32 cur, f32 want, f32 min_ref,
+                       f32 max_ref, f32 scale, f32 start, f32 length, f32 snap, bool keep_far) {
+    if (keep_far && (*dock & far)) {
+        f32 end = *pos + cur;
+        f32 size = fit_axis(want, min_ref, max_ref, scale, end - start);
+        *pos = end - size;
+        return size;
+    }
+    f32 room = start + length - *pos;
+    f32 size = fit_axis(want, min_ref, max_ref, scale, room);
+    if (!(*dock & near) && room - size < fmaxf(snap, .5f) &&
+        fit_axis(room, min_ref, max_ref, scale, room) >= room - .5f) {
+        size = room;
+        *dock |= far;
+    } else {
+        *dock &= ~far;
+    }
+    return size;
+}
+/* Resize the panel to `to` (UI pixels) on the axes `x` and `y`, and remember the size. */
+static void resize_to(de_ui *ui, de_entity panel, const DeUiFloatingPanel *fp, de_ui_panel_state *s,
+                      de_vec2 to, f32 snap, bool x, bool y, bool keep_far) {
+    de_vec4 b = safe_bounds(ui);
+    f32 scale = ui_scale(ui);
+    de_vec2 size = panel_size(ui, panel, fp, s, b);
+    s->bounds = b;
+    if (x)
+        s->wanted.x = fmaxf(1.f, resize_axis(&s->position.x, &s->dock, DE_UI_DOCK_LEFT,
+                                             DE_UI_DOCK_RIGHT, size.x, to.x, fp->min_size.x,
+                                             fp->max_size.x, scale, b.x, b.z, snap, keep_far)) /
+                      scale;
+    if (y)
+        s->wanted.y = fmaxf(1.f, resize_axis(&s->position.y, &s->dock, DE_UI_DOCK_TOP,
+                                             DE_UI_DOCK_BOTTOM, size.y, to.y, fp->min_size.y,
+                                             fp->max_size.y, scale, b.y, b.w, snap, keep_far)) /
+                      scale;
+    place(s, panel_size(ui, panel, fp, s, b), b);
     remember(s, b);
 }
 static void send(de_ui *ui, de_entity panel) {
@@ -84,14 +170,35 @@ static void send(de_ui *ui, de_entity panel) {
     u32 value = (s->dock & DOCK_MASK) | (fp->collapsed ? COLLAPSED_BIT : 0);
     de_ui__widget_event(ui, DE_UI_EV_PANEL_RECT, panel, (de_name){0}, (f32)value);
 }
+/* True when a press on `e` may drag: a plain panel, text or image node, not a widget. */
+static bool plain_node(de_ui *ui, de_entity e) {
+    const DeUiWidgetType *tag = de_entity_get_const(ui->world, e, ui->style->widget);
+    return !tag || tag->type == DE_UI_WIDGET_PANEL || tag->type == DE_UI_WIDGET_TEXT ||
+           tag->type == DE_UI_WIDGET_IMAGE;
+}
+static de_entity panel_of(const de_ui *ui, de_entity e);
+/* The resizable panel whose resize grip is or holds the plain node `e`, or null. */
+static de_entity grip_owner(de_ui *ui, de_entity e) {
+    de_ui_advanced *a = ui->advanced;
+    if (!a || !a->floating_panel.id || !e.bits || !plain_node(ui, e))
+        return (de_entity){0};
+    de_entity panel = panel_of(ui, e);
+    const DeUiFloatingPanel *fp =
+        panel.bits ? de_entity_get_const(ui->world, panel, a->floating_panel) : NULL;
+    if (!fp || !fp->resizable || !fp->resize_grip.bits ||
+        !de_entity_has(ui->world, panel, a->panel_state))
+        return (de_entity){0};
+    for (u32 depth = 0; e.bits && e.bits != panel.bits && depth < ui->capacity; ++depth) {
+        if (e.bits == fp->resize_grip.bits)
+            return panel;
+        e = de_entity_parent(ui->world, e);
+    }
+    return (de_entity){0};
+}
 /* The panel whose title bar is `e`, or the panel whose title bar holds the plain node `e`. */
 static de_entity title_owner(de_ui *ui, de_entity e) {
     de_ui_advanced *a = ui->advanced;
-    if (!a || !a->panel_part.id || !e.bits)
-        return (de_entity){0};
-    const DeUiWidgetType *tag = de_entity_get_const(ui->world, e, ui->style->widget);
-    if (tag && tag->type != DE_UI_WIDGET_PANEL && tag->type != DE_UI_WIDGET_TEXT &&
-        tag->type != DE_UI_WIDGET_IMAGE)
+    if (!a || !a->panel_part.id || !e.bits || !plain_node(ui, e))
         return (de_entity){0};
     for (u32 depth = 0; e.bits && depth < ui->capacity; ++depth) {
         const de_ui_panel_part *part = de_entity_get_const(ui->world, e, a->panel_part);
@@ -154,7 +261,7 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
     const DeUiFloatingPanel *fp = de_entity_get_const(ui->world, e, a->floating_panel);
     if (!fp || !de_entity_has(ui->world, e, ui->ids.node))
         return;
-    de_entity title = fp->title_bar;
+    de_entity title = fp->title_bar, grip = fp->resize_grip;
     tag_panel(ui, e);
     if (!de_entity_has(ui->world, e, ui->ids.anchor))
         (void)de_entity_add(ui->world, e, ui->ids.anchor);
@@ -171,12 +278,18 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
                 part->owner = e;
         }
     }
+    if (grip.bits && de_entity_alive(ui->world, grip) &&
+        de_entity_has(ui->world, grip, ui->ids.node))
+        tag_panel(ui, grip);
     fp = de_entity_get_const(ui->world, e, a->floating_panel);
     const de_ui_panel_state *old = de_entity_get_const(ui->world, e, a->panel_state);
     if (!fp || !old)
         return;
     if (fp->collapsed != old->collapsed)
         collapse(ui, e, title, fp->collapsed);
+    fp = de_entity_get_const(ui->world, e, a->floating_panel);
+    if (!fp)
+        return;
     de_ui_panel_state *s = de_entity_get(ui->world, e, a->panel_state);
     DeUiAnchor *anchor = de_entity_get(ui->world, e, ui->ids.anchor);
     if (!s || !anchor)
@@ -196,7 +309,17 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
             recall(s, b);
         s->bounds = b;
     }
-    place(s, node_size(ui, e), b);
+    de_vec2 size = panel_size(ui, e, fp, s, b);
+    DeUiNode *node = de_entity_get(ui->world, e, ui->ids.node);
+    if (node) {
+        own_axis(&node->width, &s->authored_width, &s->own_width,
+                 fp->resizable && s->wanted.x > 0, size.x, scale);
+        /* While collapsed, the collapse owns the height; the next prepare after it takes over. */
+        if (!fp->collapsed)
+            own_axis(&node->height, &s->authored_height, &s->own_height,
+                     fp->resizable && s->wanted.y > 0, size.y, scale);
+    }
+    place(s, size, b);
     de_vec2 offset = {s->position.x / scale, s->position.y / scale};
     if (anchor->anchor_min.x != 0 || anchor->anchor_min.y != 0 || anchor->anchor_max.x != 0 ||
         anchor->anchor_max.y != 0 || anchor->offset_min.x != offset.x ||
@@ -205,10 +328,55 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
         /* Equal min and max offsets: the layout keeps the panel's preferred size. */
         *anchor = (DeUiAnchor){.offset_min = offset, .offset_max = offset};
 }
+/* A drag on a resize grip: the press point stays on the panel's far corner. */
+static bool grip_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase) {
+    de_entity panel = grip_owner(ui, e);
+    if (!panel.bits)
+        return false;
+    de_ui_advanced *a = ui->advanced;
+    const DeUiFloatingPanel *fp = de_entity_get_const(ui->world, panel, a->floating_panel);
+    de_ui_panel_state *s = de_entity_get(ui->world, panel, a->panel_state);
+    if (!fp || !s)
+        return false;
+    if (phase == DE_UI__DRAG_BEGIN) {
+        s->resizing = true;
+        s->moved = false;
+        s->press_at = position;
+        s->grab_size = panel_size(ui, panel, fp, s, safe_bounds(ui));
+        s->grab_wanted = s->wanted;
+        s->grab_dock = s->dock;
+        return false;
+    }
+    if (!s->resizing)
+        return false;
+    if (phase == DE_UI__DRAG_CANCEL) {
+        s->resizing = false;
+        if (s->moved) {
+            s->wanted = s->grab_wanted;
+            s->dock = s->grab_dock;
+        }
+        return false;
+    }
+    f32 dx = position.x - s->press_at.x, dy = position.y - s->press_at.y;
+    if (!s->moved && dx * dx + dy * dy >= DRAG_SLOP * DRAG_SLOP * ui->scale * ui->scale)
+        s->moved = true;
+    bool moved = s->moved;
+    if (moved) {
+        f32 snap = fp->snap_distance != 0 ? fp->snap_distance : SNAP_DEFAULT;
+        resize_to(ui, panel, fp, s, (de_vec2){s->grab_size.x + dx, s->grab_size.y + dy},
+                  snap * ui->scale, true, !fp->collapsed, false);
+    }
+    if (phase == DE_UI__DRAG_END) {
+        s->resizing = false;
+        if (moved)
+            send(ui, panel);
+    }
+    return moved;
+}
 bool de_ui__panel_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase) {
     de_entity panel = title_owner(ui, e);
     if (!panel.bits)
-        return false;
+        return grip_drag(ui, e, position, phase);
     de_ui_panel_state *s = de_entity_get(ui->world, panel, ui->advanced->panel_state);
     if (!s)
         return false;
@@ -344,7 +512,18 @@ void de_ui__panel_frame(de_ui *ui) {
     if (de_key_pressed(in, DE_KEY_DOWN))
         delta.y += step;
     bool changed = false;
-    if ((delta.x != 0 || delta.y != 0) && !s->dragging) {
+    bool shift = de_key_down(in, DE_KEY_LSHIFT) || de_key_down(in, DE_KEY_RSHIFT);
+    if (shift && fp->resizable && fp->collapsed)
+        delta.y = 0; /* a collapsed panel keeps its height */
+    if (shift && fp->resizable) {
+        /* Shift resizes. A docked right or bottom edge stays docked; the other edge moves. */
+        if ((delta.x != 0 || delta.y != 0) && !s->dragging && !s->resizing) {
+            de_vec2 size = panel_size(ui, panel, fp, s, safe_bounds(ui));
+            resize_to(ui, panel, fp, s, (de_vec2){size.x + delta.x, size.y + delta.y}, 0,
+                      delta.x != 0, delta.y != 0, true);
+            changed = true;
+        }
+    } else if ((delta.x != 0 || delta.y != 0) && !s->dragging && !s->resizing) {
         /* Keys dock only at the edge itself, so a key press can always leave an edge. */
         move_to(ui, panel, s, (de_vec2){s->position.x + delta.x, s->position.y + delta.y}, 0);
         changed = true;
@@ -367,6 +546,16 @@ bool de_ui_floating_panel_get(const de_ui *ui, de_entity panel, de_ui_panel_rect
     de_vec4 b = s && s->placed ? s->bounds : safe_bounds(ui);
     de_vec2 position = s && s->placed ? s->position : (de_vec2){b.x, b.y};
     de_vec2 size = node_size(ui, panel);
+    if (s && fp->resizable) {
+        /* The chosen size, also while collapsed; 0 on an axis the content still sizes. */
+        f32 scale = ui_scale(ui);
+        if (s->wanted.x > 0)
+            size.x = fit_axis(s->wanted.x * scale, fp->min_size.x, fp->max_size.x, scale, b.z);
+        if (s->wanted.y > 0)
+            size.y = fit_axis(s->wanted.y * scale, fp->min_size.y, fp->max_size.y, scale, b.w);
+        else if (fp->collapsed)
+            size.y = 0;
+    }
     *out = (de_ui_panel_rect){
         .rect = {b.z > 0 ? (position.x - b.x) / b.z : 0, b.w > 0 ? (position.y - b.y) / b.w : 0,
                  b.z > 0 ? size.x / b.z : 0, b.w > 0 ? size.y / b.w : 0},
@@ -392,7 +581,14 @@ bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_panel_rect
     s->bounds = b;
     s->normalized = (de_vec2){state->rect.x, state->rect.y};
     s->dock = state->dock & DOCK_MASK;
-    s->dragging = s->moved = false;
+    if (fp->resizable) {
+        /* Fractions of this safe area, kept as reference pixels so the size follows the scale. */
+        f32 scale = ui_scale(ui);
+        de_vec4 r = state->rect;
+        s->wanted.x = isfinite(r.z) && r.z > 0 ? r.z * b.z / scale : 0;
+        s->wanted.y = isfinite(r.w) && r.w > 0 ? r.w * b.w / scale : 0;
+    }
+    s->dragging = s->moved = s->resizing = false;
     s->placed = true;
     recall(s, b);
     return true;
