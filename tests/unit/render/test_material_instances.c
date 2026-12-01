@@ -17,6 +17,8 @@
  *                                            pre-warmed CLEARCOAT permutation (one switch, no
  *                                            pipeline), sheen to the sheen + clearcoat one, back
  *                                            to 0 to the base one; permutations_per_model
+ *   material_permutation_clearcoat_texture   (DENG-1186) a bound clearcoat texture picks the
+ *                                            sheen + clearcoat + texture permutation (pure)
  *   material_texture_reload_rebind           a texture hot reload: the block keeps the old
  *                                            texture while the new one uploads, and names the new
  *                                            one in the frame it publishes
@@ -500,8 +502,8 @@ TEST(materials, material_features_rules) {
     EXPECT_EQ(de__material_permutation_of(0u, DE__MATERIAL_FEATURE_CLEARCOAT), 1u);
     s.sheen_color.y = 0.1f;
     EXPECT_EQ(de__material_permutation_of(0u, de__material_features(&s, 0u, 0u)), 2u); /* sheen */
-    s.anisotropy = 0.5f; /* a lobe beyond sheen + clearcoat: the all-features one */
-    EXPECT_EQ(de__material_permutation_of(0u, de__material_features(&s, 0u, 0u)), 3u);
+    s.anisotropy = 0.5f; /* a lobe beyond sheen + clearcoat: the all-features one (DENG-1186: 4) */
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_features(&s, 0u, 0u)), 4u);
     memset(&s, 0, sizeof s);
     s.thickness = 1.0f; /* a volume only with transmission (DENG-301's rule) */
     EXPECT_EQ(de__material_features(&s, 0u, 0u), 0u);
@@ -523,12 +525,48 @@ TEST(materials, material_features_rules) {
     s.clearcoat = nanf(""); /* NaN sets nothing */
     s.double_sided = false;
     EXPECT_EQ(de__material_features(&s, 0u, 0u), 0u);
-    /* Permutation counts: Standard 4, Unlit 1, Sprite/Terrain/Water share Standard's. */
-    EXPECT_EQ(de__material_permutations_compiled(0u, true), 4u);
+    /* Permutation counts: Standard 5 (DENG-1186), Unlit 1, Sprite/Terrain/Water share Standard's */
+    EXPECT_EQ(de__material_permutations_compiled(0u, true), 5u);
     EXPECT_EQ(de__material_permutations_compiled(1u, true), 1u);
     EXPECT_EQ(de__material_permutations_compiled(2u, true), 0u);
     EXPECT_EQ(de__material_permutations_compiled(7u, true), 1u);
     EXPECT_EQ(de__material_permutations_compiled(7u, false), 0u);
+}
+
+/* DENG-1186: the clearcoat texture picks the permutation with its sample; without one (or without
+ * the CLEARCOAT feature) the factor-only clearcoat permutations stay. The block's features never
+ * carry the bit. */
+TEST(materials, material_permutation_clearcoat_texture) {
+    de__material_params p;
+    memset(&p, 0, sizeof p);
+    p.features = DE__MATERIAL_FEATURE_CLEARCOAT;
+    EXPECT_EQ(de__material_permutation_features(&p), (u32)DE__MATERIAL_FEATURE_CLEARCOAT);
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 1u);
+    /* UV1 alone is no texture (a slot not loaded yet keeps the set bit). */
+    p.textures[DE_COOKED_TEX_CLEARCOAT / 4u].v[DE_COOKED_TEX_CLEARCOAT % 4u] =
+        DE__MATERIAL_TEXTURE_UV1;
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 1u);
+    p.textures[DE_COOKED_TEX_CLEARCOAT / 4u].v[DE_COOKED_TEX_CLEARCOAT % 4u] = 7u;
+    EXPECT_EQ(de__material_permutation_features(&p),
+              (u32)DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE);
+    EXPECT_EQ(p.features, (u32)DE__MATERIAL_FEATURE_CLEARCOAT);
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 3u);
+    p.features |= DE__MATERIAL_FEATURE_SHEEN;
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 3u);
+    p.features |= DE__MATERIAL_FEATURE_ANISOTROPY;
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 4u);
+    p.features = DE__MATERIAL_FEATURE_SHEEN; /* a clearcoat texture without the factor */
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 2u);
+    p.features = 0u;
+    EXPECT_EQ(de__material_permutation_features(&p), 0u);
+    EXPECT_EQ(de__material_permutation_of(0u, de__material_permutation_features(&p)), 0u);
+    /* The chain: each permutation's features contain the one before it. */
+    u32 n = 0;
+    const de__material_permutation *perm = de__material_permutations(0u, &n);
+    ASSERT_EQ(n, 5u);
+    for (u32 i = 1; i < n; ++i)
+        EXPECT_EQ(perm[i - 1].features & ~perm[i].features, 0u);
+    EXPECT_STREQ(perm[3].entry, "cs_resolve_standard_sheen_clearcoat_texture");
 }
 
 /* ================================================================================================
@@ -540,9 +578,9 @@ TEST_F(materials, material_set_params_no_pipeline_rebuild, mfx) {
     frame(f);
     const u32 pipes = live_pipelines(f);
     const de_render_stats st0 = *de_renderer_stats(f->r);
-    EXPECT_EQ(st0.permutations_per_model[0], 4u);
+    EXPECT_EQ(st0.permutations_per_model[0], 5u);
     EXPECT_EQ(st0.permutations_per_model[1], 1u);
-    EXPECT_EQ(st0.material_pipelines, 7u); /* + full and base forward pipelines */
+    EXPECT_EQ(st0.material_pipelines, 8u); /* + full and base forward pipelines */
     for (u32 n = 0; n < 8; ++n) {
         for (u32 i = 0; i < 1000; ++i) {
             de_standard_material p;
@@ -627,14 +665,14 @@ TEST_F(materials, material_permutation_switch_counted, mfx) {
     start(f, "permutations", (start_opts){.materials = 4});
     const u32 pipes = live_pipelines(f);
     EXPECT_EQ(de__gpu_scene_material_permutation(f->r->gpu_scene, 0), 0u); /* base */
-    EXPECT_EQ(de_renderer_stats(f->r)->permutations_per_model[0], 4u);
+    EXPECT_EQ(de_renderer_stats(f->r)->permutations_per_model[0], 5u);
 
     set_layers(f, 0, 0.5f, 0.0f); /* clearcoat 0 -> 0.5 */
     frame(f);
     const de_render_stats *st = de_renderer_stats(f->r);
     EXPECT_EQ(st->material_permutation_switches, 1u);
-    EXPECT_EQ(st->permutations_per_model[0], 4u);
-    EXPECT_EQ(st->material_pipelines, 7u); /* + full and base forward pipelines */
+    EXPECT_EQ(st->permutations_per_model[0], 5u);
+    EXPECT_EQ(st->material_pipelines, 8u); /* + full and base forward pipelines */
     EXPECT_EQ(live_pipelines(f), pipes);
     EXPECT_EQ(de__gpu_scene_material_permutation(f->r->gpu_scene, 0), 1u); /* CLEARCOAT */
     de__material_params b;

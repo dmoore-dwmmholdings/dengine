@@ -51,6 +51,12 @@ import volume;
 
 /// Every lobe the Standard model has (DENG-300 / DENG-301 / DENG-306 add their bits here).
 public static const uint DE_STANDARD_FEATURES_ALL = 0xFFFFFFFF;
+/// DENG-1186: a permutation-only bit (never in SurfaceData.features or the material record's):
+/// the vis resolve's clearcoat sample of the clearcoat texture (material_params.h
+/// DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE). Without it resolve_thin_gbuffer sets the
+/// CLEARCOAT flag from the factor alone; the resolve pass picks it only when no material of the
+/// model this frame has a clearcoat texture.
+public static const uint DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE = 0x80000000;
 
 /// The lobes of one surface and view direction (StandardModelT.stack).
 public struct StandardStack
@@ -174,7 +180,9 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
     }
 
     /// DENG-1182: what the vis resolve's thin G-buffer (de_surface_to_gb) keeps of
-    /// resolve_gbuffer: the glTF inputs, the CLEARCOAT flag and transmission as there, and of
+    /// resolve_gbuffer: the glTF inputs, the CLEARCOAT flag (from the factor alone without
+    /// DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE, DENG-1186), the TRANSMISSION and
+    /// DIFFUSE_TRANSMISSION flags (de_transmission_resolve_flag, DENG-1187), and of
     /// the sheen, anisotropy and iridescence only the texture feedback. Deferred lighting rebuilds
     /// the layers from the material record (layers_from_material), so their samples, the
     /// clearcoat normal's TBN and normalize were dead work. The G-buffer and the feedback are
@@ -192,9 +200,14 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
         if ((FEATURES & DE_MATERIAL_FEATURE_SHEEN) != 0u)
             de_sheen_resolve_feedback(m, v, lod); // insertion point S
         if ((FEATURES & DE_MATERIAL_FEATURE_CLEARCOAT) != 0u)
-            de_clearcoat_resolve_flag(s, m, v, lod); // insertion point C
+        {
+            if ((FEATURES & DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE) != 0u)
+                de_clearcoat_resolve_flag(s, m, v, lod); // insertion point C
+            else
+                de_clearcoat_resolve_flag_factor(s, m, v, lod); // DENG-1186
+        }
         if (HAS_TRANSMISSION || HAS_DIFFUSE_TRANSMISSION)
-            de_transmission_resolve(s, m, v, lod); // insertion point T
+            de_transmission_resolve_flag(s, m, v, lod); // insertion point T (DENG-1187)
         // insertion point SSS
         return s;
     }

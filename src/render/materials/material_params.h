@@ -172,16 +172,24 @@ struct de_standard_material;
  */
 u32 de__material_features(const struct de_standard_material *s, u32 alpha_mode, u32 model);
 
+/** DENG-1186: a permutation-only bit (never in de__material_params.features): a CLEARCOAT
+ * material whose clearcoat texture (DE_COOKED_TEX_CLEARCOAT) is bound. Without it the clearcoat
+ * permutations set the G-buffer's CLEARCOAT flag from the factor alone (the texture's fallback
+ * is white, so the flag is the same) and skip the sample. standard.slang has the same bit
+ * (DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE). */
+#define DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE 0x80000000u
+
 /** The feature bits a permutation compiles in or out (StandardModelT<FEATURES>: the layers and
  * lobes). The others (UNLIT, FORWARD, DOUBLE_SIDED, ALPHA_MASK) never pick a permutation. */
 #define DE__MATERIAL_PERMUTATION_FEATURES                                                          \
     (DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN |                                 \
      DE__MATERIAL_FEATURE_ANISOTROPY | DE__MATERIAL_FEATURE_IRIDESCENCE |                          \
      DE__MATERIAL_FEATURE_TRANSMISSION | DE__MATERIAL_FEATURE_VOLUME |                             \
-     DE__MATERIAL_FEATURE_DIFFUSE_TRANSMISSION | DE__MATERIAL_FEATURE_SUBSURFACE)
+     DE__MATERIAL_FEATURE_DIFFUSE_TRANSMISSION | DE__MATERIAL_FEATURE_SUBSURFACE |                 \
+     DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE)
 
 /** Most resolve permutations of one material model. */
-#define DE__MATERIAL_PERMUTATIONS_MAX 4u
+#define DE__MATERIAL_PERMUTATIONS_MAX 5u
 
 /** One compiled permutation of a model's resolve kernel. */
 typedef struct de__material_permutation {
@@ -193,7 +201,8 @@ typedef struct de__material_permutation {
  * The resolve permutations of built-in model `model`, smallest first; each one's feature set
  * contains the one before it (a chain), so a set of materials needs the largest of their
  * permutations. The Standard model (and Sprite, Terrain and Water, which resolve as Standard until
- * their sprints) has base (no layer), CLEARCOAT, CLEARCOAT + SHEEN and all features; Unlit has
+ * their sprints) has base (no layer), CLEARCOAT, CLEARCOAT + SHEEN, CLEARCOAT + SHEEN + the
+ * clearcoat texture (DENG-1186) and all features; Unlit has
  * one. NULL (and 0) for a game model's id: a game model brings one kernel
  * (DE__MATERIAL_MODEL_RESOLVE_ENTRY). Pure.
  */
@@ -206,6 +215,11 @@ u32 de__material_permutations_compiled(u32 model, bool registered);
 /** The index of the smallest permutation of `model` whose features contain `features` (the last
  * one when none does); 0 for a game model. Pure. */
 u32 de__material_permutation_of(u32 model, u32 features);
+
+/** DENG-1186: the features of packed block `p` that pick its resolve permutation: p->features,
+ * plus DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE for a CLEARCOAT block with a clearcoat
+ * texture. Pure. */
+u32 de__material_permutation_features(const de__material_params *p);
 
 DE_EXTERN_C_END
 

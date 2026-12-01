@@ -18,9 +18,15 @@
 //                        with the clearcoat only and with sheen and clearcoat (StandardModelT<F>;
 //                        felt and lacquer, the Playfoil table); material_instances.c
 //                        lists the permutations (base, clearcoat, sheen+clearcoat,
+//                        sheen+clearcoat+clearcoat texture,
 //                        cs_resolve_standard: all), and
 //                        the resolve pass runs each model's tiles with the smallest one that covers
 //                        the features of the model's materials this frame
+//   cs_resolve_standard_sheen_clearcoat_texture
+//                        (DENG-1186) sheen and clearcoat with the clearcoat texture's sample: the
+//                        two clearcoat kernels before it set the CLEARCOAT flag from the factor
+//                        alone, so the resolve pass picks this one only when a material of the
+//                        model this frame has a clearcoat texture
 //
 //   DENG-1182: the layered kernels resolve through StandardGbufferModelT, which writes the same
 //   thin G-buffer and texture feedback as StandardModelT without the layer samples the G-buffer
@@ -108,5 +114,17 @@ void cs_resolve_standard_sheen_clearcoat(uint3 group : SV_GroupID, uint3 thread 
 {
     de_resolve_tiles<
         StandardGbufferModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN> >(
+        group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_resolve_standard_sheen_clearcoat_texture(uint3 group : SV_GroupID,
+                                                 uint3 thread : SV_GroupThreadID,
+                                                 uniform ResolveParams pc)
+{
+    de_resolve_tiles<StandardGbufferModelT<DE_MATERIAL_FEATURE_CLEARCOAT |
+                                           DE_MATERIAL_FEATURE_SHEEN |
+                                           DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE> >(
         group, thread.x, pc);
 }

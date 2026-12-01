@@ -734,7 +734,7 @@ static de_result ensure_slot_arrays(de__gpu_scene *gs) {
 static void perm_count_add(de__gpu_scene *gs, const de__gs_material *e, i32 delta) {
     if ((e->flags & DE__GS_MATERIAL_READY) == 0 || e->model >= DE__GS_MATERIAL_MODELS)
         return;
-    const u32 p = de__material_permutation_of(e->model, e->features);
+    const u32 p = de__material_permutation_of(e->model, de__material_permutation_features(e));
     u32 *c = &gs->perm_count[e->model][p < DE__MATERIAL_PERMUTATIONS_MAX ? p : 0u];
     if (delta > 0)
         ++*c;
@@ -845,8 +845,9 @@ static bool refresh_material(de__gpu_scene *gs, u32 s) {
     const bool was = (sh->flags & DE__GS_MATERIAL_READY) != 0;
     const bool is = (e->flags & DE__GS_MATERIAL_READY) != 0;
     if (was && is &&
-        (sh->model != e->model || de__material_permutation_of(sh->model, sh->features) !=
-                                      de__material_permutation_of(e->model, e->features)))
+        (sh->model != e->model ||
+         de__material_permutation_of(sh->model, de__material_permutation_features(sh)) !=
+             de__material_permutation_of(e->model, de__material_permutation_features(e))))
         gs->stats.permutation_switches++;
     perm_count_add(gs, sh, -1);
     perm_count_add(gs, e, +1);
