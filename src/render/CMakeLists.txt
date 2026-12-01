@@ -615,3 +615,11 @@ if(TARGET de_render)
         passes/fog/fog_stage.h
         passes/fog/fog_stage.c)
 endif()
+
+# DENG-1214: deferred DeDecal projection into the thin G-buffer, the renderer's "decal" view stage
+# (shaders/decal/decal.slang).
+if(TARGET de_render)
+    target_sources(de_render PRIVATE
+        passes/decal/decal.h
+        passes/decal/decal.c)
+endif()

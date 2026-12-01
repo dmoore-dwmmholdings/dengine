@@ -614,6 +614,9 @@ void de__gpu_scene_pack_mesh_record(const struct de_render_mesh *, de__gs_mesh *
 u32 de__gpu_scene_mesh_slot(const de__gpu_scene *gs, de_mesh m);
 /** The material slot of `m` (DE__GS_NONE when no instance uses it). */
 u32 de__gpu_scene_material_slot(const de__gpu_scene *gs, de_material m);
+/** DENG-1214: packs material `m`'s parameter block into `out`, whether or not an instance uses it
+ * (decals reference materials outside the table). flags lacks READY until `m` is loaded. */
+void de__gpu_scene_pack_material(const de__gpu_scene *gs, de_material m, de__gs_material *out);
 
 /**
  * DENG-302: material `m`'s parameters changed (de_material_set_params, an instance destroyed):

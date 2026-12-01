@@ -1507,6 +1507,17 @@ typedef struct DeFogVolume {
     f32 noise;          /**< 0..1 density modulation by 3D noise. */
     f32 edge_fade;      /**< m; box faces fade over this distance (0: hard). */
 } DeFogVolume;
+/**
+ * A deferred decal (DENG-1214): `material` projected along the entity's local -z onto the opaque
+ * surfaces inside a box of `extent` (full size, m) centred on the entity. Texture u runs along
+ * local +x, the image's top towards local +y. The decal blends the material's base colour
+ * (factor times texture; alpha is the coverage), roughness (pbr.y times metal-rough green) and,
+ * with a normal texture, normal into the G-buffer; AO, metallic and the shading model stay.
+ * `angle_fade` (0..1) is the cosine between the surface normal and +z below which the decal fades
+ * to nothing at 90 degrees (0: no fade); surfaces facing away from +z are never touched. `sort`
+ * orders overlapping decals: higher draws on top (ties by entity). Every view draws them, at most
+ * 256 per world.
+ */
 typedef struct DeDecal {
     de_material material;
     de_vec3 extent;

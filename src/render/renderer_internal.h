@@ -163,6 +163,7 @@ struct de_renderer {
     struct de__denoise *denoise; /* S17 shared per-view signal histories */
     struct de__pt *pt;           /* S17 progressive path tracing */
     struct de__fog_stage *fog;   /* DENG-861: the froxel fog and its "fog" view stage */
+    struct de__decal *decal;     /* DENG-1214: DeDecal projection and its "decal" view stage */
     struct de__probes *probes;
     struct de__ssr *ssr;
     struct de__irradiance *irradiance;
