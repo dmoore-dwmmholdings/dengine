@@ -6,6 +6,7 @@
 #include "core/de_array.h"
 #include "core/de_toml_internal.h"
 #include "reflect/ser_internal.h"
+#include <dengine/de_platform.h>
 #include <dengine/de_reflect.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -25,6 +26,9 @@ typedef struct imp_cand {
     const char *name; /* the TOML key (lives in the parsed document) */
     de_type_id type;
     const toml_datum_t *tab; /* its table */
+    /* DENG-1207: the same component in the prefab variant's base, read first; this table
+     * only overrides the fields it sets. NULL: no base has it. */
+    const struct imp_cand *lower;
 } imp_cand;
 
 /* A component in output order. */
@@ -258,6 +262,7 @@ static de_result imp_collect(imp *m, const toml_datum_t *ents, imp_cand **out_ca
                     cands[nc].name = key;
                     cands[nc].type = tid;
                     cands[nc].tab = v;
+                    cands[nc].lower = NULL;
                     nc++;
                 }
             }
@@ -320,6 +325,260 @@ static de_result imp_sort(imp *m, bool prefab, u32 *out_roots) {
     return DE_OK;
 }
 
+
+/* ---- Prefab variants (DENG-1207) ------------------------------------------------------------ */
+
+/* The entities and component candidates of one file, or of several merged. */
+typedef struct imp_layer {
+    imp_entity *ents; /* sorted by id */
+    u32 count;
+    imp_cand *cands;
+    u32 cand_count;
+} imp_layer;
+
+#define IMP_CHAIN_MAX 8u
+
+static u32 imp_layer_find(const imp_layer *l, u64 id) {
+    u32 lo = 0, hi = l->count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2u;
+        if (l->ents[mid].id == id)
+            return mid;
+        if (l->ents[mid].id < id)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return DE__SCENE_NO_PARENT;
+}
+
+/* The entity array of a parsed file: its `entity` key; other keys are warned about and `prefab`
+ * is skipped. NULL `*arr` when the file has no entities. */
+static de_result imp_find_entities(imp *m, const toml_result_t *tr, const toml_datum_t **arr) {
+    *arr = NULL;
+    for (int32_t k = 0; k < tr->toptab.u.tab.size; ++k) {
+        const toml_datum_t *v = &tr->toptab.u.tab.value[k];
+        if (strcmp(tr->toptab.u.tab.key[k], "prefab") == 0 && v->type == TOML_TABLE)
+            continue;
+        if (strcmp(tr->toptab.u.tab.key[k], "entity") != 0) {
+            imp_warn(m, v->lineno, "top-level key `%s` is not `entity`; skipped",
+                     tr->toptab.u.tab.key[k]);
+            continue;
+        }
+        bool ok = v->type == TOML_ARRAY || v->type == TOML_TABLE;
+        for (int32_t i = 0; ok && v->type == TOML_ARRAY && i < v->u.arr.size; ++i)
+            ok = v->u.arr.elem[i].type == TOML_TABLE;
+        for (int32_t i = 0; ok && v->type == TOML_TABLE && i < v->u.tab.size; ++i)
+            ok = v->u.tab.value[i].type == TOML_TABLE;
+        if (!ok)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                        "%s:%d: `entity` must be entity tables keyed by scene ID "
+                                        "([entity.0x...]) or an array of tables ([[entity]])",
+                                        m->source, v->lineno);
+        *arr = v;
+    }
+    return DE_OK;
+}
+
+/* Collects one file into `out`, sorted by id (a repeated id fails). */
+static de_result imp_collect_layer(imp *m, const toml_result_t *tr, imp_layer *out) {
+    memset(out, 0, sizeof *out);
+    const toml_datum_t *arr = NULL;
+    DE_TRY(imp_find_entities(m, tr, &arr));
+    if (arr == NULL)
+        return DE_OK;
+    DE_TRY(imp_collect(m, arr, &out->cands, &out->cand_count));
+    out->ents = m->ents;
+    out->count = m->ent_count;
+    m->ents = NULL;
+    m->ent_count = 0;
+    if (out->count > 1)
+        qsort(out->ents, out->count, sizeof(imp_entity), imp_cmp_entity);
+    for (u32 i = 1; i < out->count; ++i)
+        if (out->ents[i].id == out->ents[i - 1u].id)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                        "%s:%d: scene ID 0x%016llx is used twice (line %d)",
+                                        m->source, out->ents[i].line,
+                                        (unsigned long long)out->ents[i].id,
+                                        out->ents[i - 1u].line);
+    return DE_OK;
+}
+
+/* `top` laid over `base`: every entity of the base, the top's tables on the entities they name
+ * (a component the base has keeps the fields the top does not set), then the top's own
+ * entities. The base layer's arrays stay alive: the merged candidates point into them. */
+static de_result imp_overlay(imp *m, const imp_layer *base, const imp_layer *top, imp_layer *out) {
+    const u32 ent_cap = base->count + top->count;
+    const u32 cand_cap = base->cand_count + top->cand_count;
+    out->ents = (imp_entity *)DE_ALLOC(m->a, sizeof(imp_entity) * (ent_cap ? ent_cap : 1u),
+                                       DE_ALIGNOF(imp_entity), DE_MEM_SCRATCH);
+    out->cands = (imp_cand *)DE_ALLOC(m->a, sizeof(imp_cand) * (cand_cap ? cand_cap : 1u),
+                                      DE_ALIGNOF(imp_cand), DE_MEM_SCRATCH);
+    if (out->ents == NULL || out->cands == NULL)
+        return de_asset_import_fail(m->ctx, DE_ERR_OUT_OF_MEMORY, "no scratch memory");
+    out->count = 0;
+    out->cand_count = 0;
+    for (u32 i = 0; i < ent_cap; ++i) {
+        const bool from_base = i < base->count;
+        const imp_layer *sl = from_base ? base : top;
+        const imp_entity *src = &sl->ents[from_base ? i : i - base->count];
+        const u32 other = imp_layer_find(from_base ? top : base, src->id);
+        if (!from_base && other != DE__SCENE_NO_PARENT)
+            continue; /* merged into the base entity */
+        imp_entity *e = &out->ents[out->count++];
+        *e = *src;
+        e->first_cand = out->cand_count;
+        for (u32 k = 0; k < src->cand_count; ++k)
+            out->cands[out->cand_count++] = sl->cands[src->first_cand + k];
+        if (from_base && other != DE__SCENE_NO_PARENT) {
+            const imp_entity *t = &top->ents[other];
+            const u32 own_end = out->cand_count;
+            e->line = t->line;
+            if (t->parent_id != 0)
+                e->parent_id = t->parent_id;
+            for (u32 k = 0; k < t->cand_count; ++k) {
+                const imp_cand *tc = &top->cands[t->first_cand + k];
+                u32 at = e->first_cand;
+                while (at < own_end && strcmp(out->cands[at].name, tc->name) != 0)
+                    ++at;
+                if (at < own_end) {
+                    /* The layer below is the base's own candidate, not the copy. */
+                    const imp_cand *under = &base->cands[src->first_cand + (at - e->first_cand)];
+                    out->cands[at] = *tc;
+                    out->cands[at].lower = under;
+                } else {
+                    out->cands[out->cand_count] = *tc;
+                    out->cands[out->cand_count].lower = NULL;
+                    out->cand_count++;
+                }
+            }
+        }
+        e->cand_count = out->cand_count - e->first_cand;
+        if (e->cand_count > 1)
+            qsort(out->cands + e->first_cand, e->cand_count, sizeof(imp_cand), imp_cmp_cand);
+    }
+    if (out->count > 1)
+        qsort(out->ents, out->count, sizeof(imp_entity), imp_cmp_entity);
+    return DE_OK;
+}
+
+/* `[prefab] base` of a parsed file: "" when it has none. */
+static const char *imp_base_of(const toml_result_t *tr) {
+    const toml_datum_t *pf = NULL;
+    for (int32_t k = 0; k < tr->toptab.u.tab.size; ++k)
+        if (strcmp(tr->toptab.u.tab.key[k], "prefab") == 0 &&
+            tr->toptab.u.tab.value[k].type == TOML_TABLE)
+            pf = &tr->toptab.u.tab.value[k];
+    for (int32_t k = 0; pf != NULL && k < pf->u.tab.size; ++k)
+        if (strcmp(pf->u.tab.key[k], "base") == 0 && pf->u.tab.value[k].type == TOML_STRING)
+            return pf->u.tab.value[k].u.str.ptr;
+    return "";
+}
+
+/* The path of manifest asset `id`'s source, relative to the directory of `from_rel` (the source
+ * being imported), for de_asset_import_read_file. */
+static de_result imp_base_path(imp *m, const char *id, const char *from_rel, char *out,
+                               size_t cap) {
+    const de__manifest_asset *a = m->s != NULL && m->s->manifest != NULL
+                                      ? de__manifest_find_asset(m->s->manifest, id)
+                                      : NULL;
+    if (a == NULL || a->source == NULL)
+        return de_asset_import_fail(m->ctx, DE_ERR_NOT_FOUND,
+                                    "%s: prefab base \"%.128s\" is not in the manifest", m->source,
+                                    id);
+    size_t n = 0;
+    for (const char *c = from_rel; *c != '\0'; ++c)
+        if (*c == '/') {
+            if (n + 3u >= cap)
+                break;
+            memcpy(out + n, "../", 3);
+            n += 3;
+        }
+    if (n + strlen(a->source) + 1u > cap)
+        return de_asset_import_fail(m->ctx, DE_ERR_PARSE, "%s: prefab base path is too long",
+                                    m->source);
+    memcpy(out + n, a->source, strlen(a->source) + 1u);
+    return DE_OK;
+}
+
+/* Loads the chain of `[prefab] base` files below `tr` (the file being imported), the base
+ * nearest to it first, and merges them with it into `out`. `docs` holds the parsed bases and is
+ * the caller's to free; `*doc_count` of them. */
+static de_result imp_load_chain(imp *m, const toml_result_t *tr, toml_result_t *docs,
+                                u32 *doc_count, imp_layer *out) {
+    const char *ids[IMP_CHAIN_MAX + 1u];
+    const char *rels[IMP_CHAIN_MAX + 1u];
+    char paths[IMP_CHAIN_MAX + 1u][DE_FS_PATH_MAX];
+    const toml_result_t *files[IMP_CHAIN_MAX + 1u];
+    const char *self = de_asset_import_source_path(m->ctx);
+    u32 n = 0;
+    files[n] = tr;
+    ids[n] = "";
+    rels[n] = self;
+    for (;;) {
+        const char *base = imp_base_of(files[n]);
+        if (base[0] == '\0')
+            break;
+        if (n == IMP_CHAIN_MAX)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                        "%s: the prefab base chain is longer than %u (a cycle?)",
+                                        m->source, (unsigned)IMP_CHAIN_MAX);
+        for (u32 i = 1; i <= n; ++i)
+            if (strcmp(ids[i], base) == 0)
+                return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                            "%s: prefab base \"%.128s\" is in a cycle", m->source,
+                                            base);
+        char rel[DE_FS_PATH_MAX];
+        DE_TRY(imp_base_path(m, base, rels[n], rel, sizeof rel));
+        const de__manifest_asset *a = de__manifest_find_asset(m->s->manifest, base);
+        if (a->type == NULL || strcmp(a->type, DE__PREFAB_TYPE_NAME) != 0)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE,
+                                        "%s: prefab base \"%.128s\" is not a prefab", m->source,
+                                        base);
+        const void *bytes = NULL;
+        u64 size = 0;
+        DE_TRY(de_asset_import_read_file(m->ctx, rel, &bytes, &size));
+        if (size > (u64)INT32_MAX)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE, "%s is too large", a->source);
+        docs[*doc_count] = de__toml_parse(m->a, (const char *)bytes, (int)size);
+        toml_result_t *d = &docs[(*doc_count)++];
+        if (!d->ok)
+            return de_asset_import_fail(m->ctx, DE_ERR_PARSE, "%s: %s", a->source, d->errmsg);
+        ++n;
+        snprintf(paths[n], sizeof paths[n], "%s", a->source);
+        ids[n] = base;
+        rels[n] = a->source;
+        files[n] = d;
+    }
+    /* Deepest base first; each file above it overlays the result. */
+    imp_layer acc;
+    for (u32 i = n + 1u; i-- > 0;) {
+        const char *keep = m->source;
+        m->source = i == 0 ? keep : paths[i];
+        imp_layer one;
+        de_result r = imp_collect_layer(m, files[i], &one);
+        m->source = keep;
+        DE_TRY(r);
+        if (i == n) {
+            acc = one;
+            continue;
+        }
+        imp_layer next;
+        DE_TRY(imp_overlay(m, &acc, &one, &next));
+        acc = next;
+    }
+    *out = acc;
+    return DE_OK;
+}
+
+/* Reads the component's tables into `obj`: the variant's base layers first, so the top table
+ * overrides only the fields it sets (DENG-1207). */
+static de_result imp_read_layers(imp *m, const imp_cand *c, void *obj, const de_ser_options *opt) {
+    if (c->lower != NULL)
+        DE_TRY(imp_read_layers(m, c->lower, obj, opt));
+    return de__ser_text_read_table(m->reg, c->type, obj, opt, c->tab, m->a, m->source);
+}
+
 /* Reads one component table and appends its binary object to `data`. `*kept` false: skipped. */
 static de_result imp_component(imp *m, const imp_entity *e, const imp_cand *c,
                                de_mem_writer *data, bool *kept) {
@@ -333,7 +592,7 @@ static de_result imp_component(imp *m, const imp_entity *e, const imp_cand *c,
     de_ser_context sc = {imp_entity_to_scene_id, imp_scene_id_to_entity, imp_asset_to_id,
                          imp_id_to_asset, m};
     de_ser_options topt = {DE_SER_TEXT, DE_FIELD_SERIALIZE, &sc};
-    de_result r = de__ser_text_read_table(m->reg, c->type, obj, &topt, c->tab, m->a, m->source);
+    de_result r = imp_read_layers(m, c, obj, &topt);
     if (r == DE_OK && m->cb_err != DE_OK)
         r = m->cb_err;
     if (r == DE_ERR_VERSION_MISMATCH) {
@@ -412,39 +671,27 @@ static de_result scene_import_kind(de_asset_import_ctx *ctx, bool prefab) {
     imp_comp *comps = NULL;
     const char **names = NULL;
     u32 cand_count = 0, comp_count = 0, type_count = 0, roots = 0;
+    toml_result_t docs[IMP_CHAIN_MAX];
+    u32 doc_count = 0;
 
     /* Top level: `[[entity]]`; anything else is ignored with a warning. The `[prefab]` table
-     * is editor data: a prefab's variant base and nested prefabs (DENG-571), or a scene's
-     * prefab instance links (DENG-799). It is skipped silently and the cooked output stays the
-     * flattened entities. */
-    const toml_datum_t *arr = NULL;
-    for (int32_t k = 0; k < tr.toptab.u.tab.size; ++k) {
-        const toml_datum_t *v = &tr.toptab.u.tab.value[k];
-        if (strcmp(tr.toptab.u.tab.key[k], "prefab") == 0 && v->type == TOML_TABLE)
-            continue;
-        if (strcmp(tr.toptab.u.tab.key[k], "entity") != 0) {
-            imp_warn(&m, v->lineno, "top-level key `%s` is not `entity`; skipped",
-                     tr.toptab.u.tab.key[k]);
-            continue;
+     * is editor data: a prefab's nested prefabs (DENG-571), or a scene's prefab instance links
+     * (DENG-799). It is skipped silently and the cooked output stays the flattened entities.
+     * A prefab's `base` (a variant) is flattened in: the base's entities and components, the
+     * variant's own tables laid over them field by field (DENG-1207). */
+    {
+        imp_layer lay;
+        if (prefab && imp_base_of(&tr)[0] != '\0') {
+            r = imp_load_chain(&m, &tr, docs, &doc_count, &lay);
+        } else {
+            r = imp_collect_layer(&m, &tr, &lay);
         }
-        bool ok = v->type == TOML_ARRAY || v->type == TOML_TABLE;
-        for (int32_t i = 0; ok && v->type == TOML_ARRAY && i < v->u.arr.size; ++i)
-            ok = v->u.arr.elem[i].type == TOML_TABLE;
-        for (int32_t i = 0; ok && v->type == TOML_TABLE && i < v->u.tab.size; ++i)
-            ok = v->u.tab.value[i].type == TOML_TABLE;
-        if (!ok) {
-            r = de_asset_import_fail(ctx, DE_ERR_PARSE,
-                                     "%s:%d: `entity` must be entity tables keyed by scene ID "
-                                     "([entity.0x...]) or an array of tables ([[entity]])",
-                                     m.source, v->lineno);
-            goto done;
-        }
-        arr = v;
-    }
-    if (arr != NULL) {
-        r = imp_collect(&m, arr, &cands, &cand_count);
         if (r != DE_OK)
             goto done;
+        m.ents = lay.ents;
+        m.ent_count = lay.count;
+        cands = lay.cands;
+        cand_count = lay.cand_count;
     }
     r = imp_sort(&m, prefab, &roots);
     if (r != DE_OK)
@@ -575,6 +822,8 @@ done:
     de_mem_writer_free(&data);
     de_array_free(&m.refs);
     de__toml_free(tr);
+    for (u32 i = 0; i < doc_count; ++i)
+        de__toml_free(docs[i]);
     /* The scratch arrays (entities, candidates, components, names, output) go with the import. */
     return r;
 }

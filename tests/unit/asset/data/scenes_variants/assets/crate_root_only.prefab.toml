@@ -1,0 +1,7 @@
+# DENG-1207: what DIDE's "Create Prefab Variant" writes. It lists only the root, with no
+# components: the variant inherits props/crate's whole tree and values.
+[prefab]
+base = "props/crate"
+
+[[entity]]
+id = "0x1"

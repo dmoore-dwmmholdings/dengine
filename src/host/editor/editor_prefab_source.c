@@ -1163,6 +1163,23 @@ const char *de__ed_prefab_source_edit(const de_type_registry *types, const char 
             /* A level that inherits the field keeps inheriting it. */
             sb_free(&val);
             continue;
+        } else if (l.what == LOC_NO_TABLE && locate_comp(&c, ed->sid, comp).what == CL_NONE) {
+            /* DENG-1207: the entity is in the file but has no table for the component (a variant
+             * that lists only its root). The new table holds this field and nothing else: the
+             * rest of the component stays the base's. */
+            const cloc cl = locate_comp(&c, ed->sid, comp);
+            sb_put(&next, cur.p, cl.insert);
+            if (cl.insert > 0 && cur.p[cl.insert - 1] != '\n')
+                sb_puts(&next, eol);
+            if (cl.keyed)
+                sb_putf(&next, "[entity.%s.%s]%s", cl.id, comp, eol);
+            else
+                sb_putf(&next, "[entity.%s]%s", comp, eol);
+            sb_puts(&next, field);
+            sb_puts(&next, " = ");
+            sb_put(&next, val.p, val.len);
+            sb_puts(&next, eol);
+            sb_put(&next, cur.p + cl.insert, cur.len - cl.insert);
         } else {
             sb_free(&val);
             why = failf(msg, msg_cap, "source_layout", "the source does not hold %s of 0x%llx in "

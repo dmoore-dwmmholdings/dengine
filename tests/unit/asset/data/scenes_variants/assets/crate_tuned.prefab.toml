@@ -1,0 +1,8 @@
+# DENG-1207: a variant that sets one field; current comes from props/crate.
+[prefab]
+base = "props/crate"
+
+[[entity]]
+id = "0x1"
+[entity.THealth]
+max = 90.0

@@ -162,12 +162,19 @@ typedef struct scn_fx {
     de_component health, target;
 } scn_fx;
 
+/* The mount the fixture reads: scn:/ (data/scenes), or scnv:/ (data/scenes_variants, DENG-1207). */
+static const char *g_vfs = "scn";
+static char g_manifest[32], g_root[32];
+
 static void scn_mount(void) {
     static bool mounted;
     if (!mounted) {
         ASSERT_EQ(de_fs_mount("scn", DE_ASSET_TEST_DATA_DIR "/scenes", 0, 0), DE_OK);
+        ASSERT_EQ(de_fs_mount("scnv", DE_ASSET_TEST_DATA_DIR "/scenes_variants", 0, 0), DE_OK);
         mounted = true;
     }
+    snprintf(g_manifest, sizeof g_manifest, "%s:/assets.toml", g_vfs);
+    snprintf(g_root, sizeof g_root, "%s:/assets", g_vfs);
 }
 
 /* An asset system whose scene importer reads `types`. */
@@ -179,7 +186,7 @@ static de_asset_system *scn_system(scn_fx *f, de_type_registry *types) {
                               .types = types};
     de_asset_system *s = NULL;
     ASSERT_EQ(de_asset_system_create(&d, &s), DE_OK);
-    ASSERT_EQ(de_asset_manifest_load(s, "scn:/assets.toml"), DE_OK);
+    ASSERT_EQ(de_asset_manifest_load(s, g_manifest), DE_OK);
     return s;
 }
 
@@ -226,6 +233,16 @@ static void scn_fx_teardown(scn_fx *f) {
     de_log_shutdown();
 }
 
+typedef scn_fx var_fx;
+static void var_fx_setup(scn_fx *f) {
+    g_vfs = "scnv";
+    scn_fx_setup(f);
+}
+static void var_fx_teardown(scn_fx *f) {
+    scn_fx_teardown(f);
+    g_vfs = "scn";
+}
+
 #if DE_HAS_COOKER
 static de_load_state load_wait(de_asset_system *s, const char *id, de_load_handle *out,
                                de_load_info *info_out) {
@@ -252,7 +269,7 @@ static de_result cook_direct(de_asset_system *s, const char *id, de_cook_result 
     const de_asset_type_desc *td = de__asset_type_get(s, de__asset_type_find(s, a->type));
     ASSERT_TRUE(td != NULL);
     ASSERT_EQ(de_cooker_register_type(c, td), DE_OK);
-    de_result r = de_cooker_cook(c, &(de_cook_input){.asset = a, .asset_root = "scn:/assets"}, out);
+    de_result r = de_cooker_cook(c, &(de_cook_input){.asset = a, .asset_root = g_root}, out);
     de_cooker_destroy(c);
     return r;
 }
@@ -645,5 +662,125 @@ TEST_F(scene, format_rejects_damage, scn_fx) {
     EXPECT_TRUE(strstr(err, "cycle") != NULL);
     free(buf);
     de_cook_result_free(&r);
+#endif
+}
+
+/* ---- DENG-1207: a prefab variant that lists only its root ------------------------------------ */
+
+#if DE_HAS_COOKER
+/* Loads prefab `id` and instantiates it; the root of the spawned tree. */
+static de_entity spawn_loaded(scn_fx *f, const char *id, de_load_handle *h) {
+    de_entity root = DE_ENTITY_NULL;
+    ASSERT_EQ((int)load_wait(f->s, id, h, NULL), (int)DE_LOAD_READY);
+    de_prefab p = de_asset_prefab(f->s, de_asset_id_from(id));
+    ASSERT_TRUE(DE_HANDLE_VALID(p));
+    ASSERT_EQ(de_prefab_instantiate(f->s, f->w, p, DE_ENTITY_NULL, &root), DE_OK);
+    return root;
+}
+#endif
+
+TEST_F(prefab, variant_root_only_import, var_fx) {
+#if !DE_HAS_COOKER
+    SKIP(NO_COOKER_MSG);
+#else
+    de_cook_result base, var;
+    ASSERT_EQ(cook_direct(f->s, "props/crate", &base), DE_OK);
+    ASSERT_EQ(cook_direct(f->s, "props/crate_root_only", &var), DE_OK);
+    /* The resolved tree is the base's: the same cooked bytes and the same asset reference. */
+    ASSERT_EQ(var.size, base.size);
+    EXPECT_MEMEQ(var.data, base.data, (size_t)base.size);
+    ASSERT_EQ(var.dependency_count, 1u);
+    EXPECT_EQ(var.dependencies[0].hash, de_asset_id_from("ui/heart").hash);
+    /* The base file is an extra source: a change to it cooks the variant again. */
+    ASSERT_EQ(var.extra_source_count, 1u);
+    EXPECT_STREQ(var.extra_sources[0], "crate.prefab.toml");
+    de_cook_result_free(&base);
+    de_cook_result_free(&var);
+
+    /* A variant of a variant: the same bytes as its base (crate_heavy, itself a variant). */
+    ASSERT_EQ(cook_direct(f->s, "props/crate_heavy", &base), DE_OK);
+    ASSERT_EQ(cook_direct(f->s, "props/crate_heavy_root_only", &var), DE_OK);
+    ASSERT_EQ(var.size, base.size);
+    EXPECT_MEMEQ(var.data, base.data, (size_t)base.size);
+    de_cook_result_free(&base);
+    de_cook_result_free(&var);
+#endif
+}
+
+TEST_F(prefab, variant_root_only_resolves, var_fx) {
+#if !DE_HAS_COOKER
+    SKIP(NO_COOKER_MSG);
+#else
+    de_load_handle h, hb;
+    ASSERT_EQ((int)load_wait(f->s, "props/crate", &hb, NULL), (int)DE_LOAD_READY);
+    ASSERT_EQ((int)load_wait(f->s, "props/crate_root_only", &h, NULL), (int)DE_LOAD_READY);
+    const de__scene_object *b =
+        (const de__scene_object *)de__asset_object(f->s, de_asset_prefab(f->s, de_asset_id_from("props/crate")).id);
+    const de__scene_object *v = (const de__scene_object *)de__asset_object(
+        f->s, de_asset_prefab(f->s, de_asset_id_from("props/crate_root_only")).id);
+    ASSERT_TRUE(b != NULL && v != NULL);
+    EXPECT_EQ(v->view.kind, DE__SCENE_KIND_PREFAB);
+    EXPECT_EQ(v->view.entity_count, b->view.entity_count);
+    EXPECT_EQ(v->view.component_count, b->view.component_count);
+    EXPECT_EQ(v->view.root_count, 1u);
+    EXPECT_EQ(v->view.data_bytes, b->view.data_bytes);
+    for (u32 i = 0; i < v->view.entity_count; ++i) {
+        EXPECT_EQ(de__scene_entity_at(&v->view, i).scene_id, de__scene_entity_at(&b->view, i).scene_id);
+        EXPECT_EQ(de__scene_entity_at(&v->view, i).parent, de__scene_entity_at(&b->view, i).parent);
+    }
+    de_asset_release(f->s, h);
+    de_asset_release(f->s, hb);
+#endif
+}
+
+TEST_F(prefab, variant_root_only_instantiates, var_fx) {
+#if !DE_HAS_COOKER
+    SKIP(NO_COOKER_MSG);
+#else
+    de_world *w = f->w;
+    de_load_handle h;
+    /* One level: the base's tree and values. */
+    de_entity root = spawn_loaded(f, "props/crate_root_only", &h);
+    const THealth *hr = (const THealth *)de_entity_get_const(w, root, f->health);
+    ASSERT_TRUE(hr != NULL);
+    EXPECT_FLOAT_EQ(hr->current, 50.0f, 0.0);
+    EXPECT_FLOAT_EQ(hr->max, 50.0f, 0.0);
+    de_entity child = de_entity_children_first(w, root);
+    ASSERT_TRUE(de_entity_alive(w, child));
+    EXPECT_EQ(de_entity_children_next(w, child).bits, 0u);
+    const TTarget *tt = (const TTarget *)de_entity_get_const(w, child, f->target);
+    ASSERT_TRUE(tt != NULL);
+    EXPECT_EQ(tt->target.bits, root.bits);
+    EXPECT_FLOAT_EQ(tt->speed, 1.0f, 0.0);
+    de_asset_release(f->s, h);
+
+    /* Two levels: crate_heavy's max = 80.3, crate's current = 50 and its child. */
+    root = spawn_loaded(f, "props/crate_heavy_root_only", &h);
+    hr = (const THealth *)de_entity_get_const(w, root, f->health);
+    ASSERT_TRUE(hr != NULL);
+    EXPECT_FLOAT_EQ(hr->current, 50.0f, 0.0);
+    EXPECT_FLOAT_EQ(hr->max, 80.3f, 1e-5);
+    child = de_entity_children_first(w, root);
+    ASSERT_TRUE(de_entity_alive(w, child));
+    tt = (const TTarget *)de_entity_get_const(w, child, f->target);
+    ASSERT_TRUE(tt != NULL);
+    EXPECT_EQ(tt->target.bits, root.bits);
+    de_asset_release(f->s, h);
+#endif
+}
+
+/* A variant's table sets the fields it lists; every other field comes from the base. */
+TEST_F(prefab, variant_overrides_one_field, var_fx) {
+#if !DE_HAS_COOKER
+    SKIP(NO_COOKER_MSG);
+#else
+    de_load_handle h;
+    de_entity root = spawn_loaded(f, "props/crate_tuned", &h);
+    const THealth *hr = (const THealth *)de_entity_get_const(f->w, root, f->health);
+    ASSERT_TRUE(hr != NULL);
+    EXPECT_FLOAT_EQ(hr->current, 50.0f, 0.0); /* the base's */
+    EXPECT_FLOAT_EQ(hr->max, 90.0f, 0.0);     /* the variant's */
+    EXPECT_TRUE(de_entity_alive(f->w, de_entity_children_first(f->w, root)));
+    de_asset_release(f->s, h);
 #endif
 }
