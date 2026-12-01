@@ -518,6 +518,9 @@ if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol AND DE_HAS_RENDER)
     de_add_test(NAME editor_shape_handles SOURCES test_editor_shape_handles.c
         LIBS de_host de_render de_tp_dide_protocol LABELS unit host CONFIGURATIONS Debug Dev Release)
     target_include_directories(test_editor_shape_handles PRIVATE "${DE_ROOT_DIR}/src")
+    if(TARGET de_audio) # DENG-1224: the audioSource and reverbZone tools
+        target_link_libraries(test_editor_shape_handles PRIVATE de_audio)
+    endif()
 endif()
 
 # DENG-642: session modes, step, snapshots, diff and transactional edits through the handlers.

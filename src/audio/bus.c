@@ -151,6 +151,20 @@ de_bus de__audio_bus_find(de_audio *a, const char *name) {
     return (de_bus){0};
 }
 
+/* DENG-1224: the name of bus `b` ("master" for the master bus), or NULL for an invalid bus.
+ * Main thread, like de__audio_bus_find: the name is written once by the creator, never by the
+ * mixer (`active` is the audio thread's and is not read here). */
+const char *de__audio_bus_name(de_audio *a, de_bus b) {
+    if (!a || b.id == 0 || b.id > 64)
+        return NULL;
+    if (b.id == de_audio_master(a).id)
+        return "master";
+    const u32 count = de_atomic_load_u32(&a->bus_count, DE_ATOMIC_ACQUIRE);
+    if (b.id - 1 >= count || a->buses[b.id - 1].name[0] == '\0')
+        return NULL;
+    return a->buses[b.id - 1].name;
+}
+
 /* ---- DENG-1223: editor mixer (audio.mixer) --------------------------------------------------- */
 
 void de__audio_bus_parent(de_audio *a, de_bus b, de_bus parent) {

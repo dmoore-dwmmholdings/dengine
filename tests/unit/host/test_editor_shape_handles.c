@@ -2,6 +2,7 @@
 #if !defined(DE_SHIPPING)
 #include "host/editor/editor_gizmo.h"
 #include "host/host_internal.h"
+#include <dengine/de_audio.h>
 #include <dengine/de_ecs.h>
 #include <dengine/de_math.h>
 #include <dengine/de_platform.h>
@@ -293,5 +294,100 @@ TEST_F(editor_shape_handles, escape_cancels_and_restores, shape_fx) {
     pointer(f, "up", 580, 300, false); /* the drag is over: nothing more */
     EXPECT_EQ(f->ed.seq, 2u);
 }
+
+
+/* ---- DENG-1224 (protocol 1.39, DIDE-136): the audioSource and reverbZone tools ----------- */
+
+#if DE_HAS_AUDIO
+static void pointer_mod(shape_fx *f, const char *action, f32 x, f32 y, const char *mod) {
+    const de__ed_cam c = camera();
+    de_ep_str m = de_ep_cstr(mod != NULL ? mod : "");
+    de_ep_input_event e = {
+        .type = de_ep_cstr("pointer"), .has_action = true, .action = de_ep_cstr(action)};
+    if (mod != NULL) {
+        e.has_modifiers = true;
+        e.modifiers.items = &m;
+        e.modifiers.count = 1;
+    }
+    de__ed_gizmo_input(&f->ed, 1, &c, &e, x, y);
+}
+static void *audio_comp(shape_fx *f, de_entity e, const char *name) {
+    return de_entity_get(f->engine.world, e, de_component_find(f->engine.world, name));
+}
+
+TEST_F(editor_shape_handles, audio_source_max_min_and_cone, shape_fx) {
+    ASSERT_EQ(de_audio_register_components(f->engine.world), DE_OK);
+    const de_entity e = spawn_at(f);
+    DeAudioSource *s = de_entity_add(f->engine.world, e,
+                                     de_component_find(f->engine.world, "DeAudioSource"));
+    ASSERT_TRUE(s != NULL);
+    s->min_distance = 1;
+    s->max_distance = 2;
+    s->cone_inner = 1;
+    s->cone_outer = 2;
+    use("audioSource", e);
+    char topic[32];
+    /* The handle sits on the max sphere to the camera's right, at (2, _, 0). */
+    pointer_mod(f, "down", 520, 300, NULL);
+    pointer_mod(f, "move", 580, 300, NULL);
+    const DeAudioSource *now = audio_comp(f, e, "DeAudioSource");
+    EXPECT_FLOAT_EQ(now->max_distance, 3.0f, 1e-3);
+    EXPECT_FLOAT_EQ(now->min_distance, 1.0f, 1e-6);
+    /* Shift: the same drag scales min_distance instead. */
+    pointer_mod(f, "move", 580, 300, "shift");
+    EXPECT_FLOAT_EQ(now->max_distance, 2.0f, 1e-6);
+    EXPECT_FLOAT_EQ(now->min_distance, 1.5f, 1e-3);
+    /* Shift can not take min past max. */
+    pointer_mod(f, "move", 700, 300, "shift");
+    EXPECT_FLOAT_EQ(now->min_distance, 2.0f, 1e-6);
+    /* Alt: horizontal motion widens the outer cone, 0.005 rad per pixel. */
+    pointer_mod(f, "move", 580, 300, "alt");
+    EXPECT_FLOAT_EQ(now->min_distance, 1.0f, 1e-6);
+    EXPECT_FLOAT_EQ(now->cone_outer, 2.3f, 1e-4);
+    /* ...and never below the inner cone. */
+    pointer_mod(f, "move", 0, 300, "alt");
+    EXPECT_FLOAT_EQ(now->cone_outer, 1.0f, 1e-6);
+    pointer_mod(f, "move", 580, 300, "alt");
+    pointer_mod(f, "up", 580, 300, "alt");
+    EXPECT_EQ(last_note(f, topic, sizeof topic), 1);
+    EXPECT_STREQ(topic, "gizmo.dragEnd");
+    EXPECT_FLOAT_EQ(now->cone_outer, 2.0f, 1e-6); /* the IDE applies the op */
+}
+
+TEST_F(editor_shape_handles, reverb_zone_extent_and_blend_with_shift, shape_fx) {
+    ASSERT_EQ(de_audio_register_components(f->engine.world), DE_OK);
+    const de_entity e = spawn_at(f);
+    DeReverbZone *z = de_entity_add(f->engine.world, e,
+                                    de_component_find(f->engine.world, "DeReverbZone"));
+    ASSERT_TRUE(z != NULL);
+    z->extent = (de_vec3){1, 1, 1};
+    z->blend_distance = 2;
+    use("reverbZone", e);
+    char topic[32];
+    /* The corner handle at (1, 1, 1): (1, _, 1) on screen. */
+    pointer_mod(f, "down", 460, 240, NULL);
+    pointer_mod(f, "move", 520, 180, NULL);
+    const DeReverbZone *now = audio_comp(f, e, "DeReverbZone");
+    EXPECT_FLOAT_EQ(now->extent.x, 2.0f, 1e-3);
+    EXPECT_FLOAT_EQ(now->extent.y, 2.0f, 1e-3);
+    EXPECT_FLOAT_EQ(now->extent.z, 2.0f, 1e-3);
+    EXPECT_FLOAT_EQ(now->blend_distance, 2.0f, 1e-6);
+    pointer_mod(f, "move", 520, 180, "shift");
+    EXPECT_FLOAT_EQ(now->extent.x, 1.0f, 1e-6);
+    EXPECT_FLOAT_EQ(now->blend_distance, 4.0f, 1e-3);
+    pointer_mod(f, "up", 520, 180, "shift");
+    EXPECT_EQ(last_note(f, topic, sizeof topic), 1);
+    EXPECT_FLOAT_EQ(now->blend_distance, 2.0f, 1e-6);
+
+    /* The tool grabs nothing on an entity without the component. */
+    const de_entity bare = spawn_at(f);
+    use("audioSource", bare);
+    const u64 seq = f->ed.seq;
+    pointer_mod(f, "down", 520, 300, NULL);
+    pointer_mod(f, "move", 580, 300, NULL);
+    pointer_mod(f, "up", 580, 300, NULL);
+    EXPECT_EQ(f->ed.seq, seq);
+}
+#endif /* DE_HAS_AUDIO */
 
 #endif

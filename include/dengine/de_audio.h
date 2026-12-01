@@ -267,7 +267,16 @@ typedef struct DeAudioSource {
     f32 doppler;
     bool play_on_spawn, loop, occlusion; /* occlusion uses physics raycasts */
     de_voice voice;                      /* internal */
+    /* DENG-1224: DE_ATTEN_CURVE shapes. Each curve has DE_AUDIO_CURVE_POINTS values spaced
+     * evenly from min_distance (point 0) to max_distance (the last point), linearly interpolated.
+     * gain_curve is linear gain 0..1, lowpass_curve the low-pass cutoff as a fraction of the dry
+     * signal (1 = open), spread_curve the stereo spread 0..1. de_audio_register_components()
+     * defaults them to 1-t, 1-0.5t and 1-t. Only DE_ATTEN_CURVE reads them. */
+    f32 gain_curve[8], lowpass_curve[8], spread_curve[8];
 } DeAudioSource;
+
+/** Points per DeAudioSource curve (gain_curve, lowpass_curve, spread_curve). */
+#define DE_AUDIO_CURVE_POINTS 8
 
 typedef struct DeReverbZone {
     de_vec3 extent;
@@ -275,6 +284,20 @@ typedef struct DeReverbZone {
     de_name preset;
     f32 wet;
 } DeReverbZone;
+
+/**
+ * DENG-1224: registers the reflected components DeAudioSource, DeAudioListener and DeReverbZone
+ * (and the enum de_attenuation) in `w`, with these construct defaults:
+ * - DeAudioSource: volume 1, pitch 1, min_distance 1 m, max_distance 30 m, DE_ATTEN_INVERSE,
+ *   cones 2*pi rad (omnidirectional), cone_outer_gain 1, doppler 1, curves 1-t, 1-0.5t and 1-t.
+ *   `bus` and `voice` are runtime handles: editor-hidden and not serialized.
+ * - DeAudioListener: active.
+ * - DeReverbZone: extent (5, 3, 5) m (half size), blend_distance 2 m, wet 1.
+ * Idempotent per world; worlds that share a registry share the types. Main thread.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (`w` NULL); DE_ERR_ALREADY_EXISTS (the registry has
+ *         another type of one of the names); the registry's and the ECS's errors.
+ */
+DE_API de_result de_audio_register_components(de_world *w);
 
 /* ---------- Mix snapshots ---------- */
 DE_API void de_audio_snapshot_apply(de_audio *a, de_name snapshot, f32 fade_seconds);
