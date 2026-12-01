@@ -325,6 +325,18 @@ void de__ed_world_resync(de__editor *ed);
 /* ---------- Areas: each registers its handlers ---------- */
 
 void de__ed_session_register(de__editor *ed);
+/** DENG-1226: session.hostInfo (editor_host_info.c; DIDE 1.40). Registered by editor.c. */
+#define DE__ED_HOST_PATH_MAX 4096u
+typedef struct de__ed_host_info {
+    const char *os;   /* linux, macos or windows */
+    const char *arch; /* x86_64 or aarch64 */
+    u32 pid;
+    char hostname[256];
+    char executable[DE__ED_HOST_PATH_MAX]; /* absolute, UTF-8; empty when unknown */
+    char working_dir[DE__ED_HOST_PATH_MAX];
+} de__ed_host_info;
+void de__ed_host_info_fill(de__ed_host_info *h);
+void de__ed_host_info_register(de__editor *ed);
 /** Main-thread game-library reload telemetry; never called from a crash handler. */
 void de__ed_game_reloading(struct de__host *h);
 void de__ed_game_reloaded(struct de__host *h, u64 started_ns, de_result result);

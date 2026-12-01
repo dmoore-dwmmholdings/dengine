@@ -109,6 +109,7 @@ if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
         editor/editor_ipc.c
         editor/editor_ipc.h
         editor/editor_session.c
+        editor/editor_host_info.c # DENG-1226: session.hostInfo (DIDE protocol 1.40)
         editor/editor_value.c
         editor/editor_reflect.c
         editor/editor_world.c
