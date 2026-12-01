@@ -103,7 +103,9 @@ static inline void fragment_rig_open(fragment_rig *r, u32 receiver_pool, bool fa
                                  .clock_user = &r->now,
                                  .reassembly_pool_bytes = i ? receiver_pool : 0,
                                  .max_bandwidth_kbps = fast ? 1000000 : 0,
-                                 .tick_rate_hz = fast ? 1000 : 0};
+                                 .tick_rate_hz = fast ? 1000 : 0,
+                                 /* The heap-guarded tests start cold (DENG-1096). */
+                                 .preallocate = true};
         ASSERT_EQ(de__chan_create(&d, &r->channel[i]), DE_OK);
     }
     ASSERT_EQ(de__net_client_bind_channels(r->client, r->channel[0]), DE_OK);

@@ -331,7 +331,9 @@ static void open_rig_options(rig *r, bool fixed_mtu) {
                                  .now_ns = fake_now,
                                  .clock_user = &r->now,
                                  .tick_rate_hz = 200,
-                                 .disable_mtu_discovery = fixed_mtu};
+                                 .disable_mtu_discovery = fixed_mtu,
+                                 /* The heap-guarded tests start cold (DENG-1096). */
+                                 .preallocate = true};
         ASSERT_EQ(de__chan_create(&d, &r->channel[i]), DE_OK);
     }
     ASSERT_EQ(de__net_client_bind_channels(r->client, r->channel[0]), DE_OK);
@@ -536,3 +538,190 @@ TEST(net_channels, encrypted_packet_and_message_sequences_cross_wrap_twice) {
     close_rig(&r);
 }
 #endif
+
+/* ---- DENG-1096: on-demand payload pool, window setting, clean out-of-memory (DBE-R16.AC3) ---- */
+typedef struct gate {
+    bool fail;
+} gate;
+static void *gate_alloc(void *user, size_t size, size_t align, u32 tag) {
+    const de_allocator *h = de_heap_allocator();
+    return ((gate *)user)->fail ? NULL : h->alloc(h->user, size, align, tag);
+}
+static void *gate_realloc(void *user, void *ptr, size_t old_size, size_t new_size, size_t align,
+                          u32 tag) {
+    const de_allocator *h = de_heap_allocator();
+    return ((gate *)user)->fail ? NULL : h->realloc(h->user, ptr, old_size, new_size, align, tag);
+}
+static void gate_free(void *user, void *ptr, size_t size) {
+    (void)user;
+    const de_allocator *h = de_heap_allocator();
+    h->free(h->user, ptr, size);
+}
+typedef struct pipe_end {
+    de__conn *peer;
+} pipe_end;
+static de_result pipe_send(void *user, const void *data, u32 bytes) {
+    pipe_end *e = user;
+    if (e->peer)
+        (void)de__conn_read_payload(e->peer, data, bytes);
+    return DE_OK;
+}
+static de__chan_desc pipe_desc(pipe_end *end, u64 *now, const de_allocator *a, u32 window) {
+    return (de__chan_desc){.allocator = a,
+                           .send_packet = pipe_send,
+                           .send_user = end,
+                           .now_ns = fake_now,
+                           .clock_user = now,
+                           .max_bandwidth_kbps = 1000000,
+                           .tick_rate_hz = 1000000,
+                           .disable_mtu_discovery = true,
+                           .window = window};
+}
+static size_t channel_only_bytes(const de__conn *c) {
+    return de__chan_get_stats(c).allocated_bytes - de__chan_fragment_stats(c).allocated_bytes;
+}
+static bool pipe_idle(de__conn *c[2]) {
+    for (u32 side = 0; side < 2; ++side) {
+        const de__chan_stats st = de__chan_get_stats(c[side]);
+        if (st.pending[0] + st.pending[1] + st.pending[2])
+            return false;
+    }
+    return true;
+}
+/* Queue a burst on every channel from both ends, then pump the pair until all is acknowledged. */
+static void pipe_round(de__conn *c[2], u64 *now, u32 *delivered) {
+    u8 body[100] = {0}, large[3000] = {0};
+    for (u32 side = 0; side < 2; ++side) {
+        for (u32 ch = 0; ch < 3; ++ch)
+            for (u32 n = 0; n < 8; ++n)
+                ASSERT_EQ(de__chan_send(c[side], (de_channel)ch, body, sizeof body), DE_OK);
+        ASSERT_EQ(de__chan_send(c[side], DE_CHANNEL_RELIABLE_ORDERED, large, sizeof large), DE_OK);
+    }
+    for (u32 step = 0; step < 1000 && !pipe_idle(c); ++step) {
+        for (u32 side = 0; side < 2; ++side) {
+            ASSERT_EQ(de__conn_write_packets(c[side], *now), DE_OK);
+            de__chan_receive(c[side], count_message, delivered);
+        }
+        *now += MS;
+    }
+    ASSERT_TRUE(pipe_idle(c));
+}
+
+TEST(net_channels, idle_connection_is_small_and_warm_pool_stops_allocating) {
+    u64 now = 0;
+    pipe_end end[2] = {{0}, {0}};
+    de__conn *c[2] = {NULL, NULL};
+    for (u32 i = 0; i < 2; ++i) {
+        const de__chan_desc d = pipe_desc(&end[i], &now, NULL, 0);
+        ASSERT_EQ(de__chan_create(&d, &c[i]), DE_OK);
+    }
+    end[0].peer = c[1];
+    end[1].peer = c[0];
+    const size_t idle = channel_only_bytes(c[0]);
+    ASSERT_TRUE(idle < 128u * 1024u);
+    u32 delivered = 0;
+    for (u32 round = 0; round < 20; ++round)
+        pipe_round(c, &now, &delivered);
+    const size_t warm = de__chan_get_stats(c[0]).allocated_bytes;
+    ASSERT_TRUE(warm > de__chan_fragment_stats(c[0]).allocated_bytes + idle);
+    de_alloc_guard guard = {0};
+    de_alloc_guard_begin(&guard);
+    for (u32 round = 0; round < 200; ++round)
+        pipe_round(c, &now, &delivered);
+    de_alloc_guard_end(&guard);
+    DE_ALLOC_GUARD_ASSERT_ZERO(&guard);
+    /* Every reliable message arrives; unreliable ones may expire before the pacer sends them. */
+    ASSERT_TRUE(delivered >= 220u * 2u * (2u * 8u + 1u) && delivered <= 220u * 2u * (3u * 8u + 1u));
+    ASSERT_EQ(de__chan_get_stats(c[0]).allocated_bytes, warm);
+    /* Reset keeps the warm pool: a reused slot does not allocate again. */
+    de__chan_reset(c[0]);
+    de__chan_reset(c[1]);
+    ASSERT_EQ(de__chan_get_stats(c[0]).allocated_bytes, warm);
+    de_alloc_guard_begin(&guard);
+    for (u32 round = 0; round < 20; ++round)
+        pipe_round(c, &now, &delivered);
+    de_alloc_guard_end(&guard);
+    DE_ALLOC_GUARD_ASSERT_ZERO(&guard);
+    de__chan_destroy(c[0]);
+    de__chan_destroy(c[1]);
+}
+
+TEST(net_channels, window_setting_bounds_slots_and_fragmented_size) {
+    u64 now = 0;
+    pipe_end end = {0};
+    de__conn *c = NULL;
+    de__chan_desc d = pipe_desc(&end, &now, NULL, 3);
+    ASSERT_EQ(de__chan_create(&d, &c), DE_ERR_INVALID_ARGUMENT);
+    ASSERT_TRUE(c == NULL);
+    d.window = 2u * DE__CHAN_WINDOW;
+    ASSERT_EQ(de__chan_create(&d, &c), DE_ERR_INVALID_ARGUMENT);
+    d.window = 16;
+    ASSERT_EQ(de__chan_create(&d, &c), DE_OK);
+    u8 value = 1;
+    for (u32 i = 0; i < 16; ++i)
+        ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_ORDERED, &value, 1), DE_OK);
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_ORDERED, &value, 1), DE_ERR_BUSY);
+    static u8 big[17u * DE__FRAGMENT_SLICE];
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_UNORDERED, big, sizeof big),
+              DE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_UNORDERED, big, 16u * DE__FRAGMENT_SLICE),
+              DE_OK);
+    ASSERT_EQ(de__chan_get_stats(c).pending[2], 16u);
+    de__chan_destroy(c);
+}
+
+TEST(net_channels, out_of_memory_refuses_or_drops_cleanly) {
+    u64 now = 0;
+    gate g = {0};
+    const de_allocator a = {gate_alloc, gate_realloc, gate_free, &g};
+    capture out = {0};
+    de__conn *c = NULL;
+    const de__chan_desc d = {.allocator = &a,
+                             .send_packet = capture_send,
+                             .send_user = &out,
+                             .now_ns = fake_now,
+                             .clock_user = &now,
+                             .max_bandwidth_kbps = 1000000,
+                             .tick_rate_hz = 1000000,
+                             .disable_mtu_discovery = true};
+    ASSERT_EQ(de__chan_create(&d, &c), DE_OK);
+    g.fail = true;
+    u8 value = 7, data[DE__CHAN_PACKET_MAX];
+    static u8 big[4u * DE__FRAGMENT_SLICE];
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_ORDERED, &value, 1), DE_ERR_OUT_OF_MEMORY);
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_UNORDERED, big, sizeof big),
+              DE_ERR_OUT_OF_MEMORY);
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_UNRELIABLE, &value, 1), DE_OK);
+    de__chan_stats st = de__chan_get_stats(c);
+    ASSERT_EQ(st.channel[0].dropped, 1u);
+    ASSERT_EQ(st.pending[0] + st.pending[1] + st.pending[2], 0u);
+    /* A reliable message without storage is refused and not acknowledged (the peer resends). */
+    u32 bytes = packet(data, 0, DE_CHANNEL_RELIABLE_ORDERED, 0, &value, 1);
+    ASSERT_EQ(de__conn_read_payload(c, data, bytes), DE_ERR_BUSY);
+    ASSERT_EQ(de__chan_get_stats(c).backpressure, 1u);
+    bytes = packet(data, 1, DE_CHANNEL_UNRELIABLE, 0, &value, 1);
+    ASSERT_EQ(de__conn_read_payload(c, data, bytes), DE_OK);
+    ASSERT_EQ(de__chan_get_stats(c).channel[0].dropped, 2u);
+    u32 delivered = 0;
+    de__chan_receive(c, count_message, &delivered);
+    ASSERT_EQ(delivered, 0u);
+    /* Payload storage available, acknowledgement ring not: the reliable message waits. */
+    g.fail = false;
+    ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_ORDERED, &value, 1), DE_OK);
+    g.fail = true;
+    const u32 sent = out.count;
+    ASSERT_EQ(de__conn_write_packets(c, now), DE_OK);
+    st = de__chan_get_stats(c);
+    ASSERT_EQ(st.pending[1], 1u);
+    ASSERT_EQ(st.channel[1].msgs_out, 0u);
+    ASSERT_TRUE(out.count - sent <= 1u); /* at most the pending ACK, without messages */
+    g.fail = false;
+    ASSERT_EQ(de__conn_write_packets(c, now), DE_OK);
+    ASSERT_EQ(de__chan_get_stats(c).channel[1].msgs_out, 1u);
+    /* The refused packet is accepted once memory is back. */
+    bytes = packet(data, 0, DE_CHANNEL_RELIABLE_ORDERED, 0, &value, 1);
+    ASSERT_EQ(de__conn_read_payload(c, data, bytes), DE_OK);
+    de__chan_receive(c, count_message, &delivered);
+    ASSERT_EQ(delivered, 1u);
+    de__chan_destroy(c);
+}

@@ -103,7 +103,8 @@ TEST(net_cc, reliable_full_size_resends_do_not_starve_behind_tiny_new_messages) 
                              .now_ns = clock_ns,
                              .clock_user = &now,
                              .max_bandwidth_kbps = 32,
-                             .tick_rate_hz = 1000};
+                             .tick_rate_hz = 1000,
+                             .preallocate = true};
     ASSERT_EQ(de__chan_create(&d, &c), DE_OK);
     u8 full[DE__CHAN_MESSAGE_MAX] = {1}, tiny = 2;
     for (u32 i = 0; i < 4; ++i)
@@ -140,8 +141,11 @@ TEST(net_stats, actual_channels_default_budget_stats_reset_and_live_cap_no_heap)
     de__conn *c[2] = {0};
     wire w[2] = {{.now = &now}, {.now = &now}};
     for (u32 i = 0; i < 2; ++i) {
-        const de__chan_desc d = {
-            .send_packet = send_packet, .send_user = &w[i], .now_ns = clock_ns, .clock_user = &now};
+        const de__chan_desc d = {.send_packet = send_packet,
+                                 .send_user = &w[i],
+                                 .now_ns = clock_ns,
+                                 .clock_user = &now,
+                                 .preallocate = true};
         ASSERT_EQ(de__chan_create(&d, &c[i]), DE_OK);
     }
     w[0].peer = c[1];

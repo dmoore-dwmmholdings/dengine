@@ -18,6 +18,16 @@ typedef struct de__chan_desc {
     u32 max_bandwidth_kbps, tick_rate_hz;
     u32 max_message_bytes, reassembly_pool_bytes; /* zero uses setup-time cvars */
     bool disable_mtu_discovery; /* fixed1200 payload for a backend without probes */
+    /* DENG-1096: send and receive window per channel, in messages. 0 = DE__CHAN_WINDOW (256);
+     * otherwise a power of two up to DE__CHAN_WINDOW. Not negotiated on the wire: both ends
+     * must use the same window (a receiver refuses whole packets that run past its window).
+     * A fragmented message needs one slot per 1 KiB slice, so a smaller window also lowers the
+     * largest message that can be sent. */
+    u32 window;
+    /* Reserve the worst-case payload pool and acknowledgement ring at create (about 4 MiB
+     * at the default window). Off (default), both grow on demand during warm-up and are kept
+     * until destroy, so a warm connection does not allocate. */
+    bool preallocate;
 } de__chan_desc;
 typedef struct de__chan_counters {
     u64 bytes_in, bytes_out, msgs_in, msgs_out, resends, dropped;
@@ -30,9 +40,14 @@ typedef struct de__chan_stats {
     size_t allocated_bytes;
 } de__chan_stats;
 
-/* A bounded window block (<=5MiB), plus one setup allocation for the fragment
- * pool (default1MiB data plus fixed metadata). No send/read/write/receive
- * allocations, locks or background timers.
+/* A small fixed block (about 100 KiB at the default window), plus one setup allocation for
+ * the fragment pool (default 1 MiB data plus fixed metadata). Message payload buffers and the
+ * sent-packet reference ring grow on demand, bounded by the window, and are kept until destroy
+ * (reset keeps them warm); set desc.preallocate to reserve them at create instead. After
+ * warm-up there are no send/read/write/receive allocations; no locks or background timers.
+ * Out of memory never crashes: send returns DE_ERR_OUT_OF_MEMORY for reliable data and drops
+ * unreliable data; a received packet is refused like a full window (DE_ERR_BUSY, not
+ * acknowledged) or its unreliable messages are dropped; a reliable resend waits.
  * Single thread, no reentrant read/write/receive/reset/destroy; message callbacks may send.
  * Reset before reusing storage for a new authenticated connection. Destruction is not owned
  * by the transport binding: unbind before destroy. Queued payloads are copied.
