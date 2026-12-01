@@ -339,11 +339,28 @@ typedef struct DeUiImage {
     de_vec4 nine_slice;
     de_vec4 tint;
 } DeUiImage;
+/**
+ * Vertical placement of a DeUiText node's text (DENG-1234). DEFAULT (zero) keeps the behaviour
+ * from before DENG-1234: the text starts at the top-left corner of computed_rect, ignores padding
+ * and border, and wraps at the rect's width. TOP, CENTER and BOTTOM lay the text out in the
+ * content box (computed_rect less padding and border, the box layout gives the node's children):
+ * the text wraps at the content width, and its top is put at the top of the content box, in the
+ * middle or at the bottom. CENTER and BOTTOM offsets are rounded down to whole pixels. Text taller
+ * than the box overflows evenly (CENTER) or upwards (BOTTOM). DeUiText.align places each line
+ * horizontally in the same box.
+ */
+typedef enum de_ui_valign {
+    DE_UI_VALIGN_DEFAULT,
+    DE_UI_VALIGN_TOP,
+    DE_UI_VALIGN_CENTER,
+    DE_UI_VALIGN_BOTTOM
+} de_ui_valign;
 typedef struct DeUiText {
     de_name loc_id;
     de_str literal;
     de_text_style style;
     de_text_align align;
+    de_ui_valign valign; /**< DEFAULT: legacy placement; see de_ui_valign. */
     char text[512]; /**< Authored serialized text; literal is an optional runtime override. */
 } DeUiText;
 typedef struct DeUiButton {

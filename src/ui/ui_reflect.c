@@ -170,6 +170,9 @@ static const de_field_info text_fields[] = {
     F(DeUiText, style, DE_FK_STRUCT, AUTH, 0, 0, NULL, "Font and text formatting", "de_text_style",
       0),
     F(DeUiText, align, DE_FK_ENUM, AUTH, 0, 3, NULL, "Paragraph alignment", "de_text_align", 0),
+    F(DeUiText, valign, DE_FK_ENUM, AUTH, 0, 3, NULL,
+      "Vertical text placement;DEFAULT ignores padding,others use the content box", "de_ui_valign",
+      0),
     F(DeUiText, text, DE_FK_STRING, AUTH, 0, 0, NULL,
       "Authored NUL-terminated label;runtime literal override is not serialized", NULL, 0)};
 static const de_field_info event_fields[] = {
@@ -209,6 +212,10 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
                                                 {"CENTER", DE_ALIGN_CENTER},
                                                 {"END", DE_ALIGN_END},
                                                 {"JUSTIFY", DE_ALIGN_JUSTIFY}};
+    static const de_enum_value valigns[] = {{"DEFAULT", DE_UI_VALIGN_DEFAULT},
+                                            {"TOP", DE_UI_VALIGN_TOP},
+                                            {"CENTER", DE_UI_VALIGN_CENTER},
+                                            {"BOTTOM", DE_UI_VALIGN_BOTTOM}};
     static const de_enum_value events[] = {
         {"CLICK", DE_UI_EV_CLICK}, {"CHANGED", DE_UI_EV_CHANGED}, {"SUBMIT", DE_UI_EV_SUBMIT},
         {"FOCUS", DE_UI_EV_FOCUS}, {"BLUR", DE_UI_EV_BLUR},       {"HOVER", DE_UI_EV_HOVER}, {"BIND_ITEM", DE_UI_EV_BIND_ITEM},
@@ -219,6 +226,7 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
     DE_TRY(enumeration(r, "de_ui_align", aligns, 7));
     DE_TRY(enumeration(r, "de_ui_popup_placement", placements, 5));
     DE_TRY(enumeration(r, "de_text_align", text_aligns, 4));
+    DE_TRY(enumeration(r, "de_ui_valign", valigns, 4));
     DE_TRY(enumeration(r, "de_ui_event_kind", events, 10));
     de_type_id id;
     de_type_desc length = DESC(de_ui_len, len_fields, NULL),

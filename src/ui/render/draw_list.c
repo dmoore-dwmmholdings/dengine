@@ -1,6 +1,7 @@
 #include "draw_list.h"
 #include "ui/widgets/advanced_internal.h"
 #include "ui/world/world_internal.h"
+#include "ui/layout/layout_internal.h"
 #include <math.h>
 #include <string.h>
 #include <xxhash.h>
@@ -172,6 +173,29 @@ void de_ui__text_geometry(de_ui *ui, de_entity entity, f32 default_width, de_vec
     if (!isfinite(*wrap_width) || *wrap_width < 0)
         *wrap_width = default_width;
 }
+de_vec4 de_ui__text_box(const de_ui *ui, const de_ui_record *record, de_vec4 rect,
+                        de_ui_valign valign) {
+    if (valign == DE_UI_VALIGN_DEFAULT)
+        return rect;
+    /* The content box as layout computes it for the node's children (layout.c). */
+    const DeUiNode *node = &record->node;
+    const f32 border = record->border_width * ui->scale;
+    const f32 top = de_ui__length(node->padding[0], rect.w, ui->scale, 0) + border,
+              right = de_ui__length(node->padding[1], rect.z, ui->scale, 0) + border,
+              bottom = de_ui__length(node->padding[2], rect.w, ui->scale, 0) + border,
+              left = de_ui__length(node->padding[3], rect.z, ui->scale, 0) + border;
+    return (de_vec4){rect.x + left, rect.y + top, fmaxf(0, rect.z - left - right),
+                     fmaxf(0, rect.w - top - bottom)};
+}
+de_vec2 de_ui__text_origin(de_vec4 box, de_vec2 text_size, de_ui_valign valign) {
+    const f32 free = box.w - text_size.y;
+    f32 y = box.y;
+    if (valign == DE_UI_VALIGN_CENTER)
+        y += floorf(free * .5f);
+    else if (valign == DE_UI_VALIGN_BOTTOM)
+        y += floorf(free);
+    return (de_vec2){box.x, y};
+}
 static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUiText *text,
                  const DeUiStyle *resolved, de_vec4 rect, f32 opacity) {
     de_ui *ui = r->ui;
@@ -179,7 +203,8 @@ static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUi
         return;
     de_vec2 offset;
     f32 wrap_width;
-    de_ui__text_geometry(ui, ui->records[node->index].entity, rect.z, &offset, &wrap_width);
+    const de_vec4 box = de_ui__text_box(ui, &ui->records[node->index], rect, text->valign);
+    de_ui__text_geometry(ui, ui->records[node->index].entity, box.z, &offset, &wrap_width);
     de_ui_text_cache *cache = &r->text_cache[node->index];
     de_str content = de_ui__text_content(ui, text);
     de_text_style style = text->style;
@@ -205,6 +230,11 @@ static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUi
         *cache =
             (de_ui_text_cache){ui->records[node->index].entity, layout, hash, metrics.generation};
     }
+    /* DEFAULT: the origin is rect's corner, exactly as before DENG-1234. */
+    const de_vec2 origin =
+        text->valign == DE_UI_VALIGN_DEFAULT
+            ? (de_vec2){rect.x, rect.y}
+            : de_ui__text_origin(box, de_text_layout_size(cache->layout), text->valign);
     u32 count = de_text_layout_quads(cache->layout, r->glyphs, r->capacity);
     for (u32 i = 0; i < count; ++i) {
         de_ui_draw_cmd *cmd = push(r, node);
@@ -212,7 +242,7 @@ static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUi
             return;
         const de_glyph_quad *q = &r->glyphs[i];
         cmd->gpu = (de_ui_gpu_quad){
-            .rect = {rect.x + offset.x + q->pos.x, rect.y + offset.y + q->pos.y, q->pos.z,
+            .rect = {origin.x + offset.x + q->pos.x, origin.y + offset.y + q->pos.y, q->pos.z,
                      q->pos.w},
             .uv = q->uv,
             .color = tint_alpha(resolved ? resolved->text_color : q->color, opacity),
