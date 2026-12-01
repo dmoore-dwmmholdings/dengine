@@ -244,7 +244,11 @@ static void open_fixture(tmfx *f, bool assets, const char *test_name) {
                   DE_OK);
         ASSERT_EQ(de_shader_register_type(f->assets, NULL), DE_OK);
     }
-    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->dev, .assets = f->assets}, &f->r),
+    ASSERT_EQ(de_type_registry_create(NULL, &f->types), DE_OK); /* DENG-1243: custom mapper names */
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->dev,
+                                                     .assets = f->assets,
+                                                     .types = f->types},
+                                 &f->r),
               DE_OK);
     ASSERT_EQ(de_arena_create(&(de_arena_desc){.name = "tonemap test"}, &f->arena), DE_OK);
     ASSERT_EQ(de__rg_create(&(de__rg_desc){.device = f->dev, .name = "tonemap test"}, &f->graph),
@@ -408,7 +412,6 @@ static void scene_input(de__view_frame *vf, void *user) {
     state->uploaded = true;
 }
 static void open_view(tmfx *f, de_tonemapper mapper, const f32 params[8], view_input *state) {
-    ASSERT_EQ(de_type_registry_create(NULL, &f->types), DE_OK);
     ASSERT_EQ(de_world_create(&(de_world_desc){.types = f->types}, &f->world), DE_OK);
     de_renderer_attach(f->r, f->world);
     const de_cvar pipelined = de_cvar_find("r.pipelined");
@@ -494,6 +497,20 @@ static void custom_roundtrip(tmfx *f, bool assets_first) {
     const de_tonemapper tm = de_tonemapper_register(f->r, "custom", shader, 4);
     ASSERT_TRUE(tm.id);
     EXPECT_FALSE(de_tonemapper_register(f->r, "custom", shader, 4).id);
+    {
+        /* DENG-1243: the custom mapper is listed in the DeCamera.tonemap enum after the built-ins. */
+        const de_type_id eid = de_type_find(f->types, "de_builtin_tonemapper");
+        const de_enum_info *ei = DE_HANDLE_VALID(eid) ? de_enum_get(f->types, eid) : NULL;
+        ASSERT_TRUE(ei != NULL);
+        ASSERT_EQ(ei->count, 6u);
+        EXPECT_STREQ(ei->values[0].name, "agx");
+        EXPECT_STREQ(ei->values[4].name, "none");
+        EXPECT_STREQ(ei->values[5].name, "custom");
+        EXPECT_EQ(ei->values[5].value, (i64)5);
+        EXPECT_EQ(de__tonemapper_from_enum(f->r, 5).id, tm.id);
+        EXPECT_EQ(de__tonemapper_from_enum(f->r, 6).id, 0u);
+        EXPECT_EQ(de__tonemapper_from_enum(f->r, 1).id, de_tonemapper_builtin(f->r, DE_TM_ACES).id);
+    }
     f32 pixels[16][4], params[8] = {0.25f, 99, 99, 99, 99, 99, 99, 99};
     de_asset_system_update(f->assets, NULL);
     de_sleep_ns(200000000u); /* Let the native watch settle, as in the asset watcher test. */

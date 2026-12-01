@@ -689,6 +689,9 @@ DE_API de_tonemapper de_tonemapper_builtin(de_renderer *r, de_builtin_tonemapper
  * frames. The shader stays pinned until renderer or asset-system destruction. Reloads rebuild
  * before the next render kick; rejected reloads retain the last good pipeline. Handles belong to
  * this renderer and remain stable across reloads. Invalid on error (reason in the error context).
+ * DENG-1243: when the renderer has a type registry, the name is also added to the reflected enum
+ * de_builtin_tonemapper (value = registration order after the five built-ins), so DeCamera.tonemap
+ * can select it by name. Register custom mappers before loading scenes that name them.
  * AgX param[0] > 0.5 selects Punchy; Reinhard param[0] > 0 selects white point (default 4).
  * Built-ins output display-linear Rec.709; zero camera handle selects AgX. */
 DE_API de_tonemapper de_tonemapper_register(de_renderer *r, const char *name, de_shader shader,
@@ -744,7 +747,9 @@ typedef struct DeCamera {
     de_tonemapper tonemapper;
     f32 tonemap_params[8];
     /** DENG-1215: the built-in tonemapper by name (reflected enum de_builtin_tonemapper: agx, aces,
-     * pbr_neutral, reinhard, none). Used while `tonemapper` is zero; default and zero = AgX. */
+     * pbr_neutral, reinhard, none). Used while `tonemapper` is zero; default and zero = AgX.
+     * DENG-1243: de_tonemapper_register appends each custom mapper to that enum by name (value 5
+     * and up, in registration order), so it shows in the select; a value with no mapper = AgX. */
     de_builtin_tonemapper tonemap;
 } DeCamera;
 

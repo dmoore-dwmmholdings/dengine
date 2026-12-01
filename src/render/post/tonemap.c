@@ -174,7 +174,36 @@ de_tonemapper de_tonemapper_register(de_renderer *r, const char *name, de_shader
     entry.version_seen = de__shader_loaded_version(r->assets, shader, &entry.attempted_version);
     entry.handle.id = entry.pipeline.id;
     t->entries[t->count++] = entry;
+    /* DENG-1243: list the new mapper in the DeCamera.tonemap select. */
+    de__tonemappers_publish_enum(r);
     return entry.handle;
+}
+
+void de__tonemappers_publish_enum(de_renderer *r) {
+    if (!r || !r->tonemappers || !r->types)
+        return;
+    const de__tonemappers *t = r->tonemappers;
+    de_enum_value values[TM_MAX];
+    u32 n = 0;
+    /* The value is the registry index: built-ins keep 0..4 (= de_builtin_tonemapper), custom
+     * mappers follow in registration order, so a value never changes while the renderer lives. */
+    for (u32 i = 0; i < t->count; ++i) {
+        values[n].name = t->entries[i].name;
+        values[n].value = (i64)i;
+        ++n;
+    }
+    const de_result res = de_enum_register(r->types, "de_builtin_tonemapper", values, n, false);
+    if (res != DE_OK) {
+        /* The mapper still works through DeCamera.tonemapper; it only misses the select. */
+        DE_WARN(r->log, "tonemapper: not listed in the DeCamera.tonemap select");
+        de_error_clear();
+    }
+}
+
+de_tonemapper de__tonemapper_from_enum(const de_renderer *r, u32 value) {
+    if (!r || !r->tonemappers || value >= r->tonemappers->count)
+        return (de_tonemapper){0};
+    return r->tonemappers->entries[value].handle;
 }
 
 void de__tonemappers_prepare(de_renderer *r) {

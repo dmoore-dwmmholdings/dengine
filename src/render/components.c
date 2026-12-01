@@ -134,7 +134,18 @@ static de_result register_enums(de_type_registry *reg) {
         {"agx", DE_TM_AGX},         {"aces", DE_TM_ACES},   {"pbr_neutral", DE_TM_PBR_NEUTRAL},
         {"reinhard", DE_TM_REINHARD}, {"none", DE_TM_NONE},
     };
-    DE_TRY(ensure_enum(reg, "de_builtin_tonemapper", k_tonemap, 5));
+    /* DENG-1243: a renderer may already have appended custom mappers (de_tonemapper_register), so
+     * accept an enum whose first five values are the built-ins. */
+    {
+        const de_type_id id = de_type_find(reg, "de_builtin_tonemapper");
+        const de_enum_info *e = DE_HANDLE_VALID(id) ? de_enum_get(reg, id) : NULL;
+        bool prefix = e != NULL && !e->is_flags && e->count >= 5;
+        for (u32 i = 0; prefix && i < 5; ++i)
+            prefix = e->values[i].value == k_tonemap[i].value &&
+                     strcmp(e->values[i].name, k_tonemap[i].name) == 0;
+        if (!prefix)
+            DE_TRY(ensure_enum(reg, "de_builtin_tonemapper", k_tonemap, 5));
+    }
     DE_TRY(ensure_enum(reg, "de_water_kind", k_water_kind, 3));
     DE_TRY(ensure_enum(reg, "de_wave_spectrum", k_spectrum, 3));
     return DE_OK;
