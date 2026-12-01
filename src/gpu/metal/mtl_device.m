@@ -299,6 +299,7 @@ const de__gpu_backend_vtable de__gpu_metal_vtable = {
     .cmd_dispatch_indirect = de__mtl_cmd_dispatch_indirect,
     .cmd_copy_buffer = de__mtl_cmd_copy_buffer,
     .cmd_copy_buffer_to_texture = de__mtl_cmd_copy_buffer_to_texture,
+    .cmd_copy_buffer_to_texture_box = de__mtl_cmd_copy_buffer_to_texture_box, /* DENG-1115 */
     .queue_submit = de__mtl_queue_submit,
     .queue_completed = mtl_queue_completed,
     .fence_create = de__mtl_fence_create,

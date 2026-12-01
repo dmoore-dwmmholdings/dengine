@@ -319,6 +319,29 @@ void de__mtl_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de__gpu_texture *dst, u32
     }
 }
 
+/* DENG-1115: the box form. The box is resolved and checked by the front-end; a 3D mip takes its
+ * slices from the box's z and depth, an array texture its layer from `layer`. */
+void de__mtl_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip,
+                                            u32 layer, const de_gpu_texture_box *box,
+                                            de__gpu_buffer *src, u64 src_off, u32 row_pitch) {
+    const u32 bh = de__gpu_format_block_h(dst->format);
+    const u32 rows = (box->height + bh - 1u) / bh;
+    const bool is3d = dst->dim == DE_TEX_3D;
+    @autoreleasepool {
+        id<MTLBlitCommandEncoder> b = blit(c);
+        [b copyFromBuffer:buffer_object(src)
+                   sourceOffset:(NSUInteger)src_off
+              sourceBytesPerRow:row_pitch
+            sourceBytesPerImage:(NSUInteger)row_pitch * rows
+                     sourceSize:MTLSizeMake(box->width, box->height, is3d ? box->depth : 1u)
+                      toTexture:texture_object(dst)
+               destinationSlice:is3d ? 0u : layer
+               destinationLevel:mip
+              destinationOrigin:MTLOriginMake(box->x, box->y, is3d ? box->z : 0u)
+                        options:blit_options(dst)];
+    }
+}
+
 void de__mtl_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 dst_off,
                                         u32 row_pitch, de__gpu_texture *src, u32 mip, u32 layer) {
     const de__mtl_copy_region r = de__mtl_copy_region_of(src, mip, layer, row_pitch);

@@ -185,6 +185,12 @@ DE_API bool de_render_texture_size(de_renderer *r, de_texture texture, u32 *widt
  * Uploads complete in a later frame (de_renderer_pump_uploads or a rendered frame).
  *
  * The renderer keeps a CPU copy of the pixels, so an update can give a sub-rectangle only.
+ * (DENG-1115) The GPU textures an update replaces are reused once the frames that used them
+ * complete (an entry keeps at most two), so steady updates make no new GPU textures and keep
+ * the bindless index; the copy into a reused texture stages only the rectangles changed since
+ * the pixels it holds (with `mips`: those rectangles on every level, after the CPU rebuilds the
+ * whole chain). The first update, and an update after many (more than eight) since the reused
+ * texture's pixels, copy the whole texture.
  * Main thread. At most DE_TEXTURE_PIXELS_MAX_COUNT live runtime textures.
  */
 /** Largest width or height of a runtime texture. */
@@ -237,6 +243,20 @@ DE_API de_result de_texture_create_from_pixels(de_renderer *r, const de_texture_
  */
 DE_API de_result de_texture_update_pixels(de_renderer *r, de_texture t, u32 x, u32 y,
                                           const de_texture_pixels *pixels);
+/** A rectangle of texels (DENG-1115). The zero rectangle means the whole texture. */
+typedef struct de_texture_rect {
+    u32 x, y, width, height;
+} de_texture_rect;
+/**
+ * (DENG-1115) The dirty-rectangle form of de_texture_update_pixels: `pixels` is the whole image
+ * (the texture's size), and only `dirty` of it is read and copied (the zero rectangle: all of
+ * it). For an app that keeps the full image and knows what changed.
+ * @return as de_texture_update_pixels; DE_ERR_INVALID_ARGUMENT also when `pixels` is not the
+ *         texture's size or `dirty` is empty (zero width or height) or outside it.
+ */
+DE_API de_result de_texture_update_pixels_rect(de_renderer *r, de_texture t,
+                                               const de_texture_pixels *pixels,
+                                               de_texture_rect dirty);
 /** Destroys a runtime texture: the handle is stale at once and the GPU texture is freed after
  * the frames that use it. NULL, {0}, stale and non-runtime handles are ignored. */
 DE_API void de_texture_destroy(de_renderer *r, de_texture t);

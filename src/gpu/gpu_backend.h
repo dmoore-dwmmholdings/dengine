@@ -394,6 +394,13 @@ typedef struct de__gpu_backend_vtable {
      * a backend thread and return at once; otherwise write before returning. Any thread, safe
      * with pipeline creation. Returns a de__gpu_cache_save value. NULL: no persistent cache. */
     u32 (*pipeline_cache_save)(de_gpu_device *d, bool background);
+    /* DENG-1115: buffer -> texture copy of a box of mip `mip`, layer `layer` (z selects the first
+     * slice of a 3D mip). The front-end has resolved the box (no zero sizes), checked that it
+     * lies inside the mip and is block aligned, and checked the buffer layout. NULL: the
+     * front-end refuses a partial box and sends a whole one to cmd_copy_buffer_to_texture. */
+    void (*cmd_copy_buffer_to_texture_box)(de_gpu_cmd *c, de__gpu_texture *dst, u32 mip,
+                                           u32 layer, const de_gpu_texture_box *box,
+                                           de__gpu_buffer *src, u64 src_off, u32 row_pitch);
 } de__gpu_backend_vtable;
 
 /** Backends compiled into the build. Each backend task adds its declaration here. */

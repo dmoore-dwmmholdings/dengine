@@ -539,6 +539,25 @@ DE_API void de_gpu_cmd_copy_buffer_to_texture(de_gpu_cmd *c, de_gpu_texture dst,
 DE_API void de_gpu_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de_gpu_buffer dst, u64 dst_off,
                                               u32 row_pitch, de_gpu_texture src, u32 mip,
                                               u32 layer);
+/** A box of texels in one mip (DENG-1115). `x`, `y` and `width`, `height` are in texels (for BC
+ * formats a multiple of 4, or the size reaching the mip's edge); `z` and `depth` count slices of
+ * a 3D mip (0 and 1 otherwise). A zero `width`, `height` or `depth` means "to the mip's edge", so
+ * the zero box is the whole subresource. */
+typedef struct de_gpu_texture_box {
+    u32 x, y, z;
+    u32 width, height, depth;
+} de_gpu_texture_box;
+/**
+ * Copies a box of texels from `src` into `box` of mip `mip`, layer `layer` of `dst` (DENG-1115):
+ * the sub-rectangle form of de_gpu_cmd_copy_buffer_to_texture, with the same layout rules on the
+ * buffer side (row_pitch a multiple of 256 and at least one row of the box, src_off a multiple of
+ * 512). The box's first texel is at `src_off`; its rows are `row_pitch` bytes apart and its
+ * slices `row_pitch` * rows apart. NULL or the zero box copies the whole subresource (the same as
+ * de_gpu_cmd_copy_buffer_to_texture). The box must lie inside the mip.
+ */
+DE_API void de_gpu_cmd_copy_buffer_to_texture_box(de_gpu_cmd *c, de_gpu_texture dst, u32 mip,
+                                                  u32 layer, const de_gpu_texture_box *box,
+                                                  de_gpu_buffer src, u64 src_off, u32 row_pitch);
 /**
  * Opens a named debug region (S10, DENG-326) that capture tools show: VK_EXT_debug_utils labels
  * on Vulkan, PIX-compatible events on D3D12, debug groups on Metal. `color` is 0xRRGGBB (0 = the

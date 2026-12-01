@@ -1238,3 +1238,126 @@ TEST_F(materials, runtime_texture_mips, mfx) {
     de_texture_destroy(f->r, flat);
     de_texture_destroy(f->r, chain);
 }
+
+/* (DENG-1115) Dirty rectangles and texture reuse: a retired GPU texture of the same size returns
+ * to its entry once the frames and the graphics queue are done with it, and an update into it
+ * stages only what changed since that texture last held the image. */
+static u64 rt_bytes_after_frame(mfx *f, de_render_uploader *u) {
+    frame(f);
+    return de_render_uploader_stats(u).last_frame_bytes;
+}
+
+TEST_F(materials, runtime_texture_dirty_rect_reuse, mfx) {
+    start(f, "rtreuse", (start_opts){.materials = 1});
+    de_render_uploader *u = de__renderer_uploader(f->r);
+    ASSERT_TRUE(u != NULL);
+    const u32 textures0 = rt_live_textures(f);
+    static u8 img[64 * 64 * 4];
+    for (u32 i = 0; i < sizeof img; ++i)
+        img[i] = (u8)(i * 7u);
+    const de_texture_pixels full = {.data = img, .width = 64, .height = 64};
+    de_texture t = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM, .name = "reuse"},
+                  &full, &t),
+              DE_OK);
+    const u64 whole = rt_bytes_after_frame(f, u);
+    EXPECT_TRUE(whole >= 64u * 256u);
+    for (u32 i = 0; i < 4; ++i)
+        frame(f);
+    EXPECT_EQ(rt_live_textures(f), textures0 + 1u);
+
+    /* Argument checks: nothing staged, the image is unchanged. */
+    const de_texture_rect r4 = {.x = 8, .y = 8, .width = 4, .height = 4};
+    EXPECT_EQ(de_texture_update_pixels_rect(NULL, t, &full, r4), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_update_pixels_rect(f->r, t, NULL, r4), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_update_pixels_rect(
+                  f->r, t, &(de_texture_pixels){.data = img, .width = 32, .height = 64}, r4),
+              DE_ERR_INVALID_ARGUMENT); /* not the texture's size */
+    EXPECT_EQ(de_texture_update_pixels_rect(
+                  f->r, t, &full, (de_texture_rect){.x = 60, .y = 0, .width = 8, .height = 1}),
+              DE_ERR_INVALID_ARGUMENT); /* past the right edge */
+    EXPECT_EQ(de_texture_update_pixels_rect(
+                  f->r, t, &full, (de_texture_rect){.x = 64, .y = 0, .width = 1, .height = 1}),
+              DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_texture_update_pixels_rect(
+                  f->r, t, &full, (de_texture_rect){.x = 4, .y = 4, .width = 0, .height = 2}),
+              DE_ERR_INVALID_ARGUMENT); /* empty, and not the zero rectangle */
+    EXPECT_EQ(de_texture_update_pixels_rect(f->r, (de_texture){0}, &full, r4),
+              DE_ERR_INVALID_ARGUMENT);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, t));
+
+    /* Updates with frames in between: after the first two (whole uploads into new or not yet
+     * clean textures), the entry alternates between two GPU textures and stages the rectangle
+     * only. The live count never passes the published texture plus the pool. */
+    const u32 first_index = de_render_texture_get(f->s, t)->bindless;
+    u32 indices[8] = {0};
+    u64 staged[8] = {0};
+    for (u32 n = 0; n < 8; ++n) {
+        img[(8u * 64u + 8u) * 4u] = (u8)(200u + n); /* texel (8,8) */
+        ASSERT_EQ(de_texture_update_pixels_rect(f->r, t, &full, r4), DE_OK);
+        EXPECT_TRUE(de_texture_pixels_pending(f->r, t));
+        staged[n] = rt_bytes_after_frame(f, u);
+        for (u32 i = 0; i < 4; ++i)
+            frame(f);
+        EXPECT_FALSE(de_texture_pixels_pending(f->r, t));
+        indices[n] = de_render_texture_get(f->s, t)->bindless;
+        EXPECT_TRUE(rt_live_textures(f) <= textures0 + 3u);
+        u32 pitch = 0;
+        const u8 *sh = de__runtime_texture_shadow(u, t.id, &pitch);
+        ASSERT_TRUE(sh != NULL);
+        EXPECT_EQ(sh[8u * pitch + 8u * 4u], (u8)(200u + n));
+    }
+    for (u32 n = 2; n < 8; ++n) {
+        EXPECT_TRUE(staged[n] > 0u);
+        EXPECT_TRUE(staged[n] < whole / 4u); /* 4 rows, not 64 */
+        EXPECT_EQ(indices[n], indices[n - 2u]); /* the same two textures take turns */
+    }
+    EXPECT_NE(indices[6], indices[7]);
+    EXPECT_TRUE(indices[0] == first_index || indices[1] == first_index ||
+                indices[2] == first_index);
+
+    /* The zero rectangle is the whole image. */
+    ASSERT_EQ(de_texture_update_pixels_rect(f->r, t, &full, (de_texture_rect){0}), DE_OK);
+    EXPECT_TRUE(rt_bytes_after_frame(f, u) >= 64u * 256u);
+    for (u32 i = 0; i < 4; ++i)
+        frame(f);
+
+    /* With mips: the chain is rebuilt on the CPU, and only the region below the rectangle is
+     * staged on each level. */
+    static u8 mip_img[64 * 64];
+    memset(mip_img, 40, sizeof mip_img);
+    de_texture chain = {0};
+    const de_texture_pixels mip_full = {.data = mip_img, .width = 64, .height = 64};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_R8_UNORM, .mips = true},
+                  &mip_full, &chain),
+              DE_OK);
+    const u64 chain_whole = rt_bytes_after_frame(f, u);
+    for (u32 i = 0; i < 4; ++i)
+        frame(f);
+    u64 chain_last = 0;
+    for (u32 n = 0; n < 4; ++n) {
+        mip_img[0] = (u8)(100u + n);
+        ASSERT_EQ(de_texture_update_pixels_rect(
+                      f->r, chain, &mip_full,
+                      (de_texture_rect){.x = 0, .y = 0, .width = 2, .height = 2}),
+                  DE_OK);
+        chain_last = rt_bytes_after_frame(f, u);
+        for (u32 i = 0; i < 4; ++i)
+            frame(f);
+    }
+    EXPECT_TRUE(chain_last > 0u);
+    EXPECT_TRUE(chain_last < chain_whole / 4u);
+    u32 pitch = 0;
+    const u8 *sh = de__runtime_texture_shadow(u, chain.id, &pitch);
+    ASSERT_TRUE(sh != NULL);
+    EXPECT_EQ(sh[0], 103u);
+    EXPECT_EQ(sh[64u * pitch], (u8)((103u + 3u * 40u + 2u) / 4u)); /* mip 1 texel 0: 2x2 box */
+
+    de_texture_destroy(f->r, t);
+    de_texture_destroy(f->r, chain);
+    for (u32 i = 0; i < 6; ++i)
+        frame(f);
+    EXPECT_EQ(rt_live_textures(f), textures0);
+}
