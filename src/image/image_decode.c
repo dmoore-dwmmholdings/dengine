@@ -153,6 +153,7 @@ static de_result check_header(const void *data, u64 size, const limits *l, de_im
     info->height = (u32)h;
     info->channels = comp >= 1 && comp <= 4 ? (u32)comp : 4u;
     info->sixteen_bit = fmt == DE_IMAGE_FORMAT_PNG && stbi_is_16_bit_from_memory(p, len) != 0;
+    info->orientation = fmt == DE_IMAGE_FORMAT_JPEG ? de__image_exif_orientation(p, size) : 1u;
     return DE_OK;
 }
 
@@ -192,8 +193,13 @@ de_result de_image_decode(const void *data, u64 size, const de_image_decode_desc
         return DE_FAIL(DE_ERR_PARSE, "image: the decoded size differs from the header");
     }
 
+    /* DENG-948: orient first (sizes swap for 5 to 8), then shrink. When the result is the same
+     * size as the oriented image, the oriented texels go straight into the output. */
+    u32 orient = desc->keep_orientation ? 1u : info.orientation;
+    u32 sw = orient >= 5u ? info.height : info.width; /* the upright size */
+    u32 sh = orient >= 5u ? info.width : info.height;
     u32 ow, oh;
-    de__image_fit(info.width, info.height, desc->max_size, &ow, &oh);
+    de__image_fit(sw, sh, desc->max_size, &ow, &oh);
     u64 osize = (u64)ow * oh * 4u;
     u8 *pixels = (u8 *)DE_ALLOC(a, (size_t)osize, 16, DE_MEM_ASSET);
     if (pixels == NULL) {
@@ -201,19 +207,41 @@ de_result de_image_decode(const void *data, u64 size, const de_image_decode_desc
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "image: no memory for %ux%u RGBA8", ow, oh);
     }
     de_result r = DE_OK;
-    if (ow == info.width && oh == info.height) {
-        memcpy(pixels, px, (size_t)osize);
+    const u8 *up = px; /* the upright image, sw x sh */
+    u8 *tmp = NULL;
+    u64 upsize = (u64)sw * sh * 4u;
+    if (orient != 1u) {
+        if (ow == sw && oh == sh) {
+            de__image_orient(px, info.width, info.height, orient, pixels);
+            up = NULL;
+        } else {
+            tmp = (u8 *)DE_ALLOC(de_heap_allocator(), (size_t)upsize, 16, DE_MEM_ASSET);
+            if (tmp == NULL) {
+                r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "image: no memory to orient %ux%u", sw, sh);
+            } else {
+                de__image_orient(px, info.width, info.height, orient, tmp);
+                up = tmp;
+            }
+        }
+    }
+    if (r != DE_OK) {
+        /* fall through to the clean-up */
+    } else if (up == NULL) {
+        /* already written */
+    } else if (ow == sw && oh == sh) {
+        memcpy(pixels, up, (size_t)osize);
     } else {
         de__image_lut *lut = DE_NEW(de_heap_allocator(), de__image_lut, DE_MEM_ASSET);
         if (lut == NULL) {
             r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "image: no memory for the resize tables");
         } else {
             de__image_lut_init(lut, false);
-            r = de__image_resize(px, info.width, info.height, (u64)info.width * 4u, pixels, ow, oh,
-                                 (u64)ow * 4u, lut);
+            r = de__image_resize(up, sw, sh, (u64)sw * 4u, pixels, ow, oh, (u64)ow * 4u, lut);
             DE_FREE(de_heap_allocator(), lut, sizeof *lut);
         }
     }
+    if (tmp != NULL)
+        DE_FREE(de_heap_allocator(), tmp, (size_t)upsize);
     stbi_image_free(px);
     if (r != DE_OK) {
         DE_FREE(a, pixels, (size_t)osize);
@@ -224,6 +252,7 @@ de_result de_image_decode(const void *data, u64 size, const de_image_decode_desc
     out->source_width = info.width;
     out->source_height = info.height;
     out->format = info.format;
+    out->orientation = orient;
     out->has_alpha =
         (info.channels == 2u || info.channels == 4u) && de__image_has_alpha(pixels, (u64)ow * oh);
     out->pixels = pixels;

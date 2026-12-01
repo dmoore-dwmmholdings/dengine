@@ -4,7 +4,7 @@
 # when the gpu module is built (DE_HAS_GPU); without it de_image_texture_create returns
 # DE_ERR_UNSUPPORTED.
 de_add_module(NAME image LAYER content
-    SOURCES image_decode.c image_resize.c image_gpu.c image_encode.c
+    SOURCES image_decode.c image_orient.c image_resize.c image_gpu.c image_encode.c
     DEPS core platform
     OPTIONAL_DEPS gpu
     LIBS de_tp_stb)

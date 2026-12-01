@@ -500,3 +500,256 @@ TEST(image_texture, null_device_rejected) {
     EXPECT_NE(de_image_texture_create(NULL, &img, NULL, &t), DE_OK);
     EXPECT_EQ(t.id, 0u);
 }
+
+/* ---- EXIF orientation (DENG-948, PFL-R87) --------------------------------------------------- */
+
+/* A JPEG `base` with an APP1 Exif segment (IFD0: one Orientation entry) after SOI. */
+static u8 *with_exif(const blob *base, u32 orientation, bool big, u64 *out_size) {
+    u8 seg[2 + 2 + 6 + 8 + 2 + 12 + 4];
+    u8 *s = seg;
+    *s++ = 0xFF;
+    *s++ = 0xE1;
+    u32 len = 2u + 6u + 8u + 2u + 12u + 4u;
+    *s++ = (u8)(len >> 8);
+    *s++ = (u8)len;
+    memcpy(s, "Exif\0\0", 6);
+    s += 6;
+    u8 *t = s;
+#define P16(v)                                                     \
+    do {                                                           \
+        u32 v_ = (v);                                              \
+        *s++ = big ? (u8)(v_ >> 8) : (u8)v_;                       \
+        *s++ = big ? (u8)v_ : (u8)(v_ >> 8);                       \
+    } while (0)
+#define P32(v)                                                     \
+    do {                                                           \
+        u32 w_ = (v);                                              \
+        P16(big ? w_ >> 16 : w_ & 0xFFFFu);                        \
+        P16(big ? w_ & 0xFFFFu : w_ >> 16);                        \
+    } while (0)
+    *s++ = big ? 'M' : 'I';
+    *s++ = big ? 'M' : 'I';
+    P16(42);
+    P32(8);
+    P16(1);
+    P16(0x0112);
+    P16(3);
+    P32(1);
+    P16(orientation);
+    P16(0);
+    P32(0);
+#undef P16
+#undef P32
+    (void)t;
+    u64 n = base->size + sizeof seg;
+    u8 *r = (u8 *)malloc((size_t)n);
+    memcpy(r, base->data, 2);
+    memcpy(r + 2, seg, sizeof seg);
+    memcpy(r + 2 + sizeof seg, base->data + 2, (size_t)(base->size - 2));
+    *out_size = n;
+    return r;
+}
+
+/* Sets the SOF height of a copy of a baseline JPEG, to get a non-square image from the 16x16
+ * fixture (the decoder reads only the first rows). */
+static void set_sof_height(u8 *j, u64 size, u32 h) {
+    for (u64 i = 2; i + 9u < size; ++i) {
+        if (j[i] == 0xFF && j[i + 1] == 0xC0) {
+            j[i + 5] = (u8)(h >> 8);
+            j[i + 6] = (u8)h;
+            return;
+        }
+    }
+}
+
+TEST(image_orient, transform_all_eight) {
+    /* 3x2: a b c / d e f, texel red = its letter */
+    u8 src[6 * 4];
+    for (u32 i = 0; i < 6; ++i) {
+        src[4 * i] = (u8)('a' + i);
+        src[4 * i + 1] = (u8)(i * 10);
+        src[4 * i + 2] = 7;
+        src[4 * i + 3] = 255;
+    }
+    static const char *want[9] = {NULL,     "abcdef", "cbafed", "fedcba", "defabc",
+                                  "adbecf", "daebfc", "fcebda", "cfbead"};
+    for (u32 o = 1; o <= 8; ++o) {
+        u8 dst[6 * 4];
+        memset(dst, 0, sizeof dst);
+        de__image_orient(src, 3, 2, o, dst);
+        for (u32 i = 0; i < 6; ++i) {
+            EXPECT_EQ((u32)dst[4 * i], (u32)want[o][i]);
+            EXPECT_EQ((u32)dst[4 * i + 2], 7u);
+        }
+    }
+    u8 dst[6 * 4];
+    de__image_orient(src, 3, 2, 99, dst); /* out of range = 1 */
+    EXPECT_EQ((u32)dst[0], (u32)'a');
+    EXPECT_EQ((u32)dst[20], (u32)'f');
+}
+
+TEST(image_orient, tag_both_byte_orders) {
+    blob b = load("tiny.jpg");
+    ASSERT_TRUE(b.size > 0);
+    EXPECT_EQ(de__image_exif_orientation(b.data, b.size), 1u);
+    for (u32 o = 1; o <= 8; ++o) {
+        for (u32 big = 0; big < 2; ++big) {
+            u64 n;
+            u8 *j = with_exif(&b, o, big != 0, &n);
+            EXPECT_EQ(de__image_exif_orientation(j, n), o);
+            de_image_info info;
+            ASSERT_EQ(de_image_probe(j, n, NULL, &info), DE_OK);
+            EXPECT_EQ(info.orientation, o);
+            free(j);
+        }
+    }
+    free(b.data);
+}
+
+TEST(image_orient, fixtures_on_disk) {
+    de_image img;
+    ASSERT_EQ(decode_fixture("tiny_exif6_be.jpg", NULL, &img), DE_OK);
+    EXPECT_EQ(img.orientation, 6u);
+    de_image_free(&img);
+    ASSERT_EQ(decode_fixture("tiny_exif8_le.jpg", NULL, &img), DE_OK);
+    EXPECT_EQ(img.orientation, 8u);
+    de_image_free(&img);
+    ASSERT_EQ(decode_fixture("exif_bad_tag.jpg", NULL, &img), DE_OK); /* 9: out of range */
+    EXPECT_EQ(img.orientation, 1u);
+    de_image_free(&img);
+    ASSERT_EQ(decode_fixture("tiny_rgba.png", NULL, &img), DE_OK);
+    EXPECT_EQ(img.orientation, 1u);
+    de_image_free(&img);
+}
+
+TEST(image_orient, decode_applies_every_orientation) {
+    blob b = load("tiny.jpg");
+    ASSERT_TRUE(b.size > 0);
+    u8 *plain = (u8 *)malloc((size_t)b.size);
+    memcpy(plain, b.data, (size_t)b.size);
+    set_sof_height(plain, b.size, 8); /* 16 wide, 8 high */
+    blob nb = {plain, b.size};
+    de_image raw;
+    de_image_decode_desc keep = {.keep_orientation = true};
+    ASSERT_EQ(de_image_decode(plain, b.size, &keep, &raw), DE_OK);
+    ASSERT_EQ(raw.width, 16u);
+    ASSERT_EQ(raw.height, 8u);
+    for (u32 o = 1; o <= 8; ++o) {
+        for (u32 big = 0; big < 2; ++big) {
+            u64 n;
+            u8 *j = with_exif(&nb, o, big != 0, &n);
+            de_image img;
+            ASSERT_EQ(de_image_decode(j, n, NULL, &img), DE_OK);
+            EXPECT_EQ(img.orientation, o);
+            EXPECT_EQ(img.width, o >= 5u ? 8u : 16u);
+            EXPECT_EQ(img.height, o >= 5u ? 16u : 8u);
+            EXPECT_EQ(img.source_width, 16u);
+            EXPECT_EQ(img.source_height, 8u);
+            EXPECT_EQ(img.size, (u64)16 * 8 * 4);
+            u8 *want = (u8 *)malloc((size_t)raw.size);
+            de__image_orient(raw.pixels, 16, 8, o, want);
+            EXPECT_TRUE(memcmp(want, img.pixels, (size_t)raw.size) == 0);
+            free(want);
+            de_image_free(&img);
+
+            /* keep_orientation: the stored pixels, orientation reported as 1 */
+            ASSERT_EQ(de_image_decode(j, n, &keep, &img), DE_OK);
+            EXPECT_EQ(img.orientation, 1u);
+            EXPECT_EQ(img.width, 16u);
+            EXPECT_TRUE(memcmp(raw.pixels, img.pixels, (size_t)raw.size) == 0);
+            de_image_free(&img);
+            free(j);
+        }
+    }
+    de_image_free(&raw);
+    free(plain);
+    free(b.data);
+}
+
+TEST(image_orient, orient_before_downscale) {
+    blob b = load("tiny.jpg");
+    ASSERT_TRUE(b.size > 0);
+    u8 *plain = (u8 *)malloc((size_t)b.size);
+    memcpy(plain, b.data, (size_t)b.size);
+    set_sof_height(plain, b.size, 8);
+    blob nb = {plain, b.size};
+    u64 n;
+    u8 *j = with_exif(&nb, 6, true, &n); /* 16x8 stored, 8x16 upright */
+    de_image img, raw, ref;
+    de_image_decode_desc d = {.max_size = 8};
+    ASSERT_EQ(de_image_decode(j, n, &d, &img), DE_OK);
+    EXPECT_EQ(img.width, 4u);
+    EXPECT_EQ(img.height, 8u);
+    EXPECT_EQ(img.source_width, 16u);
+    /* the same as orient, then de_image_downscale */
+    ASSERT_EQ(de_image_decode(j, n, NULL, &raw), DE_OK);
+    ASSERT_EQ(de_image_downscale(&raw, 8, NULL, &ref), DE_OK);
+    EXPECT_EQ(ref.width, img.width);
+    EXPECT_EQ(ref.height, img.height);
+    EXPECT_TRUE(ref.size == img.size && memcmp(ref.pixels, img.pixels, (size_t)img.size) == 0);
+    de_image_free(&img);
+    de_image_free(&raw);
+    de_image_free(&ref);
+    free(j);
+    free(plain);
+    free(b.data);
+}
+
+TEST(image_orient, hostile_tags_give_one) {
+    blob b = load("tiny.jpg");
+    ASSERT_TRUE(b.size > 0);
+    u64 n;
+    u8 *j = with_exif(&b, 6, true, &n);
+    /* APP1 layout: SOI(2) FFE1 len(2) "Exif\0\0"(6) TIFF at 12: MM 002A off(4) count(2) entry */
+    const u64 tiff = 12, entry = tiff + 8 + 2;
+    EXPECT_EQ(de__image_exif_orientation(j, n), 6u);
+    u8 save[12];
+    memcpy(save, j + entry, 12);
+    j[entry + 3] = 4; /* type LONG */
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    memcpy(j + entry, save, 12);
+    j[entry + 7] = 2; /* count 2 */
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    memcpy(j + entry, save, 12);
+    j[entry + 9] = 0; /* value 0 */
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    memcpy(j + entry, save, 12);
+    j[tiff + 4] = 0xFF; /* IFD offset far past the segment */
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    j[tiff + 4] = 0;
+    j[tiff + 8] = 0xFF; /* 65281 entries, none is the tag: the walk runs off the segment */
+    j[entry + 1] = 0x13;
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    j[tiff + 8] = 0;
+    j[entry + 1] = 0x12;
+    EXPECT_EQ(de__image_exif_orientation(j, n), 6u);
+    j[tiff + 3] = 43; /* bad magic */
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    j[tiff + 3] = 42;
+    free(j);
+
+    j = with_exif(&b, 6, false, &n);
+    j[4] = 0xFF; /* the segment claims more than the file holds */
+    j[5] = 0xFF;
+    EXPECT_EQ(de__image_exif_orientation(j, n), 1u);
+    free(j);
+    EXPECT_EQ(de__image_exif_orientation(NULL, 10), 1u);
+    free(b.data);
+}
+
+TEST(image_orient, every_prefix_is_safe) {
+    blob b = load("tiny.jpg");
+    ASSERT_TRUE(b.size > 0);
+    u64 n;
+    u8 *j = with_exif(&b, 8, false, &n);
+    for (u64 len = 0; len < 80u && len <= n; ++len) {
+        u32 o = de__image_exif_orientation(j, len);
+        EXPECT_TRUE(o >= 1u && o <= 8u);
+        de_image img;
+        de_result r = de_image_decode(j, len, NULL, &img);
+        if (r == DE_OK)
+            de_image_free(&img);
+    }
+    free(j);
+    free(b.data);
+}
