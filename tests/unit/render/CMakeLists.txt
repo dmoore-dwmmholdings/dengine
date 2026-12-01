@@ -605,6 +605,26 @@ if(TARGET test_render_resolve)
     endif()
 endif()
 
+# DENG-1162: bench_vis_resolve, test_resolve.c with DE_RS_PERF: resolve.perf_1280x768_metal prints
+# the vis frame's GPU time (empty, 100 small meshes, the same on a full-view table) at 1280 x 768.
+# A perf note, never a gate: CTest perf.render_vis_resolve (label perf, not unit or check) fails only
+# when a frame fails. By hand, with the load average next to it (Metal only):
+#     uptime; MTL_DEBUG_LAYER=0 build/<preset>/tests/unit/render/bench_vis_resolve --filter='resolve.perf_*'
+if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal AND TARGET test_render_resolve)
+    add_executable(bench_vis_resolve test_resolve.c render_d3d12_test.c)
+    target_link_libraries(bench_vis_resolve PRIVATE de_test_framework de_build_flags ${_de_vis_libs})
+    target_include_directories(bench_vis_resolve PRIVATE "${DE_ROOT_DIR}/src")
+    target_compile_definitions(bench_vis_resolve PRIVATE DE_RS_PERF=1
+        "DE_VIS_TEST_SHADER_DIR=\"${DE_ROOT_DIR}/shaders\""
+        "DE_RS_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data\"")
+    set_target_properties(bench_vis_resolve PROPERTIES FOLDER "dengine/tests")
+    add_test(NAME perf.render_vis_resolve
+        COMMAND bench_vis_resolve "--filter=resolve.perf_*")
+    set_tests_properties(perf.render_vis_resolve PROPERTIES
+        LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
+endif()
+
 # DENG-298: the BSDF modules (shaders/brdf/), the material interface and the material model
 # registry, executable test_render_brdf; CTest names render_brdf.<suite>.<test>. brdf.* check the C
 # reference (brdf_ref.c, test-only: not part of de_render): the VNDF pdf integrates to 1, the

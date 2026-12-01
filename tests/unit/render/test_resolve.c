@@ -2571,3 +2571,87 @@ TEST_F(resolve, pixel_texture_nearest_checker_metal, rsx) {
     EXPECT_TRUE(blurred > 100);
     in->sprite = NULL;
 }
+
+/* ================================================================================================
+ * DENG-1162: GPU time of the vis frame at 1280 x 768 (perf note, not a gate). Built only into
+ * bench_vis_resolve (DE_RS_PERF; CTest perf.render_vis_resolve, label perf), never the unit run.
+ * ============================================================================================== */
+
+#if defined(DE_RS_PERF)
+
+/* Runs `frames` frames and prints the newest timed frame's vis passes and its total. */
+static void perf_frames(rsx *f, const char *what, u32 frames) {
+    for (u32 i = 0; i < frames; ++i)
+        ASSERT_TRUE(rsx_frame(f));
+    const de__rg_timings *tm = de__rg_timings_get(f->g);
+    ASSERT_TRUE(tm != NULL && tm->valid);
+    f32 vis = 0.0f, resolve = 0.0f;
+    for (u32 i = 0; i < tm->pass_count; ++i) {
+        if (strncmp(tm->pass_names[i], "vis.", 4) == 0)
+            vis += tm->pass_gpu_ms[i];
+        if (strncmp(tm->pass_names[i], "vis.resolve", 11) == 0)
+            resolve += tm->pass_gpu_ms[i];
+        if (tm->pass_gpu_ms[i] >= 0.05f || strncmp(tm->pass_names[i], "vis.resolve", 11) == 0)
+            printf("  %-32s %.3f ms\n", tm->pass_names[i], (double)tm->pass_gpu_ms[i]);
+    }
+    const de__vis_resolve_stats st = de__vis_view_resolve_stats(f->vis, 0);
+    u32 tiles = 0;
+    for (u32 k = 0; k < DE__GS_MATERIAL_MODELS; ++k)
+        tiles += st.valid ? st.tiles[k] : 0u;
+    printf("perf note: %s at %u x %u: frame %.3f ms GPU, vis.* %.3f ms, vis.resolve* %.3f ms, "
+           "%u resolved tiles\n",
+           what, f->width, f->height, (double)tm->gpu_ms, (double)vis, (double)resolve, tiles);
+}
+
+/* FNV-1a of each resolve output (GB0..GB2, motion, lighting) of one more frame with the debug
+ * targets on: equal hashes before and after a resolve change mean identical output. The motion
+ * hash already differs from run to run on main (DENG-1162 note); compare the other four. */
+static void perf_output_hash(rsx *f, const char *what) {
+    de__vis_resolve_set_debug(f->vis, &(de__vis_resolve_debug){.targets = true, .readback = true});
+    ASSERT_TRUE(rsx_frame(f));
+    const rs_result *r = &f->res;
+    ASSERT_TRUE(r->valid);
+    const size_t px = (size_t)r->width * r->height;
+    const struct {
+        const void *p;
+        size_t n;
+    } parts[] = {{r->gb[0], px * 4u}, {r->gb[1], px * 4u}, {r->gb[2], px * 4u},
+                 {r->motion, px * 8u}, {r->lighting, px * 16u}};
+    static const char *const names[] = {"gb0", "gb1", "gb2", "motion", "lighting"};
+    printf("perf note: %s output hashes:", what);
+    for (u32 k = 0; k < 5u; ++k) {
+        ASSERT_TRUE(parts[k].p != NULL);
+        const u8 *b = (const u8 *)parts[k].p;
+        u64 h = 1469598103934665603ull;
+        for (size_t i = 0; i < parts[k].n; ++i)
+            h = (h ^ b[i]) * 1099511628211ull;
+        printf(" %s %016llx", names[k], (unsigned long long)h);
+    }
+    printf("\n");
+    de__vis_resolve_set_debug(f->vis, &(de__vis_resolve_debug){.targets = false, .readback = true});
+}
+
+TEST_F(resolve, perf_1280x768_metal, rsx) {
+    rsx_open(f, DE_GPU_METAL);
+    f->width = 1280;
+    f->height = 768;
+    de__vis_resolve_set_debug(f->vis, &(de__vis_resolve_debug){.targets = false, .readback = true});
+    world_free(&f->w, &f->alloc);
+    world_init(&f->w, 128);
+    perf_frames(f, "empty scene", 8);
+    const u32 a = rsx_mesh_plane(f, 2, 2, 0.5f, 1.0f, false);
+    const u32 mat = material_add((de_vec4){0.8f, 0.6f, 0.4f, 1.0f});
+    for (u32 i = 0; i < 100u; ++i) {
+        const de_affine x = trs((de_vec3){-4.5f + (f32)(i % 10u), -2.7f + 0.6f * (f32)(i / 10u), 0},
+                                (de_vec3){0, 1, 0}, 0.3f, 0.8f);
+        world_set(&f->w, i, a, x, x, mat);
+    }
+    perf_frames(f, "100 small meshes", 8);
+    /* A table: one plane over the whole view, behind the small meshes. */
+    const u32 big = rsx_mesh_plane(f, 4, 4, 6.0f, 4.0f, false);
+    const de_affine xt = trs((de_vec3){0, 0, -1.0f}, (de_vec3){0, 1, 0}, 0.0f, 1.0f);
+    world_set(&f->w, 100, big, xt, xt, mat);
+    perf_frames(f, "100 small meshes on a full-view table", 8);
+    perf_output_hash(f, "100 small meshes on a full-view table");
+}
+#endif /* DE_RS_PERF */

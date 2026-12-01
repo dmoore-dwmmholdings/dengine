@@ -115,10 +115,16 @@ public float3 gb_normal_decode(uint2 q)
 }
 
 /// The values of GB0, GB1 and GB2 for surface `s` (what the UNORM targets store).
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public float4 gb0_encode(DeGbSurface s)
 {
     return float4(gb_srgb_encode(s.base_color), saturate(s.ao));
 }
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public float4 gb1_encode(DeGbSurface s)
 {
     uint2 q = gb_normal_encode(s.normal);
@@ -126,6 +132,9 @@ public float4 gb1_encode(DeGbSurface s)
     float a = float((q.x & 1u) | ((q.y & 1u) << 1)) / 3.0;
     return float4(float(q.x >> 1) / 1023.0, float(q.y >> 1) / 1023.0, r, a);
 }
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public float4 gb2_encode(DeGbSurface s)
 {
     return float4(saturate(s.metallic), float(s.model) / 255.0, float(s.flags & 255u) / 255.0,
