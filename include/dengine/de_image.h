@@ -20,8 +20,15 @@
  * decoded size against de_image_limits before it allocates, and every size computation is
  * overflow-checked. A truncated, corrupt or hostile file gives DE_ERR_PARSE or
  * DE_ERR_UNSUPPORTED with a message (de_error_last), never a crash (PFL-R87.AC2; fuzz target
- * tests/fuzz/image). The pixels are not colour-managed: an embedded ICC profile, PNG gamma chunk
- * and the JPEG EXIF orientation are ignored. 16-bit PNGs are reduced to 8 bits.
+ * tests/fuzz/image). The pixels are not colour-managed: an embedded ICC profile and the PNG gamma
+ * chunk are ignored. 16-bit PNGs are reduced to 8 bits.
+ *
+ * JPEG orientation (DENG-948, PFL-R87): the EXIF Orientation tag (APP1, tag 0x0112, both byte
+ * orders) is read with bounds checks and all 8 orientations are applied to the decoded RGBA8
+ * before any downscale, so a phone photo comes out upright. de_image.width and height are the
+ * upright size (they swap for orientations 5 to 8); source_width and source_height stay the size
+ * in the file. de_image_decode_desc.keep_orientation turns this off. A missing, damaged or
+ * out-of-range tag means orientation 1 (no change). PNG has no orientation.
  *
  * Threads: every function may be called from any thread, and several threads may decode at once
  * (no global state). de_image_texture_create records and submits its own command list on
@@ -69,6 +76,9 @@ typedef struct de_image_info {
     u32 width, height;
     u32 channels; /**< in the file: 1 grey, 2 grey + alpha, 3 RGB, 4 RGBA */
     bool sixteen_bit;
+    /** The EXIF orientation in the file, 1 to 8 (see de_image.orientation); 1 when there is none
+     * or the tag is damaged. Always 1 for PNG. width and height are the sizes in the file. */
+    u32 orientation;
 } de_image_info;
 
 /** de_image_decode() parameters. `(de_image_decode_desc){0}` decodes at full size. */
@@ -80,6 +90,9 @@ typedef struct de_image_decode_desc {
      * The limits still apply to the source size.
      */
     u32 max_size;
+    /** false (default) = apply the JPEG EXIF orientation. true = keep the pixels as stored in the
+     * file (de_image.orientation is then 1). */
+    bool keep_orientation;
     /** For the pixels; NULL = de_heap_allocator(). Must be thread-safe if used from several
      * threads, and outlive the image. */
     const de_allocator *allocator;
@@ -91,10 +104,15 @@ typedef struct de_image_decode_desc {
  * alpha. Opaque formats get alpha 255. Free it with de_image_free.
  */
 typedef struct de_image {
-    u32 width, height;               /**< the size of `pixels` */
-    u32 source_width, source_height; /**< the size in the file */
+    u32 width, height;               /**< the size of `pixels` (after orientation and downscale) */
+    u32 source_width, source_height; /**< the size in the file, before orientation */
     de_image_format format;
     bool has_alpha;                /**< some texel has alpha below 255 */
+    /** The EXIF orientation that was applied to `pixels`, 1 to 8 (1 = none: no tag, a PNG, or
+     * keep_orientation). 2 mirror horizontally, 3 rotate 180, 4 mirror vertically, 5 transpose,
+     * 6 rotate 90 clockwise, 7 transverse, 8 rotate 90 counter-clockwise (the EXIF values; the
+     * stored image is shown upright by this transform). */
+    u32 orientation;
     u8 *pixels;                    /**< `size` bytes */
     u64 size;                      /**< width * height * 4 */
     const de_allocator *allocator; /**< owns `pixels` */

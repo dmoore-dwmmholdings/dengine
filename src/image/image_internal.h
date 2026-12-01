@@ -26,6 +26,16 @@ void de__image_lut_init(de__image_lut *lut, bool linear);
 de_result de__image_resize(const u8 *src, u32 sw, u32 sh, u64 spitch, u8 *dst, u32 dw, u32 dh,
                            u64 dpitch, const de__image_lut *lut);
 
+/* The EXIF Orientation (1 to 8) of the JPEG in `p[0, size)`, from the first APP1 "Exif" segment
+ * before the scan. Untrusted input: every read is bounds-checked. 1 when the file is not a JPEG,
+ * has no tag, or the tag or its TIFF structure is damaged or out of range (DENG-948). */
+u32 de__image_exif_orientation(const u8 *p, u64 size);
+
+/* Writes the upright version of RGBA8 `src` (sw x sh, tight rows) to `dst`, which holds sw * sh
+ * texels: for orientations 5 to 8 it is sh x sw, otherwise sw x sh. `orientation` 1 to 8 (EXIF
+ * values); anything else is copied as 1. `src` and `dst` must not overlap. */
+void de__image_orient(const u8 *src, u32 sw, u32 sh, u32 orientation, u8 *dst);
+
 /* The size `max_size` gives an sw x sh image (longer side max_size, aspect kept, at least 1). */
 void de__image_fit(u32 sw, u32 sh, u32 max_size, u32 *dw, u32 *dh);
 

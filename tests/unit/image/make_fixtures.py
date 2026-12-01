@@ -20,6 +20,16 @@ def chunk(kind, body):
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
 
+def exif_app1(orientation, big):
+    """An APP1 Exif segment whose IFD0 holds one Orientation entry (DENG-948)."""
+    e = ">" if big else "<"
+    tiff = (b"MM" if big else b"II") + struct.pack(e + "HI", 42, 8)
+    tiff += struct.pack(e + "H", 1) + struct.pack(e + "HHI", 0x0112, 3, 1)
+    tiff += struct.pack(e + "HH", orientation, 0) + struct.pack(e + "I", 0)
+    body = b"Exif\0\0" + tiff
+    return b"\xff\xe1" + struct.pack(">H", 2 + len(body)) + body
+
+
 def png(width, height, color_type, bit_depth, rows):
     ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
     raw = b"".join(b"\x00" + r for r in rows)
@@ -101,6 +111,12 @@ def main():
     j = bytearray(photo)
     j[sof + 5:sof + 9] = struct.pack(">HH", 65000, 65000)  # height, width
     write("huge_sof.jpg", bytes(j))
+
+    # DENG-948: the same photo with an EXIF orientation after SOI (both byte orders). The C test
+    # builds the other orientations the same way, in memory.
+    write("tiny_exif6_be.jpg", photo[:2] + exif_app1(6, True) + photo[2:])
+    write("tiny_exif8_le.jpg", photo[:2] + exif_app1(8, False) + photo[2:])
+    write("exif_bad_tag.jpg", photo[:2] + exif_app1(9, True) + photo[2:])
 
     write("not_an_image.bin", b"GIF89a" + b"\x00" * 26)
 
