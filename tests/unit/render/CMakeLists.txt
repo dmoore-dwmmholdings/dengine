@@ -308,7 +308,7 @@ if(TARGET test_engine_shaders)
     endif()
 endif()
 
-# DENG-1118: a cheap Metal smoke test of SMAA 1x (test_smaa.c): the three passes of
+# DENG-1118: a cheap smoke test of SMAA 1x (Metal, Vulkan, D3D12) (test_smaa.c): the three passes of
 # src/render/post/smaa.h on a synthetic staircase edge; edges softened, flat areas unchanged. No
 # goldens. SKIPs without a Metal device (D3D12, Vulkan and iPhone unverified).
 de_add_test(NAME render_smaa

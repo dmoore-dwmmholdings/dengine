@@ -1,9 +1,9 @@
 /*
- * test_smaa.c: a cheap smoke test of SMAA 1x (DENG-1118) on Metal. The three passes
+ * test_smaa.c: a cheap smoke test of SMAA 1x (DENG-1118) on Metal, Vulkan and D3D12. The three passes
  * (src/render/post/smaa.h, shaders/post/smaa.slang) run on a synthetic image with one shallow
  * staircase edge; the test checks only that the edge is softened (some pixels end up strictly
  * between the two colours) and that flat areas away from it are unchanged. No goldens.
- * SKIPs without a Metal device (D3D12, Vulkan and iPhone are unverified).
+ * SKIPs per backend without a device (D3D12, Vulkan and iPhone are unverified on the Mac host).
  */
 #include "de_test.h"
 #include "render/post/smaa.h"
@@ -40,16 +40,13 @@ static de_gpu_texture make_tex(de_gpu_device *d, de_gpu_format fmt, u32 usage, c
                .width = W, .height = H, .format = fmt, .usage = usage, .name = name});
 }
 
-TEST(smaa, metal_smoke) {
-#if !defined(__APPLE__)
-    SKIP("Metal only (D3D12, Vulkan: unverified)");
-#else
+/* The smoke body, shared by every backend (DENG-1134). SKIPs when the backend has no device here. */
+static void smaa_smoke(de_gpu_backend backend, const char *skip_reason) {
     de_gpu_device *d = NULL;
-    if (de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_METAL,
-                                                   .pipeline_cache_dir = ""},
+    if (de_gpu_device_create(&(de_gpu_device_desc){.backend = backend, .pipeline_cache_dir = ""},
                              &d) != DE_OK) {
         de_error_clear();
-        SKIP("no Metal device");
+        SKIP(skip_reason);
         return;
     }
     de__smaa_gpu gpu;
@@ -147,5 +144,26 @@ TEST(smaa, metal_smoke) {
     de_gpu_texture_destroy(d, out);
     de__smaa_gpu_destroy(d, &gpu);
     de_gpu_device_destroy(d);
+}
+
+TEST(smaa, metal_smoke) {
+#if defined(__APPLE__)
+    smaa_smoke(DE_GPU_METAL, "no Metal device");
+#else
+    SKIP("Metal only on Apple hosts");
+#endif
+}
+
+/* Vulkan (SPIR-V) and D3D12 (DXIL): run where a device exists (a Vulkan loader with lavapipe or
+ * MoltenVK; WARP on Windows). UNVERIFIED on the Mac dev host: there is no Vulkan loader or D3D12. */
+TEST(smaa, vulkan_smoke) {
+    smaa_smoke(DE_GPU_VULKAN, "no Vulkan device");
+}
+
+TEST(smaa, d3d12_smoke) {
+#if defined(_WIN32)
+    smaa_smoke(DE_GPU_D3D12, "no D3D12 device");
+#else
+    SKIP("D3D12 is Windows only");
 #endif
 }
