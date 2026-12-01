@@ -9,6 +9,7 @@ void de_ui__world_destroy(struct de_ui_render *render);
 void de_ui__world_extract(struct de_ui_render *render, struct de_ui_draw_list *packet);
 bool de_ui__world_camera(de_ui *ui, de_view_frame_info *out);
 bool de_ui__world_set_camera(de_ui *ui, const de_view_frame_info *camera);
+bool de_ui__world_set_unbatched(de_ui *ui, bool unbatched);
 bool de_ui__world_root_extent(de_ui *ui, de_entity root, de_vec4 *rect);
 bool de_ui__world_intersect(const DeUiWorldPanel *panel, const DeGlobalTransform *transform,
                             de_dvec3 origin, de_vec3 direction, de_vec2 *pixel, f32 *distance);

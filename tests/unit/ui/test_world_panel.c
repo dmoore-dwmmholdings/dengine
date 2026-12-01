@@ -297,4 +297,101 @@ TEST_F(ui_world, native_actual_panel_consumer_and_large_origin_readback, ui_fx) 
     de_gpu_texture_destroy(f->device, target);
     ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
 }
+/* DENG-1219: adjacent world panels share one render pass per depth mode. Eight overlapping,
+ * translucent panels (six depth-tested, two overlays) must read back byte-identical with the
+ * batched passes and with one pass per panel. */
+static u32 world_panel_passes(ui_fx *f) {
+    const de_render_stats *st = de_renderer_stats(f->renderer);
+    u32 n = 0;
+    for (u32 i = 0; st && i < st->pass_count; ++i)
+        n += st->pass_names[i] && strcmp(st->pass_names[i], "UI.WorldPanel") == 0;
+    return n;
+}
+TEST_F(ui_world, native_batched_panels_match_one_pass_per_panel, ui_fx) {
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    if (de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_METAL,
+                                                   .debug_layer = true,
+                                                   .pipeline_cache_dir = ""},
+                             &f->device) != DE_OK)
+        SKIP("Metal device unavailable");
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device, .types = f->types},
+                                 &f->renderer),
+              DE_OK);
+    de_renderer_attach(f->renderer, f->world);
+    ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "0"), DE_OK);
+    de_render_settings settings = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_LOW);
+    settings.ao = settings.gi = settings.reflections = settings.shadows = DE_QUALITY_OFF;
+    de_renderer_set_settings(f->renderer, &settings);
+    de_gpu_texture target = de_gpu_texture_create(
+        f->device, &(de_gpu_texture_desc){.width = 512,
+                                          .height = 512,
+                                          .format = DE_FMT_RGBA8_UNORM,
+                                          .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
+                                                   DE_USAGE_COPY_SRC});
+    de_view view =
+        de_view_create(f->renderer, &(de_view_desc){.target = target, .name = "world-ui-batch"});
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.renderer = f->renderer,
+                                         .view = view,
+                                         .reference_height = 512,
+                                         .max_nodes = 64},
+                           &f->ui),
+              DE_OK);
+    de_ui_attach(f->ui, f->world);
+    de_component panel_type = de_component_find(f->world, "DeUiWorldPanel");
+    for (u32 i = 0; i < 8; ++i) {
+        de_entity root = panel_root(f);
+        DeUiWorldPanel *panel = de_entity_get(f->world, root, panel_type);
+        panel->size_m = (de_vec2){1.2f, 0.8f};
+        panel->depth_test = i < 6;
+        DeUiStyle *style = de_entity_add(f->world, root, f->ui->ids.style);
+        *style = (DeUiStyle){.background = {(f32)(i & 1), (f32)((i >> 1) & 1),
+                                            (f32)((i >> 2) & 1) * 0.8f + 0.2f, 0.45f},
+                             .opacity = 1};
+        DeTransform transform = de_transform_identity();
+        transform.position = (de_dvec3){-0.45 + 0.13 * i, 0.3 - 0.09 * i, -3.0 - 0.1 * i};
+        *(DeTransform *)de_entity_add(f->world, root, f->ui->hierarchy.transform) = transform;
+    }
+    de_entity camera = de_entity_spawn(f->world);
+    *(DeTransform *)de_entity_add(f->world, camera, f->ui->hierarchy.transform) =
+        de_transform_identity();
+    *(DeCamera *)de_entity_add(f->world, camera, de_component_find(f->world, "DeCamera")) =
+        (DeCamera){.view = view, .projection = DE_PROJ_ORTHOGRAPHIC, .ortho_height = 2,
+                   .near_z = .1f};
+    de_gpu_buffer buffer =
+        de_gpu_buffer_create(f->device, &(de_gpu_buffer_desc){.size = 512 * 512 * 4,
+                                                              .usage = DE_USAGE_COPY_DST,
+                                                              .memory = DE_MEM_READBACK});
+    u8 *batched = malloc(512 * 512 * 4);
+    ASSERT_TRUE(batched);
+    u32 passes[2] = {0, 0}, draws[2] = {0, 0};
+    for (u32 mode = 0; mode < 2; ++mode) {
+        ASSERT_TRUE(de_ui__world_set_unbatched(f->ui, mode == 1));
+        (void)world_native_capture(f, target, buffer);
+        /* The same first jitter phase in both modes (see the large-origin test above). */
+        de__upscalers_forget(f->renderer, view);
+        const u8 *pixels = world_native_capture(f, target, buffer);
+        passes[mode] = world_panel_passes(f);
+        draws[mode] = de_ui_get_render_stats(f->ui).draw_calls;
+        if (mode == 0)
+            memcpy(batched, pixels, 512 * 512 * 4);
+        else
+            EXPECT_EQ(memcmp(batched, pixels, 512 * 512 * 4), 0);
+    }
+    printf("World UI batch: passes batched %u unbatched %u, draws %u %u\n", passes[0], passes[1],
+           draws[0], draws[1]);
+    EXPECT_EQ(draws[0], 8u);
+    EXPECT_EQ(draws[1], 8u);
+    if (passes[1]) {
+        EXPECT_EQ(passes[0], 2u);
+        EXPECT_EQ(passes[1], 8u);
+    }
+    const u8 *center = batched + ((size_t)256 * 512 + 256) * 4;
+    ASSERT_TRUE(center[0] + center[1] + center[2] > 30);
+    free(batched);
+    ASSERT_TRUE(de_ui__world_set_unbatched(f->ui, false));
+    de_gpu_buffer_destroy(f->device, buffer);
+    de_gpu_texture_destroy(f->device, target);
+    ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
+}
 #endif
