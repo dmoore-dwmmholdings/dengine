@@ -193,3 +193,36 @@ TEST(motion, argument_checks) {
     de_platform_motion m;
     EXPECT_NE(de_platform_motion_read(&m), DE_OK); /* not enabled, or unsupported */
 }
+
+/* DENG-1120: the Windows window proc logic, fed fake messages (headless, any host). */
+TEST(motion, reduce_motion_win32_message) {
+    enum { WM_SETTINGCHANGE_ = 0x001A, SPI_SETCLIENTAREAANIMATION_ = 0x1043 };
+    de__reduce_motion_reset();
+    de__reduce_motion_test_set_silent(0);
+    de_app_event ev[2];
+    memset(ev, 0, sizeof ev);
+    EXPECT_EQ(de__reduce_motion_take_event(ev, 2, false), 0u); /* records 0 */
+
+    /* The value changes, but nothing was announced: no event (no polling). */
+    de__reduce_motion_test_set_silent(1);
+    EXPECT_EQ(de__reduce_motion_take_event(ev, 2, false), 0u);
+
+    /* Other messages and other settings are ignored. */
+    EXPECT_FALSE(de__reduce_motion_win32_message(0x0001u, SPI_SETCLIENTAREAANIMATION_, 0));
+    EXPECT_FALSE(de__reduce_motion_win32_message(WM_SETTINGCHANGE_, 0x0001u, 0));
+    EXPECT_EQ(de__reduce_motion_take_event(ev, 2, false), 0u);
+
+    /* The fake WM_SETTINGCHANGE makes the event fire on the next pump. */
+    EXPECT_TRUE(de__reduce_motion_win32_message(WM_SETTINGCHANGE_, SPI_SETCLIENTAREAANIMATION_, 0));
+    ASSERT_EQ(de__reduce_motion_take_event(ev, 2, false), 1u);
+    EXPECT_EQ(ev[0].kind, DE_EV_REDUCE_MOTION);
+    EXPECT_EQ(ev[0].a, 1u);
+    EXPECT_EQ(ev[0].b, 0u);
+    EXPECT_EQ(de__reduce_motion_take_event(ev, 2, false), 0u); /* no repeat */
+
+    /* A notification with an unchanged value: no event. */
+    EXPECT_TRUE(de__reduce_motion_win32_message(WM_SETTINGCHANGE_, SPI_SETCLIENTAREAANIMATION_, 0));
+    EXPECT_EQ(de__reduce_motion_take_event(ev, 2, false), 0u);
+
+    de__reduce_motion_reset();
+}
