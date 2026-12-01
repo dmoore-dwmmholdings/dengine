@@ -750,3 +750,147 @@ TEST(backend_server, logs_hold_no_secrets) {
     free(lc);
     de_backend_server_destroy(srv);
 }
+
+/* ---------- parked requests whose client leaves (DENG-1154) ---------- */
+
+/* A wait the test opens by hand: the handler parks on it once, then answers 200. */
+typedef struct park_wait {
+    bool open;     /* the test sets it: the request may run again */
+    u32 released;  /* how often the server released the wait */
+    u32 runs;      /* handler runs */
+} park_wait;
+
+static bool park_ready(void *wait, u64 now_ns) {
+    (void)now_ns;
+    return ((park_wait *)wait)->open;
+}
+
+static void park_release(void *wait) { ((park_wait *)wait)->released++; }
+
+static const de__backend_wait_ops k_park_ops = {park_ready, park_release};
+
+static void park_handler(de_backend_request *req, de_backend_response *resp, void *user) {
+    park_wait *w = user;
+    w->runs++;
+    if (de__backend_request_wait(req) == NULL) {
+        de__backend_request_defer(req, &k_park_ops, w, w);
+        return;
+    }
+    de_backend_respond_json(resp, 200, DE_STR("{\"parked\":true}"));
+}
+
+static void poll_ms(de_backend_server *srv, u32 ms) {
+    for (u32 i = 0; i < ms; ++i)
+        (void)de_backend_server_poll(srv, 1);
+}
+
+static de_backend_server *park_server(park_wait *w, log_capture *lc) {
+    de_backend_server *srv = make_server(NULL, lc, NULL);
+    if (!srv)
+        return NULL;
+    if (tenant(srv, "cards", 0) != DE_OK ||
+        add(srv, DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "slow", NULL, park_handler, w) !=
+            DE_OK) {
+        de_backend_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+#define PARK_REQ "POST /v1/cards/slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}"
+
+/* A client that closes while its request is parked: the server releases the wait at once (a hook
+ * call would be cancelled), never runs the handler again and logs 499 client_closed. */
+TEST(backend_server, parked_request_cancelled_when_client_closes) {
+    park_wait w = {0};
+    log_capture *lc = calloc(1, sizeof *lc);
+    de_backend_server *srv = park_server(&w, lc);
+    ASSERT_TRUE(srv != NULL);
+    bt_conn *c = malloc(sizeof *c);
+    ASSERT_TRUE(bt_open(srv, c));
+    ASSERT_TRUE(bt_send_cstr(srv, c, PARK_REQ));
+    poll_ms(srv, 50);
+    EXPECT_EQ(w.runs, 1u);
+    EXPECT_EQ(w.released, 0u); /* parked, and still waiting */
+    bt_close(c);
+    for (u32 i = 0; i < 2000 && w.released == 0; ++i)
+        (void)de_backend_server_poll(srv, 1);
+    EXPECT_EQ(w.released, 1u);
+    w.open = true; /* a late wake-up finds nothing to run */
+    poll_ms(srv, 20);
+    EXPECT_EQ(w.runs, 1u);
+    ASSERT_EQ(lc->count, 1u);
+    EXPECT_TRUE(has(lc->lines[0], "POST /v1/cards/slow cards slow 499 client_closed"));
+    /* The server goes on. */
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(bt_roundtrip(srv, "GET /v1/_health HTTP/1.1\r\nHost: x\r\n\r\n", r));
+    EXPECT_EQ(r->status, 200);
+    free(r);
+    free(c);
+    free(lc);
+    de_backend_server_destroy(srv);
+}
+
+/* A client that half-closes after its request (shutdown of its send side) still reads: its
+ * request is not cancelled. It gets an interim 100 Continue, then its answer. An HTTP/1.0 client
+ * gets no 100 and its answer. */
+TEST(backend_server, parked_request_kept_for_half_closed_client) {
+    static const char *const reqs[2] = {
+        PARK_REQ, "POST /v1/cards/slow HTTP/1.0\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}"};
+    for (int v = 0; v < 2; ++v) {
+        park_wait w = {0};
+        de_backend_server *srv = park_server(&w, NULL);
+        ASSERT_TRUE(srv != NULL);
+        bt_conn *c = malloc(sizeof *c);
+        bt_resp *r = malloc(sizeof *r);
+        ASSERT_TRUE(bt_open(srv, c));
+        ASSERT_TRUE(bt_send_cstr(srv, c, reqs[v]));
+        poll_ms(srv, 20);
+        de__bs_shutdown_write(c->sock);
+        poll_ms(srv, 300); /* time for a reset, if the probe drew one */
+        EXPECT_EQ(w.released, 0u);
+        w.open = true;
+        ASSERT_TRUE(bt_read(srv, c, r, 2000));
+        if (v == 0) {
+            EXPECT_EQ(r->status, 100);
+            ASSERT_TRUE(bt_read(srv, c, r, 2000));
+        }
+        EXPECT_EQ(r->status, 200);
+        EXPECT_TRUE(has(r->body, "\"parked\":true"));
+        EXPECT_EQ(w.runs, 2u);
+        EXPECT_EQ(w.released, 1u);
+        EXPECT_TRUE(bt_wait_closed(srv, c, 2000));
+        bt_close(c);
+        free(r);
+        free(c);
+        de_backend_server_destroy(srv);
+    }
+}
+
+/* A pipelining client sends its next request while the first is parked: neither is cancelled,
+ * and both are answered in order once the wait opens. */
+TEST(backend_server, parked_request_kept_for_pipelined_client) {
+    park_wait w = {0};
+    de_backend_server *srv = park_server(&w, NULL);
+    ASSERT_TRUE(srv != NULL);
+    bt_conn *c = malloc(sizeof *c);
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(bt_open(srv, c));
+    ASSERT_TRUE(bt_send_cstr(srv, c, PARK_REQ));
+    poll_ms(srv, 20);
+    ASSERT_TRUE(bt_send_cstr(srv, c, "GET /v1/_health HTTP/1.1\r\nHost: x\r\n\r\n"));
+    poll_ms(srv, 100);
+    EXPECT_EQ(w.released, 0u);
+    w.open = true;
+    ASSERT_TRUE(bt_read(srv, c, r, 2000));
+    EXPECT_EQ(r->status, 200);
+    EXPECT_TRUE(has(r->body, "\"parked\":true"));
+    ASSERT_TRUE(bt_read(srv, c, r, 2000));
+    EXPECT_EQ(r->status, 200);
+    EXPECT_FALSE(has(r->body, "parked"));
+    EXPECT_EQ(w.released, 1u);
+    bt_close(c);
+    free(r);
+    free(c);
+    de_backend_server_destroy(srv);
+}

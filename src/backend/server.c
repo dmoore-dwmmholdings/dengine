@@ -9,6 +9,9 @@
  * A handler may defer (DENG-1005): its connection parks in CS_PENDING until the wait it named is
  * ready, and the handler then runs again on this thread, so slow outbound work (the auth provider
  * fetches) never blocks the poll loop.
+ * A parked connection stays in the poll set (DENG-1154): when its client goes away, the server
+ * releases the wait (which cancels a hook call or drops an auth fetch waiter) and closes the
+ * connection, without running the handler again. See watch_parked for what counts as "gone".
  *
  * Logs (DBE-R1 "structured logs without secrets"): one line per request with the id, method,
  * path, tenant, route, status, error code, duration and sizes. Never headers, the query string
@@ -25,6 +28,7 @@
 #define MAX_SEGMENTS   16u
 #define DRAIN_MS       1000u
 #define PENDING_POLL_MS 5
+#define CLIENT_CLOSED_STATUS 499u /* logged for a parked request whose client left (DENG-1154) */
 #define READ_CHUNK     4096u
 #define ID_LEN         21u /* "req_" + 16 hex + NUL */
 #define ERR_CODE_MAX   48u
@@ -147,6 +151,10 @@ struct conn {
     void *wait_owner;
     idem im;
     bool gated;
+    /* Watching a parked connection (DENG-1154; watch_parked): */
+    bool peer_eof;     /* the client sent FIN: it sends nothing more (connection-wide) */
+    bool park_held;    /* bytes of a pipelined request wait unread behind the parked one */
+    bool probe_sent;   /* the interim 100 Continue that asks a half-closed client to answer */
 };
 
 struct de_backend_server {
@@ -784,6 +792,8 @@ static void request_reset(conn *c) {
     c->head_len = 0;
     c->body_len = 0;
     c->continue_sent = false;
+    c->park_held = false;
+    c->probe_sent = false;
     c->first_byte_ns = 0;
 }
 
@@ -1615,6 +1625,82 @@ void de__backend_server_cancel_waits(de_backend_server *srv, const void *owner, 
     }
 }
 
+/* The client of a parked request has gone (DENG-1154): release the wait now, so a hook call is
+ * cancelled (its worker killed, its lane slot freed) and an auth fetch loses this waiter, then
+ * close. Nothing is sent and the handler does not run again. The request is logged with status
+ * 499 client_closed; a gated admin request is audited with that answer. No idempotent answer is
+ * kept, so a retry with the same key runs again. */
+static void cancel_parked(de_backend_server *srv, conn *c, u64 now) {
+    c->wait_ops->release(c->wait);
+    c->wait_ops = NULL;
+    c->wait = NULL;
+    c->wait_owner = NULL;
+    de_backend_response *resp = &c->resp;
+    de_strbuf_clear(&resp->headers);
+    respond_reset(resp);
+    de_backend_respond_error(resp, CLIENT_CLOSED_STATUS, "client_closed",
+                             "the client closed the connection", (de_str){NULL, 0});
+    g_current_request = &c->req;
+    if (c->gated && srv->admin_after)
+        srv->admin_after(&c->req, resp, srv->admin_user);
+    g_current_request = NULL;
+    c->im.active = false;
+    c->gated = false;
+    log_request(srv, c, now, 0);
+    c->state = CS_DEAD;
+}
+
+/* Watches a parked connection's socket (DENG-1154). A client that is gone cancels its request;
+ * one that is only quiet, half-closed or pipelining keeps it:
+ * - A reset or socket error (POLLERR, or a peek that fails) means gone.
+ * - Bytes (a pipelined request) are left unread: they belong to the next request, and reading
+ *   them would move the parsed head. The socket leaves the read set until the request is answered,
+ *   so poll does not spin; only a socket error is still seen.
+ * - FIN (a peek of 0) is ambiguous: a client that closed and one that half-closed after sending
+ *   (shutdown(SHUT_WR), still reading) look the same, and macOS reports POLLHUP for both. So an
+ *   HTTP/1.1 client gets an interim "100 Continue" (RFC 9110 15.2: a client must accept unasked
+ *   1xx responses): a closed socket answers it with a reset, seen on a later tick; a half-closed
+ *   client reads it and later gets its answer. HTTP/1.0 clients may not get 1xx, so for them a FIN
+ *   alone does not cancel: their request runs to its end and the write finds out. */
+static void watch_parked(de_backend_server *srv, conn *c, const de__bpoll *p, u64 now) {
+    if (c->sock == DE__BSOCK_INVALID)
+        return;
+    if (p->error) {
+        cancel_parked(srv, c, now);
+        return;
+    }
+    if (!c->peer_eof) {
+        if (!p->readable || c->park_held)
+            return;
+        const i64 n = de__bs_peek(c->sock);
+        if (n == -1)
+            return;
+        if (n < 0) {
+            cancel_parked(srv, c, now);
+            return;
+        }
+        if (n > 0) {
+            c->park_held = true;
+            return;
+        }
+        c->peer_eof = true;
+    }
+    if (c->req.head.minor < 1)
+        return;
+    if (!c->probe_sent) {
+        if (de_strbuf_append_cstr(&c->out, "HTTP/1.1 100 Continue\r\n\r\n") != DE_OK) {
+            de_error_clear();
+            return;
+        }
+        c->probe_sent = true;
+        return;
+    }
+    if (c->out_off < c->out.len)
+        return; /* the probe is not out yet */
+    if (de__bs_peek(c->sock) == -2)
+        cancel_parked(srv, c, now);
+}
+
 static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     de_backend_request *req = &c->req;
     de_backend_response *resp = &c->resp;
@@ -1964,14 +2050,16 @@ de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
     if (!srv || srv->listener == DE__BSOCK_INVALID)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_server_poll: not listening");
     de__bpoll *ps = srv->pollset;
-    ps[0] = (de__bpoll){srv->listener, true, false, false, false, false};
+    ps[0] = (de__bpoll){srv->listener, true, false, false, false, false, false};
     for (u32 i = 0; i < srv->conn_count; ++i) {
         const conn *c = srv->conns[i];
         const bool pending_out = c->out_off < c->out.len;
+        /* A parked request watches for its client leaving (DENG-1154; watch_parked). */
+        const bool watch = c->state == CS_PENDING && !c->peer_eof && !c->park_held;
         ps[i + 1] = (de__bpoll){c->sock,
                                 c->state == CS_READ_HEAD || c->state == CS_READ_BODY ||
-                                    c->state == CS_DRAIN,
-                                pending_out, false, false, false};
+                                    c->state == CS_DRAIN || watch,
+                                pending_out, false, false, false, false};
     }
     int wait = timeout_ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)timeout_ms;
     /* A parked request has no socket event to wake the poll: look at its wait every few ms
@@ -1990,6 +2078,8 @@ de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
         const de__bpoll *p = &ps[i + 1];
         if (p->readable && c->state != CS_DEAD)
             read_input(srv, c, now);
+        if (c->state == CS_PENDING)
+            watch_parked(srv, c, p, now);
         if (c->state == CS_PENDING)
             resume_if_ready(srv, c, now);
         if (c->state != CS_DEAD && c->out_off < c->out.len)

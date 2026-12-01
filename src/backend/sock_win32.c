@@ -180,6 +180,14 @@ i64 de__bs_recv(de__bsock s, void *buf, size_t n) {
     return WSAGetLastError() == WSAEWOULDBLOCK ? -1 : -2;
 }
 
+i64 de__bs_peek(de__bsock s) {
+    char b;
+    const int r = recv((SOCKET)s, &b, 1, MSG_PEEK);
+    if (r >= 0)
+        return (i64)r;
+    return WSAGetLastError() == WSAEWOULDBLOCK ? -1 : -2;
+}
+
 i64 de__bs_send(de__bsock s, const void *buf, size_t n) {
     const int r = send((SOCKET)s, (const char *)buf, clamp_len(n), 0);
     if (r >= 0)
@@ -222,6 +230,7 @@ int de__bs_poll(de__bpoll *fds, u32 count, int timeout_ms) {
             f->readable = (re & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
             f->writable = (re & (POLLWRNORM | POLLERR)) != 0;
             f->hangup = (re & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            f->error = (re & (POLLERR | POLLNVAL)) != 0;
             if (re)
                 total++;
         }

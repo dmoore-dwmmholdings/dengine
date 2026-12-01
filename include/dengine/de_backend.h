@@ -264,7 +264,8 @@ typedef struct de_backend_log_line {
     de_str tenant; /**< empty outside the tenant scope */
     const char *route; /**< the route's name, or "" when no route matched */
     const char *error_code; /**< the error body's code, or "" */
-    u16 status;
+    u16 status; /**< 499 (error_code "client_closed"): the client left while its request was
+                     parked on a hook call or an auth fetch; nothing was sent (DENG-1154) */
     u64 duration_us;
     u64 bytes_in;
     u64 bytes_out;
@@ -668,7 +669,9 @@ typedef enum de_backend_auth_provider {
  * Called on an auth worker thread, never on the poll thread (DENG-1005): up to 4 calls can run at
  * once, so the function and `user` must be thread-safe. A request waiting on a fetch is answered
  * 503 after de_backend_auth_desc.fetch_timeout_ms; de_backend_auth_destroy() waits for calls in
- * progress to return, so a fetch function must itself time out.
+ * progress to return, so a fetch function must itself time out. A request whose client closes the
+ * connection while it waits stops waiting (logged 499 client_closed, DENG-1154); a fetch already
+ * running still runs to its end, and its result is dropped when no other request waits for it.
  */
 typedef de_result (*de_backend_fetch_fn)(const char *url, char *body, size_t cap,
                                          size_t *body_len, u16 *status, void *user);
@@ -1508,8 +1511,18 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * request waits for its call without holding the server: other tenants' requests, and requests
  * without hooks, go on at once. So a tenant takes at most one worker (one CPU, one memory_bytes)
  * at a time. A tenant with 16 calls waiting, or a call not started within 10 s, or more than 64
- * tenants with hook calls at once, gets 503 hook_busy with Retry-After: 1. If the client closes
- * the connection while its request waits, the hook call still runs to its end or its timeout.
+ * tenants with hook calls at once, gets 503 hook_busy with Retry-After: 1.
+ *
+ * Client disconnects (DENG-1154): the server watches the connection of a request that waits for
+ * its hook call. When the client closes it, the call is cancelled at once: a queued call leaves
+ * its lane's queue, a running call's worker is killed and the lane takes its next call. Nothing
+ * is stored, the request is logged with status 499 client_closed, and a retry runs the hook again.
+ * The server sees the close from a reset, or, for an HTTP/1.1 client that sent FIN, from the
+ * reset that answers an interim "100 Continue" it sends to tell a closed client from a
+ * half-closed one. A client that half-closed (shutdown of its send side) and still reads keeps
+ * its request: it gets that 100 Continue, then its answer. A client that pipelined its next
+ * request keeps it too; while those bytes wait unread, only a reset is seen, and an HTTP/1.0
+ * client's FIN alone does not cancel. In those cases the call runs to its end or its timeout.
  * Stopping the content service kills running workers. The server may run a request's handler
  * again when its hook call ends; it calls the hook only once for the same inputs.
  *

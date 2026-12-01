@@ -541,6 +541,34 @@ TEST(backend_hook_worker, crash_and_memory_in_one_tenant_leave_another_alone) {
 #endif
 }
 
+/* DENG-1154: a client that closes while its request waits for a hook call cancels the call. The
+ * hung worker is killed and cards' lane is free again, so cards' next hook call runs at once
+ * instead of waiting behind the 10 s sleep. */
+TEST(backend_hook_worker, client_close_cancels_hook_call) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    stack s;
+    ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":20000}"), DE_OK);
+    bt_conn *hung = calloc(1, sizeof *hung);
+    ASSERT_TRUE(hung != NULL);
+    ASSERT_TRUE(send_cards_version(&s, hung, "c2xw")); /* "slp": sleeps 10 s */
+    bt_close(hung);
+    for (int i = 0; i < 50; ++i)
+        de_backend_server_poll(s.srv, 2);
+    const i64 t0 = now_ms();
+    EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201);
+    EXPECT_TRUE(now_ms() - t0 < 3000);
+    /* Nothing was stored for the cancelled call: the item has one version. */
+    char path[64];
+    snprintf(path, sizeof path, "items/%lld", (long long)s.item);
+    EXPECT_EQ(req(&s, "GET", path, NULL), 200);
+    EXPECT_EQ(at_int(s.r.body, "latest"), 1);
+    free(hung);
+    stack_close(&s);
+    de_error_clear();
+#endif
+}
+
 #if !defined(_WIN32)
 static void lane_sleep_body(void *user, de__hook_outcome *out) {
     (void)user;
