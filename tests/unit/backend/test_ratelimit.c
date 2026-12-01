@@ -528,25 +528,30 @@ static void ip_of(const char *text, u8 out[16]) {
     ASSERT_TRUE(de__bs_parse_ip(de_str_from_cstr(text), out));
 }
 
+static void net_of(const char *text, de__bs_net *out) {
+    ASSERT_TRUE(de__bs_parse_net(de_str_from_cstr(text), true, out));
+}
+
 TEST(backend_ratelimit, client_ip_from_trusted_proxies) {
-    u8 peer[16], out[16], want[16], proxy[2][16];
-    ip_of("10.0.0.1", proxy[0]);
-    ip_of("10.0.0.2", proxy[1]);
+    u8 peer[16], out[16], want[16];
+    de__bs_net proxy[2];
+    net_of("10.0.0.1", &proxy[0]);
+    net_of("10.0.0.2", &proxy[1]);
     /* An untrusted peer: the header is ignored. */
     ip_of("198.51.100.5", peer);
-    de__rl_client_ip(peer, DE_STR("1.2.3.4"), (const u8(*)[16])proxy, 2, false, out);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4"), proxy, 2, false, out);
     EXPECT_MEMEQ(out, peer, 16);
     /* A trusted peer: the rightmost untrusted entry. */
     ip_of("10.0.0.1", peer);
-    de__rl_client_ip(peer, DE_STR("6.6.6.6, 1.2.3.4 , 10.0.0.2"), (const u8(*)[16])proxy, 2, false,
+    de__rl_client_ip(peer, DE_STR("6.6.6.6, 1.2.3.4 , 10.0.0.2"), proxy, 2, false,
                      out);
     ip_of("1.2.3.4", want);
     EXPECT_MEMEQ(out, want, 16);
     /* A forged entry left of the real client is never reached. */
-    de__rl_client_ip(peer, DE_STR("10.0.0.2, 1.2.3.4"), (const u8(*)[16])proxy, 2, false, out);
+    de__rl_client_ip(peer, DE_STR("10.0.0.2, 1.2.3.4"), proxy, 2, false, out);
     EXPECT_MEMEQ(out, want, 16);
     /* Garbage stops the walk at the last good hop. */
-    de__rl_client_ip(peer, DE_STR("1.2.3.4, junk"), (const u8(*)[16])proxy, 2, false, out);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4, junk"), proxy, 2, false, out);
     EXPECT_MEMEQ(out, peer, 16);
     /* No header: the peer. Loopback trust only when asked. */
     ip_of("127.0.0.1", peer);
@@ -564,6 +569,116 @@ TEST(backend_ratelimit, client_ip_from_trusted_proxies) {
     de__rl_client_ip(peer, DE_STR("::ffff:1.2.3.4"), NULL, 0, true, out);
     ip_of("1.2.3.4", want);
     EXPECT_MEMEQ(out, want, 16);
+}
+
+/* ---------- CIDR trusted proxies (DENG-1021, DBE-R35) ---------- */
+
+TEST(backend_ratelimit, cidr_parse_ipv4_and_ipv6) {
+    de__bs_net n;
+    u8 ip[16];
+    /* IPv4: the prefix counts over the mapped form. */
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("10.0.0.0/8"), true, &n));
+    EXPECT_EQ(n.bits, 104u);
+    ip_of("10.255.1.2", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ip_of("11.0.0.1", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    ip_of("::ffff:10.1.2.3", ip); /* the same client in IPv6 notation */
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("172.16.0.0/12"), true, &n));
+    ip_of("172.31.255.255", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ip_of("172.32.0.0", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    /* /0 trusts every IPv4 address and no IPv6 one; /32 and no prefix are one address. */
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("0.0.0.0/0"), true, &n));
+    ip_of("203.0.113.9", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ip_of("2001:db8::1", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("192.0.2.7/32"), true, &n));
+    EXPECT_EQ(n.bits, 128u);
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("192.0.2.7"), true, &n));
+    EXPECT_EQ(n.bits, 128u);
+    ip_of("192.0.2.8", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    /* IPv6, including a prefix that ends inside a byte. */
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("2001:db8::/32"), true, &n));
+    ip_of("2001:db8:ffff::1", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ip_of("2001:db9::1", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("fc00::/7"), true, &n));
+    ip_of("fdff::1", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ip_of("fe00::1", ip);
+    EXPECT_FALSE(de__bs_net_contains(&n, ip));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("::/0"), true, &n));
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("::1/128"), true, &n));
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("::ffff:10.0.0.0/104"), true, &n));
+    ip_of("10.9.9.9", ip);
+    EXPECT_TRUE(de__bs_net_contains(&n, ip));
+    /* Refused: bad prefixes, host bits when strict, junk. */
+    const char *bad[] = {"10.0.0.0/33", "2001:db8::/129", "10.0.0.0/", "10.0.0.0/-1",
+                         "10.0.0.0/+8", "10.0.0.0/08", "10.0.0.0/8/8", "10.0.0.0/ 8",
+                         "10.0.0.0 /8", "/8", "10.0.0/8", "10.0.0.1/8", "2001:db8::1/32",
+                         "fd00::/7", "[::1]/128", "fe80::1%en0/64", "10.0.0.0/1000", "", "host/8"};
+    for (u32 i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+        EXPECT_FALSE(de__bs_parse_net(de_str_from_cstr(bad[i]), true, &n));
+    EXPECT_FALSE(de__bs_parse_net((de_str){"10.0.0.0/8\0", 11}, true, &n));
+    EXPECT_FALSE(de__bs_parse_net((de_str){NULL, 0}, true, &n));
+    /* Lenient (the admin allow-list): host bits are cleared, not refused. */
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("10.1.2.3/8"), false, &n));
+    ip_of("10.0.0.0", ip);
+    EXPECT_MEMEQ(n.addr, ip, 16);
+    ASSERT_TRUE(de__bs_parse_net(DE_STR("2001:db8::1/32"), false, &n));
+    ip_of("2001:db8::", ip);
+    EXPECT_MEMEQ(n.addr, ip, 16);
+}
+
+TEST(backend_ratelimit, client_ip_through_a_cidr_proxy_pool) {
+    u8 peer[16], out[16], want[16];
+    de__bs_net pool[2];
+    net_of("10.0.0.0/8", &pool[0]);
+    net_of("fd00::/8", &pool[1]);
+    /* Every hop in the pool is skipped; the first address outside it is the client. */
+    ip_of("10.3.4.5", peer);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4, 10.200.0.1, 10.0.0.9"), pool, 2, false, out);
+    ip_of("1.2.3.4", want);
+    EXPECT_MEMEQ(out, want, 16);
+    ip_of("fd12::5", peer);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4, fd99::1"), pool, 2, false, out);
+    EXPECT_MEMEQ(out, want, 16);
+    /* A peer just outside the range is not a proxy: the header is ignored. */
+    ip_of("11.0.0.1", peer);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4"), pool, 2, false, out);
+    EXPECT_MEMEQ(out, peer, 16);
+    ip_of("fe00::1", peer);
+    de__rl_client_ip(peer, DE_STR("1.2.3.4"), pool, 2, false, out);
+    ip_of("fe00::", want); /* the peer, bucketed per /64 */
+    EXPECT_MEMEQ(out, want, 16);
+}
+
+TEST(backend_ratelimit, create_accepts_cidr_trusted_proxies) {
+    de_backend_server *srv = NULL;
+    de_backend_server_desc sd = {0};
+    ASSERT_EQ(de_backend_server_create(&sd, &srv), DE_OK);
+    de_backend_ratelimit *rl = NULL;
+    de_backend_ratelimit_desc rd = {0};
+    const char *good[] = {"10.0.0.0/8", "192.0.2.7", "fd00::/8", "2001:db8::7/128"};
+    rd.trusted_proxies = good;
+    rd.trusted_proxy_count = 4;
+    ASSERT_EQ(de_backend_ratelimit_create(srv, &rd, &rl), DE_OK);
+    de_backend_ratelimit_destroy(rl);
+    rl = NULL;
+    const char *host_bits[] = {"10.0.0.0/8", "10.0.0.1/8"};
+    rd.trusted_proxies = host_bits;
+    rd.trusted_proxy_count = 2;
+    EXPECT_EQ(de_backend_ratelimit_create(srv, &rd, &rl), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_TRUE(rl == NULL);
+    de_backend_server_destroy(srv);
+    de_error_clear();
 }
 
 TEST(backend_ratelimit, ipv6_clients_share_a_slash_64) {

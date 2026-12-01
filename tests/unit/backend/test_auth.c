@@ -647,6 +647,38 @@ TEST(backend_auth, device_challenge_is_single_use) {
     env_close(&e);
 }
 
+/* DENG-1148, DBE-R2: a device challenge is good only in the tenant that issued it, like the
+ * Apple nonce (DENG-1006). A tenant purge drops the tenant's outstanding challenges. */
+TEST(backend_auth, device_challenge_of_another_tenant_is_rejected) {
+    env e = {0};
+    env_open(&e, true);
+    device d;
+    device_make(&d, 9);
+    char body[512], ch[64], buf[64];
+    device_body(&e, "racer", &d, false, body, sizeof body, ch);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/quiet/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    /* Refused elsewhere, the challenge is still good in racer, where it was issued. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401); /* and single use */
+
+    /* The tenant purge deletes the tenant's challenges and leaves the others. */
+    char other[512], ch2[64];
+    device_body(&e, "racer", &d, false, body, sizeof body, ch);
+    device_body(&e, "cards", &d, false, other, sizeof other, ch2);
+    ASSERT_EQ(de__auth_tenant_purge(de_backend_server_db(e.srv), "racer", NULL), DE_OK);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/racer/auth/device", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/device", NULL, other, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
 /* ---------- Tenants and accounts (DBE-R2.AC5, AC6, AC4; DBE-R40; DBE-R42) ---------- */
 
 TEST(backend_auth, provider_disabled_in_tenant_is_typed_error) {

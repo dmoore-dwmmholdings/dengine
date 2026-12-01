@@ -17,20 +17,15 @@
 #define REASON_MAX   500u
 #define PRUNE_EVERY_S 86400
 
-typedef struct net {
-    u8 addr[16];
-    u32 bits; /* prefix length over the 16-byte form */
-} net;
-
 struct de_backend_admin {
     const de_allocator *alloc;
     u32 tag;
     de_backend_server *srv;
     de_backend_db *db;
     de_backend_tenancy *tc;
-    net nets[NETS_MAX];
+    de__bs_net nets[NETS_MAX];
     u32 net_count;
-    u8 trusted[PROXIES_MAX][16];
+    de__bs_net trusted[PROXIES_MAX];
     u32 trusted_count;
     char fwd_header[64];
     de_backend_clock_fn clock;
@@ -48,49 +43,19 @@ static void fail(de_backend_response *resp, u16 status, const char *code, const 
 
 /* ---------- Networks ---------- */
 
-static bool parse_net(const char *text, net *out) {
-    const char *slash = strchr(text, '/');
-    const size_t alen = slash ? (size_t)(slash - text) : strlen(text);
-    if (!de__bs_parse_ip((de_str){text, alen}, out->addr))
-        return false;
-    static const u8 k_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    const bool v4 = memcmp(out->addr, k_mapped, 12) == 0 && strchr(text, ':') == NULL;
-    const u32 max = v4 ? 32u : 128u;
-    u32 bits = max;
-    if (slash) {
-        const char *p = slash + 1;
-        if (!*p || strlen(p) > 3)
-            return false;
-        bits = 0;
-        for (; *p; ++p) {
-            if (*p < '0' || *p > '9')
-                return false;
-            bits = bits * 10 + (u32)(*p - '0');
-        }
-        if (bits > max)
-            return false;
-    }
-    out->bits = v4 ? bits + 96u : bits;
-    return true;
-}
-
-static bool in_net(const net *n, const u8 ip[16]) {
-    const u32 full = n->bits / 8, rest = n->bits % 8;
-    if (memcmp(n->addr, ip, full) != 0)
-        return false;
-    if (!rest)
-        return true;
-    const u8 mask = (u8)(0xFFu << (8 - rest));
-    return (n->addr[full] & mask) == (ip[full] & mask);
+/* Allowed networks keep their lenient form (host bits past the prefix are cleared), as before
+ * DENG-1021; the parser and the match are shared with the rate limiter. */
+static bool parse_net(const char *text, de__bs_net *out) {
+    return de__bs_parse_net(de_str_from_cstr(text), false, out);
 }
 
 static bool client_allowed(const de_backend_admin *a, const de_backend_request *req) {
     const de_str fwd = de__backend_request_last_header(req, a->fwd_header);
     u8 ip[16];
-    de__rl_client_addr(de__backend_request_peer(req), fwd, (const u8(*)[16])a->trusted,
-                       a->trusted_count, a->trusted_count == 0, ip);
+    de__rl_client_addr(de__backend_request_peer(req), fwd, a->trusted, a->trusted_count,
+                       a->trusted_count == 0, ip);
     for (u32 i = 0; i < a->net_count; ++i) {
-        if (in_net(&a->nets[i], ip))
+        if (de__bs_net_contains(&a->nets[i], ip))
             return true;
     }
     return false;
@@ -423,7 +388,7 @@ de_result de_backend_admin_create(de_backend_server *srv, const de_backend_admin
     }
     for (u32 i = 0; r == DE_OK && i < desc->trusted_proxy_count; ++i) {
         const char *n = desc->trusted_proxies[i];
-        if (!n || !de__bs_parse_ip(de_str_from_cstr(n), a->trusted[i]))
+        if (!n || !de__bs_parse_net(de_str_from_cstr(n), true, &a->trusted[i]))
             r = DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_admin_create: bad proxy '%s'",
                         n ? n : "(null)");
         else
