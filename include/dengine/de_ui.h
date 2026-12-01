@@ -99,6 +99,16 @@ DE_API de_blob de_ui_stylesheet(de_ui *ui, de_asset_id id);
  * DE_UI_THEME_NAME_MAX - 1 bytes (DE_ERR_INVALID_ARGUMENT otherwise). While an editor preview
  * is active (de_ui_preview_theme), the name is stored and applied when the preview ends. */
 DE_API de_result de_ui_set_theme(de_ui *ui, const char *name);
+/** DENG-1235: pin a style property on a node so theme and stylesheet rules never override it, in
+ * any interaction state. `property` is a stylesheet property name ("background", "border_color",
+ * "text_color", "opacity", "radius", "border_width", "width", ...). Pinning keeps the node's
+ * current value; unpinning (pinned false) hands the property back to the rules. Rules still
+ * control every property that is not pinned. Pins are not serialized and end with the node.
+ * Main thread. DE_ERR_INVALID_ARGUMENT for an unknown property or a dead entity. */
+DE_API de_result de_ui_pin_style(de_ui *ui, de_entity e, const char *property, bool pinned);
+/** Sets the node's background colour (linear) and pins it, so the theme's rule for the widget
+ * (for example the button rule) does not replace it. The node needs no per-frame reapply. */
+DE_API de_result de_ui_set_background(de_ui *ui, de_entity e, de_vec4 color);
 
 /* ---- Theme inspection and editor preview (DENG-781) ----
  * Main thread. A theme is a [theme.<name>.vars] overlay in a loaded stylesheet. */

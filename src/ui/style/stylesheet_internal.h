@@ -71,6 +71,8 @@ typedef struct de_ui_style_cache {
     de_entity entity;
     de_name class_name;
     u32 widget, state, applied_mask;
+    /* DENG-1235: properties pinned by de_ui_pin_style; rules never write them. */
+    u32 pinned_mask;
     u64 revision;
     u64 binding_revision;
     bool initialized;
