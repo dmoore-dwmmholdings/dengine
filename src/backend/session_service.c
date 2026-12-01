@@ -218,6 +218,8 @@ static de_result sc_top(const sc_parser *p, const toml_datum_t *top, de_session_
                 pipeline = v;
         } else if (sc_key_is(top, i, "tick_ms")) {
             r = sc_u32(p, v, kp, 1, 100, &c->tick_ms);
+        } else if (sc_key_is(top, i, "host_id")) {
+            r = sc_u32(p, v, kp, 0, 65535, &c->host_id);
         } else if (sc_key_is(top, i, "tenant")) {
             tenants = v;
             r = v->type == TOML_ARRAY ? DE_OK : sc_fail(p, v, kp, "must be [[tenant]] tables");
@@ -320,11 +322,273 @@ struct de_session_service {
     u64 last_ns;
     u64 carry_ns; /* elapsed time not yet given to the pool (under 1 ms) */
     char log_prefix[32];
+    /* The public address with a ":0" port replaced by the bound UDP port (DENG-1106). */
+    char address[DE_BACKEND_SESSION_ADDRESS_MAX + 1];
+    u64 beat_ns;      /* last session_host heartbeat (host_id > 0) */
+    bool hosts_ready; /* the session_hosts schema is migrated */
 };
+
+/* ---------- Several session hosts (DENG-1106, DBE-R16) ----------
+ *
+ * With host_id > 0 the hosts share the deployment database. Each host keeps one `session_host`
+ * row per tenant (its public address and capacity, refreshed by a heartbeat); a lobby start
+ * places the session on the live host with the fewest lobbies (`session_host_lobby`). Tickets are
+ * redeemed from the shared `join_ticket` table, so the chosen host can admit the players. */
+
+#define SH_LIVE_S 15   /* a host whose heartbeat is older is not given new lobbies */
+#define SH_DEAD_S 60   /* ... and its lobbies are closed by the others after the join timeout */
+#define SH_BEAT_NS 1000000000ull
+
+static const de_backend_migration sh_migrations[] = {
+    {1, "CREATE TABLE session_host (host_id INTEGER NOT NULL, tenant TEXT NOT NULL,"
+        " public_address TEXT NOT NULL, capacity INTEGER NOT NULL, seen_at INTEGER NOT NULL,"
+        " PRIMARY KEY (host_id, tenant));"
+        "CREATE TABLE session_host_lobby (tenant TEXT NOT NULL, lobby_id INTEGER NOT NULL,"
+        " host_id INTEGER NOT NULL, assigned_at INTEGER NOT NULL,"
+        " PRIMARY KEY (tenant, lobby_id));"
+        "CREATE INDEX session_host_lobby_host ON session_host_lobby (tenant, host_id);"},
+};
+
+static de_backend_db *sh_db(const de_session_service *s) {
+    return s->cfg.host_id && s->hosts_ready ? de_backend_server_db(s->srv) : NULL;
+}
+
+static void sh_warn(const char *what) {
+    const de_error *e = de_error_last();
+    DE_WARN(de_log_register_category("session_pool", DE_LOG_INFO), "session hosts: %s: %s", what,
+            e ? e->message : "error");
+    de_error_clear();
+}
+
+/* Runs one statement whose parameters are i64 values or (for a NULL-terminated text) a tenant.
+ * `kinds` has one letter per parameter: 'i' (i64) or 't' (const char *). */
+static de_result sh_exec(de_backend_db *db, const char *sql, const char *kinds, ...) {
+    de_backend_stmt *st = NULL;
+    DE_TRY(de_backend_db_prepare(db, sql, &st));
+    va_list ap;
+    va_start(ap, kinds);
+    de_result r = DE_OK;
+    for (u32 i = 0; r == DE_OK && kinds[i]; ++i) {
+        if (kinds[i] == 't')
+            r = de_backend_stmt_bind_text(st, i + 1, de_str_from_cstr(va_arg(ap, const char *)));
+        else
+            r = de_backend_stmt_bind_i64(st, i + 1, va_arg(ap, i64));
+    }
+    va_end(ap);
+    bool row = false;
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    de_backend_stmt_finalize(st);
+    return r;
+}
+
+/* Writes (or refreshes) this host's rows: one per tenant. */
+static void sh_beat(de_session_service *s) {
+    de_backend_db *db = sh_db(s);
+    if (!db)
+        return;
+    for (u32 i = 0; i < s->cfg.tenant_count; ++i) {
+        const de_session_service_tenant *t = &s->cfg.tenants[i];
+        const i64 cap = (i64)(t->pool_size ? t->pool_size : 1) *
+                        (i64)(t->sessions_per_worker ? t->sessions_per_worker : 256);
+        if (sh_exec(db,
+                    "INSERT INTO session_host (host_id, tenant, public_address, capacity, seen_at)"
+                    " VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (host_id, tenant) DO UPDATE SET"
+                    " public_address = excluded.public_address, capacity = excluded.capacity,"
+                    " seen_at = excluded.seen_at",
+                    "ittii", (i64)s->cfg.host_id, t->id, s->address, cap,
+                    (i64)time(NULL)) != DE_OK)
+            sh_warn("heartbeat");
+    }
+}
+
+/* de_session_pool_place_fn: the live host with the fewest lobbies that has room (ties: the lowest
+ * id); this host when none has room or the database fails. */
+static bool sh_place(const char *tenant, i64 lobby_id, void *user) {
+    de_session_service *s = (de_session_service *)user;
+    de_backend_db *db = sh_db(s);
+    if (!db)
+        return true;
+    const i64 self = (i64)s->cfg.host_id;
+    const i64 now = (i64)time(NULL);
+    i64 chosen = self;
+    de_backend_stmt *st = NULL;
+    de_result r = de_backend_db_prepare(
+        db,
+        "SELECT h.host_id, h.capacity, (SELECT COUNT(*) FROM session_host_lobby l"
+        " WHERE l.tenant = h.tenant AND l.host_id = h.host_id) AS n FROM session_host h"
+        " WHERE h.tenant = ?1 AND (h.seen_at >= ?2 OR h.host_id = ?3) ORDER BY n, h.host_id",
+        &st);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(tenant));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, now - SH_LIVE_S);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 3, self);
+    for (bool row = true; r == DE_OK && row;) {
+        r = de_backend_stmt_step(st, &row);
+        if (r == DE_OK && row &&
+            de_backend_stmt_column_i64(st, 2) < de_backend_stmt_column_i64(st, 1)) {
+            chosen = de_backend_stmt_column_i64(st, 0);
+            break;
+        }
+    }
+    de_backend_stmt_finalize(st);
+    if (r == DE_OK)
+        r = sh_exec(db,
+                    "INSERT OR REPLACE INTO session_host_lobby (tenant, lobby_id, host_id,"
+                    " assigned_at) VALUES (?1, ?2, ?3, ?4)",
+                    "tiii", tenant, lobby_id, chosen, now);
+    if (r != DE_OK) {
+        sh_warn("placement (this host runs the lobby)");
+        return true;
+    }
+    return chosen == self;
+}
+
+/* de_backend_session_address_fn: the public address of the host the lobby was placed on. */
+static size_t sh_address(const char *tenant, i64 lobby_id, i64 session_host, char *out, size_t cap,
+                         void *user) {
+    (void)session_host;
+    de_session_service *s = (de_session_service *)user;
+    de_backend_db *db = sh_db(s);
+    if (!db || cap == 0)
+        return 0;
+    de_backend_stmt *st = NULL;
+    size_t n = 0;
+    de_result r = de_backend_db_prepare(
+        db,
+        "SELECT h.public_address FROM session_host_lobby l JOIN session_host h"
+        " ON h.host_id = l.host_id AND h.tenant = l.tenant"
+        " WHERE l.tenant = ?1 AND l.lobby_id = ?2",
+        &st);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(tenant));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, lobby_id);
+    bool row = false;
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row) {
+        const de_str a = de_backend_stmt_column_text(st, 0);
+        n = a.len < cap ? a.len : cap; /* n == cap: refused by the caller as too long */
+        if (n < cap) {
+            memcpy(out, a.ptr, n);
+            out[n] = '\0';
+        }
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK)
+        sh_warn("session address");
+    return n;
+}
+
+/* de_session_pool_adopt_fn: a lobby placed on this host gets its session at the first join. */
+static bool sh_adopt(const char *tenant, i64 lobby_id, void *user, de_session_pool_lobby *out) {
+    de_session_service *s = (de_session_service *)user;
+    de_backend_db *db = sh_db(s);
+    if (!db || !s->lobbies)
+        return false;
+    de_backend_stmt *st = NULL;
+    i64 host = 0;
+    bool row = false;
+    de_result r = de_backend_db_prepare(
+        db, "SELECT host_id FROM session_host_lobby WHERE tenant = ?1 AND lobby_id = ?2", &st);
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(tenant));
+    if (r == DE_OK)
+        r = de_backend_stmt_bind_i64(st, 2, lobby_id);
+    if (r == DE_OK)
+        r = de_backend_stmt_step(st, &row);
+    if (r == DE_OK && row)
+        host = de_backend_stmt_column_i64(st, 0);
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK) {
+        sh_warn("adopt");
+        return false;
+    }
+    if (host != (i64)s->cfg.host_id)
+        return false; /* not placed here */
+    de_backend_lobby_session ls;
+    if (de_backend_lobbies_session(s->lobbies, tenant, lobby_id, &ls) != DE_OK) {
+        de_error_clear();
+        return false; /* closed or not started */
+    }
+    out->count = ls.count < DE_SESSION_SEATS_MAX ? ls.count : DE_SESSION_SEATS_MAX;
+    memcpy(out->accounts, ls.accounts, sizeof(i64) * out->count);
+    out->content_item = ls.content.item;
+    out->content_version = ls.content.version;
+    return out->count > 0;
+}
+
+static void sh_forget(de_session_service *s, const char *tenant, i64 lobby_id) {
+    de_backend_db *db = sh_db(s);
+    if (db && sh_exec(db, "DELETE FROM session_host_lobby WHERE tenant = ?1 AND lobby_id = ?2",
+                      "ti", tenant, lobby_id) != DE_OK)
+        sh_warn("forget lobby");
+}
+
+/* Closes the placed lobbies nobody will run: this host's lobbies without a session after the
+ * join timeout (the players never came), and the lobbies of a host that stopped beating. With
+ * `all`, every lobby of this host (the service is stopping). */
+static void sh_reap(de_session_service *s, bool all) {
+    de_backend_db *db = sh_db(s);
+    if (!db || !s->lobbies)
+        return;
+    const i64 now = (i64)time(NULL);
+    const i64 join_s = (i64)(s->cfg.join_timeout_ms / 1000u) + 1;
+    for (u32 i = 0; i < s->cfg.tenant_count; ++i) {
+        const char *tenant = s->cfg.tenants[i].id;
+        i64 ids[64];
+        u32 n = 0;
+        de_backend_stmt *st = NULL;
+        de_result r = de_backend_db_prepare(
+            db,
+            "SELECT l.lobby_id, l.host_id FROM session_host_lobby l LEFT JOIN session_host h"
+            " ON h.host_id = l.host_id AND h.tenant = l.tenant WHERE l.tenant = ?1 AND"
+            " ((l.host_id = ?2 AND (?4 OR l.assigned_at < ?3)) OR"
+            " (l.host_id <> ?2 AND l.assigned_at < ?3 AND (h.host_id IS NULL OR h.seen_at < ?5)))"
+            " LIMIT 64",
+            &st);
+        if (r == DE_OK)
+            r = de_backend_stmt_bind_text(st, 1, de_str_from_cstr(tenant));
+        if (r == DE_OK)
+            r = de_backend_stmt_bind_i64(st, 2, (i64)s->cfg.host_id);
+        if (r == DE_OK)
+            r = de_backend_stmt_bind_i64(st, 3, now - join_s);
+        if (r == DE_OK)
+            r = de_backend_stmt_bind_i64(st, 4, all ? 1 : 0);
+        if (r == DE_OK)
+            r = de_backend_stmt_bind_i64(st, 5, now - SH_DEAD_S);
+        for (bool row = true; r == DE_OK && row && n < 64;) {
+            r = de_backend_stmt_step(st, &row);
+            if (r != DE_OK || !row)
+                break;
+            const i64 id = de_backend_stmt_column_i64(st, 0);
+            const bool mine = de_backend_stmt_column_i64(st, 1) == (i64)s->cfg.host_id;
+            /* A session that runs here is ended by the pool, which reports and closes it. */
+            if (!all && mine && s->pool &&
+                de_session_pool_find(s->pool, tenant, id, NULL, NULL) == DE_OK)
+                continue;
+            de_error_clear();
+            ids[n++] = id;
+        }
+        de_backend_stmt_finalize(st);
+        if (r != DE_OK)
+            sh_warn("reaper");
+        for (u32 k = 0; k < n; ++k) {
+            if (de_backend_lobbies_close(s->lobbies, tenant, ids[k]) != DE_OK)
+                de_error_clear(); /* already closed */
+            sh_forget(s, tenant, ids[k]);
+        }
+    }
+}
 
 /* The pool's on_result: stores the finished match in the match history (DENG-1094, DBE-R48). */
 static void record_match(void *user, const de_session_pool_result *res) {
     de_session_service *s = (de_session_service *)user;
+    if (res)
+        sh_forget(s, res->tenant, res->lobby_id); /* DENG-1106: the lobby is done */
     if (!s->matches || !res || !res->report)
         return;
     const de_session_report *rep = res->report;
@@ -371,6 +635,8 @@ static void session_health_handler(de_backend_request *req, de_backend_response 
     de_backend_jw_object_begin(w);
     de_backend_jw_key(w, DE_STR("status"));
     de_backend_jw_cstr(w, "ok");
+    de_backend_jw_key(w, DE_STR("host_id"));
+    de_backend_jw_i64(w, (i64)s->cfg.host_id);
     de_backend_jw_key(w, DE_STR("udp_connections"));
     de_backend_jw_i64(w, (i64)de_session_udp_get_stats(s->udp).connections);
     de_backend_jw_key(w, DE_STR("tenants"));
@@ -401,6 +667,14 @@ void de_session_service_destroy(de_session_service *s) {
     /* Order matters: the pool reports to the lobbies and leaderboards and sends through the
      * transport; the plug-ins outlive the pool. */
     de_session_pool_destroy(s->pool);
+    s->pool = NULL;
+    /* DENG-1106: the pool closed its sessions; close the lobbies placed here that had none and
+     * remove this host, so no new lobby is placed on it. */
+    sh_reap(s, true);
+    de_backend_db *db = sh_db(s);
+    if (db && sh_exec(db, "DELETE FROM session_host WHERE host_id = ?1", "i",
+                      (i64)s->cfg.host_id) != DE_OK)
+        sh_warn("leave");
     de_session_udp_destroy(s->udp);
     de_backend_leaderboards_destroy(s->boards);
     de_backend_matches_destroy(s->matches);
@@ -490,6 +764,15 @@ static de_result build(de_session_service *s) {
         memset(ud.server_key, 0, sizeof ud.server_key);
     }
     if (r == DE_OK) {
+        /* A public address that ends in ":0" names the bound UDP port (DENG-1106; tests, dev). */
+        const size_t n = strlen(c->public_address);
+        if (n >= 2 && strcmp(c->public_address + n - 2, ":0") == 0)
+            snprintf(s->address, sizeof s->address, "%.*s:%u", (int)(n - 2), c->public_address,
+                     (unsigned)de_session_udp_port(s->udp));
+        else
+            snprintf(s->address, sizeof s->address, "%s", c->public_address);
+    }
+    if (r == DE_OK) {
         de_session_pool_desc pd = {0};
         pd.transport = tr;
         pd.log_dir = c->log_dir;
@@ -500,6 +783,12 @@ static de_result build(de_session_service *s) {
         pd.pipeline = c->pipeline;
         pd.on_result = record_match; /* the match store is made after the server */
         pd.on_result_user = s;
+        if (c->host_id) { /* several session hosts (DENG-1106) */
+            pd.place = sh_place;
+            pd.place_user = s;
+            pd.adopt = sh_adopt;
+            pd.adopt_user = s;
+        }
         r = de_session_pool_create(&pd, &s->pool);
     }
     if (r == DE_OK) {
@@ -537,7 +826,11 @@ static de_result build(de_session_service *s) {
         ld.assign_host_ex = de_session_pool_assign_host_ex;
         ld.assign_host_ex_user = s->pool;
         ld.connect_key = connect;
-        ld.session_address = c->public_address;
+        ld.session_address = s->address;
+        if (c->host_id) {
+            ld.session_address_fn = sh_address;
+            ld.session_address_user = s;
+        }
         r = de_backend_lobbies_create(s->srv, &ld, &s->lobbies);
     }
     memset(connect, 0, sizeof connect); /* the lobbies and the transport copied it */
@@ -564,6 +857,13 @@ static de_result build(de_session_service *s) {
         r = de_backend_tenancy_load(s->tc);
     if (r == DE_OK)
         r = check_tenants(s);
+    if (r == DE_OK && c->host_id) {
+        r = de_backend_db_migrate(de_backend_server_db(s->srv), "session_hosts", sh_migrations,
+                                  (u32)(sizeof sh_migrations / sizeof sh_migrations[0]));
+        s->hosts_ready = r == DE_OK;
+        if (r == DE_OK)
+            sh_beat(s);
+    }
     if (r == DE_OK)
         de_session_pool_set_backend(s->pool, s->lobbies, s->boards);
     for (u32 i = 0; r == DE_OK && i < c->tenant_count; ++i) {
@@ -602,7 +902,12 @@ de_result de_session_service_create(const de_session_service_config *cfg,
     memset(s, 0, sizeof *s);
     s->cfg = *cfg;
     /* Unique per run, so a restarted service never overwrites the logs of the last run. */
-    snprintf(s->log_prefix, sizeof s->log_prefix, "s%lld", (long long)time(NULL));
+    /* With several hosts the id keeps their logs apart in a shared log_dir (DENG-1106). */
+    if (cfg->host_id)
+        snprintf(s->log_prefix, sizeof s->log_prefix, "s%lldh%u", (long long)time(NULL),
+                 (unsigned)cfg->host_id);
+    else
+        snprintf(s->log_prefix, sizeof s->log_prefix, "s%lld", (long long)time(NULL));
     const de_result r = build(s);
     if (r != DE_OK) {
         const de_error *last = de_error_last();
@@ -632,11 +937,20 @@ de_result de_session_service_tick(de_session_service *s, u32 timeout_ms) {
     s->carry_ns -= ms * 1000000u;
     de_session_pool_update(s->pool, ms > 0xffffffffu ? 0xffffffffu : (u32)ms);
     de_session_udp_poll(s->udp); /* send what the update queued */
+    if (s->cfg.host_id && now - s->beat_ns >= SH_BEAT_NS) { /* DENG-1106 */
+        s->beat_ns = now;
+        sh_beat(s);
+        sh_reap(s, false);
+    }
     return DE_OK;
 }
 
 de_backend_server *de__session_service_server(de_session_service *s) {
     return s ? s->srv : NULL;
+}
+
+de_session_pool *de__session_service_pool(de_session_service *s) {
+    return s ? s->pool : NULL;
 }
 
 u16 de_session_service_http_port(const de_session_service *s) {
