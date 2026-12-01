@@ -1582,6 +1582,73 @@ de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant
 
 /* ---------- Hooks ---------- */
 
+/* ---------- Item lookups for hooks (DENG-1249) ----------
+ * The hook worker has no database. A hook's lookups read this snapshot; a ref it does not hold is
+ * noted in `misses` (in the worker's copy) and comes back in the call's outcome. run_hook() then
+ * answers the misses from the database, in the call's tenant, and runs the hook again. */
+
+_Static_assert(DE__HOOK_LOOKUP_TYPE_MAX == TYPE_ID_MAX, "a lookup key holds any type id");
+
+struct de_backend_content_lookups {
+    u32 count;      /* answered refs */
+    bool final;     /* the last run: a ref not answered is UNAVAILABLE, not PENDING */
+    u32 miss_count; /* refs looked up in this run that are not answered */
+    de__hook_lookup_key keys[DE_BACKEND_CONTENT_LOOKUP_MAX];
+    de_backend_item_info info[DE_BACKEND_CONTENT_LOOKUP_MAX];
+    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
+};
+typedef struct de_backend_content_lookups lookups;
+
+static bool lookup_key_eq(const de__hook_lookup_key *k, const char *type, i64 id, i64 version) {
+    return k->item_id == id && k->version == version && strcmp(k->type, type) == 0;
+}
+
+de_backend_item_found de_backend_content_lookup(const de_backend_content_ctx *ctx, const char *type,
+                                                i64 item_id, i64 version,
+                                                de_backend_item_info *out) {
+    de_backend_item_info none;
+    if (!out)
+        out = &none;
+    memset(out, 0, sizeof *out);
+    if (!ctx || !ctx->lookups) {
+        out->found = DE_BACKEND_ITEM_UNAVAILABLE;
+        return out->found;
+    }
+    /* Keys that no item can have are NOT_FOUND at once: no round trip, no slot. */
+    if (!type || item_id <= 0 || version < 0 || strlen(type) > TYPE_ID_MAX)
+        return out->found;
+    /* The snapshot is the worker's own copy (or this call's, in-process): noting a miss in it
+     * changes nothing the server keeps. */
+    lookups *l = (lookups *)ctx->lookups;
+    for (u32 i = 0; i < l->count; ++i) {
+        if (lookup_key_eq(&l->keys[i], type, item_id, version)) {
+            *out = l->info[i];
+            return out->found;
+        }
+    }
+    if (l->final || l->count >= DE_BACKEND_CONTENT_LOOKUP_MAX) {
+        out->found = DE_BACKEND_ITEM_UNAVAILABLE;
+        return out->found;
+    }
+    for (u32 i = 0; i < l->miss_count; ++i) {
+        if (lookup_key_eq(&l->misses[i], type, item_id, version)) {
+            out->found = DE_BACKEND_ITEM_PENDING;
+            return out->found;
+        }
+    }
+    if (l->count + l->miss_count >= DE_BACKEND_CONTENT_LOOKUP_MAX) {
+        out->found = DE_BACKEND_ITEM_UNAVAILABLE;
+        return out->found;
+    }
+    de__hook_lookup_key *k = &l->misses[l->miss_count++];
+    memset(k, 0, sizeof *k);
+    snprintf(k->type, sizeof k->type, "%s", type);
+    k->item_id = item_id;
+    k->version = version;
+    out->found = DE_BACKEND_ITEM_PENDING;
+    return out->found;
+}
+
 /* One hook call's answer: its result and reasons, or the fault that stopped it (DENG-1043). */
 typedef de__hook_outcome hook_run;
 
@@ -1653,11 +1720,15 @@ static void hook_body(void *user, de__hook_outcome *out) {
                     parent != NULL ? parent : c->alloc, 0, k->lim.memory_bytes, false};
     mem.a.user = &mem;
     de_backend_content_ctx x = *k->ctx;
+    lookups *lk = (lookups *)x.lookups;
+    if (lk)
+        lk->miss_count = 0;
     x.alloc = &mem.a;
     x.timeout_ms = k->lim.timeout_ms;
     x.memory_bytes = k->lim.memory_bytes;
     out->reasons.count = 0;
     out->fault = DE__HOOK_FAULT_NONE;
+    out->miss_count = 0;
     const u64 t0 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
     out->result = k->fn(&x, &out->reasons, k->user);
     const u64 t1 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
@@ -1669,6 +1740,10 @@ static void hook_body(void *user, de__hook_outcome *out) {
     } else if (mem.refused) {
         out->fault = DE__HOOK_FAULT_MEMORY;
         out->result = DE_BACKEND_HOOK_ERROR;
+    }
+    if (lk && out->fault == DE__HOOK_FAULT_NONE) {
+        out->miss_count = lk->miss_count;
+        memcpy(out->misses, lk->misses, sizeof out->misses[0] * lk->miss_count);
     }
 }
 
@@ -1694,7 +1769,8 @@ static const char *hook_fault_name(de__hook_fault f) {
  * request's earlier calls, so a handler with two hooks (validate, then publish) runs each once. */
 
 #define HOOK_WAIT_MAGIC    0x44454e4731303330ull /* "DENG1030": tells our wait from others */
-#define HOOK_WAIT_DONE_MAX 4u
+/* Each hook of a handler (at most two) can take DE_BACKEND_CONTENT_LOOKUP_ROUNDS runs. */
+#define HOOK_WAIT_DONE_MAX (2u * DE_BACKEND_CONTENT_LOOKUP_ROUNDS)
 
 typedef struct hook_done {
     u8 fp[32];
@@ -1717,6 +1793,7 @@ typedef struct hook_wait {
 typedef struct hook_owned {
     hook_call k;
     de_backend_content_ctx ctx;
+    lookups lk; /* the snapshot the call's ctx points at (DENG-1249) */
     size_t size;
 } hook_owned;
 
@@ -1787,6 +1864,20 @@ static void hook_fingerprint(de_backend_content_hook_fn fn, void *user, bool pub
     fp_bytes(&s, x->changelog.ptr, x->changelog.len);
     fp_bytes(&s, x->text.ptr, x->text.len);
     fp_bytes(&s, x->metadata.ptr, x->metadata.len);
+    fp_bytes(&s, x->title.ptr, x->title.len);
+    fp_bytes(&s, x->description.ptr, x->description.len);
+    /* The snapshot's answers are inputs too: each run of a lookup round is its own call. */
+    const lookups *l = x->lookups;
+    const u32 head[2] = {l ? l->count : 0u, l && l->final ? 1u : 0u};
+    fp_bytes(&s, head, sizeof head);
+    for (u32 i = 0; l && i < l->count; ++i) {
+        const de_backend_item_info *n = &l->info[i];
+        fp_cstr(&s, l->keys[i].type);
+        const i64 v[8] = {l->keys[i].item_id, l->keys[i].version,   (i64)n->found,
+                          (i64)n->state,      n->owned ? 1 : 0,     n->owner,
+                          n->listed_version,  n->version_ok ? 1 : 0};
+        fp_bytes(&s, v, sizeof v);
+    }
     de__sha256_final(&s, out);
 }
 
@@ -1813,7 +1904,7 @@ static hook_owned *hook_own(de_backend_content *c, const hook_call *k,
     const char *type = x->type ? x->type : "";
     const size_t tl = strlen(tenant), yl = strlen(type);
     const size_t size = sizeof(hook_owned) + tl + 1 + yl + 1 + x->data.len + x->changelog.len +
-                        x->text.len + x->metadata.len;
+                        x->text.len + x->metadata.len + x->title.len + x->description.len;
     hook_owned *o = DE_ALLOC(c->alloc, size, DE_ALIGNOF(hook_owned), c->tag);
     if (!o)
         return NULL;
@@ -1830,6 +1921,12 @@ static hook_owned *hook_own(de_backend_content *c, const hook_call *k,
     o->ctx.changelog.ptr = own_bytes(&at, x->changelog.ptr, x->changelog.len, false);
     o->ctx.text.ptr = own_bytes(&at, x->text.ptr, x->text.len, false);
     o->ctx.metadata.ptr = own_bytes(&at, x->metadata.ptr, x->metadata.len, false);
+    o->ctx.title.ptr = own_bytes(&at, x->title.ptr, x->title.len, false);
+    o->ctx.description.ptr = own_bytes(&at, x->description.ptr, x->description.len, false);
+    if (x->lookups) {
+        o->lk = *x->lookups;
+        o->ctx.lookups = &o->lk;
+    }
     return o;
 }
 
@@ -1837,6 +1934,93 @@ static void hook_busy(hook_run *out) {
     memset(out, 0, sizeof *out);
     out->result = DE_BACKEND_HOOK_ERROR;
     out->fault = DE__HOOK_FAULT_BUSY;
+}
+
+static bool run_hook_once(de_backend_content *c, de_backend_request *req, hook_call *kp,
+                          bool publish, hook_run *out);
+
+/* Answers one ref from the database for the caller `x->account_id`, in `x->tenant` only
+ * (DENG-1249). Another tenant's item, or an item of another type, is NOT_FOUND. For an item that
+ * is neither the caller's nor public, only `found` and `state` are set. False on a database
+ * failure. */
+static bool lookup_answer(de_backend_content *c, const de_backend_content_ctx *x,
+                          const de__hook_lookup_key *key, de_backend_item_info *info) {
+    memset(info, 0, sizeof *info);
+    const de_str tenant = de_str_from_cstr(x->tenant ? x->tenant : "");
+    de_backend_stmt *st = NULL;
+    const arg args[] = {AI(key->item_id), AC(key->type)};
+    if (tstmt(c->db,
+              "SELECT owner, state, listed_version, latest FROM content_item"
+              " WHERE tenant = ?1 AND id = ?2 AND type = ?3",
+              tenant, args, 2, &st) != DE_OK)
+        return false;
+    bool row = false;
+    const de_result r = de_backend_stmt_step(st, &row);
+    i64 owner = 0, listed = 0, latest = 0;
+    de_backend_listing state = DE_BACKEND_LISTING_DRAFT;
+    if (r == DE_OK && row) {
+        owner = de_backend_stmt_column_i64(st, 0);
+        state = (de_backend_listing)de_backend_stmt_column_i64(st, 1);
+        listed = de_backend_stmt_column_i64(st, 2);
+        latest = de_backend_stmt_column_i64(st, 3);
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK)
+        return false;
+    if (!row)
+        return true; /* NOT_FOUND: unknown id, another tenant's, or another type's */
+    info->found = DE_BACKEND_ITEM_FOUND;
+    info->state = state;
+    info->owned = owner != 0 && owner == x->account_id;
+    const bool shown = info->owned || state == DE_BACKEND_LISTING_PUBLIC;
+    if (!shown)
+        return true; /* someone else's unlisted item: that it exists and its state, no more */
+    info->owner = owner;
+    info->listed_version = listed;
+    if (!info->owned) {
+        /* Other players see only the listed version (DBE-R6). */
+        info->version_ok = listed > 0 && (key->version == 0 || key->version == listed);
+        return true;
+    }
+    if (key->version == 0) {
+        info->version_ok = latest > 0;
+        return true;
+    }
+    const arg vargs[] = {AI(key->item_id), AI(key->version)};
+    if (tstmt(c->db,
+              "SELECT 1 FROM content_version WHERE tenant = ?1 AND item_id = ?2 AND version = ?3"
+              " AND collected_at IS NULL",
+              tenant, vargs, 2, &st) != DE_OK)
+        return false;
+    bool vrow = false;
+    const de_result vr = de_backend_stmt_step(st, &vrow);
+    de_backend_stmt_finalize(st);
+    if (vr != DE_OK)
+        return false;
+    info->version_ok = vrow;
+    return true;
+}
+
+/* Adds the answers of a run's misses to the snapshot. False on a database failure. */
+static bool lookups_resolve(de_backend_content *c, const de_backend_content_ctx *x, lookups *l,
+                            const hook_run *run) {
+    const u32 n = run->miss_count < DE_BACKEND_CONTENT_LOOKUP_MAX ? run->miss_count
+                                                                  : DE_BACKEND_CONTENT_LOOKUP_MAX;
+    for (u32 i = 0; i < n && l->count < DE_BACKEND_CONTENT_LOOKUP_MAX; ++i) {
+        de__hook_lookup_key key = run->misses[i];
+        key.type[sizeof key.type - 1] = '\0';
+        bool known = false;
+        for (u32 j = 0; j < l->count && !known; ++j)
+            known = lookup_key_eq(&l->keys[j], key.type, key.item_id, key.version);
+        if (known || key.item_id <= 0 || key.version < 0)
+            continue;
+        if (!lookup_answer(c, x, &key, &l->info[l->count])) {
+            de_error_clear();
+            return false;
+        }
+        l->keys[l->count++] = key;
+    }
+    return true;
 }
 
 /* Runs one hook under the tenant's limits (DBE-R25). With no hook, the answer is ALLOW, or
@@ -1864,6 +2048,49 @@ static bool run_hook(de_backend_content *c, de_backend_request *req,
         out->result = k.lim.publish_default;
         return true;
     }
+    /* Lookup rounds (DENG-1249): a run that noted refs its snapshot did not answer gets them
+     * answered from the database and runs again; its own result is never used. */
+    lookups *l = DE_ALLOC(c->alloc, sizeof *l, DE_ALIGNOF(lookups), c->tag);
+    if (!l) {
+        hook_busy(out);
+        return true;
+    }
+    memset(l, 0, sizeof *l);
+    de_backend_content_ctx x = *ctx;
+    x.lookups = l;
+    k.ctx = &x;
+    bool answered = true;
+    for (u32 round = 0;; ++round) {
+        l->final = round + 1 >= DE_BACKEND_CONTENT_LOOKUP_ROUNDS;
+        l->miss_count = 0;
+        if (!run_hook_once(c, req, &k, publish, out)) {
+            answered = false; /* parked: the handler runs again and replays the rounds */
+            break;
+        }
+        if (out->fault != DE__HOOK_FAULT_NONE || out->miss_count == 0)
+            break;
+        const u32 before = l->count;
+        if (!lookups_resolve(c, &x, l, out) || l->count == before) {
+            memset(out, 0, sizeof *out); /* a database failure: refuse, retryable (503) */
+            out->result = DE_BACKEND_HOOK_ERROR;
+            break;
+        }
+    }
+    if (out->fault == DE__HOOK_FAULT_NONE && out->miss_count != 0) {
+        /* Cannot happen (the last run notes nothing); never let a PENDING run's result count. */
+        out->result = DE_BACKEND_HOOK_ERROR;
+    }
+    DE_FREE(c->alloc, l, sizeof *l);
+    return answered;
+}
+
+/* One run of a hook call `k` (its ctx carries the snapshot), as run_hook() describes. */
+static bool run_hook_once(de_backend_content *c, de_backend_request *req, hook_call *kp,
+                          bool publish, hook_run *out) {
+    hook_call k = *kp;
+    const de_backend_content_ctx *ctx = k.ctx;
+    de_backend_content_hook_fn fn = k.fn;
+    void *user = k.user;
     if (!c->hook_process) {
         hook_body(&k, out);
         return true;
@@ -2038,6 +2265,8 @@ typedef struct item {
     char type[TYPE_ID_MAX + 1];
     char share[32];
     char metadata[META_TEXT_MAX + 1];
+    char title[TITLE_MAX + 1]; /* for the hook ctx (DENG-1250) */
+    char description[DESCRIPTION_MAX + 1];
 } item;
 
 static bool start(de_backend_content *c, de_backend_request *req, de_backend_response *resp,
@@ -2058,7 +2287,7 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
     const arg args[] = {AI(id)};
     if (tstmt(rc->c->db,
               "SELECT id, owner, latest, listed_version, state, prev_state, type, share_code,"
-              " metadata FROM content_item WHERE tenant = ?1 AND id = ?2",
+              " metadata, title, description FROM content_item WHERE tenant = ?1 AND id = ?2",
               rc->tenant, args, 1, &st) != DE_OK) {
         fail_db(rc->c, resp, false);
         return 1;
@@ -2076,6 +2305,8 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
         (void)to_cstr(de_backend_stmt_column_text(st, 7), it->share, sizeof it->share);
         if (!to_cstr(de_backend_stmt_column_text(st, 8), it->metadata, sizeof it->metadata))
             snprintf(it->metadata, sizeof it->metadata, "{}");
+        (void)to_cstr(de_backend_stmt_column_text(st, 9), it->title, sizeof it->title);
+        (void)to_cstr(de_backend_stmt_column_text(st, 10), it->description, sizeof it->description);
     }
     de_backend_stmt_finalize(st);
     if (r != DE_OK) {
@@ -2601,6 +2832,8 @@ static void ctx_init(de_backend_content_ctx *x, const reqctx *rc, const item *it
     x->item_id = it->id;
     x->account_id = rc->caller;
     x->metadata = de_str_from_cstr(it->metadata);
+    x->title = de_str_from_cstr(it->title);
+    x->description = de_str_from_cstr(it->description);
 }
 
 static void sha256_hex(const void *data, size_t size, char hex[65]) {

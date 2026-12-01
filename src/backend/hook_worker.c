@@ -116,6 +116,8 @@ typedef struct hw_frame {
     u32 fault;
     u32 count;
     char text[DE__HOOK_REASONS_MAX][DE__HOOK_REASON_LEN + 1];
+    u32 miss_count; /* refs the hook looked up that its snapshot did not answer (DENG-1249) */
+    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
 } hw_frame;
 
 /* ---------- Shared child sandbox (session_worker.c uses it too) ---------- */
@@ -363,6 +365,9 @@ static void child_main(const de__hook_job *job, int fd) {
     fr.fault = (u32)o.fault;
     fr.count = o.reasons.count <= DE__HOOK_REASONS_MAX ? o.reasons.count : DE__HOOK_REASONS_MAX;
     memcpy(fr.text, o.reasons.text, sizeof fr.text);
+    fr.miss_count = o.miss_count <= DE_BACKEND_CONTENT_LOOKUP_MAX ? o.miss_count
+                                                                  : DE_BACKEND_CONTENT_LOOKUP_MAX;
+    memcpy(fr.misses, o.misses, sizeof fr.misses);
     (void)child_write(fd, &fr, sizeof fr);
     _exit(0);
 }
@@ -373,6 +378,7 @@ static void refuse(de__hook_outcome *out, de__hook_fault fault) {
     out->result = DE_BACKEND_HOOK_ERROR;
     out->fault = fault;
     out->reasons.count = 0;
+    out->miss_count = 0;
 }
 
 /* Kills (when still running) and reaps the child; returns its wait status and CPU time. */
@@ -396,12 +402,22 @@ static bool take_frame(const hw_frame *fr, de__hook_outcome *out) {
     for (u32 i = 0; i < fr->count; ++i)
         if (memchr(fr->text[i], '\0', sizeof fr->text[i]) == NULL)
             return false;
+    /* The misses are the worker's word only: well-formed keys, which the server then answers in
+     * the call's own tenant (DENG-1249). A malformed one means a broken worker. */
+    if (fr->miss_count > DE_BACKEND_CONTENT_LOOKUP_MAX)
+        return false;
+    for (u32 i = 0; i < fr->miss_count; ++i)
+        if (memchr(fr->misses[i].type, '\0', sizeof fr->misses[i].type) == NULL ||
+            fr->misses[i].item_id <= 0 || fr->misses[i].version < 0)
+            return false;
     out->result = (de_backend_hook_result)fr->result;
     out->fault = (de__hook_fault)fr->fault;
     out->reasons.count = 0;
     /* Through de_backend_hook_reason() again: the text is cleaned on this side too. */
     for (u32 i = 0; i < fr->count; ++i)
         de_backend_hook_reason(&out->reasons, fr->text[i]);
+    out->miss_count = fr->miss_count;
+    memcpy(out->misses, fr->misses, sizeof out->misses);
     return true;
 }
 

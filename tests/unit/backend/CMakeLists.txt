@@ -26,7 +26,7 @@ if(TARGET de_backend)
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
                 test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c test_hook_worker.c
                 test_secrets.c test_session_pool.c test_session_pool_pipeline.c test_session_worker.c
-                test_matches.c
+                test_matches.c test_content_lookup.c
                 logging_plugin.c
                 "${DE_ROOT_DIR}/tests/unit/session/count21_plugin.c"
                 "${DE_ROOT_DIR}/tests/conformance/backend/crashing_plugin.c"

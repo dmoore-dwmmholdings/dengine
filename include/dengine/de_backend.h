@@ -1697,7 +1697,78 @@ typedef struct de_backend_content_ctx {
     const struct de_allocator *alloc;
     u32 timeout_ms;   /**< the time limit of this call */
     u64 memory_bytes; /**< the memory limit of this call */
+    /** Validator and publish hooks: the item's stored title and description (DENG-1250). Empty
+     *  for the text filter and the rating hooks. Read-only, valid during the call only. */
+    de_str title;
+    de_str description;
+    /** The answers de_backend_content_lookup() reads (DENG-1249). Opaque; NULL in a ctx that the
+     *  server did not make (a lookup then answers DE_BACKEND_ITEM_UNAVAILABLE). */
+    const struct de_backend_content_lookups *lookups;
 } de_backend_content_ctx;
+
+/*
+ * Item lookups for hooks (DENG-1249). A validator or publish hook often has to check the items a
+ * version refers to (a game's decks, art, layouts): each must exist, belong to the caller or be
+ * public, and be in a listing state the game allows. The hook runs in a worker with no database,
+ * so it reads a snapshot that the server answered before the call:
+ *
+ * 1. The hook calls de_backend_content_lookup() for each ref. A ref that is not in the snapshot
+ *    answers DE_BACKEND_ITEM_PENDING, and the server notes it.
+ * 2. When the call ends with refs noted, the server ignores its result, answers those refs from
+ *    the database (in the call's tenant only), and runs the hook again, in a new worker, with
+ *    the answers in the snapshot. A hook is a pure function of its ctx, so the second run sees the
+ *    same inputs plus the answers.
+ * 3. This repeats while a run notes new refs, at most DE_BACKEND_CONTENT_LOOKUP_ROUNDS runs in all.
+ *    In the last run, and past DE_BACKEND_CONTENT_LOOKUP_MAX distinct refs in one call, a ref
+ *    that is not in the snapshot answers DE_BACKEND_ITEM_UNAVAILABLE.
+ *
+ * So a hook that looks items up runs about twice per request (once with no lookups). Treat
+ * PENDING and UNAVAILABLE as "not allowed": a PENDING run's result is never used, and an
+ * UNAVAILABLE answer should give a deny reason ("too many references") rather than an allow.
+ *
+ * What the answer shows (tenant boundary, privacy): only items of the ctx's tenant and of the
+ * asked type are found; an item of another tenant or another type answers NOT_FOUND, the same as
+ * an id that does not exist. For an item that is the caller's own (ctx->account_id) or public,
+ * the answer gives the owner, the listed version and whether the asked version can be used. For
+ * any other item (someone else's draft, private, link_shared, pending_review or taken_down
+ * item), the answer gives only that it exists and its listing state: no owner, no versions.
+ */
+
+/** Distinct refs one hook call can look up. */
+#define DE_BACKEND_CONTENT_LOOKUP_MAX 64u
+/** Hook runs per call at most, the first one included. */
+#define DE_BACKEND_CONTENT_LOOKUP_ROUNDS 4u
+
+typedef enum de_backend_item_found {
+    DE_BACKEND_ITEM_NOT_FOUND = 0, /**< no such item of that type in this tenant */
+    DE_BACKEND_ITEM_FOUND,         /**< the other fields of the answer are set */
+    DE_BACKEND_ITEM_PENDING,       /**< not answered yet: this run's result is ignored */
+    DE_BACKEND_ITEM_UNAVAILABLE    /**< over the lookup limits, or a ctx with no lookups */
+} de_backend_item_found;
+
+/** One lookup's answer. Every field is zero unless `found` is DE_BACKEND_ITEM_FOUND. */
+typedef struct de_backend_item_info {
+    de_backend_item_found found;
+    de_backend_listing state; /**< the item's listing state */
+    bool owned;               /**< the item belongs to ctx->account_id */
+    /** Owned or public items only, else 0 (also 0 for a deleted owner's kept item). */
+    i64 owner;
+    /** Owned or public items only, else 0: the version other players see (0: none yet). */
+    i64 listed_version;
+    /** The asked version can be used by the caller. Version 0 asks for any: the item has a
+     *  version the caller can use. Owned item: the version is stored and its bytes are kept.
+     *  Public item of someone else: it is the listed version. Any other item: false. */
+    bool version_ok;
+} de_backend_item_info;
+
+/**
+ * Looks up an item for a hook (DENG-1249): (`type`, `item_id`, `version`) in ctx->tenant, as
+ * described above. Returns `out->found`. Cheap: it reads the ctx's snapshot only. Callable from a
+ * hook only, with the ctx the hook was given.
+ */
+DE_API de_backend_item_found de_backend_content_lookup(const de_backend_content_ctx *ctx,
+                                                       const char *type, i64 item_id, i64 version,
+                                                       de_backend_item_info *out);
 
 /** Collects a hook's reasons (at most 16, each cut to 200 bytes). */
 typedef struct de_backend_hook_reasons de_backend_hook_reasons;
