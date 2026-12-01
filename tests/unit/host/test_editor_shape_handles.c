@@ -133,8 +133,8 @@ static i64 last_note(shape_fx *f, char *topic, size_t cap) {
 }
 
 TEST(editor_shape_handles, pins_protocol_138_schema) {
-    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.38");
-    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "734bf25554fe83be");
+    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.41"); /* DENG-1237 */
+    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "a0f3fcc7880341ca");
 }
 
 TEST_F(editor_shape_handles, spot_cone_widens_and_clamps_to_inner, shape_fx) {

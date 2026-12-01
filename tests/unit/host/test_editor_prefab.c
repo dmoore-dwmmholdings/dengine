@@ -2823,8 +2823,8 @@ static bool u64s_has(mpack_node_t list, u64 v) {
     return false;
 }
 
-TEST(editor_prefab_mode, pins_protocol_138_schema) { /* DENG-1210: 1.38 */
-    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "734bf25554fe83be");
+TEST(editor_prefab_mode, pins_protocol_141_schema) { /* DENG-1237: 1.41 */
+    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "a0f3fcc7880341ca");
 }
 
 TEST_F(editor_prefab_mode, advertises_prefab_edit_and_registers_methods, safety_fx) {
@@ -3011,8 +3011,8 @@ TEST_F(editor_prefab_mode, errors_follow_the_check_order, safety_fx) {
     EXPECT_TRUE(text_eq(read_text(CRATE), crate));
 }
 
-/* DENG-1208: view.create's raw `scene` key (until the IDL carries it). Writes the typed params,
- * then adds `scene` to the map; nil_scene writes nil and str_scene a string. */
+/* DENG-1208, DENG-1237: view.create's `scene`. kind 0 writes the typed ViewCreateParams.scene
+ * (protocol 1.41); kind 1 (nil) and kind 2 (a string) add a raw `scene` key to the typed map. */
 static i32 view_create_code(safety_fx *f, u64 scene, int kind, bool game) {
     char params[512];
     mpack_writer_t pw;
@@ -3022,20 +3022,24 @@ static i32 view_create_code(safety_fx *f, u64 scene, int kind, bool game) {
                                         .scale = 1,
                                         .render_mode = de_ep_cstr("lit"),
                                         .has_game = game,
-                                        .game = game};
+                                        .game = game,
+                                        .has_scene = kind == 0,
+                                        .scene = scene};
     de_ep_write_view_create_params(&pw, &q);
-    mpack_write_cstr(&pw, "scene");
-    if (kind == 0)
-        mpack_write_u64(&pw, scene);
-    else if (kind == 1)
-        mpack_write_nil(&pw);
-    else
-        mpack_write_cstr(&pw, "one");
+    if (kind != 0) {
+        mpack_write_cstr(&pw, "scene");
+        if (kind == 1)
+            mpack_write_nil(&pw);
+        else
+            mpack_write_cstr(&pw, "one");
+    }
     size_t size = mpack_writer_buffer_used(&pw);
     ASSERT_EQ(mpack_writer_destroy(&pw), mpack_ok);
-    /* The typed writer emitted a fixmap: one more entry for `scene`. */
-    ASSERT_TRUE(((u8)params[0] & 0xf0u) == 0x80u && ((u8)params[0] & 0x0fu) < 15u);
-    params[0] = (char)((u8)params[0] + 1u);
+    if (kind != 0) {
+        /* The typed writer emitted a fixmap: one more entry for `scene`. */
+        ASSERT_TRUE(((u8)params[0] & 0xf0u) == 0x80u && ((u8)params[0] & 0x0fu) < 15u);
+        params[0] = (char)((u8)params[0] + 1u);
+    }
     char response[2048];
     mpack_tree_t tree;
     const mpack_node_t root =
@@ -3081,7 +3085,9 @@ TEST_F(editor_prefab_mode, view_create_takes_only_an_open_isolated_scene, safety
     const i32 ok = view_create_code(f, s.scene, 0, false);
     EXPECT_NE(ok, (i32)DE_EP_ERR_INVALID_PARAMS);
     EXPECT_NE(ok, (i32)DE_EP_ERR_NOT_FOUND);
-    EXPECT_EQ(view_create_code(f, 0, 1, false), ok); /* nil: a level view */
+    EXPECT_EQ(view_create_code(f, 0, 0, false), ok); /* scene 0: a level view */
+    /* nil is not a scene id: the typed codec refuses it (an absent `scene` is a level view). */
+    EXPECT_EQ(view_create_code(f, 0, 1, false), (i32)DE_EP_ERR_INVALID_PARAMS);
 
     const u64 rev1 = de__ed_scene_revision();
     pm_close_ok(f, s.scene);

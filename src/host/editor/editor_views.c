@@ -955,35 +955,12 @@ static void view_release_all(de__editor *ed, ed_view *v) {
  * membership or the entity table changes, and every ED_SCOPE_PERIOD ticks while a prefab view is
  * open (a despawn and a spawn in one tick keep the table's size). */
 
-/* The vendored 1.37 codec drops keys it doesn't know, so `scene` comes from the raw params until
- * DIDE's IDL carries it. false: present and not an unsigned integer. */
-static bool param_scene(const de_ep_request *req, u64 *scene) {
-    *scene = 0;
-    if (req->params.ptr == NULL || req->params.len == 0)
-        return true;
-    mpack_tree_t tree;
-    mpack_tree_init_data(&tree, req->params.ptr, req->params.len);
-    mpack_tree_parse(&tree);
-    const mpack_node_t root = mpack_tree_root(&tree);
-    bool ok = true;
-    if (mpack_tree_error(&tree) == mpack_ok && mpack_node_type(root) == mpack_type_map &&
-        mpack_node_map_contains_cstr(root, "scene")) {
-        const mpack_node_t n = mpack_node_map_cstr(root, "scene");
-        if (mpack_node_type(n) == mpack_type_uint)
-            *scene = mpack_node_u64(n);
-        else
-            ok = mpack_node_type(n) == mpack_type_nil;
-    }
-    (void)mpack_tree_destroy(&tree);
-    return ok;
-}
-
-/* Reads and checks `scene`; on failure writes the error. */
-static bool view_scene(const de_ep_request *req, mpack_writer_t *w, bool game, u64 *scene) {
-    if (!param_scene(req, scene)) {
-        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "view_create: scene is a scene id");
-        return false;
-    }
+/* Checks the typed `scene` (DENG-1237: ViewCreateParams.scene, protocol 1.41); on failure writes
+ * the error. The codec already refused a `scene` that is not an unsigned integer. */
+static bool view_scene(const de_ep_request *req, const de_ep_view_create_params *q,
+                       mpack_writer_t *w, u64 *scene) {
+    const bool game = q->has_game && q->game;
+    *scene = q->has_scene ? q->scene : 0;
     if (*scene != 0 && game) {
         de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "a game view can't show a prefab scene");
         return false;
@@ -1252,7 +1229,7 @@ static de_view_display display_policy(de_view_render_mode mode, u32 show) {
 static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
     DE__ED_PARAMS(view_create, de_ep_view_create_params, q);
     u64 scene = 0;
-    if (!view_scene(req, w, q.has_game && q.game, &scene))
+    if (!view_scene(req, &q, w, &scene))
         return;
 #if ED_VIEWS
     if (ed->e->renderer == NULL || ed->e->gpu == NULL) {

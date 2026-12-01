@@ -2807,6 +2807,683 @@ void de_ep_read_asset_type_params(mpack_reader_t *r, de_ep_arena *a, de_ep_asset
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_audio_bus_meter(mpack_writer_t *w, const de_ep_audio_bus_meter *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bus");
+    de_ep_write_str(w, v->bus);
+    mpack_write_cstr(w, "peakDb");
+    mpack_write_float(w, v->peak_db);
+    mpack_write_cstr(w, "rmsDb");
+    mpack_write_float(w, v->rms_db);
+    mpack_write_cstr(w, "gainReductionDb");
+    mpack_write_float(w, v->gain_reduction_db);
+    mpack_write_cstr(w, "solo");
+    mpack_write_bool(w, v->solo);
+    mpack_write_cstr(w, "mute");
+    mpack_write_bool(w, v->mute);
+    mpack_write_cstr(w, "audible");
+    mpack_write_bool(w, v->audible);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_bus_meter(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_bus_meter *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bus")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->bus);
+        } else if (de_ep_str_eq(k, "peakDb")) {
+            seen |= (uint64_t)1 << 1;
+            out->peak_db = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "rmsDb")) {
+            seen |= (uint64_t)1 << 2;
+            out->rms_db = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "gainReductionDb")) {
+            seen |= (uint64_t)1 << 3;
+            out->gain_reduction_db = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "solo")) {
+            seen |= (uint64_t)1 << 4;
+            out->solo = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "mute")) {
+            seen |= (uint64_t)1 << 5;
+            out->mute = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "audible")) {
+            seen |= (uint64_t)1 << 6;
+            out->audible = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(127)) != UINT64_C(127))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_bus_state_params(mpack_writer_t *w, const de_ep_audio_bus_state_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_solo ? 1u : 0u;
+    n += v->has_mute ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bus");
+    de_ep_write_str(w, v->bus);
+    if (v->has_solo) {
+        mpack_write_cstr(w, "solo");
+        mpack_write_bool(w, v->solo);
+    }
+    if (v->has_mute) {
+        mpack_write_cstr(w, "mute");
+        mpack_write_bool(w, v->mute);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_bus_state_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_bus_state_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bus")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->bus);
+        } else if (de_ep_str_eq(k, "solo")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_solo = true;
+            out->solo = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "mute")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_mute = true;
+            out->mute = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_effect_param_params(mpack_writer_t *w, const de_ep_audio_effect_param_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "bus");
+    de_ep_write_str(w, v->bus);
+    mpack_write_cstr(w, "effect");
+    mpack_write_u32(w, v->effect);
+    mpack_write_cstr(w, "param");
+    de_ep_write_str(w, v->param);
+    mpack_write_cstr(w, "value");
+    mpack_write_float(w, v->value);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_effect_param_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_effect_param_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "bus")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->bus);
+        } else if (de_ep_str_eq(k, "effect")) {
+            seen |= (uint64_t)1 << 1;
+            out->effect = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "param")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->param);
+        } else if (de_ep_str_eq(k, "value")) {
+            seen |= (uint64_t)1 << 3;
+            out->value = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_load_mixer(mpack_writer_t *w, const de_ep_audio_load_mixer *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "buses");
+    mpack_start_array(w, v->buses.count);
+    for (uint32_t i_1 = 0; i_1 < v->buses.count; ++i_1) {
+        de_ep_write_str(w, v->buses.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_write_cstr(w, "effects");
+    mpack_write_u32(w, v->effects);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_load_mixer(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_load_mixer *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "buses")) {
+            seen |= (uint64_t)1 << 0;
+            out->buses.count = mpack_expect_array(r);
+            out->buses.items = (de_ep_str *)de_ep_arena_array(r, a, out->buses.count, sizeof(*out->buses.items));
+            for (uint32_t i_3 = 0; out->buses.items && i_3 < out->buses.count; ++i_3)
+            {
+                de_ep_read_str(r, &out->buses.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "effects")) {
+            seen |= (uint64_t)1 << 1;
+            out->effects = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_load_mixer_params(mpack_writer_t *w, const de_ep_audio_load_mixer_params *v) {
+    uint32_t n = 0;
+    ++n;
+    n += v->has_text ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "path");
+    de_ep_write_str(w, v->path);
+    if (v->has_text) {
+        mpack_write_cstr(w, "text");
+        de_ep_write_str(w, v->text);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_load_mixer_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_load_mixer_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "path")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->path);
+        } else if (de_ep_str_eq(k, "text")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_text = true;
+            de_ep_read_str(r, &out->text);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_meter_sample(mpack_writer_t *w, const de_ep_audio_meter_sample *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_snapshot ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "subscription");
+    mpack_write_u32(w, v->subscription);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "buses");
+    mpack_start_array(w, v->buses.count);
+    for (uint32_t i_1 = 0; i_1 < v->buses.count; ++i_1) {
+        de_ep_write_audio_bus_meter(w, &v->buses.items[i_1]);
+    }
+    mpack_finish_array(w);
+    if (v->has_snapshot) {
+        mpack_write_cstr(w, "snapshot");
+        de_ep_write_str(w, v->snapshot);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_meter_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_meter_sample *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "subscription")) {
+            seen |= (uint64_t)1 << 0;
+            out->subscription = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 1;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "buses")) {
+            seen |= (uint64_t)1 << 2;
+            out->buses.count = mpack_expect_array(r);
+            out->buses.items = (de_ep_audio_bus_meter *)de_ep_arena_array(r, a, out->buses.count, sizeof(*out->buses.items));
+            for (uint32_t i_3 = 0; out->buses.items && i_3 < out->buses.count; ++i_3)
+            {
+                de_ep_read_audio_bus_meter(r, a, &out->buses.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else if (de_ep_str_eq(k, "snapshot")) {
+            seen |= (uint64_t)1 << 3;
+            out->has_snapshot = true;
+            de_ep_read_str(r, &out->snapshot);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_meters_subscribe_params(mpack_writer_t *w, const de_ep_audio_meters_subscribe_params *v) {
+    uint32_t n = 0;
+    n += v->has_rate_hz ? 1u : 0u;
+    mpack_start_map(w, n);
+    if (v->has_rate_hz) {
+        mpack_write_cstr(w, "rateHz");
+        mpack_write_float(w, v->rate_hz);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_meters_subscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_meters_subscribe_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "rateHz")) {
+            seen |= (uint64_t)1 << 0;
+            out->has_rate_hz = true;
+            out->rate_hz = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    (void)seen;
+}
+
+void de_ep_write_audio_preview(mpack_writer_t *w, const de_ep_audio_preview *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "voice");
+    mpack_write_u32(w, v->voice);
+    mpack_write_cstr(w, "durationSeconds");
+    mpack_write_float(w, v->duration_seconds);
+    mpack_write_cstr(w, "sampleRate");
+    mpack_write_u32(w, v->sample_rate);
+    mpack_write_cstr(w, "channels");
+    mpack_write_u32(w, v->channels);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_preview(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_preview *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "voice")) {
+            seen |= (uint64_t)1 << 0;
+            out->voice = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "durationSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->duration_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "sampleRate")) {
+            seen |= (uint64_t)1 << 2;
+            out->sample_rate = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "channels")) {
+            seen |= (uint64_t)1 << 3;
+            out->channels = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_preview_params(mpack_writer_t *w, const de_ep_audio_preview_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    n += v->has_loop_start ? 1u : 0u;
+    n += v->has_loop_end ? 1u : 0u;
+    n += v->has_start_seconds ? 1u : 0u;
+    n += v->has_bus ? 1u : 0u;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "asset");
+    de_ep_write_str(w, v->asset);
+    mpack_write_cstr(w, "loop");
+    mpack_write_bool(w, v->loop);
+    if (v->has_loop_start) {
+        mpack_write_cstr(w, "loopStart");
+        mpack_write_u32(w, v->loop_start);
+    }
+    if (v->has_loop_end) {
+        mpack_write_cstr(w, "loopEnd");
+        mpack_write_u32(w, v->loop_end);
+    }
+    if (v->has_start_seconds) {
+        mpack_write_cstr(w, "startSeconds");
+        mpack_write_float(w, v->start_seconds);
+    }
+    if (v->has_bus) {
+        mpack_write_cstr(w, "bus");
+        de_ep_write_str(w, v->bus);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_preview_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_preview_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "asset")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->asset);
+        } else if (de_ep_str_eq(k, "loop")) {
+            seen |= (uint64_t)1 << 1;
+            out->loop = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "loopStart")) {
+            seen |= (uint64_t)1 << 2;
+            out->has_loop_start = true;
+            out->loop_start = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "loopEnd")) {
+            seen |= (uint64_t)1 << 3;
+            out->has_loop_end = true;
+            out->loop_end = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "startSeconds")) {
+            seen |= (uint64_t)1 << 4;
+            out->has_start_seconds = true;
+            out->start_seconds = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "bus")) {
+            seen |= (uint64_t)1 << 5;
+            out->has_bus = true;
+            de_ep_read_str(r, &out->bus);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(3)) != UINT64_C(3))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_snapshot_params(mpack_writer_t *w, const de_ep_audio_snapshot_params *v) {
+    uint32_t n = 0;
+    n += v->has_name ? 1u : 0u;
+    n += v->has_fade_seconds ? 1u : 0u;
+    mpack_start_map(w, n);
+    if (v->has_name) {
+        mpack_write_cstr(w, "name");
+        de_ep_write_str(w, v->name);
+    }
+    if (v->has_fade_seconds) {
+        mpack_write_cstr(w, "fadeSeconds");
+        mpack_write_float(w, v->fade_seconds);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_snapshot_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_snapshot_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "name")) {
+            seen |= (uint64_t)1 << 0;
+            out->has_name = true;
+            de_ep_read_str(r, &out->name);
+        } else if (de_ep_str_eq(k, "fadeSeconds")) {
+            seen |= (uint64_t)1 << 1;
+            out->has_fade_seconds = true;
+            out->fade_seconds = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    (void)seen;
+}
+
+void de_ep_write_audio_voice_params(mpack_writer_t *w, const de_ep_audio_voice_params *v) {
+    uint32_t n = 0;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "voice");
+    mpack_write_u32(w, v->voice);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_voice_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "voice")) {
+            seen |= (uint64_t)1 << 0;
+            out->voice = mpack_expect_u32(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(1)) != UINT64_C(1))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_voice_row(mpack_writer_t *w, const de_ep_audio_voice_row *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    n += v->has_entity ? 1u : 0u;
+    n += v->has_distance ? 1u : 0u;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "voice");
+    mpack_write_u32(w, v->voice);
+    mpack_write_cstr(w, "sound");
+    de_ep_write_str(w, v->sound);
+    mpack_write_cstr(w, "bus");
+    de_ep_write_str(w, v->bus);
+    mpack_write_cstr(w, "priority");
+    mpack_write_u32(w, v->priority);
+    mpack_write_cstr(w, "virtualized");
+    mpack_write_bool(w, v->virtualized);
+    if (v->has_entity) {
+        mpack_write_cstr(w, "entity");
+        mpack_write_u64(w, v->entity);
+    }
+    if (v->has_distance) {
+        mpack_write_cstr(w, "distance");
+        mpack_write_float(w, v->distance);
+    }
+    mpack_write_cstr(w, "gainDb");
+    mpack_write_float(w, v->gain_db);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_voice_row(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_row *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "voice")) {
+            seen |= (uint64_t)1 << 0;
+            out->voice = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "sound")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->sound);
+        } else if (de_ep_str_eq(k, "bus")) {
+            seen |= (uint64_t)1 << 2;
+            de_ep_read_str(r, &out->bus);
+        } else if (de_ep_str_eq(k, "priority")) {
+            seen |= (uint64_t)1 << 3;
+            out->priority = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "virtualized")) {
+            seen |= (uint64_t)1 << 4;
+            out->virtualized = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "entity")) {
+            seen |= (uint64_t)1 << 5;
+            out->has_entity = true;
+            out->entity = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "distance")) {
+            seen |= (uint64_t)1 << 6;
+            out->has_distance = true;
+            out->distance = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "gainDb")) {
+            seen |= (uint64_t)1 << 7;
+            out->gain_db = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(159)) != UINT64_C(159))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_voice_sample(mpack_writer_t *w, const de_ep_audio_voice_sample *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "subscription");
+    mpack_write_u32(w, v->subscription);
+    mpack_write_cstr(w, "frame");
+    mpack_write_u64(w, v->frame);
+    mpack_write_cstr(w, "active");
+    mpack_write_u32(w, v->active);
+    mpack_write_cstr(w, "virtualized");
+    mpack_write_u32(w, v->virtualized);
+    mpack_write_cstr(w, "voices");
+    mpack_start_array(w, v->voices.count);
+    for (uint32_t i_1 = 0; i_1 < v->voices.count; ++i_1) {
+        de_ep_write_audio_voice_row(w, &v->voices.items[i_1]);
+    }
+    mpack_finish_array(w);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_voice_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voice_sample *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "subscription")) {
+            seen |= (uint64_t)1 << 0;
+            out->subscription = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "frame")) {
+            seen |= (uint64_t)1 << 1;
+            out->frame = mpack_expect_u64(r);
+        } else if (de_ep_str_eq(k, "active")) {
+            seen |= (uint64_t)1 << 2;
+            out->active = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "virtualized")) {
+            seen |= (uint64_t)1 << 3;
+            out->virtualized = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "voices")) {
+            seen |= (uint64_t)1 << 4;
+            out->voices.count = mpack_expect_array(r);
+            out->voices.items = (de_ep_audio_voice_row *)de_ep_arena_array(r, a, out->voices.count, sizeof(*out->voices.items));
+            for (uint32_t i_3 = 0; out->voices.items && i_3 < out->voices.count; ++i_3)
+            {
+                de_ep_read_audio_voice_row(r, a, &out->voices.items[i_3]);
+            }
+            mpack_done_array(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(31)) != UINT64_C(31))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_audio_voices_subscribe_params(mpack_writer_t *w, const de_ep_audio_voices_subscribe_params *v) {
+    uint32_t n = 0;
+    n += v->has_rate_hz ? 1u : 0u;
+    mpack_start_map(w, n);
+    if (v->has_rate_hz) {
+        mpack_write_cstr(w, "rateHz");
+        mpack_write_float(w, v->rate_hz);
+    }
+    mpack_finish_map(w);
+}
+
+void de_ep_read_audio_voices_subscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_audio_voices_subscribe_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "rateHz")) {
+            seen |= (uint64_t)1 << 0;
+            out->has_rate_hz = true;
+            out->rate_hz = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    (void)seen;
+}
+
 void de_ep_write_blend_preview_clip(mpack_writer_t *w, const de_ep_blend_preview_clip *v) {
     uint32_t n = 0;
     ++n;
@@ -13926,6 +14603,64 @@ void de_ep_read_schema(mpack_reader_t *r, de_ep_arena *a, de_ep_schema *out) {
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_session_host_info(mpack_writer_t *w, const de_ep_session_host_info *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "os");
+    de_ep_write_str(w, v->os);
+    mpack_write_cstr(w, "arch");
+    de_ep_write_str(w, v->arch);
+    mpack_write_cstr(w, "pid");
+    mpack_write_u32(w, v->pid);
+    mpack_write_cstr(w, "hostname");
+    de_ep_write_str(w, v->hostname);
+    mpack_write_cstr(w, "executable");
+    de_ep_write_str(w, v->executable);
+    mpack_write_cstr(w, "workingDir");
+    de_ep_write_str(w, v->working_dir);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_session_host_info(mpack_reader_t *r, de_ep_arena *a, de_ep_session_host_info *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "os")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->os);
+        } else if (de_ep_str_eq(k, "arch")) {
+            seen |= (uint64_t)1 << 1;
+            de_ep_read_str(r, &out->arch);
+        } else if (de_ep_str_eq(k, "pid")) {
+            seen |= (uint64_t)1 << 2;
+            out->pid = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "hostname")) {
+            seen |= (uint64_t)1 << 3;
+            de_ep_read_str(r, &out->hostname);
+        } else if (de_ep_str_eq(k, "executable")) {
+            seen |= (uint64_t)1 << 4;
+            de_ep_read_str(r, &out->executable);
+        } else if (de_ep_str_eq(k, "workingDir")) {
+            seen |= (uint64_t)1 << 5;
+            de_ep_read_str(r, &out->working_dir);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(63)) != UINT64_C(63))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_session_info(mpack_writer_t *w, const de_ep_session_info *v) {
     uint32_t n = 0;
     ++n;
@@ -19862,6 +20597,7 @@ void de_ep_write_view_create_params(mpack_writer_t *w, const de_ep_view_create_p
     ++n;
     ++n;
     n += v->has_game ? 1u : 0u;
+    n += v->has_scene ? 1u : 0u;
     mpack_start_map(w, n);
     if (v->has_adapter) {
         mpack_write_cstr(w, "adapter");
@@ -19886,6 +20622,10 @@ void de_ep_write_view_create_params(mpack_writer_t *w, const de_ep_view_create_p
     if (v->has_game) {
         mpack_write_cstr(w, "game");
         mpack_write_bool(w, v->game);
+    }
+    if (v->has_scene) {
+        mpack_write_cstr(w, "scene");
+        mpack_write_u64(w, v->scene);
     }
     mpack_finish_map(w);
 }
@@ -19929,6 +20669,10 @@ void de_ep_read_view_create_params(mpack_reader_t *r, de_ep_arena *a, de_ep_view
             seen |= (uint64_t)1 << 7;
             out->has_game = true;
             out->game = mpack_expect_bool(r);
+        } else if (de_ep_str_eq(k, "scene")) {
+            seen |= (uint64_t)1 << 8;
+            out->has_scene = true;
+            out->scene = mpack_expect_u64(r);
         } else {
             mpack_discard(r);
         }
@@ -20924,6 +21668,14 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "asset.renderModel",
     "asset.status",
     "asset.thumbnail",
+    "audio.loadMixer",
+    "audio.meters.subscribe",
+    "audio.preview",
+    "audio.previewSnapshot",
+    "audio.previewStop",
+    "audio.setBusState",
+    "audio.setEffectParam",
+    "audio.voices.subscribe",
     "blendPreview.close",
     "blendPreview.open",
     "blendPreview.render",
@@ -21018,6 +21770,7 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "scene.serialize",
     "scene.setActive",
     "scene.unload",
+    "session.hostInfo",
     "session.info",
     "session.restart",
     "session.setMode",
@@ -21107,6 +21860,14 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "audio.mixer",
+    "audio.mixer",
+    "audio.preview",
+    "audio.mixer",
+    "audio.preview",
+    "audio.mixer",
+    "audio.mixer",
+    "audio.spatial",
     "assets.blendPreviewWorld",
     "assets.blendPreviewWorld",
     "assets.blendPreviewWorld",
@@ -21201,6 +21962,7 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     NULL,
     NULL,
     NULL,
+    "session.hostInfo",
     NULL,
     NULL,
     NULL,
@@ -21601,6 +22363,110 @@ bool de_ep_read_params_asset_thumbnail(const de_ep_request *req, de_ep_arena *a,
 void de_ep_write_response_asset_thumbnail(mpack_writer_t *w, uint64_t id, const de_ep_blob_ref *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_blob_ref(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_load_mixer(const de_ep_request *req, de_ep_arena *a, de_ep_audio_load_mixer_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_load_mixer_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_load_mixer(mpack_writer_t *w, uint64_t id, const de_ep_audio_load_mixer *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_audio_load_mixer(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_meters_subscribe(const de_ep_request *req, de_ep_arena *a, de_ep_audio_meters_subscribe_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_meters_subscribe_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_meters_subscribe(mpack_writer_t *w, uint64_t id, const de_ep_subscribe_result *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_subscribe_result(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_preview(const de_ep_request *req, de_ep_arena *a, de_ep_audio_preview_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_preview_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_preview(mpack_writer_t *w, uint64_t id, const de_ep_audio_preview *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_audio_preview(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_preview_snapshot(const de_ep_request *req, de_ep_arena *a, de_ep_audio_snapshot_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_snapshot_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_preview_snapshot(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_preview_stop(const de_ep_request *req, de_ep_arena *a, de_ep_audio_voice_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_voice_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_preview_stop(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_set_bus_state(const de_ep_request *req, de_ep_arena *a, de_ep_audio_bus_state_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_bus_state_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_set_bus_state(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_set_effect_param(const de_ep_request *req, de_ep_arena *a, de_ep_audio_effect_param_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_effect_param_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_set_effect_param(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_audio_voices_subscribe(const de_ep_request *req, de_ep_arena *a, de_ep_audio_voices_subscribe_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_audio_voices_subscribe_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_audio_voices_subscribe(mpack_writer_t *w, uint64_t id, const de_ep_subscribe_result *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_subscribe_result(w, result);
     de_ep_write_result_end(w);
 }
 
@@ -22826,6 +23692,19 @@ void de_ep_write_response_scene_unload(mpack_writer_t *w, uint64_t id, const de_
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_session_host_info(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_empty(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_session_host_info(mpack_writer_t *w, uint64_t id, const de_ep_session_host_info *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_session_host_info(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_session_info(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -23700,6 +24579,18 @@ void de_ep_write_response_world_systems(mpack_writer_t *w, uint64_t id, const de
 void de_ep_write_notify_asset_event(mpack_writer_t *w, uint64_t seq, const de_ep_asset_event *data) {
     de_ep_write_notification_begin(w, "asset.event", seq);
     de_ep_write_asset_event(w, data);
+    de_ep_write_notification_end(w);
+}
+
+void de_ep_write_notify_audio_meters(mpack_writer_t *w, uint64_t seq, const de_ep_audio_meter_sample *data) {
+    de_ep_write_notification_begin(w, "audio.meters", seq);
+    de_ep_write_audio_meter_sample(w, data);
+    de_ep_write_notification_end(w);
+}
+
+void de_ep_write_notify_audio_voices(mpack_writer_t *w, uint64_t seq, const de_ep_audio_voice_sample *data) {
+    de_ep_write_notification_begin(w, "audio.voices", seq);
+    de_ep_write_audio_voice_sample(w, data);
     de_ep_write_notification_end(w);
 }
 
