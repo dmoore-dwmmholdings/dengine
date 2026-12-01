@@ -2419,6 +2419,11 @@ typedef struct de_backend_conformance_hooks_desc {
     u64 memory_bytes;  /**< the memory limit of each call; 0 = 64 MiB (the service default) */
     u32 mutations;     /**< malformed inputs made from each valid sample; 0 = 64 */
     u64 seed;          /**< for the malformed inputs; the same seed gives the same inputs */
+    /** Where the hooks run. DEFAULT: in a sandboxed worker where the platform has one (macOS,
+     *  Linux), else in-process (Windows, DENG-1157). IN_PROCESS: here, for debugging, or for a
+     *  hook that keeps state between calls (the sandbox gives each call a fresh process).
+     *  PROCESS: a worker, or DE_ERR_UNSUPPORTED where there is none. */
+    de_backend_hook_isolation isolation;
     de_backend_conformance_report_fn report;
     void *report_user;
 } de_backend_conformance_hooks_desc;
@@ -2428,8 +2433,13 @@ typedef struct de_backend_conformance_hooks_desc {
  * cut, bit-flipped, random) and limit-sized inputs. A hook fails when it returns ERROR or a value
  * out of range, DENYs without a reason, takes longer than the time limit, asks its allocator for
  * more than the memory limit, keeps memory after it returns, or answers the same input twice
- * differently. The sandbox checks are reported as skipped until the suite runs the hooks
- * in the hook sandbox (DENG-1066). Hooks run in this process: a hook that crashes stops the suite.
+ * differently. The hooks run in the hook sandbox (hook workers, DENG-1043): a hook that crashes
+ * or hangs is stopped and reported as a failure, and each call is a fresh process, so a hook
+ * cannot keep state between calls. The suite also checks the sandbox itself (sandbox.time_limit,
+ * sandbox.memory_limit, sandbox.files, sandbox.network) with probe hooks of its own: a slow probe
+ * must be stopped at the time limit, a greedy one at the memory limit, and one that opens a file
+ * or connects to a local socket must be refused. Where hooks still run in-process (Windows,
+ * DENG-1157, or isolation IN_PROCESS) the suite reports `sandbox` as skipped, with that reason.
  */
 DE_API de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *desc,
                                               de_backend_conformance_totals *totals);

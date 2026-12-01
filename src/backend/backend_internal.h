@@ -344,6 +344,20 @@ bool de__hook_worker_available(void);
  * never runs the hook itself. Without de__hook_worker_available(), runs the body in-process. */
 void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out);
 
+/* The sandbox checks of the conformance hook part (conformance_sandbox.c, DENG-1066). They run
+ * probe hooks in hook workers with the suite's own limits. Windows has no hook worker: every
+ * verdict is SKIP there. */
+enum { DE__SANDBOX_TIME = 0, DE__SANDBOX_MEMORY, DE__SANDBOX_FILES, DE__SANDBOX_NETWORK,
+       DE__SANDBOX_CHECKS };
+typedef enum de__sandbox_verdict_kind { DE__SANDBOX_SKIP = 0, DE__SANDBOX_PASS, DE__SANDBOX_FAIL }
+    de__sandbox_verdict_kind;
+typedef struct de__sandbox_verdict {
+    de__sandbox_verdict_kind verdict;
+    char detail[160];
+} de__sandbox_verdict;
+void de__conformance_sandbox_probes(const char *tenant, u32 timeout_ms, u64 memory_bytes,
+                                    de__sandbox_verdict out[DE__SANDBOX_CHECKS]);
+
 /* A fork-safe heap for the body in a worker child (the C library's); NULL on Windows. */
 const de_allocator *de__hook_worker_heap(void);
 
