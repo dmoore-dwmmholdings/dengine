@@ -535,7 +535,11 @@ typedef enum de_ui_event_kind {
     DE_UI_EV_DISMISS,
     /** target is a text input whose DeUiAutocomplete suggestion was accepted: value = the
      * suggestion index. A CHANGED event follows (DENG-934). */
-    DE_UI_EV_COMPLETE
+    DE_UI_EV_COMPLETE,
+    /** target is a DeUiFloatingPanel that the player moved, docked or collapsed: value = its
+     * de_ui_dock bits, plus 16 when collapsed. Read the full state with
+     * de_ui_floating_panel_get() (DENG-1153). */
+    DE_UI_EV_PANEL_RECT
 } de_ui_event_kind;
 typedef struct de_ui_event {
     de_ui_event_kind kind;
@@ -997,6 +1001,61 @@ typedef struct DeUiModalSheet {
 } DeUiModalSheet;
 /** Open or close a sheet. Closing does not send DE_UI_EV_DISMISS. */
 DE_API bool de_ui_modal_sheet_set_open(de_ui *ui, de_entity sheet, bool open);
+
+/** Edges a floating panel is docked to (DENG-1153). A corner sets two bits. */
+typedef enum de_ui_dock {
+    DE_UI_DOCK_NONE = 0,
+    DE_UI_DOCK_LEFT = 1,
+    DE_UI_DOCK_TOP = 2,
+    DE_UI_DOCK_RIGHT = 4,
+    DE_UI_DOCK_BOTTOM = 8
+} de_ui_dock;
+/** A floating panel (DENG-1153): a top-level UI node that the player moves by its title bar.
+ *
+ * - Put DeUiFloatingPanel on a root DeUiNode (no UI parent) and set `title_bar` to a child node.
+ *   The panel owns its DeUiAnchor: it adds one and writes it every frame, so do not author one.
+ *   Its size comes from its DeUiNode width and height (or its content).
+ * - Drag: a mouse, touch or de_ui_pointer_inject() press on the title bar (or on a plain panel,
+ *   text or image node inside it) drags the panel. A drag starts after 4 reference pixels, and
+ *   a drag release sends no CLICK. Buttons and other widgets in the title bar keep working.
+ * - The panel always stays inside the safe area. When it is larger than the safe area, its
+ *   top-left corner stays visible.
+ * - Docking: a drag that ends the panel within `snap_distance` reference pixels of a safe-area
+ *   edge snaps it to that edge (two edges at a corner). A docked edge stays attached when the
+ *   viewport, the safe area, the UI scale or the panel size changes.
+ * - Collapse: `collapsed` true hides every child except the title bar (display NONE) and lets
+ *   the panel height fit the title bar. False restores the children and the authored height.
+ *   Write the field or use de_ui_floating_panel_set().
+ * - Keyboard: the title bar is focusable. While it has focus, the arrow keys move the panel by
+ *   `key_step` reference pixels and Return or Space toggles `collapsed`. Moving to an edge with
+ *   the keys docks the panel there.
+ * - DE_UI_EV_PANEL_RECT is sent when a drag ends, an arrow key moves the panel, or Return or
+ *   Space toggles it. Read the state with de_ui_floating_panel_get(), save it, and give it back
+ *   to de_ui_floating_panel_set() on the next run.
+ *
+ * Positions are UI (output) pixels, so the panel behaves the same at every render scale. */
+typedef struct DeUiFloatingPanel {
+    de_entity title_bar; /**< child node that drags the panel; it gets DeUiFocusable */
+    f32 snap_distance;   /**< reference pixels; 0 = 16, negative = no snapping */
+    f32 key_step;        /**< reference pixels per arrow key press; 0 = 16 */
+    bool collapsed;
+} DeUiFloatingPanel;
+/** The saved state of a floating panel. `rect` is x, y, width, height as fractions of the safe
+ * area (0..1, origin at its top-left corner). `dock` is de_ui_dock bits. */
+typedef struct de_ui_panel_rect {
+    de_vec4 rect;
+    u32 dock;
+    bool collapsed;
+} de_ui_panel_rect;
+/** Read the state of `panel`. The size is the last laid-out size (zero before the first layout).
+ * False when `panel` has no DeUiFloatingPanel or `out` is NULL. */
+DE_API bool de_ui_floating_panel_get(const de_ui *ui, de_entity panel, de_ui_panel_rect *out);
+/** Restore a state from de_ui_floating_panel_get(), for example after a restart or with another
+ * viewport size. The position comes from rect.x and rect.y; rect.z and rect.w are ignored,
+ * because the panel's content sets its size. Docked edges win over the position, and the panel
+ * is then kept inside the safe area. Sends no event. Main thread. False when `panel` has no
+ * DeUiFloatingPanel, `state` is NULL or a value is not finite. */
+DE_API bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_panel_rect *state);
 
 #define DE_UI_COMPLETE_MAX 8
 #define DE_UI_COMPLETE_TEXT 64

@@ -171,3 +171,11 @@ endif()
 if(EXISTS "${DE_ROOT_DIR}/examples/ime_test/ime_log.c")
  de_add_test(NAME ui_ime_log SOURCES test_ime_log.c "${DE_ROOT_DIR}/examples/ime_test/ime_log.c" LABELS unit ui)
 endif()
+
+# DENG-1153 floating panel: drag, clamp, docking, collapse, keyboard and restore. Headless.
+if(TARGET de_ui)
+ de_add_test(NAME ui_floating_panel SOURCES test_floating_panel.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_floating_panel)
+  target_include_directories(test_ui_floating_panel PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ endif()
+endif()
