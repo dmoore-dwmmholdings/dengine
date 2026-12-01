@@ -3097,6 +3097,31 @@ TEST_F(editor_prefab_mode, view_create_takes_only_an_open_isolated_scene, safety
     EXPECT_EQ(view_create_code(f, s.scene, 0, false), (i32)DE_EP_ERR_NOT_FOUND);
 }
 
+/* DENG-1213: view.exposureAt. A session without a renderer does not advertise
+ * views.exposureReadout; the op names an unknown view as not_found. */
+TEST_F(editor_prefab_mode, exposure_at_names_unknown_views, safety_fx) {
+    de__ed_views_register(&f->ed);
+    bool cap = false;
+    for (u32 i = 0; i < f->ed.cap_count; ++i)
+        cap = cap || strcmp(f->ed.caps[i], "views.exposureReadout") == 0;
+    EXPECT_FALSE(cap);
+    char params[128];
+    mpack_writer_t pw;
+    mpack_writer_init(&pw, params, sizeof params);
+    const de_ep_exposure_at_params q = {.view = 999, .x = 1.0f, .y = 2.0f};
+    de_ep_write_exposure_at_params(&pw, &q);
+    const size_t size = mpack_writer_buffer_used(&pw);
+    ASSERT_EQ(mpack_writer_destroy(&pw), mpack_ok);
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t root =
+        request(f, DE_EP_METHOD_VIEW_EXPOSURE_AT, (de_ep_raw){params, size}, &tree, response);
+    ASSERT_TRUE(mpack_node_map_contains_cstr(root, "error"));
+    EXPECT_EQ(mpack_node_i32(mpack_node_map_cstr(mpack_node_map_cstr(root, "error"), "code")),
+              (i32)DE_EP_ERR_NOT_FOUND);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+}
+
 #endif /* DE_HAS_COOKER */
 
 #endif /* !DE_SHIPPING */

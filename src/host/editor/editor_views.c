@@ -857,6 +857,84 @@ static void hook_ui(de_rg *g, de_view rv, void *user) {
     }
 }
 
+/* ---------- Exposure readout (DENG-1213, views.exposureReadout) ----------
+ * view.exposureAt reads one texel of the view's HDR scene colour back, asynchronously. A render
+ * hook at DE_HOOK_BEFORE_TONEMAP (the colour is radiance x pre-exposure there) copies the colour
+ * into a readback buffer and records the exposure the frame renders with; the main thread reads
+ * the texel once the frame has completed on the GPU (expo_tick) and answers the deferred request.
+ * One request is in flight at a time (BUSY otherwise, as for picks). phase: 0 idle, 1 asked (the
+ * main thread filled the request), 2 the copy is recorded (render thread), 3 the hook gave up. */
+#define ED_EXPO_FRAMES 30u /* ticks to wait for the frame before the request fails */
+
+typedef struct ed_expo {
+    de_atomic_u32 phase;
+    bool open; /* main thread: a request waits for its answer */
+    u64 req_id;
+    u32 view;      /* the editor view id */
+    de_view rv;    /* its renderer view */
+    f32 x, y;      /* source pixels */
+    u32 sw, sh;    /* the source size the pixel was given in */
+    u32 frames;    /* ticks waited */
+    de_gpu_buffer buf;
+    const u8 *map;
+    u32 pitch, w, h; /* the buffer's texture: internal size */
+    /* Render thread, before phase becomes 2. */
+    de_rg_resource color, dst;
+    f32 ev100, pre;
+    u64 fence; /* frame_index + 1: the frame's fence value */
+    u64 inflight; /* main thread: fence of a recorded copy the GPU may still write (0: none) */
+} ed_expo;
+
+static ed_expo g_expo;
+
+static void expo_exec(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
+    const ed_expo *x = (const ed_expo *)user;
+    de_gpu_cmd_copy_texture_to_buffer(cmd, de_rg_buffer(pass, x->dst), 0, x->pitch,
+                                      de_rg_texture(pass, x->color), 0, 0);
+}
+
+/* Render thread, at BEFORE_TONEMAP of every view's graph. */
+static void hook_expo(de_rg *g, de_view rv, void *user) {
+    (void)user;
+    de__editor *ed = g_ed;
+    ed_expo *x = &g_expo;
+    if (ed == NULL || de_atomic_load_u32(&x->phase, DE_ATOMIC_ACQUIRE) != 1 || x->rv.id != rv.id)
+        return;
+    de_view_frame_info info;
+    f32 ev = 0.0f, pre = 1.0f;
+    if (!de_view_frame_info_get(ed->e->renderer, rv, &info) ||
+        !de_view_applied_exposure(ed->e->renderer, rv, &ev, &pre))
+        return; /* try the next frame */
+    if (info.internal_width != x->w || info.internal_height != x->h) {
+        de_atomic_store_u32(&x->phase, 3, DE_ATOMIC_RELEASE);
+        return;
+    }
+    x->color = de_view_color(ed->e->renderer, rv);
+    x->dst = de_rg_import_buffer(g, x->buf, DE_ACCESS_NONE);
+    de_rg_pass *p = de_rg_add_pass(g, "editor.exposure", DE_QUEUE_GRAPHICS, expo_exec, x);
+    de_rg_read(p, x->color, DE_ACCESS_COPY_SRC);
+    de_rg_write(p, x->dst, DE_ACCESS_COPY_DST);
+    de_rg_pass_side_effect(p);
+    x->ev100 = ev;
+    x->pre = pre;
+    x->fence = info.frame_index + 1u;
+    de_atomic_store_u32(&x->phase, 2, DE_ATOMIC_RELEASE);
+}
+
+/* Drops the request and the buffer (the GPU is idle or the frame has completed). */
+static void expo_free(de__editor *ed) {
+    ed_expo *x = &g_expo;
+    de_atomic_store_u32(&x->phase, 0, DE_ATOMIC_RELEASE);
+    if (DE_HANDLE_VALID(x->buf))
+        de_gpu_buffer_destroy(ed->e->gpu, x->buf);
+    memset(&x->buf, 0, sizeof x->buf);
+    x->map = NULL;
+    x->open = false;
+    x->view = 0;
+    x->w = x->h = 0;
+    x->inflight = 0;
+}
+
 #endif /* ED_VIEWS */
 
 static de_component camera_component(de__editor *ed) {
@@ -917,6 +995,10 @@ static void view_release_all(de__editor *ed, ed_view *v) {
 #if DE_HAS_RENDER
     if (ed->e->renderer != NULL)
         de__render_world_wait_idle(ed->e->renderer);
+#endif
+#if ED_VIEWS
+    if (g_expo.view == v->id && v->id != 0)
+        expo_free(ed);
 #endif
     readback_free(ed, v);
     if (!v->game) {
@@ -1337,6 +1419,7 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
     de_atomic_store_u64(&v->produced, 0, DE_ATOMIC_RELEASE);
     if (!g_views.hook) {
         de_render_add_hook(ed->e->renderer, DE_HOOK_UI, hook_ui, NULL);
+        de_render_add_hook(ed->e->renderer, DE_HOOK_BEFORE_TONEMAP, hook_expo, NULL);
         g_views.hook = true;
     }
     if (v->scene != 0)
@@ -2052,6 +2135,149 @@ static void quat_rotate(const f32 q[4], const f64 v[3], f64 out[3]) {
 
 /* ---------- Per frame ---------- */
 
+#if ED_VIEWS
+/* DENG-1213: half to float. */
+static f32 half_to_f32(u16 h) {
+    const u32 sign = (u32)(h >> 15) << 31, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    u32 bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            u32 e = 113; /* 127 - 14 */
+            u32 m = man;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exp == 0x1F) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (man << 13);
+    }
+    f32 f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+static void expo_fail(de__editor *ed, const char *why) {
+    ed_expo *x = &g_expo;
+    mpack_writer_t w;
+    de__ed_respond_begin(ed, &w);
+    de__ed_error(&w, x->req_id, DE_EP_ERR_BUSY, "%s", why);
+    de__ed_send(ed, &w, DE_EP_KIND_RESPONSE);
+    x->open = false;
+    de_atomic_store_u32(&x->phase, 0, DE_ATOMIC_RELEASE);
+}
+
+static void expo_tick(de__editor *ed) {
+    ed_expo *x = &g_expo;
+    if (x->inflight != 0 && de_renderer_completed_frame(ed->e->renderer) >= x->inflight)
+        x->inflight = 0;
+    if (!x->open)
+        return;
+    const u32 phase = de_atomic_load_u32(&x->phase, DE_ATOMIC_ACQUIRE);
+    if (phase == 2 && x->inflight == 0)
+        x->inflight = x->fence;
+    if (phase == 2 && de_renderer_completed_frame(ed->e->renderer) >= x->fence) {
+        x->inflight = 0;
+        /* The pixel of the source size, as the pick maps it, in the internal size. */
+        u32 ix = (u32)(((f32)x->x) * (f32)x->w / (f32)(x->sw ? x->sw : x->w));
+        u32 iy = (u32)(((f32)x->y) * (f32)x->h / (f32)(x->sh ? x->sh : x->h));
+        ix = ix >= x->w ? x->w - 1u : ix;
+        iy = iy >= x->h ? x->h - 1u : iy;
+        const u8 *row = x->map + (u64)iy * x->pitch + (u64)ix * 8u;
+        u16 hv[4];
+        memcpy(hv, row, sizeof hv);
+        const f32 r = half_to_f32(hv[0]), g = half_to_f32(hv[1]), b = half_to_f32(hv[2]);
+        f32 y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        /* Scene luminance: the colour is radiance x pre-exposure. */
+        f32 lum = x->pre > 0.0f ? y / x->pre : 0.0f;
+        if (!(lum > 0.0f)) /* black, negative or NaN */
+            lum = 0.0f;
+        if (lum > 3.0e38f) /* inf */
+            lum = 3.0e38f;
+        de_ep_exposure_sample s;
+        memset(&s, 0, sizeof s);
+        s.luminance = lum;
+        /* EV100 = log2(L x 100 / 12.5); black pixels report the floor of -24 (L about 5e-7). */
+        s.ev100 = lum > 5.0e-7f ? log2f(lum * 8.0f) : -24.0f;
+        s.exposure_ev100 = x->ev100;
+        mpack_writer_t w;
+        de__ed_respond_begin(ed, &w);
+        de_ep_write_response_view_exposure_at(&w, x->req_id, &s);
+        de__ed_send(ed, &w, DE_EP_KIND_RESPONSE);
+        x->open = false;
+        de_atomic_store_u32(&x->phase, 0, DE_ATOMIC_RELEASE);
+        return;
+    }
+    if (phase == 3) {
+        expo_fail(ed, "the view changed size; retry");
+        return;
+    }
+    if (++x->frames >= ED_EXPO_FRAMES) {
+        /* Withdraw the ask; if the hook records its copy first, wait for that frame instead (the
+         * GPU writes the buffer until then). */
+        u32 expected = 1;
+        if (de_atomic_cas_u32(&x->phase, &expected, 0, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE))
+            expo_fail(ed, "the view did not render; retry");
+    }
+}
+
+static void exposure_in(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
+    DE__ED_PARAMS(view_exposure_at, de_ep_exposure_at_params, q);
+    ed_view *v = view_or_fail(req, w, q.view);
+    if (v == NULL)
+        return;
+    ed_expo *x = &g_expo;
+    de_view_frame_info info;
+    if (x->open || x->inflight != 0 || ed->e->renderer == NULL ||
+        !de_view_layout_info(ed->e->renderer, v->rv, &info) || info.internal_width == 0 ||
+        info.internal_height == 0 || info.internal_width > 8192 || info.internal_height > 8192) {
+        de__ed_error(w, req->id, DE_EP_ERR_BUSY, "an exposure readout is in flight");
+        return;
+    }
+    if (x->view != v->id || x->w != info.internal_width || x->h != info.internal_height ||
+        !DE_HANDLE_VALID(x->buf)) {
+        expo_free(ed);
+        x->w = info.internal_width;
+        x->h = info.internal_height;
+        x->pitch = (x->w * 8u + 255u) & ~255u;
+        x->buf = de_gpu_buffer_create(ed->e->gpu,
+                                      &(de_gpu_buffer_desc){.size = (u64)x->pitch * x->h,
+                                                            .usage = DE_USAGE_COPY_DST,
+                                                            .memory = DE_MEM_READBACK});
+        if (!DE_HANDLE_VALID(x->buf)) {
+            de_error_clear();
+            expo_free(ed);
+            de__ed_error(w, req->id, DE_EP_ERR_INTERNAL, "could not allocate the readback");
+            return;
+        }
+        x->map = (const u8 *)de_gpu_buffer_map(ed->e->gpu, x->buf);
+        x->view = v->id;
+    }
+    u32 px, py;
+    to_source(v, q.x, q.y, &px, &py);
+    x->x = (f32)px + 0.5f;
+    x->y = (f32)py + 0.5f;
+    x->sw = v->sw;
+    x->sh = v->sh;
+    x->rv = v->rv;
+    x->req_id = req->id;
+    x->frames = 0;
+    x->open = true;
+    de_atomic_store_u32(&x->phase, 1, DE_ATOMIC_RELEASE);
+    de__ed_defer(ed);
+}
+
+static void on_exposure_at(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                           mpack_writer_t *w) {
+    exposure_in(ed, req, a, w);
+}
+#endif
+
 static void tick(de__editor *ed) {
 #if ED_VIEWS
     const bool prefab = any_prefab_view();
@@ -2064,6 +2290,7 @@ static void tick(de__editor *ed) {
 #endif
     picks_tick(ed);
 #if ED_VIEWS
+    expo_tick(ed);
     for (u32 i = 0; i < ED_MAX_VIEWS; ++i) {
         ed_view *v = &g_views.views[i];
         if (v->id == 0 || v->paused)
@@ -2143,6 +2370,8 @@ void de__ed_views_register(de__editor *ed) {
         de__ed_add_capability(ed, "views.frameRateLimit");
         /* DENG-1208: view.create's `scene` (raw until the IDL carries it). */
         de__ed_add_capability(ed, "views.prefabScene");
+        /* DENG-1213 (1.38): view.exposureAt. */
+        de__ed_add_capability(ed, "views.exposureReadout");
     }
 #endif
 #if DE_HAS_RENDER
@@ -2159,6 +2388,9 @@ void de__ed_views_register(de__editor *ed) {
     de__ed_on(ed, DE_EP_METHOD_VIEW_SET_MAX_FPS, on_max_fps);
     de__ed_on(ed, DE_EP_METHOD_VIEW_DESTROY, on_destroy);
     de__ed_on(ed, DE_EP_METHOD_VIEW_SET_HIDDEN, on_set_hidden);
+#if ED_VIEWS
+    de__ed_on(ed, DE_EP_METHOD_VIEW_EXPOSURE_AT, on_exposure_at);
+#endif
     de__ed_on(ed, DE_EP_METHOD_PICK, on_pick);
     de__ed_on(ed, DE_EP_METHOD_PICK_RECT, on_pick_rect);
     de__ed_on(ed, DE_EP_METHOD_INPUT_EVENTS, on_input);

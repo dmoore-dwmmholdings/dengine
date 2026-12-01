@@ -646,6 +646,12 @@ typedef struct de_render_hook_info {
 /** Only inside a hook for this view. The renderer has waited for the fence of ring_index;
  * render-thread upload buffers indexed by it may be rewritten until their next submission. */
 DE_API bool de_view_hook_info(de_renderer *r, de_view view, de_render_hook_info *out);
+/** (DENG-1213) Only inside a hook for this view (render thread): the exposure this frame renders
+ * `view` with. `*ev100` is the applied EV100 (DeCamera.exposure_ev100, or the automatic or default
+ * exposure when that is NaN); `*pre_exposure` is the factor 1 / (1.2 x 2^ev100) the HDR scene colour
+ * carries (radiance in cd/m2 times it). Either pointer may be NULL. False (outputs untouched)
+ * outside a hook for `view`, or before the view's exposure of this frame is known. */
+DE_API bool de_view_applied_exposure(de_renderer *r, de_view view, f32 *ev100, f32 *pre_exposure);
 /** Main thread. Both nits values must be finite and positive, including SDR configurations. */
 DE_API de_result de_renderer_set_ui_output(de_renderer *r, const de_ui_output_calibration *value);
 DE_API de_ui_output_calibration de_renderer_get_ui_output(de_renderer *r);
