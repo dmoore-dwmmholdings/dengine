@@ -460,6 +460,18 @@ static void construct_particle_system(void *obj) {
 }
 
 static de_result reg_particle_system(de_world *w, de_component *out) {
+    /* DENG-1195: per-instance overrides of the effect's exposed params. */
+    static const de_field_info k_param[] = {
+        DE_FIELD_EX(de_particle_param, name, DE_FK_STRING, AUTHORED,
+                    {0, 0, 0, "Exposed param of the effect; empty: unused slot", 0, 0}),
+        DE_FIELD_EX(de_particle_param, count, DE_FK_U8, AUTHORED,
+                    {0, 4, 0, "Components of value set (1..4); 0: unused slot", 0, 0}),
+        DE_FIELD_EX(de_particle_param, value, DE_FK_VEC4, AUTHORED,
+                    {0, 0, 0, "Override value; the first count components apply", 0, 0}),
+    };
+    de_type_id pt;
+    de_type_desc param = DE_TYPE_DESC(de_particle_param, 1, k_param);
+    DE_TRY(ensure_type(de_world_types(w), &param, &pt));
     static const de_field_info k_fields[] = {
         DE_FIELD_EX(DeParticleSystem, effect, DE_FK_ASSET, ASSET_REF,
                     {0, 0, 0, "Effect data (TOML, DENG-2 Q18)", "blob", 0}),
@@ -467,6 +479,9 @@ static de_result reg_particle_system(de_world *w, de_component *out) {
         DE_FIELD_EX(DeParticleSystem, time_scale, DE_FK_F32, AUTHORED,
                     {0, 0, 0, "Simulation speed; 1 = real time", 0, 0}),
         DE_FIELD(DeParticleSystem, seed, DE_FK_U32, AUTHORED),
+        DE_FIELD_EX(DeParticleSystem, params, DE_FK_FIXED_ARRAY, AUTHORED,
+                    {0, 0, 0, "Per-instance overrides of the effect's exposed params",
+                     "de_particle_param", DE_PARTICLE_PARAMS}),
     };
     return register_component(w, DE_TYPE_DESC(DeParticleSystem, 1, k_fields),
                               construct_particle_system, out);

@@ -1532,12 +1532,68 @@ typedef struct DeDecal {
     f32 angle_fade;
     i32 sort;
 } DeDecal;
+/** DENG-1195: per-instance overrides of exposed effect params a DeParticleSystem holds. */
+#define DE_PARTICLE_PARAMS     8u
+#define DE_PARTICLE_PARAM_NAME 32u /**< name buffer, NUL included */
+/** Most `[[param]]` declarations de_particle_effect_params reads (DIDE protocol limit). */
+#define DE_PARTICLE_EFFECT_PARAMS 64u
+/**
+ * One value of an exposed effect param (reflected as "de_particle_param"), the same shape as the
+ * DIDE protocol's particle_param_value: the first `count` (1..4) components of `value` are set.
+ * A slot with count 0 or an empty name is unused.
+ */
+typedef struct de_particle_param {
+    char name[DE_PARTICLE_PARAM_NAME];
+    u8 count;
+    de_vec4 value;
+} de_particle_param;
+/**
+ * A particle effect instance. `effect` is the effect asset TOML (kind = "particle_effect"); it
+ * declares params as `[[param]] name = "...", default = [1 to 4 floats]`, and its modules bind to
+ * them. `params` (DENG-1195) overrides declared params on this entity: resolve the values the
+ * simulation uses with de_particle_effect_params + de_particle_resolve_params, and edit the slots
+ * with de_particle_system_set_param / de_particle_system_clear_param.
+ */
 typedef struct DeParticleSystem {
     de_blob effect;
     bool playing;
     f32 time_scale;
     u32 seed;
+    de_particle_param params[DE_PARTICLE_PARAMS];
 } DeParticleSystem;
+/**
+ * Reads the `[[param]]` declarations of effect TOML `toml` (`len` bytes) into `out` (at most
+ * `cap`; `out` may be NULL when `cap` is 0): name, count and default value. `default` is a float
+ * or an array of 1 to 4 floats. `*out_count` gets the number declared (also above `cap`).
+ * Any thread; allocates from the heap.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL arguments); DE_ERR_PARSE (not TOML, a param
+ *         without a name or with a name longer than DE_PARTICLE_PARAM_NAME - 1, a missing or
+ *         non-finite default, more than 4 values, a duplicate name, or more than
+ *         DE_PARTICLE_EFFECT_PARAMS params); DE_ERR_OUT_OF_MEMORY.
+ */
+DE_API de_result de_particle_effect_params(const char *toml, size_t len, de_particle_param *out,
+                                           u32 cap, u32 *out_count);
+/**
+ * Applies the overrides of `ps` to the `count` declared params (from de_particle_effect_params):
+ * `out[i]` is `declared[i]`, with the first min(override count, declared count) components taken
+ * from the used slot of `ps->params` with the same name. Non-finite override components and
+ * slots that name no declared param are ignored. `out` may alias `declared`; `ps` NULL applies
+ * nothing.
+ * @return the number of used override slots that matched a declared param.
+ */
+DE_API u32 de_particle_resolve_params(const de_particle_param *declared, u32 count,
+                                      const DeParticleSystem *ps, de_particle_param *out);
+/**
+ * Sets the override `name` of `ps` to the `n` (1..4) finite values `v`: the slot with that name,
+ * else the first unused one.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL, empty or too long name, n out of range, a
+ *         non-finite value); DE_ERR_BUSY (all DE_PARTICLE_PARAMS slots hold other names).
+ */
+DE_API de_result de_particle_system_set_param(DeParticleSystem *ps, const char *name, const f32 *v,
+                                              u32 n);
+/** Clears the override `name` of `ps` (the param then uses the effect default). Returns whether
+ * a slot held it. */
+DE_API bool de_particle_system_clear_param(DeParticleSystem *ps, const char *name);
 /** DeTerrain's grid (DENG-580, DIDE protocol 1.11 world.terrain): DE_TERRAIN_RES x
  * DE_TERRAIN_RES height samples in DE_TERRAIN_TILE-sample tiles (undo keeps changed tiles only),
  * DE_TERRAIN_LAYERS splat slots and DE_TERRAIN_RULES procedural rules. */
