@@ -624,9 +624,9 @@ notes = "Joe-Kuo D(6) numeric inputs for the generated 1024-dimensional PT matri
 # cache before offline verification (see docs/building.md).
 [[lib]]
 name = "dide_protocol"
-version = "1.37-3b35f1b55882"
-url = "https://api.github.com/repos/dmoore-dwmmholdings/dide/tarball/3b35f1b5588225918f3d4d8e5232f3f6f12f969b"
-sha256 = "cbb7d6518d63458c8ed2c7354c0430f0fa838adb56377c203bfb726e8eabb207"
+version = "1.38-57f5551abff9"
+url = "https://api.github.com/repos/dmoore-dwmmholdings/dide/tarball/57f5551abff95a1a4c6f2ae770dfbcbdf28a578d"
+sha256 = "b9d1fb751e6bfe272dd84fed718598e37e249ccc9dd390fcdbcf7b42e62ee9ac"
 license = "MIT"
 strip = 3
 license_file = "third_party/mpack/LICENSE"
@@ -663,6 +663,9 @@ local = ["CMakeLists.txt", "patches/**"]
 # WaterSurfaceParams {x, y}).
 # DENG-1206: pinned at DIDE main 3b35f1b (protocol 1.37, schema 5146aefb905526d7; DIDE-120:
 # assets.prefabEdit, prefab.open/save/close).
+# DENG-1210: pinned at DIDE main 57f5551 (protocol 1.38, schema 734bf25554fe83be; DIDE-126:
+# world.shapeHandles). 1.38 also adds view.exposureAt and view.accumulation (later DENG-1211..1215
+# follow-ups); the engine does not advertise their capabilities, so they answer unsupported.
 patches = ["patches/0001-raw-values-preserve-reader-tracking.patch"]
 notes = "Dev-only: linked by the host's editor service (src/host/editor), never in Shipping."
 

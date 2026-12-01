@@ -453,6 +453,13 @@ static bool tool_drags(void) {
            tool_is("rect");
 }
 
+/* The light and decal tools' shape handles (DENG-1210), defined with their drawing below. */
+static bool shape_busy(void);
+static void shape_input(de__editor *ed, u32 view, const de__ed_cam *c, const de_ep_input_event *e,
+                        f32 x, f32 y);
+static void shape_reset(de__editor *ed);
+static void shape_unhover(void);
+
 static bool parse_hex(de_ep_str s, rgb *out) {
     if (s.len != 7 || s.ptr[0] != '#')
         return false;
@@ -490,6 +497,7 @@ void de__ed_gizmo_set_tool(const de_ep_gizmo_tool_params *q) {
                     (void)parse_hex(q->colors.items[i].value, &G.col[k]);
     }
     G.hover = H_NONE;
+    shape_unhover();
 }
 
 u32 de__ed_gizmo_selection(u64 *out, u32 cap) {
@@ -503,6 +511,7 @@ void de__ed_gizmo_set_selection(const u64 *entities, u32 count) {
     for (u32 i = 0; i < count && i < GZ_MAX; ++i)
         G.sel[G.sel_count++] = entities[i];
     G.hover = H_NONE;
+    shape_unhover();
 }
 
 u32 de__ed_show_flags(const de_ep_list_str *names) {
@@ -1322,6 +1331,10 @@ void de__ed_gizmo_input(de__editor *ed, u32 view, const de__ed_cam *c, const de_
                         f32 x, f32 y) {
     de_world *w = ed->e->world;
     G.ed = ed;
+    if (shape_busy()) {
+        shape_input(ed, view, c, e, x, y);
+        return;
+    }
     if (de_ep_str_eq(e->type, "key")) {
         /* V, down or up, whether or not a drag is on. */
         if (e->has_code && de_ep_str_eq(e->code, "KeyV")) {
@@ -1592,6 +1605,7 @@ void de__ed_gizmo_reset(de__editor *ed) {
     G.drag = false;
     G.hover = H_NONE;
     G.sel_count = 0;
+    shape_reset(ed);
 }
 
 /* ---------- Drawing the overlays ---------- */
@@ -1791,7 +1805,7 @@ static void draw_light_shape(const icon_draw *d, const de_transform *t, const De
     const v3 o = t->position, fw = qrot(t->rotation, V(0, 0, -1)),
              up = qrot(t->rotation, V(0, 1, 0)), rt = qrot(t->rotation, V(1, 0, 0));
     enum { N = 64 };
-    if (l->kind == DE_LIGHT_POINT || l->kind == DE_LIGHT_RECT) {
+    if (l->kind == DE_LIGHT_POINT || l->kind == DE_LIGHT_RECT || l->kind == DE_LIGHT_DISK) {
         const f64 r = l->range > 0 ? l->range : 10.0;
         const v3 ax[3][2] = {{rt, up}, {rt, fw}, {up, fw}};
         for (u32 k = 0; k < 3; ++k)
@@ -2233,6 +2247,462 @@ static void draw_water_probes(de__editor *ed, const de__ed_cam *c, const de__ed_
 }
 #endif
 
+/* ---------- Shape handles (DENG-1210, world.shapeHandles) ----------
+ *
+ * The `light` and `decal` tools of gizmo.setTool (DIDE-126, protocol 1.38). Each selected DeLight
+ * gets a handle per shape value: its range (point, rect and disk: on the range sphere to the
+ * camera's right; spot: the cone's tip), a spot's outer cone (on the rim of the cone's end,
+ * clamped to [spot_inner, pi/2]), a rect's area width and height, a disk's size. A directional
+ * light has none. Each selected DeDecal gets a corner handle that scales its box's width and
+ * height (Shift: its depth) and a handle on its depth face. A handle slides along its line and
+ * follows the pointer's ray exactly, as the move gizmo's axes do. The drag writes the component
+ * while it runs (gizmo.dragUpdate previews the field), puts it back at the end and sends one `set`
+ * op of the whole component as gizmo.dragEnd, which the IDE commits as one undo step. Values
+ * follow the DIDE mock engine's shape_edit limits: range [0.01, 1000] m, sizes at least 0.01 m. */
+
+enum { SH_NONE, SH_RANGE, SH_CONE, SH_AREA_X, SH_AREA_Y, SH_AREA, SH_DECAL, SH_DEPTH };
+#define SH_PER_ENTITY 4
+#define SH_REACH 8.0 /* px: a press this close to a handle grabs it */
+#define SH_MIN 0.01
+#define SH_MAX_RANGE 1000.0
+#define SH_DEFAULT_RANGE 10.0 /* drawn, and dragged from, for range 0 (physical cutoff) */
+
+typedef struct shape_handle {
+    i32 kind;
+    v3 o, dir; /* the line it slides along (unit dir) */
+    f64 t;     /* where it is on the line: at = o + dir t */
+} shape_handle;
+
+static struct {
+    bool drag, moved, shift, light;
+    u32 view;
+    u64 e;
+    shape_handle h; /* at the press */
+    f64 t0, t;      /* the pointer's line parameter at the press, and now */
+    f32 x0, y0;
+    DeLight l0;
+    DeDecal d0;
+    i32 hover;
+    u64 hover_e;
+    u32 hover_view;
+} S;
+
+static bool shape_tool(void) {
+    return tool_is("light") || tool_is("decal");
+}
+
+static v3 sh_at(const shape_handle *h) {
+    return add(h->o, mul(h->dir, h->t));
+}
+
+static de_component shape_comp(de_world *w, bool light) {
+    return de_component_find(w, light ? "DeLight" : "DeDecal");
+}
+
+/* The camera's right, made perpendicular to `axis` (zero: none): a direction that shows. */
+static v3 side_of(const de__ed_cam *c, v3 axis) {
+    v3 r = qrot(cam_q(c), V(1, 0, 0));
+    r = sub(r, mul(axis, dot(r, axis)));
+    if (len(r) < 1e-6) {
+        r = qrot(cam_q(c), V(0, 0, 1));
+        r = sub(r, mul(axis, dot(r, axis)));
+    }
+    return nrm(r);
+}
+
+static f64 light_range(const DeLight *l) {
+    return l->range > 0 ? l->range : SH_DEFAULT_RANGE;
+}
+
+/* The handles of entity `bits`'s DeLight (`light`) or DeDecal into `out` (room for
+ * SH_PER_ENTITY); returns how many. `t` gets the entity's world transform. */
+static u32 shape_handles(de_world *w, const de__ed_cam *c, u64 bits, bool light,
+                         shape_handle *out, de_transform *t) {
+    gz_ent g;
+    const de_component comp = shape_comp(w, light);
+    if (comp.id == 0 || !ent_of(w, bits, &g))
+        return 0;
+    const void *data = de_entity_get_const(w, (de_entity){bits}, comp);
+    if (data == NULL)
+        return 0;
+    *t = g.world0;
+    const v3 o = t->position, rt = qrot(t->rotation, V(1, 0, 0)),
+             up = qrot(t->rotation, V(0, 1, 0)), z = qrot(t->rotation, V(0, 0, 1));
+    u32 n = 0;
+    if (!light) {
+        const DeDecal *d = (const DeDecal *)data;
+        const v3 corner = add(mul(rt, 0.5 * d->extent.x * t->scale.x),
+                              mul(up, 0.5 * d->extent.y * t->scale.y));
+        const f64 cl = len(corner), dz = fabs(0.5 * d->extent.z * t->scale.z);
+        if (cl > 1e-9)
+            out[n++] = (shape_handle){SH_DECAL, o, mul(corner, 1.0 / cl), cl};
+        if (dz > 1e-9)
+            out[n++] = (shape_handle){SH_DEPTH, o, z, dz};
+        return n;
+    }
+    const DeLight *l = (const DeLight *)data;
+    const f64 r = light_range(l);
+    if (l->kind == DE_LIGHT_SPOT) {
+        const v3 fw = mul(z, -1.0); /* a light points along its local -Z */
+        const v3 tip = add(o, mul(fw, r));
+        const f64 outer = fmin(fmax(l->spot_outer, 0.0), DE_PI * 0.499);
+        out[n++] = (shape_handle){SH_RANGE, o, fw, r};
+        out[n++] = (shape_handle){SH_CONE, tip, side_of(c, fw), tan(outer) * r};
+        return n;
+    }
+    if (l->kind == DE_LIGHT_DIRECTIONAL)
+        return 0;
+    out[n++] = (shape_handle){SH_RANGE, o, side_of(c, V(0, 0, 0)), r};
+    if (l->kind == DE_LIGHT_RECT) {
+        out[n++] = (shape_handle){SH_AREA_X, o, rt, 0.5 * l->area_size.x};
+        out[n++] = (shape_handle){SH_AREA_Y, o, up, 0.5 * l->area_size.y};
+    } else if (l->kind == DE_LIGHT_DISK) {
+        out[n++] = (shape_handle){SH_AREA, o, rt, 0.5 * l->area_size.x};
+    }
+    return n;
+}
+
+/* The field a handle edits, as gizmo.dragUpdate previews it. */
+static const char *shape_field(i32 kind) {
+    switch (kind) {
+    case SH_RANGE:
+        return "range";
+    case SH_CONE:
+        return "spot_outer";
+    case SH_AREA_X:
+    case SH_AREA_Y:
+    case SH_AREA:
+        return "area_size";
+    default:
+        return "extent";
+    }
+}
+
+static f64 clampd(f64 v, f64 lo, f64 hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* The start values with the handle at line parameter `t` (Shift: a decal's depth). */
+static void shape_apply(f64 t, bool shift, DeLight *l, DeDecal *d) {
+    *l = S.l0;
+    *d = S.d0;
+    const f64 k = S.h.t > 1e-9 ? fmax(t, 0.0) / S.h.t : 1.0; /* a scale handle's factor */
+    switch (S.h.kind) {
+    case SH_RANGE:
+        l->range = (f32)clampd(t, SH_MIN, SH_MAX_RANGE);
+        break;
+    case SH_CONE: {
+        const f64 lo = clampd(S.l0.spot_inner, 0.0, DE_PI / 2);
+        l->spot_outer = (f32)clampd(atan2(fmax(t, 0.0), light_range(&S.l0)), lo, DE_PI / 2);
+        break;
+    }
+    case SH_AREA_X:
+        l->area_size.x = (f32)fmax(2.0 * t, SH_MIN);
+        break;
+    case SH_AREA_Y:
+        l->area_size.y = (f32)fmax(2.0 * t, SH_MIN);
+        break;
+    case SH_AREA:
+        l->area_size.x = (f32)fmax(S.l0.area_size.x * k, SH_MIN);
+        l->area_size.y = (f32)fmax(S.l0.area_size.y * k, SH_MIN);
+        break;
+    case SH_DECAL:
+    case SH_DEPTH:
+        if (S.h.kind == SH_DEPTH || shift) {
+            d->extent.z = (f32)fmax(S.d0.extent.z * k, SH_MIN);
+        } else {
+            d->extent.x = (f32)fmax(S.d0.extent.x * k, SH_MIN);
+            d->extent.y = (f32)fmax(S.d0.extent.y * k, SH_MIN);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void shape_write(de_world *w, const DeLight *l, const DeDecal *d) {
+    void *p = de_entity_get(w, (de_entity){S.e}, shape_comp(w, S.light));
+    if (p == NULL)
+        return;
+    if (S.light)
+        *(DeLight *)p = *l;
+    else
+        *(DeDecal *)p = *d;
+}
+
+static void shape_send_update(de__editor *ed, const void *now) {
+    de_ep_arena a = {ed->arena, ed->arena_cap, 0};
+    const char *tn = S.light ? "DeLight" : "DeDecal";
+    const de_type_id type = de_type_find(ed->e->types, tn);
+    u32 fc = 0;
+    const de_field_info *fs = de_type_fields(ed->e->types, type, &fc);
+    u64 id = S.e;
+    de_ep_kv_raw kv;
+    de_ep_field_change ch;
+    memset(&ch, 0, sizeof ch);
+    ch.entity = S.e;
+    ch.component = de_ep_cstr(tn);
+    for (u32 f = 0; f < fc; ++f)
+        if (strcmp(fs[f].name, shape_field(S.h.kind)) == 0) {
+            mpack_writer_t mw;
+            de__ed_raw_begin(&a, &mw);
+            de__ed_write_field(ed, &mw, type, f, &fs[f], (const u8 *)now + fs[f].offset);
+            kv.key = de_ep_cstr(fs[f].name);
+            kv.value = de__ed_raw_end(&a, &mw);
+            ch.fields.items = &kv;
+            ch.fields.count = 1;
+            break;
+        }
+    de_ep_gizmo_drag_update d;
+    memset(&d, 0, sizeof d);
+    d.entities.items = &id;
+    d.entities.count = 1;
+    d.preview.items = &ch;
+    d.preview.count = 1;
+    mpack_writer_t nw;
+    const u64 seq = de__ed_note_begin(ed, &nw);
+    de_ep_write_notify_gizmo_drag_update(&nw, seq, &d);
+    de__ed_send(ed, &nw, DE_EP_KIND_NOTIFICATION);
+}
+
+static void shape_drag_to(de__editor *ed) {
+    DeLight l;
+    DeDecal d;
+    shape_apply(S.h.t + (S.t - S.t0), S.shift, &l, &d);
+    shape_write(ed->e->world, &l, &d);
+    shape_send_update(ed, S.light ? (const void *)&l : (const void *)&d);
+}
+
+/* Ends the drag: the component goes back to its start, and with `commit` its new value goes to
+ * the IDE as one set op (none when nothing changed, or for a press that never moved). */
+static void shape_finish(de__editor *ed, bool commit) {
+    DeLight l;
+    DeDecal d;
+    shape_apply(S.h.t + (S.t - S.t0), S.shift, &l, &d);
+    shape_write(ed->e->world, &S.l0, &S.d0);
+    S.drag = false;
+    const bool changed = S.light ? memcmp(&l, &S.l0, sizeof l) != 0
+                                 : memcmp(&d, &S.d0, sizeof d) != 0;
+    de_ep_arena a = {ed->arena, ed->arena_cap, 0};
+    de_ep_gizmo_drag_end end;
+    memset(&end, 0, sizeof end);
+    de_ep_edit_op op;
+    if (commit && S.moved && changed) {
+        const char *tn = S.light ? "DeLight" : "DeDecal";
+        memset(&op, 0, sizeof op);
+        op.op = de_ep_cstr("set");
+        op.has_entity = true;
+        op.entity = S.e;
+        op.has_path = true;
+        op.path = de_ep_cstr(tn);
+        op.has_value = true;
+        mpack_writer_t mw;
+        de__ed_raw_begin(&a, &mw);
+        de__ed_write_object(ed, &mw, de_type_find(ed->e->types, tn),
+                            S.light ? (const void *)&l : (const void *)&d);
+        op.value = de__ed_raw_end(&a, &mw);
+        end.ops.items = &op;
+        end.ops.count = 1;
+    }
+    mpack_writer_t nw;
+    const u64 seq = de__ed_note_begin(ed, &nw);
+    de_ep_write_notify_gizmo_drag_end(&nw, seq, &end);
+    de__ed_send(ed, &nw, DE_EP_KIND_NOTIFICATION);
+}
+
+/* The handle of a selected entity nearest (x, y) within SH_REACH, or kind SH_NONE. */
+static shape_handle shape_hit(de_world *w, const de__ed_cam *c, f64 x, f64 y, u64 *entity) {
+    shape_handle best = {SH_NONE, {0, 0, 0}, {0, 0, 0}, 0};
+    f64 best_d = SH_REACH;
+    const bool light = tool_is("light");
+    for (u32 i = 0; i < G.sel_count; ++i) {
+        shape_handle hs[SH_PER_ENTITY];
+        de_transform t;
+        const u32 n = shape_handles(w, c, G.sel[i], light, hs, &t);
+        for (u32 k = 0; k < n; ++k) {
+            f64 px, py;
+            if (!proj(c, sh_at(&hs[k]), &px, &py))
+                continue;
+            const f64 dd = hypot(px - x, py - y);
+            if (dd <= best_d) {
+                best_d = dd;
+                best = hs[k];
+                *entity = G.sel[i];
+            }
+        }
+    }
+    return best;
+}
+
+static bool sh_param(const de__ed_cam *c, f64 x, f64 y, const shape_handle *h, f64 *t) {
+    v3 ro, rd;
+    ray(c, x, y, &ro, &rd);
+    return ray_axis(ro, rd, h->o, h->dir, t);
+}
+
+static void shape_input(de__editor *ed, u32 view, const de__ed_cam *c, const de_ep_input_event *e,
+                        f32 x, f32 y) {
+    de_world *w = ed->e->world;
+    if (de_ep_str_eq(e->type, "key")) {
+        if (!S.drag || S.view != view || !e->has_key)
+            return;
+        const bool up = e->has_action && de_ep_str_eq(e->action, "up");
+        if (de_ep_str_eq(e->key, "Escape") && !up) {
+            shape_finish(ed, false);
+        } else if (de_ep_str_eq(e->key, "Shift")) {
+            S.shift = !up;
+            if (S.moved)
+                shape_drag_to(ed);
+        }
+        return;
+    }
+    if (!de_ep_str_eq(e->type, "pointer") || !e->has_action)
+        return;
+    const de_ep_str act = e->action;
+    if (!S.drag) {
+        u64 hit = 0;
+        const shape_handle h = shape_hit(w, c, x, y, &hit);
+        if (de_ep_str_eq(act, "move")) {
+            S.hover = h.kind;
+            S.hover_e = hit;
+            S.hover_view = view;
+            return;
+        }
+        if (!de_ep_str_eq(act, "down") || (e->has_button && e->button != 0) || h.kind == SH_NONE)
+            return;
+        f64 t0;
+        if (!sh_param(c, x, y, &h, &t0))
+            return; /* the line points at the camera: nothing to slide along */
+        S.light = tool_is("light");
+        const de_component comp = shape_comp(w, S.light);
+        const void *data = de_entity_get_const(w, (de_entity){hit}, comp);
+        if (data == NULL)
+            return;
+        if (S.light)
+            S.l0 = *(const DeLight *)data;
+        else
+            S.d0 = *(const DeDecal *)data;
+        S.drag = true;
+        S.moved = false;
+        S.shift = has_mod(e, "shift");
+        S.view = view;
+        S.e = hit;
+        S.h = h;
+        S.t0 = S.t = t0;
+        S.x0 = x;
+        S.y0 = y;
+        return;
+    }
+    if (S.view != view)
+        return;
+    S.shift = has_mod(e, "shift");
+    f64 t;
+    if (sh_param(c, x, y, &S.h, &t))
+        S.t = t;
+    if (de_ep_str_eq(act, "move")) {
+        if (!S.moved && fabs(x - S.x0) + fabs(y - S.y0) < 2.0f)
+            return;
+        S.moved = true;
+        shape_drag_to(ed);
+    } else if (de_ep_str_eq(act, "up")) {
+        shape_finish(ed, true);
+    } else if (de_ep_str_eq(act, "cancel")) {
+        shape_finish(ed, false);
+    }
+}
+
+static bool shape_busy(void) {
+    return S.drag || shape_tool();
+}
+
+static void shape_unhover(void) {
+    S.hover = SH_NONE;
+    S.hover_e = 0;
+}
+
+static void shape_reset(de__editor *ed) {
+    if (S.drag && ed->e->world != NULL)
+        shape_write(ed->e->world, &S.l0, &S.d0);
+    S.drag = false;
+    S.hover = SH_NONE;
+    S.hover_e = 0;
+}
+
+/* The selection's handles, a light's area and range silhouette, a decal's box. */
+static void draw_shapes(de__editor *ed, u32 view, const de__ed_cam *c, const de__ed_canvas *cv) {
+    de_world *w = ed->e->world;
+    const bool light = tool_is("light");
+    const rgb lcol = {255, 221, 120};
+    enum { N = 64 };
+    for (u32 i = 0; i < G.sel_count; ++i) {
+        shape_handle hs[SH_PER_ENTITY];
+        de_transform t;
+        const u32 n = shape_handles(w, c, G.sel[i], light, hs, &t);
+        if (n == 0)
+            continue;
+        const v3 o = t.position, rt = qrot(t.rotation, V(1, 0, 0)),
+                 up = qrot(t.rotation, V(0, 1, 0)), z = qrot(t.rotation, V(0, 0, 1));
+        const de_component comp = shape_comp(w, light);
+        const void *data = de_entity_get_const(w, (de_entity){G.sel[i]}, comp);
+        if (!light) {
+            const DeDecal *d = (const DeDecal *)data;
+            const v3 ax = mul(rt, 0.5 * d->extent.x * t.scale.x),
+                     ay = mul(up, 0.5 * d->extent.y * t.scale.y),
+                     az = mul(z, 0.5 * d->extent.z * t.scale.z);
+            for (u32 k = 0; k < 8; ++k) {
+                const v3 p = add(o, add(mul(ax, k & 1 ? 1 : -1),
+                                        add(mul(ay, k & 2 ? 1 : -1), mul(az, k & 4 ? 1 : -1))));
+                for (u32 b = 1; b < 8; b <<= 1)
+                    if (!(k & b)) {
+                        const u32 m = k | b;
+                        const v3 q = add(o, add(mul(ax, m & 1 ? 1 : -1),
+                                                add(mul(ay, m & 2 ? 1 : -1),
+                                                    mul(az, m & 4 ? 1 : -1))));
+                        wseg(c, cv, p, q, G.col[C_SELECTED], 0.9f, 1);
+                    }
+            }
+        } else {
+            const DeLight *l = (const DeLight *)data;
+            if (l->kind != DE_LIGHT_SPOT) {
+                /* The range sphere's silhouette, where the range handle sits. */
+                const v3 cr = side_of(c, V(0, 0, 0)), cu = qrot(cam_q(c), V(0, 0, 1));
+                const f64 r = light_range(l);
+                for (u32 k = 0; k < N; ++k) {
+                    const f64 a0 = 2 * DE_PI * k / N, a1 = 2 * DE_PI * (k + 1) / N;
+                    wseg(c, cv, add(o, add(mul(cr, cos(a0) * r), mul(cu, sin(a0) * r))),
+                         add(o, add(mul(cr, cos(a1) * r), mul(cu, sin(a1) * r))), lcol, 0.6f, 1);
+                }
+            }
+            const f64 hx = 0.5 * l->area_size.x, hy = 0.5 * l->area_size.y;
+            if (l->kind == DE_LIGHT_RECT) {
+                const v3 p[4] = {add(o, add(mul(rt, -hx), mul(up, -hy))),
+                                 add(o, add(mul(rt, hx), mul(up, -hy))),
+                                 add(o, add(mul(rt, hx), mul(up, hy))),
+                                 add(o, add(mul(rt, -hx), mul(up, hy)))};
+                for (u32 k = 0; k < 4; ++k)
+                    wseg(c, cv, p[k], p[(k + 1) % 4], lcol, 0.9f, 1);
+            } else if (l->kind == DE_LIGHT_DISK) {
+                for (u32 k = 0; k < N; ++k) {
+                    const f64 a0 = 2 * DE_PI * k / N, a1 = 2 * DE_PI * (k + 1) / N;
+                    wseg(c, cv, add(o, add(mul(rt, cos(a0) * hx), mul(up, sin(a0) * hy))),
+                         add(o, add(mul(rt, cos(a1) * hx), mul(up, sin(a1) * hy))), lcol, 0.9f,
+                         1);
+                }
+            }
+        }
+        for (u32 k = 0; k < n; ++k) {
+            f64 x, y;
+            if (!proj(c, sh_at(&hs[k]), &x, &y))
+                continue;
+            const bool lit = S.drag ? S.view == view && S.e == G.sel[i] && S.h.kind == hs[k].kind
+                                    : S.hover_view == view && S.hover_e == G.sel[i] &&
+                                          S.hover == hs[k].kind;
+            box(cv, x, y, 5.0, grey(20), 0.6f);
+            box(cv, x, y, 3.5, lit ? G.col[C_HOVER] : light ? lcol : G.col[C_SELECTED], 1.0f);
+        }
+    }
+}
+
 void de__ed_gizmo_draw(de__editor *ed, u32 view, const de__ed_cam *c, const de__ed_canvas *cv,
                        u32 show, const u64 *skip, u32 skip_count) {
     if (ed->e->world == NULL || c->w == 0 || c->h == 0)
@@ -2252,6 +2722,8 @@ void de__ed_gizmo_draw(de__editor *ed, u32 view, const de__ed_cam *c, const de__
     if (show & DE__ED_SHOW_GIZMOS)
         draw_water_probes(ed, c, cv);
 #endif
+    if ((show & DE__ED_SHOW_GIZMOS) && shape_tool() && G.sel_count != 0)
+        draw_shapes(ed, view, c, cv);
     if (!(show & DE__ED_SHOW_GIZMOS) || !tool_drags() || G.sel_count == 0)
         return;
     if (G.drag && G.view == view) {

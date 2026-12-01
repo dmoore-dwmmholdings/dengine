@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.37"
-#define DE_EP_SCHEMA_HASH "5146aefb905526d7"
+#define DE_EP_PROTOCOL_VERSION "1.38"
+#define DE_EP_SCHEMA_HASH "734bf25554fe83be"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -367,6 +367,8 @@ typedef struct de_ep_entity_row de_ep_entity_row;
 typedef struct de_ep_event_list de_ep_event_list;
 typedef struct de_ep_event_record de_ep_event_record;
 typedef struct de_ep_events_params de_ep_events_params;
+typedef struct de_ep_exposure_at_params de_ep_exposure_at_params;
+typedef struct de_ep_exposure_sample de_ep_exposure_sample;
 typedef struct de_ep_field_change de_ep_field_change;
 typedef struct de_ep_field_info de_ep_field_info;
 typedef struct de_ep_foliage_cell de_ep_foliage_cell;
@@ -618,6 +620,7 @@ typedef struct de_ep_ui_theme_vars_params de_ep_ui_theme_vars_params;
 typedef struct de_ep_ui_themes de_ep_ui_themes;
 typedef struct de_ep_unpack_result de_ep_unpack_result;
 typedef struct de_ep_unsubscribe_params de_ep_unsubscribe_params;
+typedef struct de_ep_view_accumulation de_ep_view_accumulation;
 typedef struct de_ep_view_camera_params de_ep_view_camera_params;
 typedef struct de_ep_view_create_params de_ep_view_create_params;
 typedef struct de_ep_view_created de_ep_view_created;
@@ -1752,6 +1755,18 @@ struct de_ep_events_params {
     uint32_t frames;
 };
 
+struct de_ep_exposure_at_params {
+    uint32_t view;
+    float x; /* view pixels */
+    float y; /* view pixels */
+};
+
+struct de_ep_exposure_sample {
+    float luminance; /* scene-referred luminance under the pixel, cd/m2, before exposure */
+    float ev100; /* log2(luminance * 100 / 12.5) */
+    float exposure_ev100; /* the exposure the view rendered the frame with */
+};
+
 struct de_ep_field_change {
     uint64_t entity;
     de_ep_str component;
@@ -1886,7 +1901,7 @@ struct de_ep_gizmo_drag_update {
 
 /* The transform gizmo (DIDE-R142). The engine draws it at a constant size on screen, hit-tests it and drives the drag; the IDE commits `gizmo.dragEnd`. While a drag is on, the engine takes typed digits (key events) as the exact value; Shift places on the surface under the cursor; holding V snaps to vertices; Ctrl/Cmd (`modifiers`) snaps with `snap`, or the defaults 0.25 m, 15 deg, 0.1 when `snap` is off. */
 struct de_ep_gizmo_tool_params {
-    de_ep_str tool; /* select, move, rotate, scale, universal, rect (2D and UI) */
+    de_ep_str tool; /* select, move, rotate, scale, universal, rect (2D and UI); light and decal with world.shapeHandles (protocol 1.38): drags edit DeLight range, spot cones and area size, or DeDecal extent, through gizmo.dragUpdate and gizmo.dragEnd set ops */
     de_ep_str space; /* world, local or parent */
     de_ep_str pivot; /* center (of the selection) or origin (each entity's own) */
     de_ep_map_f32 snap; /* move (m), rotate (deg), scale steps, absent or 0 = off; surfaceAlign 1 aligns surface placement to the normal */
@@ -3754,6 +3769,13 @@ struct de_ep_unsubscribe_params {
     uint32_t subscription;
 };
 
+struct de_ep_view_accumulation {
+    de_ep_str render_mode;
+    uint32_t samples; /* samples per pixel accumulated so far; a camera or world change restarts it at 0 */
+    uint32_t target; /* samples per pixel at which the view stops accumulating; 0 outside pathTraced */
+    bool converged;
+};
+
 struct de_ep_view_camera_params {
     uint32_t view;
     de_ep_camera camera;
@@ -4087,6 +4109,10 @@ void de_ep_write_event_record(mpack_writer_t *w, const de_ep_event_record *v);
 void de_ep_read_event_record(mpack_reader_t *r, de_ep_arena *a, de_ep_event_record *out);
 void de_ep_write_events_params(mpack_writer_t *w, const de_ep_events_params *v);
 void de_ep_read_events_params(mpack_reader_t *r, de_ep_arena *a, de_ep_events_params *out);
+void de_ep_write_exposure_at_params(mpack_writer_t *w, const de_ep_exposure_at_params *v);
+void de_ep_read_exposure_at_params(mpack_reader_t *r, de_ep_arena *a, de_ep_exposure_at_params *out);
+void de_ep_write_exposure_sample(mpack_writer_t *w, const de_ep_exposure_sample *v);
+void de_ep_read_exposure_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_exposure_sample *out);
 void de_ep_write_field_change(mpack_writer_t *w, const de_ep_field_change *v);
 void de_ep_read_field_change(mpack_reader_t *r, de_ep_arena *a, de_ep_field_change *out);
 void de_ep_write_field_info(mpack_writer_t *w, const de_ep_field_info *v);
@@ -4589,6 +4615,8 @@ void de_ep_write_unpack_result(mpack_writer_t *w, const de_ep_unpack_result *v);
 void de_ep_read_unpack_result(mpack_reader_t *r, de_ep_arena *a, de_ep_unpack_result *out);
 void de_ep_write_unsubscribe_params(mpack_writer_t *w, const de_ep_unsubscribe_params *v);
 void de_ep_read_unsubscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_unsubscribe_params *out);
+void de_ep_write_view_accumulation(mpack_writer_t *w, const de_ep_view_accumulation *v);
+void de_ep_read_view_accumulation(mpack_reader_t *r, de_ep_arena *a, de_ep_view_accumulation *out);
 void de_ep_write_view_camera_params(mpack_writer_t *w, const de_ep_view_camera_params *v);
 void de_ep_read_view_camera_params(mpack_reader_t *r, de_ep_arena *a, de_ep_view_camera_params *out);
 void de_ep_write_view_create_params(mpack_writer_t *w, const de_ep_view_create_params *v);
@@ -4790,8 +4818,10 @@ typedef enum de_ep_method {
     DE_EP_METHOD_UI_THEME_VARS,
     DE_EP_METHOD_UI_THEMES,
     DE_EP_METHOD_UNSUBSCRIBE,
+    DE_EP_METHOD_VIEW_ACCUMULATION,
     DE_EP_METHOD_VIEW_CREATE,
     DE_EP_METHOD_VIEW_DESTROY,
+    DE_EP_METHOD_VIEW_EXPOSURE_AT,
     DE_EP_METHOD_VIEW_RELEASE,
     DE_EP_METHOD_VIEW_RESIZE,
     DE_EP_METHOD_VIEW_SET_CAMERA,
@@ -5175,10 +5205,14 @@ bool de_ep_read_params_ui_themes(const de_ep_request *req, de_ep_arena *a, de_ep
 void de_ep_write_response_ui_themes(mpack_writer_t *w, uint64_t id, const de_ep_ui_themes *result);
 bool de_ep_read_params_unsubscribe(const de_ep_request *req, de_ep_arena *a, de_ep_unsubscribe_params *out);
 void de_ep_write_response_unsubscribe(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_view_accumulation(const de_ep_request *req, de_ep_arena *a, de_ep_view_params *out);
+void de_ep_write_response_view_accumulation(mpack_writer_t *w, uint64_t id, const de_ep_view_accumulation *result);
 bool de_ep_read_params_view_create(const de_ep_request *req, de_ep_arena *a, de_ep_view_create_params *out);
 void de_ep_write_response_view_create(mpack_writer_t *w, uint64_t id, const de_ep_view_created *result);
 bool de_ep_read_params_view_destroy(const de_ep_request *req, de_ep_arena *a, de_ep_view_params *out);
 void de_ep_write_response_view_destroy(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_view_exposure_at(const de_ep_request *req, de_ep_arena *a, de_ep_exposure_at_params *out);
+void de_ep_write_response_view_exposure_at(mpack_writer_t *w, uint64_t id, const de_ep_exposure_sample *result);
 bool de_ep_read_params_view_release(const de_ep_request *req, de_ep_arena *a, de_ep_view_release_params *out);
 void de_ep_write_response_view_release(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_view_resize(const de_ep_request *req, de_ep_arena *a, de_ep_view_resize_params *out);
