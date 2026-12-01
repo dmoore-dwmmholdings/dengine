@@ -67,7 +67,8 @@ void de_ui__actions_context(de_ui *ui) {
     de_input *in = ui->desc.input;
     if (!in || !f || !f->map.id)
         return;
-    if (f->mode == DE_UI_INPUT_NONE) {
+    /* GAME_FOCUS releases the context as NONE does: the game reads all input (DENG-1240). */
+    if (f->mode == DE_UI_INPUT_NONE || f->mode == DE_UI_INPUT_GAME_FOCUS) {
         if (f->owns_push) {
             de_action_map_pop(in, f->map);
             f->owns_push = false;
@@ -86,7 +87,7 @@ void de_ui__actions_context(de_ui *ui) {
 }
 static void capture(de_system_ctx *ctx) {
     de_ui_focus *f = ctx->user;
-    if (f->mode == DE_UI_INPUT_NONE)
+    if (f->mode == DE_UI_INPUT_NONE || f->mode == DE_UI_INPUT_GAME_FOCUS)
         return;
     de_input *in = f->ui->desc.input;
     de_ui_nav_sample sample = {.navigate = de_action_value2(in, f->navigate),

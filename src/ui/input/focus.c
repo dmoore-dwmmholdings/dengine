@@ -68,14 +68,20 @@ bool de_ui_focus_visible(const de_ui *ui) {
     return ui && ui->focus && ui->focus->focused.bits && ui->focus->ring;
 }
 void de_ui_set_input_mode(de_ui *ui, de_ui_input_mode mode) {
-    if (!ui || !ui->focus || (u32)mode > DE_UI_INPUT_MODAL)
+    if (!ui || !ui->focus || (u32)mode > DE_UI_INPUT_GAME_FOCUS)
         return;
     ui->focus->mode = mode;
-    if (mode == DE_UI_INPUT_NONE) {
+    if (mode == DE_UI_INPUT_NONE || mode == DE_UI_INPUT_GAME_FOCUS) {
         ui->focus->sample_count = 0;
         ui->focus->held = DE_UI_NAV_NONE;
     }
     de_ui__actions_context(ui);
+}
+de_ui_input_mode de_ui_input_mode_get(const de_ui *ui) {
+    return ui && ui->focus ? ui->focus->mode : DE_UI_INPUT_NON_MODAL;
+}
+de_entity de_ui_modal_top(const de_ui *ui) {
+    return ui && ui->focus ? ui->focus->scope : DE_ENTITY_NULL;
 }
 static void collect(const de_query_chunk *chunk, void *user) {
     de_ui_focus *f = user;
@@ -193,18 +199,18 @@ void de_ui__focus_move(de_ui *ui, de_ui_nav_dir direction) {
     if (next.bits)
         de_ui_set_focus(ui, next);
 }
-static void cancel(de_ui *ui) {
+static bool cancel(de_ui *ui) {
     de_ui_widget_entry *widget = entry(ui);
     if (widget && widget->cancel) {
         widget->cancel(ui, ui->focus->focused);
-        return;
+        return true;
     }
     de_entity popup = top_popup(ui, false);
     if (popup.bits) {
         DeUiNode *node = de_entity_get(ui->world, popup, ui->ids.node);
         node->display = DE_UI_NONE;
         scopes(ui);
-        return;
+        return true;
     }
     de_entity root = ui->focus->focused;
     for (u32 depth = 0; root.bits && depth < ui->capacity; ++depth) {
@@ -216,6 +222,27 @@ static void cancel(de_ui *ui) {
     if (!root.bits && ui->focus->node_count)
         root = ui->focus->nodes[0];
     de_ui__widget_event(ui, DE_UI_EV_SUBMIT, root, de_name_from("cancel"), 0);
+    return false;
+}
+/* Game-driven entry points (DENG-1240) refresh the node lists first: the game can call them
+ * between PostUpdates, after nodes were added, shown or hidden. */
+bool de_ui_cancel(de_ui *ui) {
+    if (!ui || !ui->world || !ui->focus || !ui->widgets)
+        return false;
+    de_ui__focus_collect(ui);
+    scopes(ui);
+    return cancel(ui);
+}
+de_entity de_ui_focus_next(de_ui *ui, bool previous) {
+    if (!ui || !ui->world || !ui->focus || !ui->widgets)
+        return DE_ENTITY_NULL;
+    de_ui__focus_collect(ui);
+    scopes(ui);
+    ring(ui, true);
+    de_entity next = de_ui__tab_nav(ui, ui->focus->focused, previous);
+    if (next.bits)
+        de_ui_set_focus(ui, next);
+    return ui->focus->focused;
 }
 void de_ui__focus_sample(de_ui *ui, const de_ui_nav_sample *s) {
     de_ui_focus *f = ui->focus;
@@ -267,7 +294,9 @@ static void update(de_system_ctx *ctx) {
         ring(ui, false);
     f->pointer_known = true;
     f->last_pointer = p;
-    if (ui->widgets->pointer.down && ui->widgets->pointer.captured.bits) {
+    /* GAME_FOCUS: the game owns focus, so a press does not move it (DENG-1240). */
+    if (f->mode != DE_UI_INPUT_GAME_FOCUS && ui->widgets->pointer.down &&
+        ui->widgets->pointer.captured.bits) {
         de_entity e = ui->widgets->pointer.captured;
         for (u32 depth = 0; e.bits && depth < ui->capacity; ++depth) {
             if (de_ui__focus_allowed(ui, e)) {

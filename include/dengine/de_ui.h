@@ -1195,15 +1195,59 @@ DE_API bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input);
 /** The most recent injected pointer event (kind, phase, position, pressure); zero before any. */
 DE_API de_ui_pointer_input de_ui_pointer_last(const de_ui *ui);
 
-/** UI action context policy. NONE releases the context; NON_MODAL passes bindings through;
- * MODAL consumes bound inputs. A visible modal popup temporarily enforces MODAL. */
+/**
+ * UI navigation and action context policy. de_ui reads its "ui" action map in FixedUpdate and
+ * applies navigation in PostUpdate ("ui.focus").
+ *
+ * | Mode       | "ui" map                 | de_ui moves focus on   | Open modal            |
+ * | NONE       | released                 | pointer presses        | traps focus           |
+ * | NON_MODAL  | passthrough; blocks      | keys, pad, presses     | traps focus, consumes |
+ * |            | while a modal is open    |                        | bound inputs, Escape  |
+ * |            |                          |                        | or pad B closes it    |
+ * | MODAL      | always blocks            | keys, pad, presses     | as NON_MODAL          |
+ * | GAME_FOCUS | released                 | nothing (game owns it) | traps focus           |
+ *
+ * In every mode a modal popup (DeUiPopup.modal, a DeUiModalSheet, a context menu) is a focus
+ * trap: when it opens, focus moves to its first focusable node in tab order; de_ui_set_focus()
+ * refuses nodes outside it; when it closes, focus goes back to the node focused before it
+ * opened. A DeUiModalSheet covers the safe area, so it also takes the pointer from the nodes
+ * below it. These rules do not depend on the mode.
+ *
+ * GAME_FOCUS (DENG-1240) is for a game with its own focus model (its own ring, keys and pad
+ * mapping). de_ui reads no navigation input and does not move focus on pointer presses; the
+ * exceptions are the modal trap rules above and widgets that need focus to work (a text input
+ * that is activated, a data grid or node graph that is pressed, an open menu). Interaction
+ * state (DeUiInteractionState.focused) follows the game's focus. The game reads all input, moves
+ * focus with de_ui_set_focus() or de_ui_focus_next(), presses the focused node with
+ * de_ui_activate(), sends its "back" input to de_ui_cancel(), and uses de_ui_modal_top() to
+ * hold back its own world input while a modal is open.
+ */
 typedef enum de_ui_input_mode {
     DE_UI_INPUT_NONE,
     DE_UI_INPUT_NON_MODAL,
-    DE_UI_INPUT_MODAL
+    DE_UI_INPUT_MODAL,
+    DE_UI_INPUT_GAME_FOCUS
 } de_ui_input_mode;
-/** Defaults to NON_MODAL. Changes take effect at the next input frame boundary. */
+/** Defaults to NON_MODAL. Changes take effect at the next input frame boundary. NONE and
+ * GAME_FOCUS also drop navigation input that was read but not yet applied. */
 DE_API void de_ui_set_input_mode(de_ui *ui, de_ui_input_mode mode);
+/** The current mode (NON_MODAL for a NULL `ui`). */
+DE_API de_ui_input_mode de_ui_input_mode_get(const de_ui *ui);
+/** The innermost open modal popup that traps focus, or null when no modal is open. It is
+ * updated in PostUpdate ("ui.focus") and by de_ui_cancel(). Works offscreen. */
+DE_API de_entity de_ui_modal_top(const de_ui *ui);
+/** Does what the cancel input (Escape, pad B) does, in any mode (DENG-1240): the focused
+ * widget's cancel action if it has one (close a dropdown, cancel a cell edit), else close the
+ * topmost popup (a dismissible DeUiModalSheet then sends DE_UI_EV_DISMISS at the next
+ * PostUpdate) and restore the focus from before it opened, else send DE_UI_EV_SUBMIT with action
+ * "cancel" to the root of the focused node. Main thread, outside parallel schedules.
+ * @return true when a widget or popup handled it; false when nothing did (the root event is
+ *         still sent) or for a NULL `ui`. */
+DE_API bool de_ui_cancel(de_ui *ui);
+/** Moves focus to the next (or, with `previous`, the previous) focusable node in tab order, inside
+ * the open modal when there is one, wrapping at the ends. Shows the focus ring. Main thread,
+ * outside parallel schedules. @return the focused node after the call. */
+DE_API de_entity de_ui_focus_next(de_ui *ui, bool previous);
 /** Logical focus survives mouse movement; this reports whether its ring is visible. */
 DE_API bool de_ui_focus_visible(const de_ui *ui);
 /** Null clears focus. Non-null must be enabled, visible, focusable and in the active scope.
