@@ -575,6 +575,17 @@ static bool hidden(const de_ui *ui, u32 index) {
     }
     return false;
 }
+/* DENG-1221: a world-panel root is laid out at scale 1, not the screen scale. */
+static bool in_world_tree(de_ui *ui, u32 index) {
+    for (u32 steps = 0; steps <= ui->capacity; ++steps) {
+        const u32 parent = de_ui__find(ui, ui->records[index].parent);
+        if (parent == DE_UI_NONE_INDEX)
+            break;
+        index = parent;
+    }
+    de_vec4 rect;
+    return de_ui__world_root_extent(ui, ui->records[index].entity, &rect);
+}
 static de_result text_overflow(de_ui *ui, u32 index, de_ui_text_overflow *out, bool *overflows) {
     *overflows = false;
     const de_ui_record *record = &ui->records[index];
@@ -587,7 +598,8 @@ static de_result text_overflow(de_ui *ui, u32 index, de_ui_text_overflow *out, b
     /* The content box exactly as layout computes it for the node's children. */
     const DeUiNode *node = &record->node;
     const de_vec4 rect = node->computed_rect;
-    const f32 scale = ui->scale > 0 ? ui->scale : 1, border = record->border_width * scale;
+    const f32 screen_scale = ui->scale > 0 ? ui->scale : 1,
+              scale = in_world_tree(ui, index) ? 1.f : screen_scale, border = record->border_width * scale;
     const f32 top = de_ui__length(node->padding[0], rect.w, scale, 0) + border,
               right = de_ui__length(node->padding[1], rect.z, scale, 0) + border,
               bottom = de_ui__length(node->padding[2], rect.w, scale, 0) + border,

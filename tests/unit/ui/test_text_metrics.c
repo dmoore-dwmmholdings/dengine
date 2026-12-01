@@ -230,3 +230,40 @@ TEST_F(ui_text_metrics, finds_text_that_overflows_its_box, ui_fx) {
     SKIP("font cooker disabled");
 #endif
 }
+/* DENG-1221: a world-panel root is laid out at scale 1, so its text is measured at scale 1 even
+ * while the screen scale is 2. */
+TEST_F(ui_text_metrics, world_panel_text_overflow_ignores_screen_scale, ui_fx) {
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_component panel = de_component_find(f->world, "DeUiWorldPanel");
+    ASSERT_TRUE(panel.id);
+    de_entity root = ui_node(f, (de_entity){0});
+    *(DeUiWorldPanel *)de_entity_add(f->world, root, panel) =
+        (DeUiWorldPanel){.size_m = {2, 1}, .pixels_per_meter = 100};
+    /* A label whose box is 2 px wider than its text at scale 1. */
+    de_text_style style = {.font = fonts.latin, .size_px = 20};
+    de_ui_text_metrics m = {0};
+    ASSERT_EQ(de_ui_measure_text(f->ui,
+                                 &(de_ui_text_measure_desc){.utf8 = DE_STR("World"),
+                                                            .style = &style,
+                                                            .scale = 1},
+                                 NULL, 0, &m),
+              DE_OK);
+    (void)overflow_label(f, &fonts, root, "World", ceilf(m.size.x) + 2, 40);
+    ASSERT_EQ(de_cvar_set(f->ui->scale_cvar, "2"), DE_OK);
+    ui_frame(f);
+    EXPECT_FLOAT_EQ(f->ui->scale, 2, .001f);
+    de_ui_text_overflow found[4];
+    u32 count = 99;
+    ASSERT_EQ(de_ui_find_text_overflow(f->ui, root, found, 4, &count), DE_OK);
+    EXPECT_EQ(count, 0u);
+    ASSERT_EQ(de_ui_find_text_overflow(f->ui, (de_entity){0}, found, 4, &count), DE_OK);
+    EXPECT_EQ(count, 0u);
+    ASSERT_EQ(de_cvar_set(f->ui->scale_cvar, "1"), DE_OK);
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
