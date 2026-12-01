@@ -386,6 +386,7 @@ static de_backend_server *make_server(bool echo, de_backend_auth **auth,
         cd.auth = *auth;
         cd.tenancy = *tc;
         cd.clock = wall_clock;
+        cd.hook_isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS; /* no fork per fuzz input */
         check(de_backend_content_create(srv, &cd, ct) == DE_OK, "content create");
         de_backend_content_type_desc level = {0};
         level.id = "level";

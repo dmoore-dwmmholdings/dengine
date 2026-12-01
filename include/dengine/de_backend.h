@@ -1069,8 +1069,9 @@ DE_API de_result de_backend_service_uninstall(const char *name);
  * de_backend_tenant_blob_path(). Each module that keeps tenant data adds an export and a purge
  * with de_backend_tenancy_add_data(), so removing a tenant exports, then deletes all of it.
  *
- * Not here yet: running hooks in worker processes with CPU, memory and time limits
- * (DBE-R12.AC1); see DENG-922's follow-up.
+ * Content hooks run in sandboxed worker processes with CPU, memory and time limits (DBE-R25,
+ * DENG-1043; see de_backend_content_desc.hook_isolation). Keeping warm workers per tenant
+ * (DBE-R12.AC1) is DENG-1030.
  */
 
 typedef struct de_backend_tenancy de_backend_tenancy;
@@ -1490,16 +1491,24 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * version is valid (validator), whether a listing may go out (publish: allow, deny or review),
  * whether review text is acceptable (text filter) and who may rate (eligibility).
  *
- * Hooks run in-process on the poll thread for now; running them in a tenant's sandboxed worker
- * (no sockets, no files outside a scratch directory) is DBE-R12.AC1 (a DENG-922 follow-up). A hook
- * that returns DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as
- * accepted.
+ * Hook sandbox (DBE-R25.AC2, DENG-1043): on macOS and Linux each hook call runs in a new worker
+ * process forked from the server, so the hook sees the call's inputs and its `user` data as they
+ * were at the call. The worker has no network (no sockets), opens no files, cannot start
+ * processes or signal others, and is killed (SIGKILL) at its limits. Its changes to memory (globals,
+ * counters, caches behind `user`) stay in the worker and are gone after the call: a hook must be a
+ * pure function of its ctx. A hook that crashes ends only its worker: the request gets 503
+ * hook_failed and the server goes on. On Windows, hooks still run in-process on the poll thread
+ * (no worker yet). de_backend_content_desc.hook_isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS
+ * runs them in-process everywhere (for debugging a hook). A hook that returns
+ * DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as accepted.
  *
- * Hook limits (DBE-R25): each call gets the time and memory limits of the tenant's "hooks" config
- * section (defaults 1000 ms and 64 MiB). ctx->alloc refuses allocations past the memory limit; a
- * hook that hits it is refused with 503 hook_memory_limit. A call that takes longer than the time
- * limit is refused with 503 hook_timeout and its result is ignored (the in-process host measures the
- * call; preemption comes with the DBE-R12 sandbox). With no publish hook, the tenant's
+ * Hook limits (DBE-R25): each call gets the limits of the tenant's "hooks" config section:
+ * timeout_ms (wall time, default 1000), cpu_ms (CPU time, default timeout_ms; rounded up to whole
+ * seconds) and memory_bytes (default 64 MiB). ctx->alloc refuses allocations past memory_bytes; a
+ * hook that hits it is refused with 503 hook_memory_limit. A worker whose memory grows past
+ * memory_bytes plus 16 MiB of headroom (the C library, sanitizers) is killed: 503
+ * hook_memory_limit. A call that runs past timeout_ms (the worker is killed) or past cpu_ms is
+ * refused with 503 hook_timeout and its result is ignored. With no publish hook, the tenant's
  * "publish_default" (allow, review or deny) applies.
  *
  * Metadata (DBE-R24): a type registered with a reflection registry and `schema_type` has a
@@ -1605,7 +1614,7 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * notices are always deleted, and the account's reports lose their reporter.
  *
  * Tenant config section "hooks" (DBE-R25, DBE-R23):
- *   "hooks": {"timeout_ms": 1..60000, "memory_bytes": 65536..1073741824,
+ *   "hooks": {"timeout_ms": 1..60000, "cpu_ms": 1..60000, "memory_bytes": 65536..1073741824,
  *             "publish_default": "allow"|"review"|"deny", "module": "<name>",
  *             "session_plugin": "<name>"}
  */
@@ -1702,6 +1711,18 @@ typedef struct de_backend_content_type_desc {
     u64 max_account_bytes;
 } de_backend_content_type_desc;
 
+/** Where content hooks run (DENG-1043); mirrors de_session_pool_isolation. */
+typedef enum de_backend_hook_isolation {
+    /** PROCESS where the platform has hook workers (macOS, Linux), else IN_PROCESS (Windows). */
+    DE_BACKEND_HOOK_ISOLATION_DEFAULT = 0,
+    /** One sandboxed worker process per call; de_backend_content_create() fails with
+     *  DE_ERR_UNSUPPORTED where there are no hook workers (Windows for now). */
+    DE_BACKEND_HOOK_ISOLATION_PROCESS = 1,
+    /** On the poll thread, as before DENG-1043: no sandbox, a crash stops the server. For
+     *  debugging a hook and for tests that count calls. */
+    DE_BACKEND_HOOK_ISOLATION_IN_PROCESS = 2
+} de_backend_hook_isolation;
+
 typedef struct de_backend_content_desc {
     de_backend_auth *auth;       /**< required: the caller's account and tenant bans */
     de_backend_tenancy *tenancy; /**< required: moderator roles, config, export and purge */
@@ -1710,6 +1731,8 @@ typedef struct de_backend_content_desc {
     /** Times hook calls (DBE-R25), in nanoseconds. NULL = de_time_now_ns(). */
     de_backend_mono_clock_fn hook_clock;
     void *hook_clock_user;
+    /** Where hooks run (DBE-R25.AC2); DEFAULT = sandboxed workers where available. */
+    de_backend_hook_isolation hook_isolation;
 } de_backend_content_desc;
 
 /**
@@ -2391,8 +2414,8 @@ typedef struct de_backend_conformance_hooks_desc {
  * cut, bit-flipped, random) and limit-sized inputs. A hook fails when it returns ERROR or a value
  * out of range, DENYs without a reason, takes longer than the time limit, asks its allocator for
  * more than the memory limit, keeps memory after it returns, or answers the same input twice
- * differently. The sandbox checks are reported as skipped until the hook sandbox exists
- * (DENG-1030, DENG-1043). Hooks run in this process: a hook that crashes stops the suite.
+ * differently. The sandbox checks are reported as skipped until the suite runs the hooks
+ * in the hook sandbox (DENG-1066). Hooks run in this process: a hook that crashes stops the suite.
  */
 DE_API de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *desc,
                                               de_backend_conformance_totals *totals);

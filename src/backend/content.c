@@ -91,6 +91,7 @@ typedef struct ctype {
 /* The tenant's "hooks" section (DBE-R25). */
 typedef struct hook_limits {
     u32 timeout_ms;
+    u32 cpu_ms; /* CPU time of one call in its worker (DENG-1043); 0: timeout_ms */
     u64 memory_bytes;
     de_backend_hook_result publish_default;
 } hook_limits;
@@ -115,6 +116,8 @@ struct de_backend_content {
     void *clock_user;
     de_backend_mono_clock_fn hook_clock;
     void *hook_clock_user;
+    bool hook_process; /* hooks run in sandboxed workers (DENG-1043, DBE-R25.AC2) */
+    de_log_category log_cat;
     ctype types[TYPES_MAX];
     u32 type_count;
 };
@@ -188,6 +191,7 @@ static const de_backend_migration k_content_migrations[] = {
         " n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(upload_id, n)) STRICT;"},
     /* DENG-994: a tenant ban may expire (DBE-R45.AC5); NULL = no expiry. */
     {5, "ALTER TABLE tenant_ban ADD COLUMN expires_at INTEGER;"},
+    {6, "ALTER TABLE content_hook_config ADD COLUMN cpu_ms INTEGER;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -726,6 +730,9 @@ static void hooks_validate(const char *tenant, const de_backend_json *value,
         if (de_str_eq(key, DE_STR("timeout_ms"))) {
             if (!de_backend_json_i64(v, &n) || n < 1 || n > (i64)HOOK_TIMEOUT_MAX_MS)
                 de_backend_config_error(errs, "hooks.timeout_ms", "must be 1..60000");
+        } else if (de_str_eq(key, DE_STR("cpu_ms"))) {
+            if (!de_backend_json_i64(v, &n) || n < 1 || n > (i64)HOOK_TIMEOUT_MAX_MS)
+                de_backend_config_error(errs, "hooks.cpu_ms", "must be 1..60000");
         } else if (de_str_eq(key, DE_STR("memory_bytes"))) {
             if (!de_backend_json_i64(v, &n) || n < (i64)HOOK_MEMORY_MIN ||
                 n > (i64)HOOK_MEMORY_MAX)
@@ -753,20 +760,22 @@ static de_result hooks_apply(const char *tenant, const de_backend_json *value, v
     DE_TRY(tq(c->db, "DELETE FROM content_hook_config WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     if (!value)
         return DE_OK;
-    i64 timeout = 0, memory = 0;
+    i64 timeout = 0, memory = 0, cpu = 0;
     de_backend_hook_result pd = DE_BACKEND_HOOK_ALLOW;
     const bool has_t = de_backend_json_i64(de_backend_json_get(value, "timeout_ms"), &timeout);
     const bool has_m = de_backend_json_i64(de_backend_json_get(value, "memory_bytes"), &memory);
+    const bool has_c = de_backend_json_i64(de_backend_json_get(value, "cpu_ms"), &cpu);
     const bool has_p = publish_default_from(de_backend_json_get(value, "publish_default"), &pd);
     const de_backend_json *mod = de_backend_json_get(value, "module");
     const de_backend_json *plug = de_backend_json_get(value, "session_plugin");
     const arg args[] = {has_t ? AI(timeout) : ANULL, has_m ? AI(memory) : ANULL,
                         has_p ? AI(pd) : ANULL, mod ? AS(de_backend_json_string(mod)) : ANULL,
-                        plug ? AS(de_backend_json_string(plug)) : ANULL};
+                        plug ? AS(de_backend_json_string(plug)) : ANULL,
+                        has_c ? AI(cpu) : ANULL};
     return tq(c->db,
               "INSERT INTO content_hook_config(tenant, timeout_ms, memory_bytes, publish_default,"
-              " module, session_plugin) VALUES(?1,?2,?3,?4,?5,?6)",
-              t, args, 5, NULL, NULL);
+              " module, session_plugin, cpu_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+              t, args, 6, NULL, NULL);
 }
 
 static void hooks_remove(const char *tenant, void *user) {
@@ -778,11 +787,12 @@ static void hooks_remove(const char *tenant, void *user) {
 
 static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limits *l) {
     l->timeout_ms = HOOK_TIMEOUT_DEFAULT_MS;
+    l->cpu_ms = 0;
     l->memory_bytes = HOOK_MEMORY_DEFAULT;
     l->publish_default = DE_BACKEND_HOOK_ALLOW;
     de_backend_stmt *st = NULL;
     DE_TRY(tstmt(c->db,
-                 "SELECT timeout_ms, memory_bytes, publish_default FROM content_hook_config"
+                 "SELECT timeout_ms, memory_bytes, publish_default, cpu_ms FROM content_hook_config"
                  " WHERE tenant = ?1",
                  tenant, NULL, 0, &st));
     bool row = false;
@@ -794,6 +804,8 @@ static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limit
             l->memory_bytes = (u64)de_backend_stmt_column_i64(st, 1);
         if (!de_backend_stmt_column_is_null(st, 2))
             l->publish_default = (de_backend_hook_result)de_backend_stmt_column_i64(st, 2);
+        if (!de_backend_stmt_column_is_null(st, 3))
+            l->cpu_ms = (u32)de_backend_stmt_column_i64(st, 3);
     }
     de_backend_stmt_finalize(st);
     return r;
@@ -1536,13 +1548,8 @@ de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant
 
 /* ---------- Hooks ---------- */
 
-typedef enum hook_fault { HOOK_FAULT_NONE = 0, HOOK_FAULT_TIMEOUT, HOOK_FAULT_MEMORY } hook_fault;
-
-typedef struct hook_run {
-    de_backend_hook_result result;
-    hook_fault fault;
-    de_backend_hook_reasons reasons;
-} hook_run;
+/* One hook call's answer: its result and reasons, or the fault that stopped it (DENG-1043). */
+typedef de__hook_outcome hook_run;
 
 /* The allocator a hook gets in ctx->alloc: refuses past the tenant's memory_bytes. */
 typedef struct hook_mem {
@@ -1591,56 +1598,104 @@ static void hook_mem_free(void *user, void *ptr, size_t size) {
 
 static de_result hook_limits_of(de_backend_content *c, de_str tenant, hook_limits *l);
 
+/* One call's inputs, as the body sees them: in the worker after fork() (DENG-1043), or here. */
+typedef struct hook_call {
+    de_backend_content *c;
+    de_backend_content_hook_fn fn;
+    const de_backend_content_ctx *ctx;
+    void *user;
+    hook_limits lim;
+} hook_call;
+
+/* Runs the hook with ctx->alloc capped at memory_bytes, and times it with hook_clock. */
+static void hook_body(void *user, de__hook_outcome *out) {
+    const hook_call *k = user;
+    de_backend_content *c = k->c;
+    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL}, c->alloc, 0,
+                    k->lim.memory_bytes, false};
+    mem.a.user = &mem;
+    de_backend_content_ctx x = *k->ctx;
+    x.alloc = &mem.a;
+    x.timeout_ms = k->lim.timeout_ms;
+    x.memory_bytes = k->lim.memory_bytes;
+    out->reasons.count = 0;
+    out->fault = DE__HOOK_FAULT_NONE;
+    const u64 t0 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
+    out->result = k->fn(&x, &out->reasons, k->user);
+    const u64 t1 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
+    if ((u32)out->result > (u32)DE_BACKEND_HOOK_ERROR)
+        out->result = DE_BACKEND_HOOK_ERROR;
+    if (t1 - t0 > (u64)k->lim.timeout_ms * 1000000u) {
+        out->fault = DE__HOOK_FAULT_TIMEOUT;
+        out->result = DE_BACKEND_HOOK_ERROR;
+    } else if (mem.refused) {
+        out->fault = DE__HOOK_FAULT_MEMORY;
+        out->result = DE_BACKEND_HOOK_ERROR;
+    }
+}
+
+static const char *hook_fault_name(de__hook_fault f) {
+    switch (f) {
+    case DE__HOOK_FAULT_TIMEOUT: return "wall-time limit";
+    case DE__HOOK_FAULT_MEMORY: return "memory limit";
+    case DE__HOOK_FAULT_CPU: return "CPU-time limit";
+    case DE__HOOK_FAULT_CRASH: return "crash";
+    case DE__HOOK_FAULT_SANDBOX: return "sandbox setup failure";
+    default: return "fault";
+    }
+}
+
 /* Runs one hook under the tenant's limits (DBE-R25). With no hook, the answer is ALLOW, or
  * the tenant's publish_default when `publish` is set (DBE-R25.AC3). A run past timeout_ms is
- * refused (hook_timeout); so is one that asked for more than memory_bytes. */
+ * refused (hook_timeout); so is one that asked for more than memory_bytes. In PROCESS isolation
+ * (DENG-1043, DBE-R25.AC2) the hook runs in a sandboxed worker that is killed at the limits. */
 static void run_hook(de_backend_content *c, de_backend_content_hook_fn fn,
                      const de_backend_content_ctx *ctx, void *user, bool publish, hook_run *out) {
-    out->reasons.count = 0;
-    out->fault = HOOK_FAULT_NONE;
+    memset(out, 0, sizeof *out);
     out->result = DE_BACKEND_HOOK_ALLOW;
     if (!fn && !publish)
         return;
-    hook_limits lim;
-    if (hook_limits_of(c, de_str_from_cstr(ctx->tenant), &lim) != DE_OK) {
+    hook_call k = {c, fn, ctx, user, {0}};
+    if (hook_limits_of(c, de_str_from_cstr(ctx->tenant), &k.lim) != DE_OK) {
         de_error_clear();
         out->result = DE_BACKEND_HOOK_ERROR;
         return;
     }
     if (!fn) {
-        out->result = lim.publish_default;
+        out->result = k.lim.publish_default;
         return;
     }
-    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL}, c->alloc, 0,
-                    lim.memory_bytes, false};
-    mem.a.user = &mem;
-    de_backend_content_ctx x = *ctx;
-    x.alloc = &mem.a;
-    x.timeout_ms = lim.timeout_ms;
-    x.memory_bytes = lim.memory_bytes;
-    const u64 t0 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
-    out->result = fn(&x, &out->reasons, user);
-    const u64 t1 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
-    if ((u32)out->result > (u32)DE_BACKEND_HOOK_ERROR)
-        out->result = DE_BACKEND_HOOK_ERROR;
-    if (t1 - t0 > (u64)lim.timeout_ms * 1000000u) {
-        out->fault = HOOK_FAULT_TIMEOUT;
-        out->result = DE_BACKEND_HOOK_ERROR;
-    } else if (mem.refused) {
-        out->fault = HOOK_FAULT_MEMORY;
-        out->result = DE_BACKEND_HOOK_ERROR;
+    if (!c->hook_process) {
+        hook_body(&k, out);
+        return;
     }
+    const de__hook_job job = {ctx->tenant, k.lim.timeout_ms,
+                              k.lim.cpu_ms ? k.lim.cpu_ms : k.lim.timeout_ms,
+                              k.lim.memory_bytes, hook_body, &k};
+    de__hook_worker_run(&job, out);
+    if (out->fault >= DE__HOOK_FAULT_CPU)
+        DE_WARN(c->log_cat, "content hook of tenant %s, type %s: stopped by its %s (signal %d)",
+                ctx->tenant, ctx->type ? ctx->type : "?", hook_fault_name(out->fault),
+                out->signal);
 }
 
 /* Answers a refused hook: 503 for an error, else `status` `code` with {"reasons":[...]}. */
 static void fail_hook(de_backend_content *c, de_backend_response *resp, const hook_run *h,
                       u16 status, const char *code, const char *msg) {
-    if (h->fault == HOOK_FAULT_TIMEOUT) {
+    if (h->fault == DE__HOOK_FAULT_TIMEOUT) {
         fail(resp, 503, "hook_timeout", "the game's content hook ran past its time limit");
         return;
     }
-    if (h->fault == HOOK_FAULT_MEMORY) {
+    if (h->fault == DE__HOOK_FAULT_CPU) {
+        fail(resp, 503, "hook_timeout", "the game's content hook ran past its CPU time limit");
+        return;
+    }
+    if (h->fault == DE__HOOK_FAULT_MEMORY) {
         fail(resp, 503, "hook_memory_limit", "the game's content hook ran past its memory limit");
+        return;
+    }
+    if (h->fault == DE__HOOK_FAULT_CRASH) {
+        fail(resp, 503, "hook_failed", "the game's content hook crashed");
         return;
     }
     if (h->result == DE_BACKEND_HOOK_ERROR) {
@@ -2908,7 +2963,7 @@ static void h_upload_complete(de_backend_request *req, de_backend_response *resp
     run_hook(rc.c, t->d.validate, &x, t->d.user, false, &h);
     if (h.result != DE_BACKEND_HOOK_ALLOW) {
         DE_FREE(rc.c->alloc, data, cap);
-        if (h.result == DE_BACKEND_HOOK_DENY && h.fault == HOOK_FAULT_NONE &&
+        if (h.result == DE_BACKEND_HOOK_DENY && h.fault == DE__HOOK_FAULT_NONE &&
             !drop_upload(&rc, up.id))
             de_error_clear();
         fail_hook(rc.c, resp, &h, 422, "invalid_content",
@@ -4162,6 +4217,18 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
     c->clock_user = desc->clock_user;
     c->hook_clock = desc->hook_clock;
     c->hook_clock_user = desc->hook_clock_user;
+    if ((u32)desc->hook_isolation > (u32)DE_BACKEND_HOOK_ISOLATION_IN_PROCESS) {
+        DE_FREE(alloc, c, sizeof *c);
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_content_create: bad hook_isolation");
+    }
+    if (desc->hook_isolation == DE_BACKEND_HOOK_ISOLATION_PROCESS && !de__hook_worker_available()) {
+        DE_FREE(alloc, c, sizeof *c);
+        return DE_FAIL(DE_ERR_UNSUPPORTED,
+                       "de_backend_content_create: hook worker processes are not available here");
+    }
+    c->hook_process = desc->hook_isolation != DE_BACKEND_HOOK_ISOLATION_IN_PROCESS &&
+                      de__hook_worker_available();
+    c->log_cat = de_log_register_category("content_hooks", DE_LOG_INFO);
     de_result r = de_backend_db_migrate(
         c->db, "content", k_content_migrations,
         (u32)(sizeof k_content_migrations / sizeof k_content_migrations[0]));

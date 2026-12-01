@@ -291,6 +291,63 @@ struct de_backend_hook_reasons {
     char text[DE__HOOK_REASONS_MAX][DE__HOOK_REASON_LEN + 1];
 };
 
+/* ---------- Hook worker (hook_worker.c, DENG-1043, DBE-R25.AC2) ---------- */
+
+/* Why a hook call was refused. TIMEOUT, CPU and MEMORY are its limits; CRASH is a worker that
+ * died (a signal, an exit) or sent a malformed reply; SANDBOX is a worker whose sandbox could not
+ * be set up (the call fails closed). */
+typedef enum de__hook_fault {
+    DE__HOOK_FAULT_NONE = 0,
+    DE__HOOK_FAULT_TIMEOUT,
+    DE__HOOK_FAULT_MEMORY,
+    DE__HOOK_FAULT_CPU,
+    DE__HOOK_FAULT_CRASH,
+    DE__HOOK_FAULT_SANDBOX
+} de__hook_fault;
+
+/* What one hook call answered. The worker sends `result`, `fault` and `reasons` back; `signal`
+ * is filled by the supervisor (the signal that ended a worker, or 0). */
+typedef struct de__hook_outcome {
+    de_backend_hook_result result;
+    de__hook_fault fault;
+    de_backend_hook_reasons reasons;
+    int signal;
+} de__hook_outcome;
+
+/* Runs the hook and fills `out` (result, fault, reasons). In the worker with PROCESS isolation. */
+typedef void (*de__hook_body_fn)(void *user, de__hook_outcome *out);
+
+typedef struct de__hook_job {
+    /* The worker key: the tenant. One call runs in one fresh worker today; DENG-1030 (DBE-R12.AC1)
+     * keeps warm workers per key behind the same call. Never shared across keys. */
+    const char *key;
+    u32 timeout_ms;    /* wall time, from the start of the hook */
+    u32 cpu_ms;        /* CPU time (RLIMIT_CPU: whole seconds, rounded up) */
+    u64 memory_bytes;  /* memory the worker may add over its size at the start of the hook */
+    de__hook_body_fn body;
+    void *user;
+} de__hook_job;
+
+/* Whether de__hook_worker_run() runs hooks out of process here (POSIX: yes; Windows: not yet). */
+bool de__hook_worker_available(void);
+
+/* Runs job->body in a fresh sandboxed child process (no network, no files, RLIMIT_CPU, no core
+ * files, no inherited descriptors) and waits for its outcome. A worker that runs past timeout_ms,
+ * grows past memory_bytes (plus DE__HOOK_WORKER_HEADROOM) or past cpu_ms is killed (SIGKILL) and
+ * the call answers ERROR with that fault; one that crashes answers ERROR with CRASH. The server
+ * never runs the hook itself. Without de__hook_worker_available(), runs the body in-process. */
+void de__hook_worker_run(const de__hook_job *job, de__hook_outcome *out);
+
+/* Room for the worker's stack, page tables and runtime over the hook's memory_bytes. */
+#define DE__HOOK_WORKER_HEADROOM (16ull * 1024ull * 1024ull)
+
+#if !defined(_WIN32)
+/* Shared by the session and hook workers in a fork()ed child: closes every descriptor but
+ * `keep_fd` and stdio, makes no core files, caps open files at `max_files`, restores the default
+ * crash and CPU-limit signal actions and, on Linux, sets no_new_privs and dies with its parent. */
+void de__proc_sandbox_child(int keep_fd, u32 max_files);
+#endif
+
 /* ---------- Admin gate and audit hooks (server.c, DENG-957, DBE-R36, DBE-R37) ---------- */
 
 /* Runs for an admin-scope request before the auth hook. Return false to refuse it; the hook has

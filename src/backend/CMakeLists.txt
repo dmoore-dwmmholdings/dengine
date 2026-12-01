@@ -126,6 +126,7 @@ de_add_module(
         auditlog.c
         admin.c
         content.c
+        hook_worker.c
         play_common.h
         lobby.c
         leaderboard.c
