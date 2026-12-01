@@ -143,6 +143,13 @@ typedef struct de_ui_panel_state {
     de_vec2 grab, press_at;     /* drag: pointer minus position; press point */
     de_vec4 bounds;             /* safe area of the last frame */
     de_ui_len height, min_height; /* authored heights while collapsed */
+    /* Resize (DENG-1159). `wanted` is the chosen size in reference pixels; an axis at 0 means
+     * the content sizes it. `authored_*` hold the node's own width and height while the panel
+     * owns them (`own_*`). `grab_*` hold the state at a resize press, for a cancel. */
+    de_vec2 wanted, grab_size, grab_wanted;
+    de_ui_len authored_width, authored_height;
+    u32 grab_dock;
+    bool own_width, own_height, resizing;
     u32 dock;
     u32 stack; /* raise order: 0 = never raised, else the value of de_ui_advanced.panel_stack */
     bool placed, dragging, moved, collapsed;
