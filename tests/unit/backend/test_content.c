@@ -554,6 +554,7 @@ TEST(backend_content, report_creates_queue_entry) {
     EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "report");
     EXPECT_EQ(at_int(e.r.body, "version"), 2);
     EXPECT_EQ(at_int(e.r.body, "reporter"), e.player_acc);
+    EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc); /* DENG-1246 */
     EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "offensive");
     EXPECT_STREQ(at_str(e.r.body, "note", buf, sizeof buf), "see the sign");
     /* A reason is required; a report is dismissed, not approved. */
@@ -671,6 +672,143 @@ TEST(backend_content, every_action_is_audited) {
     EXPECT_STREQ(at_str(second, "action", buf, sizeof buf), "takedown");
     EXPECT_EQ(at_int(second, "target"), id);
     EXPECT_STREQ(at_str(second, "reason", buf, sizeof buf), "rule 4");
+    env_close(&e);
+}
+
+/* ---------- DENG-1244, DENG-1245: warn and unlist ---------- */
+
+TEST(backend_content, warn_needs_moderator_and_reason) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64];
+    /* Players, the item owner and anonymous callers cannot warn; nothing is recorded. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.owner_acc, 0),
+              403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "POST", NULL, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              401);
+    /* A moderator of another tenant only is not a moderator here. */
+    device other;
+    device_make(&other, 45);
+    char alpha_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &other, NULL, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "beta", acc, DE_BACKEND_ROLE_MODERATOR), DE_OK);
+    ASSERT_EQ(sign_in(&e, "alpha", &other, alpha_tok, NULL), 200);
+    EXPECT_EQ(reqf(&e, "POST", alpha_tok, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              403);
+    /* A reason is required (1..500). */
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{}", "moderation/accounts/%lld/warn", e.player_acc, 0),
+              400);
+    EXPECT_STREQ(code_of(&e.r, code), "reason_required");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              400);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   999999, 0),
+              404);
+    EXPECT_STREQ(code_of(&e.r, code), "account_not_found");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.mod_acc, 0),
+              409);
+    EXPECT_STREQ(code_of(&e.r, code), "own_account");
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"warn\"") == NULL);
+    /* The moderator warns: recorded, counted, notified and audited. */
+    g_now = T0 + 70;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"toxic chat\"}",
+                   "moderation/accounts/%lld/warn", e.player_acc, 0),
+              200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), e.player_acc);
+    EXPECT_TRUE(at_int(e.r.body, "warning") > 0);
+    EXPECT_EQ(at_int(e.r.body, "at"), T0 + 70);
+    EXPECT_EQ(at_int(e.r.body, "warnings"), 1);
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "toxic chat");
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"again\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              200);
+    EXPECT_EQ(at_int(e.r.body, "warnings"), 2);
+    /* A warning is not a ban. */
+    bool banned = true;
+    ASSERT_EQ(de_backend_content_is_banned(e.ct, "alpha", e.player_acc, &banned), DE_OK);
+    EXPECT_FALSE(banned);
+    ASSERT_EQ(req(&e, "GET", "notices", e.player, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"item\":null,\"kind\":\"warning\"") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "toxic chat") != NULL);
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.mod_acc);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "warn");
+    EXPECT_STREQ(at_str(e.r.body, "target_kind", buf, sizeof buf), "account");
+    EXPECT_EQ(at_int(e.r.body, "target"), e.player_acc);
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "again");
+    EXPECT_TRUE(strstr(e.r.body, "\"owner\":null") != NULL);
+    env_close(&e);
+}
+
+TEST(backend_content, unlist_needs_moderator_and_keeps_item) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64];
+    const i64 id = make_item(&e, k_three, 2);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"offensive\"}", "items/%lld/reports", id,
+                   0),
+              201);
+    const i64 entry = at_int(e.r.body, "id");
+    /* Non-moderators are refused, the owner too; the item stays listed. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", id,
+                   0),
+              403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", id,
+                   0),
+              403);
+    EXPECT_EQ(reqf(&e, "POST", NULL, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", id, 0),
+              401);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{}", "moderation/items/%lld/unlist", id, 0), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "reason_required");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist",
+                   999999, 0),
+              404);
+    EXPECT_TRUE(listed(&e, id));
+    /* The moderator unlists: private, versions kept, entry resolved, owner told, audited. */
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"misleading title\"}",
+                   "moderation/items/%lld/unlist", id, 0),
+              200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "private");
+    EXPECT_FALSE(listed(&e, id));
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/2", id, 0), 200);
+    ASSERT_EQ(req(&e, "GET", "moderation/queue?status=resolved", e.mod, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "id"), entry);
+    EXPECT_STREQ(at_str(e.r.body, "resolution", buf, sizeof buf), "unlisted");
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "unlisted");
+    EXPECT_TRUE(strstr(e.r.body, "misleading title") != NULL);
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.mod_acc);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "unlist");
+    EXPECT_STREQ(at_str(e.r.body, "target_kind", buf, sizeof buf), "item");
+    EXPECT_EQ(at_int(e.r.body, "target"), id);
+    EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc);
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "misleading title");
+    /* Only a public item can be unlisted; a taken-down one says so. */
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", id, 0),
+              409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_public");
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"rule 4\"}", "moderation/items/%lld/takedown",
+                   id, 0),
+              200);
+    EXPECT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", id, 0),
+              409);
+    EXPECT_STREQ(code_of(&e.r, code), "taken_down");
     env_close(&e);
 }
 

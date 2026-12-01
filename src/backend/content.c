@@ -193,6 +193,13 @@ static const de_backend_migration k_content_migrations[] = {
     /* DENG-994: a tenant ban may expire (DBE-R45.AC5); NULL = no expiry. */
     {5, "ALTER TABLE tenant_ban ADD COLUMN expires_at INTEGER;"},
     {6, "ALTER TABLE content_hook_config ADD COLUMN cpu_ms INTEGER;"},
+    /* DENG-1244: account warnings. DENG-1245: an item action's audit row names the item's owner
+     * (NULL for account and queue-entry actions written before or without one). */
+    {7, "CREATE TABLE moderation_warning(id INTEGER PRIMARY KEY, tenant TEXT NOT NULL,"
+        " account_id INTEGER NOT NULL, reason TEXT NOT NULL, warned_by INTEGER NOT NULL,"
+        " at INTEGER NOT NULL) STRICT;"
+        "CREATE INDEX moderation_warning_account ON moderation_warning(tenant, account_id, id);"
+        "ALTER TABLE moderation_audit ADD COLUMN owner INTEGER;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -419,17 +426,22 @@ static de_result q(de_backend_db *db, const char *sql, const arg *args, u32 n) {
     return r;
 }
 
-static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, const char *action,
-                           const char *target_kind, i64 target, de_str reason) {
-    const arg args[] = {AI(now_s(c)), AI(actor), AC(action), AC(target_kind), AI(target),
-                        AS(reason)};
+/* Writes a moderation_audit row and the same event to the hash-chained audit log. `owner` > 0
+ * names the owner of an item target (DENG-1245); 0 leaves the owner column NULL. */
+static de_result mod_audit_owner(de_backend_content *c, de_str tenant, i64 actor,
+                                 const char *action, const char *target_kind, i64 target,
+                                 i64 owner, de_str reason) {
+    const arg args[] = {AI(now_s(c)), AI(actor),  AC(action), AC(target_kind), AI(target),
+                        AS(reason),   owner > 0 ? AI(owner) : ANULL};
     DE_TRY(tq(c->db,
-              "INSERT INTO moderation_audit(tenant, at, actor, action, target_kind, target, reason)"
-              " VALUES(?1,?2,?3,?4,?5,?6,?7)",
-              tenant, args, 6, NULL, NULL));
+              "INSERT INTO moderation_audit(tenant, at, actor, action, target_kind, target, reason,"
+              " owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+              tenant, args, 7, NULL, NULL));
     /* The hash-chained audit log (DBE-R37) keeps the same event. */
-    char tgt[64], act[64];
+    char tgt[64], act[64], det[48] = "";
     (void)snprintf(tgt, sizeof tgt, "%s:%lld", target_kind, (long long)target);
+    if (owner > 0)
+        (void)snprintf(det, sizeof det, "owner:%lld", (long long)owner);
     (void)snprintf(act, sizeof act, "moderation:%s", action);
     de_str why = reason;
     if (why.len > 2048) { /* the audit log's field cap; cut on a UTF-8 boundary */
@@ -443,8 +455,14 @@ static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, cons
     e.target = de_str_from_cstr(tgt);
     e.action = de_str_from_cstr(act);
     e.reason = why;
+    e.detail = de_str_from_cstr(det);
     e.at = now_s(c);
     return de_backend_auditlog_append(c->db, &e);
+}
+
+static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, const char *action,
+                           const char *target_kind, i64 target, de_str reason) {
+    return mod_audit_owner(c, tenant, actor, action, target_kind, target, 0, reason);
 }
 
 static de_result notice(de_backend_content *c, de_str tenant, i64 account, i64 item,
@@ -1341,9 +1359,13 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
          " ORDER BY account_id",
          "account_id,reason,banned_by,at,expires_at", "itiii"},
         {"moderation_audit",
-         "SELECT id, at, actor, action, target_kind, target, reason FROM moderation_audit"
+         "SELECT id, at, actor, action, target_kind, target, reason, owner FROM moderation_audit"
          " WHERE tenant = ?1 ORDER BY id",
-         "id,at,actor,action,target_kind,target,reason", "iiittit"},
+         "id,at,actor,action,target_kind,target,reason,owner", "iiittiti"},
+        {"warnings",
+         "SELECT id, account_id, reason, warned_by, at FROM moderation_warning WHERE tenant = ?1"
+         " ORDER BY id",
+         "id,account_id,reason,warned_by,at", "iitii"},
         {"notices",
          "SELECT id, account_id, item_id, kind, reason, at FROM content_notice WHERE tenant = ?1"
          " ORDER BY id",
@@ -1369,6 +1391,7 @@ static de_result data_purge(de_backend_db *db, const char *tenant, void *user) {
     DE_TRY(tq(db, "DELETE FROM moderation_queue WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM tenant_ban WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM moderation_audit WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
+    DE_TRY(tq(db, "DELETE FROM moderation_warning WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_notice WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_version WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_blob WHERE tenant = ?1", t, NULL, 0, NULL, NULL));
@@ -1415,6 +1438,10 @@ static de_result account_export(de_backend_db *db, const char *tenant, i64 accou
         {"ban",
          "SELECT reason, at, expires_at FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2",
          "reason,at,expires_at", "tii"},
+        {"warnings",
+         "SELECT id, reason, at FROM moderation_warning WHERE tenant = ?1 AND account_id = ?2"
+         " ORDER BY id",
+         "id,reason,at", "iti"},
     };
     const arg args[] = {AI(account)};
     const de_str t = de_str_from_cstr(tenant);
@@ -1430,8 +1457,8 @@ static de_result account_export(de_backend_db *db, const char *tenant, i64 accou
  * tenant's "deleted_user_content" is "keep", with owner 0 ("deleted user"); every other item of
  * theirs goes with its versions, pins, ratings, reports and notices. Their ratings, reviews and
  * notices go; reports they filed stay for the moderators without the reporter or note. A tenant
- * ban stays on a per-tenant deletion (deleting is no way out of a ban) and goes with the whole
- * account. Moderation audit rows (ids only) stay.
+ * ban and the account's warnings stay on a per-tenant deletion (deleting is no way out of a ban)
+ * and go with the whole account. Moderation audit rows (ids only) stay.
  */
 static de_result account_purge(de_backend_db *db, const char *tenant, i64 account, bool whole,
                                void *user) {
@@ -1491,9 +1518,12 @@ static de_result account_purge(de_backend_db *db, const char *tenant, i64 accoun
               t, NULL, 0, NULL, NULL));
     DE_TRY(tq(db, "DELETE FROM content_item WHERE tenant = ?1 AND owner = ?2", t, a, 1, NULL,
               NULL));
-    if (whole)
+    if (whole) {
         DE_TRY(tq(db, "DELETE FROM tenant_ban WHERE tenant = ?1 AND account_id = ?2", t, a, 1,
                   NULL, NULL));
+        DE_TRY(tq(db, "DELETE FROM moderation_warning WHERE tenant = ?1 AND account_id = ?2", t,
+                  a, 1, NULL, NULL));
+    }
     return DE_OK;
 }
 
@@ -1514,6 +1544,9 @@ static de_result account_merge(de_backend_db *db, const char *tenant, i64 from, 
     DE_TRY(tq(db, "UPDATE content_notice SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
               t, a, 2, NULL, NULL));
     DE_TRY(tq(db, "UPDATE content_upload SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
+              t, a, 2, NULL, NULL));
+    DE_TRY(tq(db,
+              "UPDATE moderation_warning SET account_id = ?3 WHERE tenant = ?1 AND account_id = ?2",
               t, a, 2, NULL, NULL));
     return DE_OK;
 }
@@ -3792,7 +3825,10 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
         de_backend_jw_key(jw, DE_STR("id"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 0));
         de_backend_jw_key(jw, DE_STR("item"));
-        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 1));
+        if (de_backend_stmt_column_i64(st, 1) > 0)
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 1));
+        else
+            de_backend_jw_null(jw); /* an account warning names no item (DENG-1244) */
         de_backend_jw_key(jw, DE_STR("kind"));
         de_backend_jw_string(jw, de_backend_stmt_column_text(st, 2));
         de_backend_jw_key(jw, DE_STR("reason"));
@@ -3869,6 +3905,14 @@ static void write_queue_row(de_backend_jw *jw, de_backend_stmt *st) {
     de_backend_jw_key(jw, DE_STR("item_state"));
     de_backend_jw_cstr(jw, de_backend_listing_name(
                                (de_backend_listing)de_backend_stmt_column_i64(st, 13)));
+    /* The reported item's owner, so a moderator can warn or ban the creator from the entry
+     * (DENG-1246); null once the owner deleted their account and the item was kept. */
+    de_backend_jw_key(jw, DE_STR("owner"));
+    const i64 owner = de_backend_stmt_column_i64(st, 14);
+    if (owner > 0)
+        de_backend_jw_i64(jw, owner);
+    else
+        de_backend_jw_null(jw);
     de_backend_jw_object_end(jw);
 }
 
@@ -3890,8 +3934,8 @@ static void h_queue(de_backend_request *req, de_backend_response *resp, void *us
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT q.id, q.kind, q.item_id, q.version, q.target_state, q.reporter, q.reason,"
-              " q.note, q.status, q.resolution, q.created_at, i.title, i.type, i.state"
-              " FROM moderation_queue q JOIN content_item i ON i.id = q.item_id"
+              " q.note, q.status, q.resolution, q.created_at, i.title, i.type, i.state,"
+              " i.owner FROM moderation_queue q JOIN content_item i ON i.id = q.item_id"
               " WHERE q.tenant = ?1 AND q.status = ?2 AND q.id < ?3 ORDER BY q.id DESC LIMIT ?4",
               rc.tenant, args, 3, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
@@ -3945,7 +3989,8 @@ static bool take_down(reqctx *rc, const item *it, de_str reason) {
               " WHERE tenant = ?1 AND item_id = ?2 AND status = 'open'",
               rc->tenant, a_q, 3, NULL, NULL) == DE_OK &&
            notice(rc->c, rc->tenant, it->owner, it->id, "takedown", reason) == DE_OK &&
-           mod_audit(rc->c, rc->tenant, rc->caller, "takedown", "item", it->id, reason) == DE_OK;
+           mod_audit_owner(rc->c, rc->tenant, rc->caller, "takedown", "item", it->id, it->owner,
+                           reason) == DE_OK;
 }
 
 static bool restore(reqctx *rc, const item *it, de_str reason) {
@@ -3961,7 +4006,30 @@ static bool restore(reqctx *rc, const item *it, de_str reason) {
               " WHERE tenant = ?1 AND id = ?2",
               rc->tenant, args, 3, NULL, NULL) == DE_OK &&
            notice(rc->c, rc->tenant, it->owner, it->id, "restored", reason) == DE_OK &&
-           mod_audit(rc->c, rc->tenant, rc->caller, "restore", "item", it->id, reason) == DE_OK;
+           mod_audit_owner(rc->c, rc->tenant, rc->caller, "restore", "item", it->id, it->owner,
+                           reason) == DE_OK;
+}
+
+/* Unlists a public item inside the caller's transaction (DENG-1245): it leaves public listings
+ * and becomes private, its versions are kept, open queue entries for it are resolved as
+ * "unlisted", the creator is notified and the action is audited with the owner. The owner may
+ * publish it again; that goes through the type's review policy like any publish. */
+static bool unlist(reqctx *rc, const item *it, de_str reason) {
+    const i64 now = now_s(rc->c);
+    const arg a_item[] = {AI(it->id), AI(DE_BACKEND_LISTING_PRIVATE), AI(now)};
+    const arg a_q[] = {AI(it->id), AI(rc->caller), AI(now)};
+    return tq(rc->c->db,
+              "UPDATE content_item SET state = ?3, prev_state = 0, updated_at = ?4"
+              " WHERE tenant = ?1 AND id = ?2",
+              rc->tenant, a_item, 3, NULL, NULL) == DE_OK &&
+           tq(rc->c->db,
+              "UPDATE moderation_queue SET status = 'resolved', resolution = 'unlisted',"
+              " resolved_by = ?3, resolved_at = ?4"
+              " WHERE tenant = ?1 AND item_id = ?2 AND status = 'open'",
+              rc->tenant, a_q, 3, NULL, NULL) == DE_OK &&
+           notice(rc->c, rc->tenant, it->owner, it->id, "unlisted", reason) == DE_OK &&
+           mod_audit_owner(rc->c, rc->tenant, rc->caller, "unlist", "item", it->id, it->owner,
+                           reason) == DE_OK;
 }
 
 static void h_queue_action(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -4106,12 +4174,22 @@ static void h_item_action(de_backend_request *req, de_backend_response *resp, vo
         return;
     const de_str action = de_backend_request_param(req, "action");
     const bool takedown = de_str_eq(action, DE_STR("takedown"));
-    if (!takedown && !de_str_eq(action, DE_STR("restore"))) {
-        fail(resp, 404, "unknown_action", "the action is takedown or restore");
+    const bool unlisting = de_str_eq(action, DE_STR("unlist"));
+    if (!takedown && !unlisting && !de_str_eq(action, DE_STR("restore"))) {
+        fail(resp, 404, "unknown_action", "the action is takedown, restore or unlist");
         return;
     }
     const bool down = it.state == DE_BACKEND_LISTING_TAKEN_DOWN;
-    if (takedown == down) {
+    if (unlisting) {
+        if (down) {
+            fail(resp, 409, "taken_down", "the item was taken down by a moderator");
+            return;
+        }
+        if (it.state != DE_BACKEND_LISTING_PUBLIC) {
+            fail(resp, 409, "not_public", "only a public item can be unlisted");
+            return;
+        }
+    } else if (takedown == down) {
         fail(resp, 409, down ? "already_taken_down" : "not_taken_down",
              down ? "the item is already taken down" : "the item is not taken down");
         return;
@@ -4120,13 +4198,61 @@ static void h_item_action(de_backend_request *req, de_backend_response *resp, vo
         fail_db(rc.c, resp, false);
         return;
     }
-    const bool ok = (takedown ? take_down(&rc, &it, reason) : restore(&rc, &it, reason)) &&
+    const bool ok = (unlisting  ? unlist(&rc, &it, reason)
+                     : takedown ? take_down(&rc, &it, reason)
+                                : restore(&rc, &it, reason)) &&
                     de_backend_db_commit(rc.c->db) == DE_OK;
     if (!ok) {
         fail_db(rc.c, resp, true);
         return;
     }
     respond_item(&rc, resp, 200, it.id);
+}
+
+/* Records a warning on a tenant account (DENG-1244): a moderation_warning row, a "warning"
+ * notice the player reads from GET notices, and an audit entry, in one transaction. Answers
+ * 200 {"account_id","warning","reason","at","warnings"}, the last being the account's count. */
+static void warn_account(reqctx *rc, de_backend_response *resp, i64 account, de_str reason) {
+    const i64 now = now_s(rc->c);
+    if (de_backend_db_begin(rc->c->db) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return;
+    }
+    const arg a_w[] = {AI(account), AS(reason), AI(rc->caller), AI(now)};
+    const arg a_n[] = {AI(account)};
+    i64 id = 0, count = 0;
+    bool found = false;
+    bool ok = tq(rc->c->db,
+                 "INSERT INTO moderation_warning(tenant, account_id, reason, warned_by, at)"
+                 " VALUES(?1,?2,?3,?4,?5)",
+                 rc->tenant, a_w, 4, NULL, NULL) == DE_OK &&
+              tq(rc->c->db,
+                 "SELECT max(id) FROM moderation_warning WHERE tenant = ?1 AND account_id = ?2",
+                 rc->tenant, a_n, 1, &id, &found) == DE_OK &&
+              tq(rc->c->db,
+                 "SELECT count(*) FROM moderation_warning WHERE tenant = ?1 AND account_id = ?2",
+                 rc->tenant, a_n, 1, &count, &found) == DE_OK &&
+              notice(rc->c, rc->tenant, account, 0, "warning", reason) == DE_OK &&
+              mod_audit(rc->c, rc->tenant, rc->caller, "warn", "account", account, reason) ==
+                  DE_OK &&
+              de_backend_db_commit(rc->c->db) == DE_OK;
+    if (!ok) {
+        fail_db(rc->c, resp, true);
+        return;
+    }
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("account_id"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("warning"));
+    de_backend_jw_i64(jw, id);
+    de_backend_jw_key(jw, DE_STR("reason"));
+    de_backend_jw_string(jw, reason);
+    de_backend_jw_key(jw, DE_STR("at"));
+    de_backend_jw_i64(jw, now);
+    de_backend_jw_key(jw, DE_STR("warnings"));
+    de_backend_jw_i64(jw, count);
+    de_backend_jw_object_end(jw);
 }
 
 static void h_account_action(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -4136,8 +4262,9 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
         return;
     const de_str action = de_backend_request_param(req, "action");
     const bool ban = de_str_eq(action, DE_STR("ban"));
-    if (!ban && !de_str_eq(action, DE_STR("unban"))) {
-        fail(resp, 404, "unknown_action", "the action is ban or unban");
+    const bool warn = de_str_eq(action, DE_STR("warn"));
+    if (!ban && !warn && !de_str_eq(action, DE_STR("unban"))) {
+        fail(resp, 404, "unknown_action", "the action is warn, ban or unban");
         return;
     }
     i64 account = 0;
@@ -4155,7 +4282,12 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
         return;
     }
     if (account == rc.caller) {
-        fail(resp, 409, "own_account", "you cannot ban yourself");
+        fail(resp, 409, "own_account",
+             warn ? "you cannot warn yourself" : "you cannot ban yourself");
+        return;
+    }
+    if (warn) {
+        warn_account(&rc, resp, account, reason);
         return;
     }
     /* "scope": "tenant" (the default) only. A deployment ban is the operator's, through the admin
@@ -4244,8 +4376,8 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     const arg args[] = {AI(pg.keys[0]), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
-              "SELECT id, at, actor, action, target_kind, target, reason FROM moderation_audit"
-              " WHERE tenant = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+              "SELECT id, at, actor, action, target_kind, target, reason, owner"
+              " FROM moderation_audit WHERE tenant = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
               rc.tenant, args, 2, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
@@ -4287,6 +4419,11 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 5));
         de_backend_jw_key(jw, DE_STR("reason"));
         de_backend_jw_string(jw, de_backend_stmt_column_text(st, 6));
+        de_backend_jw_key(jw, DE_STR("owner")); /* an item target's owner, else null */
+        if (de_backend_stmt_column_is_null(st, 7))
+            de_backend_jw_null(jw);
+        else
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 7));
         de_backend_jw_object_end(jw);
     }
     de_backend_stmt_finalize(st);
