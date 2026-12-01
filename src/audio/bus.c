@@ -1,5 +1,6 @@
 #include "audio/audio_internal.h"
 #include "audio/audio_preview.h"
+#include "audio/audio_mixer.h" /* DENG-1223: re-parenting and meters */
 #include <string.h>
 static u32 id(de_bus b) {
     return b.id ? b.id - 1 : 0;
@@ -55,6 +56,13 @@ void de__bus_on_control(de_audio *a, const de__audio_cmd *c) {
         b->active = true;
         b->parent = c->u.param.parent;
         b->gain.value = b->gain.target = 1;
+        a->bus_order_count = 0;
+    } else if (c->op == DE__ACMD_BUS_PARENT) {
+        /* DENG-1223. Master has no parent; a parent out of range or the bus itself is refused. */
+        if (c->voice != 0 && c->u.param.parent < 64 && c->u.param.parent != c->voice) {
+            b->parent = c->u.param.parent;
+            a->bus_order_count = 0;
+        }
     } else if (c->op == DE__ACMD_BUS_MUTE)
         b->mute = c->u.param.value != 0;
     else {
@@ -63,21 +71,70 @@ void de__bus_on_control(de_audio *a, const de__audio_cmd *c) {
         de__audio_ramp_set(&b->gain, c->u.param.value, samples > minimum ? samples : minimum);
     }
 }
-void de__bus_mix(de_audio *a, f32 *out, u32 frames) {
-    /* Parents are allocated before children; reverse ID order is a stable postorder. */
+/* DENG-1223: children before parents, by depth (deepest first), then by id descending. A
+ * parent chain that loops (never made by the API, guarded anyway) counts as depth 64. */
+static void bus_order(de_audio *a) {
+    u32 depth[64], n = 0;
     for (u32 id = 64; id-- > 0;) {
+        if (!a->buses[id].active)
+            continue;
+        u32 d = 0;
+        for (u32 p = id; p != 0 && d < 64; p = a->buses[p].parent)
+            ++d;
+        depth[id] = d;
+        u32 at = n++;
+        while (at > 0 && depth[a->bus_order[at - 1]] < d) {
+            a->bus_order[at] = a->bus_order[at - 1];
+            --at;
+        }
+        a->bus_order[at] = (u8)id;
+    }
+    a->bus_order_count = n;
+}
+static f32 bits_f32(u32 u) {
+    f32 f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static u32 f32_bits(f32 f) {
+    u32 u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+void de__bus_mix(de_audio *a, f32 *out, u32 frames) {
+    if (a->bus_order_count == 0)
+        bus_order(a);
+    for (u32 i = 0; i < a->bus_order_count; ++i) {
+        u32 id = a->bus_order[i];
         de__audio_bus *b = &a->buses[id];
         if (!b->active)
             continue;
         f32 *source = a->bus_buf + (size_t)id * a->block_frames * a->channels;
-        f32 *dest = id ? a->bus_buf + (size_t)b->parent * a->block_frames * a->channels : out;
+        u32 parent = b->parent < 64 && a->buses[b->parent].active ? b->parent : 0;
+        f32 *dest = id ? a->bus_buf + (size_t)parent * a->block_frames * a->channels : out;
+        f32 peak = 0, sumsq = 0;
         for (u32 f = 0; f < frames; ++f) {
             f32 gain = de__audio_ramp_next(&b->gain);
             if (b->mute)
                 gain = 0;
-            for (u32 c = 0; c < a->channels; ++c)
-                dest[f * a->channels + c] += source[f * a->channels + c] * gain;
+            for (u32 c = 0; c < a->channels; ++c) {
+                f32 s = source[f * a->channels + c] * gain;
+                dest[f * a->channels + c] += s;
+                f32 m = s < 0 ? -s : s;
+                peak = m > peak ? m : peak;
+                sumsq += s * s;
+            }
         }
+        /* Post-fader meters (DENG-1223). Non-negative f32 bits order like the values. */
+        u32 cur = de_atomic_load_u32(&b->meter_peak, DE_ATOMIC_RELAXED), want = f32_bits(peak);
+        while (want > cur && !de_atomic_cas_u32(&b->meter_peak, &cur, want, DE_ATOMIC_RELAXED,
+                                                DE_ATOMIC_RELAXED)) {
+        }
+        cur = de_atomic_load_u32(&b->meter_sumsq, DE_ATOMIC_RELAXED);
+        while (!de_atomic_cas_u32(&b->meter_sumsq, &cur, f32_bits(bits_f32(cur) + sumsq),
+                                  DE_ATOMIC_RELAXED, DE_ATOMIC_RELAXED)) {
+        }
+        (void)de_atomic_fetch_add_u32(&b->meter_samples, frames * a->channels, DE_ATOMIC_RELEASE);
     }
 }
 /* DENG-1222: buses are never removed. Call it on the thread that creates buses (the main
@@ -92,4 +149,26 @@ de_bus de__audio_bus_find(de_audio *a, const char *name) {
         if (strcmp(a->buses[i].name, name) == 0)
             return (de_bus){i + 1};
     return (de_bus){0};
+}
+
+/* ---- DENG-1223: editor mixer (audio.mixer) --------------------------------------------------- */
+
+void de__audio_bus_parent(de_audio *a, de_bus b, de_bus parent) {
+    if (!a || b.id < 2 || b.id > 64 || parent.id == 0 || parent.id > 64 || parent.id == b.id)
+        return;
+    de__audio_cmd c = {0};
+    c.op = DE__ACMD_BUS_PARENT;
+    c.voice = id(b);
+    c.u.param.parent = id(parent);
+    (void)de__audio_cmd_push(a, &c);
+}
+bool de__audio_bus_meter_take(de_audio *a, de_bus b, de__audio_bus_meter *out) {
+    if (!a || !out || b.id == 0 || b.id > 64)
+        return false;
+    de__audio_bus *bus = &a->buses[id(b)];
+    u32 samples = de_atomic_exchange_u32(&bus->meter_samples, 0, DE_ATOMIC_ACQUIRE);
+    out->peak = bits_f32(de_atomic_exchange_u32(&bus->meter_peak, 0, DE_ATOMIC_RELAXED));
+    out->sum_squares = bits_f32(de_atomic_exchange_u32(&bus->meter_sumsq, 0, DE_ATOMIC_RELAXED));
+    out->samples = samples;
+    return true;
 }

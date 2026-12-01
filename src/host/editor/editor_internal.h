@@ -411,6 +411,13 @@ void de__ed_stream_register(de__editor *ed);
 #if DE_HAS_AUDIO
 /** DENG-1222: audio.preview (DIDE 1.39). Offered only when the game created a mixer. */
 void de__ed_audio_register(de__editor *ed);
+/* DENG-1223: audio.mixer (editor_audio_mixer.c; DIDE 1.39), registered by de__ed_audio_register.
+ * de__ed_audio_unsubscribe ends an audio.meters subscription for the generic unsubscribe (false
+ * when `id` is not one). de__ed_audio_meter_sample builds the sample subscription `id` would send
+ * now and resets its meters; for the tests. */
+void de__ed_audio_mixer_register(de__editor *ed);
+bool de__ed_audio_unsubscribe(u32 id);
+bool de__ed_audio_meter_sample(de__editor *ed, u32 id, de_ep_audio_meter_sample *out);
 #endif
 void de__ed_stream_shutdown(de__editor *ed);
 bool de__ed_input_unsubscribe(u32 id);
