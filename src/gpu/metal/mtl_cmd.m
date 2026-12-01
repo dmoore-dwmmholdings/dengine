@@ -75,6 +75,10 @@ static void release_recording(mtl_cmd *mc) {
         }
         if (mc->cb)
             (void)CFBridgingRelease(mc->cb);
+        /* DENG-1198: a recording that was never submitted; a submitted one gave it away. */
+        if (mc->resolve_group)
+            (void)CFBridgingRelease(mc->resolve_group);
+        mc->resolve_group = NULL;
         /* The old submission has completed, or this unsubmitted command buffer was just
          * disposed above. Only now release native objects that its residency declarations name. */
         if (mc->accel_keep)

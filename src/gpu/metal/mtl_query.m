@@ -25,18 +25,27 @@
  * no barriers: passes of one list keep their own dependencies and may overlap, so a pass's time is
  * from its first encoder's start to its last encoder's end. That takes away most of the
  * r.rg_gpu_timers cost of DENG-1167 (per pass two blit encoders and two full barriers: 1.2 ms of
- * a 9 ms frame on the table bench); what remains (about 0.6 ms there) is the GPU waiting for the
- * CPU resolve below.
+ * a 9 ms frame on the table bench); the rest (about 0.55 ms there) was the GPU waiting for the
+ * CPU resolve below, which DENG-1198 took away for CPU-visible destinations.
  *
  * Resolve. GPU-side resolveCounters: writes zeros on Apple GPUs, so the samples are resolved on
- * the CPU (resolveCounterRange:) while the list waits: the command buffer signals the list's
- * resolve event, a listener block resolves into the staging buffer and signals the event again,
- * the command buffer waits for that value (encodeWaitForEvent:value:, which holds back every later
- * command of the command buffer), and a blit copies the staged values into the destination. So
- * the values are in place before anything after the resolve runs, including the submit's fence
- * signal. The event and listener live on the command list (made on its first resolve). The
- * command buffers do not retain the heap: the front-end's deferred destruction keeps it alive
- * until the lists that use it complete, and the listener block retains what it reads.
+ * the CPU (resolveCounterRange:): the command buffer signals the list's resolve event and a
+ * listener block resolves the samples. Then, by the destination's storage:
+ *   - shared (CPU-visible; DE_MEM_READBACK, the usual case, DENG-1198): the block writes the
+ *     values straight into the destination and the list does not wait. The block is in the
+ *     recording's resolve group, and the submit (mtl_sync.m) completes only after the group: the
+ *     internal value, and the user fence, which the CPU then sets instead of the command buffer.
+ *     So the values are in place for anyone who saw the list's fence, but later commands of the
+ *     list do not see them. Waiting on the GPU cost the whole CPU round trip (event
+ *     notification, GCD thread, resolve) as GPU idle time: about 0.55 ms a frame on the table
+ *     bench.
+ *   - private: the block resolves into the staging buffer and signals the event again, the
+ *     command buffer waits for that value (encodeWaitForEvent:value:, which holds back every
+ *     later command of the queue), and a blit copies the staged values into the destination, so
+ *     later commands of the list see them.
+ * The event and listener live on the command list (made on its first resolve). The command
+ * buffers do not retain the heap: the front-end's deferred destruction keeps it alive until the
+ * lists that use it complete, and the listener block retains what it reads.
  *
  * Hand-off (DENG-419). Metal runs the listener block on a GCD thread that IOSurface's event
  * callback starts; nothing on that path orders it after the recording thread for the thread
@@ -52,9 +61,10 @@
  * resolving the same queries at the same time, which the API does not allow) is still reported.
  *
  * Destroy (DENG-424). The front-end destroys a heap only after the GPU completed the lists that
- * used it (deferred destruction), and a resolve's command buffer cannot complete before its
- * block ran (it waits for the event value the block sets last), so a block never outlives its
- * heap: a probe that marked destroyed counters never saw a block after its heap's destroy. Destroy
+ * used it (deferred destruction), and a resolve's list does not complete before its block ran
+ * (private: the command buffer waits for the event value the block sets last; shared: the
+ * submit's internal value waits for the recording's resolve group, which the block leaves last),
+ * so a block never outlives its heap: a probe that marked destroyed counters never saw a block after its heap's destroy. Destroy
  * still does an acq_rel read-modify-write on `handoff` first, so the heap's teardown, and the
  * front-end's reuse of its slot for the next heap, happen after the last block in the C11 sense
  * too, not only in time.
@@ -342,9 +352,23 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
         MTLSharedEventListener *listener = (__bridge MTLSharedEventListener *)mc->resolve_listener;
         id<MTLCounterSampleBuffer> samples = (__bridge id<MTLCounterSampleBuffer>)qh->samples;
         id<MTLBuffer> staging = (__bridge id<MTLBuffer>)qh->staging;
+        id<MTLBuffer> dbuf = (__bridge id<MTLBuffer>)DE__GPU_PAYLOAD(mtl_buffer, dst)->buffer;
         const u32 *src = qh->src;
         const u64 ready = mc->resolve_value + 1u, done = mc->resolve_value + 2u;
         mc->resolve_value = done;
+
+        /* DENG-1198: a CPU-visible dst is written by the block itself, and the list goes on
+         * without waiting (see "Resolve"). */
+        const bool direct = dbuf.storageMode == MTLStorageModeShared && dbuf.contents != NULL;
+        dispatch_group_t group = nil;
+        if (direct) {
+            if (!mc->resolve_group)
+                mc->resolve_group = (void *)CFBridgingRetain(dispatch_group_create());
+            group = (__bridge dispatch_group_t)mc->resolve_group;
+            dispatch_group_enter(group); /* left by the block; the submit waits for it */
+        }
+        u64 *const out_base = direct ? (u64 *)(void *)((u8 *)dbuf.contents + dst_off)
+                                     : (u64 *)(void *)((u8 *)staging.contents) + first;
 
         de_atomic_u64 *handoff = &qh->handoff; /* the heap outlives the block (file comment) */
         [cb encodeSignalEvent:ev value:ready];
@@ -368,7 +392,8 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
                                     : nil;
                        const u64 *in = data ? (const u64 *)data.bytes : NULL;
                        const size_t got = data ? data.length / sizeof(u64) : 0;
-                       u64 *out = (u64 *)(void *)((u8 *)staging.contents) + first;
+                       (void)dbuf; /* captured: the block keeps a direct dst alive */
+                       u64 *out = out_base;
                        for (u32 i = 0; i < count; ++i) {
                            const u32 k = src[first + i];
                            /* not written: "never written" */
@@ -378,11 +403,15 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
                        /* Publishes the staging writes to the heap's next resolve. */
                        (void)de_atomic_fetch_add_u64(handoff, 1u, DE_ATOMIC_ACQ_REL);
                        e.signaledValue = done;
+                       if (group != nil)
+                           dispatch_group_leave(group); /* last: the submit may complete */
                      }];
         /* Publishes the block (copied with its captures inside notifyListener:) to the thread
          * that will run it. */
         (void)de_atomic_fetch_add_u64(&qh->handoff, 1u, DE_ATOMIC_ACQ_REL);
         DE__MTL_TSAN_RELEASE(&qh->handoff); /* the same, for TSan (DENG-424) */
+        if (direct)
+            return;
         [cb encodeWaitForEvent:ev value:done];
 
         id<MTLBlitCommandEncoder> blit =
@@ -391,7 +420,7 @@ void de__mtl_cmd_resolve_queries(de_gpu_cmd *c, de__gpu_query_heap *h, u32 first
             return;
         [blit copyFromBuffer:staging
                  sourceOffset:(NSUInteger)first * sizeof(u64)
-                     toBuffer:(__bridge id<MTLBuffer>)DE__GPU_PAYLOAD(mtl_buffer, dst)->buffer
+                     toBuffer:dbuf
             destinationOffset:(NSUInteger)dst_off
                          size:(NSUInteger)count * sizeof(u64)];
     }

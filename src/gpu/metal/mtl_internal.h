@@ -117,6 +117,9 @@ typedef struct mtl_device {
     u32 residency_gen;   /* heap_gen the residency set was built from; under heap_lock */
     de_mutex size_lock;  /* heapTextureSizeAndAlignWithDescriptor: (mtl_resources.m) */
     void *last_group[DE_QUEUE_COUNT_]; /* dispatch_group_t of the last submit (mtl_sync.m) */
+    /* DENG-1198: dispatch_group_t of the CPU resolves of this queue's submits that may still
+     * run (mtl_sync.m); a user fence signal must not overtake them. Under submit_lock[q]. */
+    void *resolve_tail[DE_QUEUE_COUNT_];
     /* Retained last committed command buffer, including presents; under submit_lock[q]. */
     void *last_committed[DE_QUEUE_COUNT_];
 
@@ -344,6 +347,10 @@ typedef struct mtl_cmd {
     void *resolve_listener; /* MTLSharedEventListener, retained */
     void *accel_keep;       /* retained AS dependencies and storage objects named by residency */
     u64 resolve_value;      /* the last value used on resolve_event */
+    /* DENG-1198 (mtl_query.m, mtl_sync.m): dispatch_group_t (retained) of this recording's
+     * resolves that the CPU writes straight into a shared dst (no GPU wait); each listener
+     * block leaves it. The submit takes it; NULL: none. */
+    void *resolve_group;
     /* DENG-1171 (mtl_query.m): where this recording's timestamps go. NONE = UINT32_MAX. */
     void *ts_heap; /* de__gpu_query_heap * of the timestamps being placed; NULL: none */
     u32 ts_pend;   /* the newest timestamp, not placed yet: no encoder since it */
@@ -606,9 +613,10 @@ void de__mtl_archive_file_name(u64 registry_id, const char *device_name, const c
  * next encoder, or the end of the previous one (de__mtl_query_encoder_samples). Only a timestamp
  * that has neither in its list is still a small blit encoder of its own with a full barrier
  * (DENG-326). GPU-side resolveCounters: writes zeros on these GPUs (checked on an M5 Pro), so a
- * resolve signals an event, a listener resolves the samples on the CPU (resolveCounterRange:)
- * into the heap's staging buffer and signals back, and a blit copies them into the destination:
- * later commands of the list wait for it. */
+ * resolve signals an event and a listener resolves the samples on the CPU (resolveCounterRange:):
+ * straight into a shared destination, with the submit's fence set from the CPU after it
+ * (DENG-1198, no GPU wait); for a private one into the heap's staging buffer, then signals back,
+ * and a blit copies them into the destination: later commands of the list wait for it. */
 
 /** Most timestamps in one heap: a counter sample buffer holds 32 KiB of 8-byte samples. */
 #define DE__MTL_MAX_QUERIES 4096u

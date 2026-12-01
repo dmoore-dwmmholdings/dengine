@@ -10,7 +10,11 @@
  *      queue fence, so the lists committed after it start after the waits;
  *   2. each list's command buffer, ended by its tail encoder (mtl_barriers.m);
  *   3. in the last command buffer: the signal of the user fence (on the GPU, so other queues
- *      can wait for it).
+ *      can wait for it). DENG-1198: when a list of the submit resolves timestamps on the CPU
+ *      straight into a shared buffer (mtl_query.m), or such resolves of earlier submits on the
+ *      queue may still run, the CPU sets the user fence instead, once the submit's command
+ *      buffers and those resolves are done (with the internal value below), so a fence value
+ *      never shows before the values it covers. The queue's resolve_tail tracks them.
  * The queue's internal timeline value (deferred destruction, command-list recycling) is set from
  * the CPU once every command buffer of the submit, and of every submit before it on the queue,
  * has completed: a dispatch group per submit, chained to the previous one. Not with
@@ -142,22 +146,32 @@ void de__mtl_fence_destroy(de_gpu_device *d, de__gpu_fence *f) {
 
 u64 de__mtl_fence_value(de_gpu_device *d, de__gpu_fence *f) {
     (void)d;
-    return event_of(f).signaledValue;
+    id<MTLSharedEvent> ev = event_of(f);
+    const u64 v = ev.signaledValue;
+    DE__MTL_TSAN_ACQUIRE((__bridge void *)ev); /* DENG-1198: a CPU signal's resolves */
+    return v;
 }
 
 de_result de__mtl_fence_wait(de_gpu_device *d, de__gpu_fence *f, u64 value, u64 timeout_ns) {
     (void)d;
     id<MTLSharedEvent> ev = event_of(f);
-    if (ev.signaledValue >= value)
+    /* DENG-1198: a CPU signal publishes the resolves written before it (de__mtl_queue_submit). */
+    if (ev.signaledValue >= value) {
+        DE__MTL_TSAN_ACQUIRE((__bridge void *)ev);
         return DE_OK;
+    }
     if (timeout_ns > 0) {
         /* Whole milliseconds, rounded up; UINT64_MAX ns stays "practically forever". */
         const u64 ms = timeout_ns / 1000000u + (timeout_ns % 1000000u ? 1u : 0u);
-        if ([ev waitUntilSignaledValue:value timeoutMS:ms])
+        if ([ev waitUntilSignaledValue:value timeoutMS:ms]) {
+            DE__MTL_TSAN_ACQUIRE((__bridge void *)ev);
             return DE_OK;
+        }
     }
-    if (ev.signaledValue >= value)
+    if (ev.signaledValue >= value) {
+        DE__MTL_TSAN_ACQUIRE((__bridge void *)ev);
         return DE_OK;
+    }
     /* An expected outcome (polling): the error context only, no log line. */
     return DE_FAIL(DE_ERR_TIMEOUT, "de_gpu_fence_wait: fence is at %llu, not %llu",
                    (unsigned long long)ev.signaledValue, (unsigned long long)value);
@@ -221,6 +235,9 @@ void de__mtl_sync_release_groups(de_gpu_device *d) {
             if (m->last_group[q])
                 (void)CFBridgingRelease(m->last_group[q]);
             m->last_group[q] = NULL;
+            if (m->resolve_tail[q])
+                (void)CFBridgingRelease(m->resolve_tail[q]);
+            m->resolve_tail[q] = NULL;
         }
     }
 }
@@ -286,6 +303,46 @@ de_result de__mtl_queue_submit(de_gpu_device *d, de_gpu_queue q, const de_gpu_su
             watch(head, group, d->log, q, user, s->signal_value, m->fault_log);
             last = head;
         }
+        /* DENG-1198: the lists' CPU resolves (mtl_query.m). */
+        dispatch_group_t resolves = nil;
+        for (u32 i = 0; i < s->cmd_count; ++i) {
+            mtl_cmd *mc = (mtl_cmd *)de__gpu_cmd_payload(s->cmds[i]);
+            if (!mc->resolve_group)
+                continue;
+            dispatch_group_t lg = (dispatch_group_t)CFBridgingRelease(mc->resolve_group);
+            mc->resolve_group = NULL;
+            if (resolves == nil)
+                resolves = dispatch_group_create();
+            dispatch_group_enter(resolves);
+            dispatch_group_notify(lg, dq, ^{
+              dispatch_group_leave(resolves);
+            });
+        }
+        bool cpu_signal = false;
+        if (m->resolve_tail[q]) {
+            dispatch_group_t tail = (dispatch_group_t)CFBridgingRelease(m->resolve_tail[q]);
+            m->resolve_tail[q] = NULL;
+            if (dispatch_group_wait(tail, DISPATCH_TIME_NOW) != 0) {
+                /* Earlier resolves still running: this signal must not overtake them. */
+                cpu_signal = true;
+                if (resolves == nil)
+                    resolves = dispatch_group_create();
+                dispatch_group_enter(resolves);
+                dispatch_group_notify(tail, dq, ^{
+                  dispatch_group_leave(resolves);
+                });
+            }
+        }
+        if (resolves != nil) {
+            cpu_signal = true;
+            m->resolve_tail[q] = (void *)CFBridgingRetain(resolves);
+            /* The submit completes (internal value, user fence) after its resolves. */
+            dispatch_group_enter(group);
+            dispatch_group_notify(resolves, dq, ^{
+              dispatch_group_leave(group);
+            });
+        }
+
         for (u32 i = 0; i < s->cmd_count; ++i) {
             de_gpu_cmd *c = s->cmds[i];
             mtl_cmd *mc = (mtl_cmd *)de__gpu_cmd_payload(c);
@@ -299,9 +356,20 @@ de_result de__mtl_queue_submit(de_gpu_device *d, de_gpu_queue q, const de_gpu_su
         }
         if (last == nil)
             return lost(d, q, group, queue_value, "no command buffer to signal");
-        if (user != nil)
+        if (user != nil && !cpu_signal) {
+            /* DENG-1198: resolves this thread saw finish (resolve_tail) are published too. */
+            DE__MTL_TSAN_RELEASE((__bridge void *)user);
             [last encodeSignalEvent:user value:s->signal_value];
+        }
+        id<MTLSharedEvent> cpu_user = cpu_signal ? user : nil;
+        const u64 user_value = s->signal_value;
         dispatch_group_notify(group, dq, ^{
+          /* DENG-1198: every command buffer and resolve of this submit (and of the ones before
+           * it on the queue, chained) is done. */
+          if (cpu_user != nil && cpu_user.signaledValue < user_value) {
+              DE__MTL_TSAN_RELEASE((__bridge void *)cpu_user);
+              cpu_user.signaledValue = user_value;
+          }
           if (timeline.signaledValue < queue_value)
               timeline.signaledValue = queue_value;
         });
