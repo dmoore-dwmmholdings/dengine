@@ -172,6 +172,8 @@ static void env_open(env *e) {
     cd.auth = e->auth;
     cd.tenancy = e->tc;
     cd.clock = fake_clock;
+    /* The tests count text filter calls, which a worker process (DENG-1043) would not show. */
+    cd.hook_isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS;
     ASSERT_EQ(de_backend_content_create(e->srv, &cd, &e->ct), DE_OK);
     de_backend_content_type_desc avatar = {0};
     avatar.id = "pf.avatar";

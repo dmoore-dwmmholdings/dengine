@@ -581,33 +581,12 @@ static void child_reply(sw_child *c, de_result r, u32 value) {
     child_out(c, SW_EV_REPLY, msg, n, NULL, 0);
 }
 
-#if !defined(_WIN32)
-static void sandbox_child(int keep_fd, u32 max_files) {
-    /* Only the socket and stdio survive: no backend database, listening socket or log sink. */
-    long top = sysconf(_SC_OPEN_MAX);
-    if (top < 0 || top > 65536)
-        top = 65536;
-    for (int fd = 3; fd < (int)top; ++fd)
-        if (fd != keep_fd)
-            (void)close(fd);
-    struct rlimit nocore = {0, 0};
-    (void)setrlimit(RLIMIT_CORE, &nocore); /* a crash leaves no core file with session secrets */
-    struct rlimit files = {max_files, max_files};
-    (void)setrlimit(RLIMIT_NOFILE, &files);
-    static const int crash_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTERM};
-    for (size_t i = 0; i < sizeof crash_signals / sizeof crash_signals[0]; ++i)
-        (void)signal(crash_signals[i], SIG_DFL);
-    (void)signal(SIGPIPE, SIG_DFL);
-#if defined(__linux__)
-    (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
-#endif
-}
-#endif
+/* The child's sandbox (descriptors, core files, signals) is de__proc_sandbox_child(),
+ * shared with the content hook workers (hook_worker.c, DENG-1043). */
 
 static void child_main(const de__sw_desc *d, sw_chan ch) {
 #if !defined(_WIN32)
-    sandbox_child(ch.fd, d->max_files);
+    de__proc_sandbox_child(ch.fd, d->max_files);
 #endif
     sw_child c = {.ch = ch, .now = 0};
     if (d->forward_log)

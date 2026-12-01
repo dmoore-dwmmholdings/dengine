@@ -6,7 +6,7 @@
 # challenges with Monocypher. The rate-limit tests (DENG-940, DBE-R35) use both setups.
 # test_play.c covers lobbies, matchmaking, leaderboards and saves (DENG-952, DBE-R13..R15).
 # test_api.c covers the API conventions (DENG-955, DBE-R27, DBE-R28); its route-table and spec
-# test also runs as backend_api_spec_check (label `check`). test_service.c covers service hosting
+# test also runs as backend_api_spec_check (label `check`). test_service.c test_hook_worker.c covers service hosting
 # (DENG-995, DBE-R46): health, the service loop, and a forked crash-and-restart run (POSIX).
 # test_secrets.c covers the Windows secret-file ACL rules on synthetic ACLs (every host) and real
 # files (Windows), and the OS secret store (DENG-1074, DENG-1054, DBE-R31). Its Keychain round
@@ -24,7 +24,7 @@ if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
-                test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c
+                test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c test_hook_worker.c
                 test_secrets.c test_session_pool.c test_session_pool_pipeline.c test_session_worker.c
                 test_matches.c
                 logging_plugin.c
