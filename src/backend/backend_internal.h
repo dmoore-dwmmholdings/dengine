@@ -548,8 +548,9 @@ typedef struct de__sw_events {
     de_result (*send)(void *user, u64 conn, const void *data, u32 size);
     void (*disconnect)(void *user, u64 conn);
     void (*report)(void *user, const de_session_report *report);
-    /* Optional. A worker log record, or the count of dropped ones (rate limit). Runs at once, in
-     * the order of the child's events. Needs de__sw_desc.forward_log. */
+    /* Optional. A worker log record, or the count of dropped ones (rate limit). Runs at once (with
+     * de__sw_desc.pipeline: at the sync, with the reports), in the order of the child's events.
+     * Needs de__sw_desc.forward_log. */
     void (*log)(void *user, const de__sw_log *rec);
     void *user;
 } de__sw_events;
@@ -568,6 +569,12 @@ typedef struct de__sw_desc {
     bool forward_clock;  /* log timestamps from each call's `now` instead of the system clock */
     u32 timeout_ms;      /* 0 = 10000 */
     u32 max_files;       /* the child's open-file cap */
+    /* DENG-1102: de__sw_message, de__sw_disconnect and de__sw_update only write the request and
+     * return DE_OK; de__sw_sync (or the next create, admit, close or stop) takes the replies, in
+     * order. Their events then come back at that sync: sends and disconnects when they are read
+     * (also while a write waits for socket space), reports and log records at the sync, in the
+     * child's order. */
+    bool pipeline;
 } de__sw_desc;
 
 de_result de__sw_start(const de__sw_desc *desc, const de__sw_events *ev, de__sw **out);
@@ -581,6 +588,11 @@ de_result de__sw_message(de__sw *w, u64 conn, const void *data, u32 size, i64 no
 de_result de__sw_disconnect(de__sw *w, u64 conn, i64 now);
 de_result de__sw_close(de__sw *w, u32 session_id, i64 now);
 de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now);
+/* Waits for the replies to every request written without waiting (pipeline) and runs their
+ * events. DE_OK when none are outstanding; DE_ERR_IO when the child died or one reply was later
+ * than timeout_ms after its request was written or the previous frame arrived. */
+de_result de__sw_sync(de__sw *w);
+u32 de__sw_inflight(const de__sw *w); /* requests written, replies not yet read */
 bool de__sw_alive(const de__sw *w);
 u32 de__sw_log_rejected(const de__sw *w); /* malformed LOG frames received */
 int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 */

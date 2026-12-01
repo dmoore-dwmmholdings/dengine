@@ -166,6 +166,13 @@ struct de__sw {
     u8 *pend; /* reports and failed-send connections, handled after the reply */
     u32 pend_size;
     u32 pend_cap;
+    /* Pipeline (DENG-1102): when each outstanding request was written, oldest first. */
+    bool pipeline;
+    i64 *ring;
+    u32 ring_cap;
+    u32 ring_head;
+    u32 ring_count;
+    i64 progress; /* mono_ms() when the last frame arrived */
 };
 
 /* ---------- shared I/O ---------- */
@@ -622,6 +629,7 @@ static void sw_kill(de__sw *w) {
         (void)close(w->fd);
         w->fd = -1;
     }
+    w->ring_head = w->ring_count = 0; /* no reply is coming any more */
     if (w->pid > 0) {
         /* Our own child: it may already be dead (crash) or hung. */
         int st = 0;
@@ -637,6 +645,8 @@ static void sw_kill(de__sw *w) {
         w->pid = 0;
     }
 }
+
+static void forward_log(de__sw *w, const u8 *p, u32 size);
 
 static bool pend_push(de__sw *w, u32 type, const void *data, u32 size) {
     if (!grow_buf(w->alloc, &w->pend, &w->pend_cap, w->pend_size + 8u + size))
@@ -664,25 +674,33 @@ static void on_event(de__sw *w, u32 type, const u8 *p, u32 size) {
     } else if (type == SW_EV_REPORT && size >= sizeof(sw_report_wire)) {
         (void)pend_push(w, SW_EV_REPORT, p, size);
     } else if (type == SW_EV_LOG && w->ev.log) {
-        de__sw_log l;
-        if (!de__sw_log_parse(p, size, &l)) {
-            ++w->log_rejected;
-            sat_add(&w->log_lost, 1);
-            return;
-        }
-        /* The child's own drop count always counts; its record only if the supervisor's rate
-         * limit allows it. */
-        sat_add(&w->log_lost, l.dropped);
-        if (l.message_len == 0)
-            return;
-        if (!bucket_take(&w->log_bucket, mono_ms(), SW_LOG_PARENT_BURST, SW_LOG_PARENT_REFILL_MS)) {
-            sat_add(&w->log_lost, 1);
-            return;
-        }
-        l.dropped = w->log_lost;
-        w->log_lost = 0;
-        w->ev.log(w->ev.user, &l);
+        /* Pipelined, log records wait for the sync with the reports: their order across workers
+         * is then the sync order, not the order the frames happened to arrive in. */
+        if (!w->pipeline || !pend_push(w, SW_EV_LOG, p, size))
+            forward_log(w, p, size);
     }
+}
+
+/* A LOG frame: parsed, rate limited, then handed to ev.log. */
+static void forward_log(de__sw *w, const u8 *p, u32 size) {
+    de__sw_log l;
+    if (!de__sw_log_parse(p, size, &l)) {
+        ++w->log_rejected;
+        sat_add(&w->log_lost, 1);
+        return;
+    }
+    /* The child's own drop count always counts; its record only if the supervisor's rate
+     * limit allows it. */
+    sat_add(&w->log_lost, l.dropped);
+    if (l.message_len == 0)
+        return;
+    if (!bucket_take(&w->log_bucket, mono_ms(), SW_LOG_PARENT_BURST, SW_LOG_PARENT_REFILL_MS)) {
+        sat_add(&w->log_lost, 1);
+        return;
+    }
+    l.dropped = w->log_lost;
+    w->log_lost = 0;
+    w->ev.log(w->ev.user, &l);
 }
 
 /* Reports drops that no record carried. */
@@ -733,6 +751,8 @@ static void run_pending(de__sw *w) {
                     .commitment = (rw.flags & 4u) ? rw.commitment : NULL,
                     .final_state_hash = (rw.flags & 8u) ? rw.hash : NULL};
                 w->ev.report(w->ev.user, &rep);
+            } else if (type == SW_EV_LOG) {
+                forward_log(w, p, n);
             }
         }
         if (list) {
@@ -746,6 +766,144 @@ static void run_pending(de__sw *w) {
     }
 }
 
+/* ---------- pipelined requests (DENG-1102) ---------- */
+
+static bool ring_reserve(de__sw *w) {
+    if (w->ring_count < w->ring_cap)
+        return true;
+    const u32 cap = w->ring_cap ? w->ring_cap * 2u : 64u;
+    i64 *r = (i64 *)DE_ALLOC(w->alloc, sizeof(i64) * cap, 8, DE_MEM_NET);
+    if (!r)
+        return false;
+    for (u32 i = 0; i < w->ring_count; ++i)
+        r[i] = w->ring[(w->ring_head + i) % w->ring_cap];
+    if (w->ring)
+        DE_FREE(w->alloc, w->ring, sizeof(i64) * w->ring_cap);
+    w->ring = r;
+    w->ring_cap = cap;
+    w->ring_head = 0;
+    return true;
+}
+
+/* Reads one frame into w->buf. The child works on a request from when it was written or the
+ * frame before arrived, whichever is later: the deadline counts from there. Once a frame's head is
+ * in, the rest gets its own timeout. */
+static bool sw_read_frame(de__sw *w, i64 since, sw_head *h) {
+    const i64 base = since > w->progress ? since : w->progress;
+    if (!read_all(w->fd, h, sizeof *h, base + (i64)w->timeout_ms) || h->size > SW_PAYLOAD_MAX ||
+        !grow_buf(w->alloc, &w->buf, &w->buf_cap, h->size + 1u))
+        return false;
+    w->progress = mono_ms();
+    if (h->size && !read_all(w->fd, w->buf, h->size, w->progress + (i64)w->timeout_ms))
+        return false;
+    w->progress = mono_ms();
+    return true;
+}
+
+/* A frame that arrived while requests are outstanding: an event, or the oldest one's reply. A
+ * failed reply is dropped, as the synchronous callers of these requests drop it. */
+static bool sw_take(de__sw *w, const sw_head *h) {
+    if (h->type != SW_EV_REPLY) {
+        on_event(w, h->type, w->buf, h->size);
+        return true;
+    }
+    if (h->size < 8 || !w->ring_count)
+        return false;
+    w->ring_head = (w->ring_head + 1u) % w->ring_cap;
+    --w->ring_count;
+    return true;
+}
+
+/* Takes frames until every outstanding request has its reply. The caller holds `busy`. */
+static bool sw_drain(de__sw *w) {
+    while (w->ring_count) {
+        sw_head h;
+        if (w->dead || !sw_read_frame(w, w->ring[w->ring_head], &h) || !sw_take(w, &h))
+            return false;
+    }
+    return true;
+}
+
+/* Writes all of `data`. While the socket is full, takes the frames the child wrote meanwhile, so
+ * neither end waits on the other with a full socket. */
+static bool sw_write_pump(de__sw *w, const void *data, size_t n) {
+    const u8 *p = (const u8 *)data;
+    i64 deadline = mono_ms() + (i64)w->timeout_ms;
+    while (n) {
+        const ssize_t r = sw_send_raw(w->fd, p, n);
+        if (r > 0) {
+            p += r;
+            n -= (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) ||
+            !wait_fd(w->fd, POLLIN | POLLOUT, deadline))
+            return false;
+        struct pollfd pf = {.fd = w->fd, .events = POLLIN};
+        if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
+            sw_head h;
+            if (!sw_read_frame(w, mono_ms(), &h) || !sw_take(w, &h))
+                return false;
+            deadline = mono_ms() + (i64)w->timeout_ms;
+        }
+    }
+    return true;
+}
+
+/* Writes a request without waiting for its reply (de__sw_desc.pipeline). */
+static de_result sw_post(de__sw *w, u32 type, i64 now, const void *a, u32 a_size, const void *b,
+                         u32 b_size) {
+    if (w->dead)
+        return DE_FAIL(DE_ERR_IO, "worker process is gone");
+    if (w->busy)
+        return DE_FAIL(DE_ERR_BUSY, "worker call from inside a worker event");
+    if (!ring_reserve(w))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "worker pipeline");
+    w->busy = true;
+    const sw_head h = {.size = a_size + b_size, .type = type, .now = now};
+    const bool ok = sw_write_pump(w, &h, sizeof h) && (!a_size || sw_write_pump(w, a, a_size)) &&
+                    (!b_size || sw_write_pump(w, b, b_size));
+    w->busy = false;
+    if (!ok) {
+        sw_kill(w);
+        /* What the child reported before it died still counts, before the pool reaps it. */
+        flush_log_lost(w);
+        run_pending(w);
+        return DE_FAIL(DE_ERR_IO, "worker process died or did not answer");
+    }
+    w->ring[(w->ring_head + w->ring_count) % w->ring_cap] = mono_ms();
+    ++w->ring_count;
+    return DE_OK;
+}
+
+de_result de__sw_sync(de__sw *w) {
+    if (!w)
+        return DE_OK;
+    if (w->busy)
+        return DE_FAIL(DE_ERR_BUSY, "worker sync from inside a worker event");
+    de_result r = DE_OK;
+    do {
+        if (w->ring_count && !w->dead) {
+            w->busy = true;
+            const bool ok = sw_drain(w);
+            w->busy = false;
+            if (!ok) {
+                sw_kill(w);
+                r = DE_FAIL(DE_ERR_IO, "worker process died or did not answer");
+            }
+        }
+        run_pending(w); /* may write more requests: a failed send's disconnect */
+        flush_log_lost(w);
+    } while (w->ring_count && !w->dead);
+    return r;
+}
+
+u32 de__sw_inflight(const de__sw *w) {
+    return w ? w->ring_count : 0u;
+}
+
 /* One request: write it, take events until the reply. DE_ERR_IO when the worker died or did not
  * answer in time (it is killed then). */
 static de_result sw_call(de__sw *w, u32 type, i64 now, const void *a, u32 a_size, const void *b,
@@ -755,9 +913,10 @@ static de_result sw_call(de__sw *w, u32 type, i64 now, const void *a, u32 a_size
     if (w->busy)
         return DE_FAIL(DE_ERR_BUSY, "worker call from inside a worker event");
     w->busy = true;
+    bool ok = sw_drain(w); /* pipelined requests first: the child answers in order */
     const i64 deadline = mono_ms() + (i64)w->timeout_ms;
     de_result result = DE_OK;
-    bool ok = write_frame(w->fd, type, now, a, a_size, b, b_size, deadline);
+    ok = ok && write_frame(w->fd, type, now, a, a_size, b, b_size, deadline);
     while (ok) {
         sw_head h;
         if (!read_all(w->fd, &h, sizeof h, deadline) || h.size > SW_PAYLOAD_MAX ||
@@ -806,6 +965,7 @@ de_result de__sw_start(const de__sw_desc *d, const de__sw_events *ev, de__sw **o
     w->alloc = a;
     w->ev = *ev;
     w->timeout_ms = d->timeout_ms ? d->timeout_ms : SW_TIMEOUT_DEFAULT_MS;
+    w->pipeline = d->pipeline;
     w->fd = -1;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -895,10 +1055,14 @@ de_result de__sw_admit(de__sw *w, u32 session_id, u32 seat, u64 conn, i64 now) {
 de_result de__sw_message(de__sw *w, u64 conn, const void *data, u32 size, i64 now) {
     if (size > SW_PAYLOAD_MAX - 8u)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "message too large");
+    if (w->pipeline)
+        return sw_post(w, SW_MESSAGE, now, &conn, 8, data, size);
     return sw_call(w, SW_MESSAGE, now, &conn, 8, data, size, NULL);
 }
 
 de_result de__sw_disconnect(de__sw *w, u64 conn, i64 now) {
+    if (w->pipeline)
+        return sw_post(w, SW_DISCONNECT, now, &conn, 8, NULL, 0);
     return sw_call(w, SW_DISCONNECT, now, &conn, 8, NULL, 0, NULL);
 }
 
@@ -907,6 +1071,8 @@ de_result de__sw_close(de__sw *w, u32 session_id, i64 now) {
 }
 
 de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now) {
+    if (w->pipeline)
+        return sw_post(w, SW_UPDATE, now, &dt_ms, 4, NULL, 0);
     return sw_call(w, SW_UPDATE, now, &dt_ms, 4, NULL, 0, NULL);
 }
 
@@ -929,6 +1095,8 @@ int de__sw_exit_code(const de__sw *w) {
 void de__sw_stop(de__sw *w) {
     if (!w)
         return;
+    if (!w->dead && !w->busy)
+        (void)de__sw_sync(w); /* pipelined requests and their events first */
     if (!w->dead && !w->busy) {
         const i64 deadline = mono_ms() + SW_QUIT_WAIT_MS;
         if (write_frame(w->fd, SW_QUIT, 0, NULL, 0, NULL, 0, deadline)) {
@@ -961,6 +1129,8 @@ void de__sw_free(de__sw *w) {
         DE_FREE(w->alloc, w->buf, w->buf_cap);
     if (w->pend)
         DE_FREE(w->alloc, w->pend, w->pend_cap);
+    if (w->ring)
+        DE_FREE(w->alloc, w->ring, sizeof(i64) * w->ring_cap);
     DE_FREE(w->alloc, w, sizeof *w);
 }
 
@@ -1016,6 +1186,14 @@ de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now) {
     (void)dt_ms;
     (void)now;
     return DE_ERR_UNSUPPORTED;
+}
+de_result de__sw_sync(de__sw *w) {
+    (void)w;
+    return DE_OK;
+}
+u32 de__sw_inflight(const de__sw *w) {
+    (void)w;
+    return 0;
 }
 bool de__sw_alive(const de__sw *w) {
     (void)w;

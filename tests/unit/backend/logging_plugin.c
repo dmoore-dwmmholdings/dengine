@@ -7,6 +7,8 @@
  *   LOGGING_PLUGIN_ONE   one line: "hello from the worker child"
  *   LOGGING_PLUGIN_BIG   one line of 900 'x' after "big:"
  *   LOGGING_PLUGIN_FLOOD LOGGING_PLUGIN_FLOOD_COUNT lines "flood N" as fast as possible
+ *   LOGGING_PLUGIN_HANG  never returns (POSIX: sleeps forever): a hung plug-in, which the pool
+ *                        must kill after de_session_pool_desc.worker_timeout_ms (DENG-1102)
  */
 #include <dengine/de_base.h>
 #include <dengine/de_session.h>
@@ -15,6 +17,11 @@
 #define LOGGING_PLUGIN_BIG         0xF2u
 #define LOGGING_PLUGIN_FLOOD       0xF3u
 #define LOGGING_PLUGIN_FLOOD_COUNT 5000u
+#define LOGGING_PLUGIN_HANG        0xF4u
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 const de_session_plugin_api *count21_plugin_entry(void);
 const de_session_plugin_api *logging_plugin_entry(void);
@@ -34,6 +41,11 @@ static void logging_apply(void *state, u32 seat, const void *action, u32 size,
         } else if (k == LOGGING_PLUGIN_FLOOD) {
             for (u32 i = 0; i < LOGGING_PLUGIN_FLOOD_COUNT; ++i)
                 DE_INFO(DE_LOG_CAT_GENERAL, "flood %u", (unsigned)i);
+        } else if (k == LOGGING_PLUGIN_HANG) {
+#if !defined(_WIN32)
+            for (;;) /* only ever inside a worker process, which the pool kills */
+                (void)sleep(1);
+#endif
         }
     }
     count21_plugin_entry()->apply(state, seat, action, size, out);

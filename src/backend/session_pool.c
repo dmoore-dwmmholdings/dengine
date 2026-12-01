@@ -451,6 +451,13 @@ static void w_update(sp_worker *w, u32 dt_ms) {
         (void)w_check(w, de__sw_update(w->proc, dt_ms, pool_now(w->pool)));
 }
 
+/* Pipeline (DENG-1102): takes the replies and events of the requests written to worker process
+ * `w` without waiting. */
+static void w_sync(sp_worker *w) {
+    if (w->proc)
+        (void)w_check(w, de__sw_sync(w->proc));
+}
+
 /* Sessions the pool placed on worker k. */
 static u32 w_count(const sp_tenant *t, u32 k) {
     u32 n = 0;
@@ -813,6 +820,7 @@ static de_result start_worker(de_session_pool *p, sp_tenant *t, u32 k) {
             .forward_log = true,
             .forward_clock = p->desc.clock != NULL,
             .timeout_ms = p->desc.worker_timeout_ms,
+            .pipeline = p->desc.pipeline,
             /* a log file per session, plus stdio and the socket */
             .max_files = t->sessions_per_worker + 32u,
         };
@@ -1021,10 +1029,23 @@ de_result de_session_pool_endpoint(de_session_pool *p, const char *tenant,
 void de_session_pool_update(de_session_pool *p, u32 dt_ms) {
     if (!p)
         return;
+    /* Pipeline (DENG-1102): every worker process gets its update first and they run in parallel;
+     * then the pool takes their replies in tenant and worker order, so results, forwarded log
+     * records and client bytes come in the same order every run. */
+    const bool pipe = p->desc.pipeline;
+    if (pipe)
+        for (u32 i = 0; i < p->tenant_count; ++i)
+            for (u32 k = 0; k < p->tenants[i]->worker_count; ++k)
+                if (p->tenants[i]->workers[k].proc)
+                    w_update(&p->tenants[i]->workers[k], dt_ms);
     for (u32 i = 0; i < p->tenant_count; ++i) {
         sp_tenant *t = p->tenants[i];
-        for (u32 k = 0; k < t->worker_count; ++k)
-            w_update(&t->workers[k], dt_ms);
+        for (u32 k = 0; k < t->worker_count; ++k) {
+            if (pipe && t->workers[k].proc)
+                w_sync(&t->workers[k]);
+            else
+                w_update(&t->workers[k], dt_ms);
+        }
         /* Backwards: a close reports, which swap-removes only the match being closed. */
         for (u32 j = t->match_count; j-- > 0;) {
             if (j >= t->match_count)
