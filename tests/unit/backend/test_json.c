@@ -147,7 +147,7 @@ static const char *capped(const char *text, const de__json_limits *lim) {
 }
 
 TEST(backend_json, string_cap_boundary) {
-    const de__json_limits lim = {4, 0, 0, true};
+    const de__json_limits lim = {4, 0, 0, true, 0};
     EXPECT_STREQ(capped("\"abcd\"", &lim), "ok");
     EXPECT_STREQ(capped("\"abcde\"", &lim), "string_too_long");
     EXPECT_STREQ(capped("\"\"", &lim), "ok");
@@ -169,7 +169,7 @@ TEST(backend_json, string_cap_boundary) {
 }
 
 TEST(backend_json, string_cap_error_offset) {
-    const de__json_limits lim = {4, 0, 0, true};
+    const de__json_limits lim = {4, 0, 0, true, 0};
     de__barena a;
     de__barena_init(&a, de_heap_allocator(), 0, de__backend_tag());
     de_backend_json *root = NULL;
@@ -182,7 +182,7 @@ TEST(backend_json, string_cap_error_offset) {
 }
 
 TEST(backend_json, array_cap_boundary) {
-    const de__json_limits lim = {0, 3, 0, true};
+    const de__json_limits lim = {0, 3, 0, true, 0};
     EXPECT_STREQ(capped("[1,2,3]", &lim), "ok");
     EXPECT_STREQ(capped("[1,2,3,4]", &lim), "too_many_elements");
     EXPECT_STREQ(capped("[]", &lim), "ok");
@@ -194,7 +194,7 @@ TEST(backend_json, array_cap_boundary) {
 }
 
 TEST(backend_json, member_cap_boundary) {
-    const de__json_limits lim = {0, 0, 2, true};
+    const de__json_limits lim = {0, 0, 2, true, 0};
     EXPECT_STREQ(capped("{\"a\":1,\"b\":2}", &lim), "ok");
     EXPECT_STREQ(capped("{\"a\":1,\"b\":2,\"c\":3}", &lim), "too_many_members");
     EXPECT_STREQ(capped("{}", &lim), "ok");
@@ -203,14 +203,78 @@ TEST(backend_json, member_cap_boundary) {
     EXPECT_STREQ(capped("[1,2,3,4,5]", &lim), "ok");
 }
 
+/* The whole-document value cap (DENG-1149): the root, every element and every member value
+ * count; keys do not. At the boundary and one over. */
+TEST(backend_json, values_cap_boundary) {
+    const de__json_limits lim = {0, 0, 0, true, 4};
+    EXPECT_STREQ(capped("[1,2,3]", &lim), "ok");             /* 4 */
+    EXPECT_STREQ(capped("[1,2,3,4]", &lim), "too_many_values"); /* 5 */
+    EXPECT_STREQ(capped("1", &lim), "ok");
+    EXPECT_STREQ(capped("{\"a\":1,\"b\":2,\"c\":3}", &lim), "ok");
+    EXPECT_STREQ(capped("{\"a\":1,\"b\":2,\"c\":3,\"d\":4}", &lim), "too_many_values");
+    /* Nested containers each count, and the total spans them. */
+    EXPECT_STREQ(capped("[[],[1]]", &lim), "ok");
+    EXPECT_STREQ(capped("[[1],[1]]", &lim), "too_many_values");
+    EXPECT_STREQ(capped("{\"a\":{\"b\":{\"c\":0}}}", &lim), "ok");
+    EXPECT_STREQ(capped("{\"a\":{\"b\":{\"c\":[0]}}}", &lim), "too_many_values");
+    const de__json_limits one = {0, 0, 0, true, 1};
+    EXPECT_STREQ(capped("[]", &one), "ok");
+    EXPECT_STREQ(capped("[0]", &one), "too_many_values");
+    /* The error offset points at the value that would be one too many. */
+    de__barena a;
+    de__barena_init(&a, de_heap_allocator(), 0, de__backend_tag());
+    de_backend_json_error e = {0, NULL};
+    de_backend_json *root = NULL;
+    EXPECT_EQ(de__json_parse_capped(&a, DE_STR("[1,2,3, 4]"), 32, &lim, &root, &e), DE_ERR_PARSE);
+    EXPECT_STREQ(e.reason, "too_many_values");
+    EXPECT_EQ(e.offset, (size_t)8);
+    de__barena_reset(&a);
+}
+
+/* The default value cap of de__json_parse: DE_BACKEND_JSON_VALUES_DEFAULT values, then one more. */
+TEST(backend_json, default_values_cap) {
+    const u32 vn = DE_BACKEND_JSON_VALUES_DEFAULT;
+    /* Arrays of at most DE_BACKEND_JSON_ARRAY_DEFAULT - 1 zeros inside one outer array. */
+    const u32 per = DE_BACKEND_JSON_ARRAY_DEFAULT - 1;
+    const size_t cap = (size_t)vn * 2 + 64;
+    char *t = malloc(cap);
+    ASSERT_TRUE(t != NULL);
+    for (int over = 0; over < 2; ++over) {
+        const u32 leaves_total = vn + (u32)over; /* root + inner arrays + zeros */
+        u32 inner = 0;
+        while (1 + inner + (u32)((size_t)inner * per) < leaves_total)
+            inner++;
+        u32 zeros = leaves_total - 1 - inner;
+        size_t n = 0;
+        t[n++] = '[';
+        for (u32 i = 0; i < inner; ++i) {
+            if (i)
+                t[n++] = ',';
+            t[n++] = '[';
+            const u32 k = zeros < per ? zeros : per;
+            for (u32 j = 0; j < k; ++j) {
+                if (j)
+                    t[n++] = ',';
+                t[n++] = '0';
+            }
+            zeros -= k;
+            t[n++] = ']';
+        }
+        t[n++] = ']';
+        ASSERT_TRUE(n <= cap);
+        EXPECT_STREQ(capped_n(t, n, NULL), over ? "too_many_values" : "ok");
+    }
+    free(t);
+}
+
 /* "\u0000" is refused in strings and keys of untrusted input; the trusted parse keeps it. */
 TEST(backend_json, nul_escape) {
-    const de__json_limits strict = {0, 0, 0, true};
+    const de__json_limits strict = {0, 0, 0, true, 0};
     EXPECT_STREQ(capped("\"a\\u0000b\"", &strict), "nul_in_string");
     EXPECT_STREQ(capped("{\"k\\u0000\":1}", &strict), "nul_in_string");
     EXPECT_STREQ(capped("\"\\u0001\"", &strict), "ok");
     EXPECT_STREQ(capped("\"a\\u0000b\"", NULL), "nul_in_string"); /* the defaults refuse it */
-    const de__json_limits none = {0, 0, 0, false};
+    const de__json_limits none = {0, 0, 0, false, 0};
     EXPECT_STREQ(capped("\"a\\u0000b\"", &none), "ok");
     de_backend_json_doc *doc = NULL;
     ASSERT_EQ(de_backend_json_parse(NULL, DE_STR("\"a\\u0000b\""), 0, &doc, NULL), DE_OK);

@@ -772,6 +772,63 @@ TEST(backend_tenancy, config_update_and_rate_limits) {
     env_close(&e);
 }
 
+/* DBE-R30 (DENG-1149): "json_limits" sets a tenant's downward-only JSON caps; bad values are
+ * config errors; leaving the key out clears them. */
+static bool tenant_caps(de_backend_server *srv, const char *id, de_backend_json_caps *out) {
+    for (u32 i = 0; i < de_backend_server_tenant_count(srv); ++i) {
+        de_backend_tenant_info info;
+        if (de_backend_server_tenant_info(srv, i, &info) == DE_OK && strcmp(info.id, id) == 0) {
+            *out = info.json;
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(backend_tenancy, config_json_limits) {
+    env e;
+    env_open(&e);
+    const char *cfg = "{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                      "\"game\":{\"motd\":\"v2\"},\"json_limits\":{\"max_depth\":8,"
+                      "\"max_values\":4294967295,\"max_members\":16}}";
+    ASSERT_TRUE(at_request(e.srv, "PUT", "/v1/_admin/tenants/alpha", e.op_token, cfg, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    de_backend_json_caps c;
+    ASSERT_TRUE(tenant_caps(e.srv, "alpha", &c));
+    EXPECT_EQ(c.max_depth, 8u);
+    EXPECT_EQ(c.max_values, 0xffffffffu); /* kept as given; clamped per request */
+    EXPECT_EQ(c.max_members, 16u);
+    EXPECT_EQ(c.max_string_bytes, 0u);
+    EXPECT_EQ(c.max_array_len, 0u);
+    const char *bad = "{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                      "\"game\":{\"motd\":\"v3\"},\"json_limits\":{\"max_depth\":257,"
+                      "\"max_values\":0,\"max_array_len\":\"9\",\"colour\":1}}";
+    ASSERT_TRUE(at_request(e.srv, "PUT", "/v1/_admin/tenants/alpha", e.op_token, bad, &e.r));
+    EXPECT_EQ(e.r.status, 422);
+    const char *paths[] = {"json_limits.max_depth", "json_limits.max_values",
+                           "json_limits.max_array_len", "json_limits.colour"};
+    for (u32 i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        char pat[64];
+        snprintf(pat, sizeof pat, "\"path\":\"%s\"", paths[i]);
+        EXPECT_TRUE(strstr(e.r.body, pat) != NULL);
+    }
+    const char *notobj = "{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                         "\"game\":{\"motd\":\"v3\"},\"json_limits\":5}";
+    ASSERT_TRUE(at_request(e.srv, "PUT", "/v1/_admin/tenants/alpha", e.op_token, notobj, &e.r));
+    EXPECT_EQ(e.r.status, 422);
+    EXPECT_TRUE(strstr(e.r.body, "\"path\":\"json_limits\"") != NULL);
+    ASSERT_TRUE(tenant_caps(e.srv, "alpha", &c));
+    EXPECT_EQ(c.max_depth, 8u); /* refused configs change nothing */
+    const char *plain = "{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                        "\"game\":{\"motd\":\"v4\"}}";
+    ASSERT_TRUE(at_request(e.srv, "PUT", "/v1/_admin/tenants/alpha", e.op_token, plain, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    ASSERT_TRUE(tenant_caps(e.srv, "alpha", &c));
+    EXPECT_EQ(c.max_depth, 0u);
+    EXPECT_EQ(c.max_values, 0u);
+    env_close(&e);
+}
+
 TEST(backend_tenancy, invalid_config_refused_whole) {
     env e;
     env_open(&e);

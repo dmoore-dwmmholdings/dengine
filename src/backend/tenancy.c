@@ -13,6 +13,7 @@
  * credentials are deployment-wide (DBE-R40) and stay. */
 #include "backend_internal.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -357,6 +358,62 @@ static u32 provider_bit(de_str s) {
     return 0;
 }
 
+/* "json_limits" (DENG-1149, DBE-R30): the tenant's downward-only JSON caps. Each key is optional;
+ * a value above the server's limit is accepted and clamped per request, so it never raises one. */
+typedef struct json_cap_key {
+    const char *key;
+    i64 hi;
+    size_t off;
+} json_cap_key;
+
+static const json_cap_key k_json_caps[] = {
+    {"max_depth", DE_BACKEND_JSON_DEPTH_MAX, offsetof(de_backend_json_caps, max_depth)},
+    {"max_string_bytes", 0xffffffffll, offsetof(de_backend_json_caps, max_string_bytes)},
+    {"max_array_len", 0xffffffffll, offsetof(de_backend_json_caps, max_array_len)},
+    {"max_members", 0xffffffffll, offsetof(de_backend_json_caps, max_members)},
+    {"max_values", 0xffffffffll, offsetof(de_backend_json_caps, max_values)},
+};
+#define JSON_CAP_KEYS (sizeof k_json_caps / sizeof k_json_caps[0])
+
+static void validate_json_limits(const de_backend_json *jl, de_backend_config_errors *errs) {
+    if (!is_object(jl)) {
+        de_backend_config_error(errs, "json_limits", "must be an object");
+        return;
+    }
+    const u32 n = de_backend_json_count(jl);
+    for (u32 i = 0; i < n; ++i) {
+        const de_str k = de_backend_json_key_at(jl, i);
+        const json_cap_key *ck = NULL;
+        for (size_t c = 0; c < JSON_CAP_KEYS; ++c) {
+            if (de_str_eq(k, de_str_from_cstr(k_json_caps[c].key)))
+                ck = &k_json_caps[c];
+        }
+        char path[64];
+        (void)snprintf(path, sizeof path, "json_limits.%.*s", (int)(k.len < 40 ? k.len : 40),
+                       k.ptr ? k.ptr : "");
+        if (!ck) {
+            de_backend_config_error(errs, path, "unknown key");
+        } else if (!is_int(de_backend_json_at(jl, i), 1, ck->hi, NULL)) {
+            de_backend_config_error(errs, path,
+                                    ck->hi == DE_BACKEND_JSON_DEPTH_MAX
+                                        ? "must be an integer of 1 to 256"
+                                        : "must be an integer of 1 to 4294967295");
+        }
+    }
+}
+
+/* Reads a validated "json_limits" (NULL = none: every field 0, the server's limits). */
+static de_backend_json_caps read_json_limits(const de_backend_json *jl) {
+    de_backend_json_caps c;
+    memset(&c, 0, sizeof c);
+    for (size_t i = 0; jl && i < JSON_CAP_KEYS; ++i) {
+        i64 v = 0;
+        if (is_int(de_backend_json_get(jl, k_json_caps[i].key), 1, k_json_caps[i].hi, &v))
+            *(u32 *)(void *)((char *)&c + k_json_caps[i].off) = (u32)v;
+    }
+    return c;
+}
+
 static void validate_auth(const de_backend_json *a, bool dev_env, de_backend_config_errors *errs) {
     if (!is_object(a)) {
         de_backend_config_error(errs, "auth", "must be an object");
@@ -479,6 +536,9 @@ static void validate(de_backend_tenancy *tc, const de_backend_json *root, const 
     const de_backend_json *auth = de_backend_json_get(root, "auth");
     if (auth)
         validate_auth(auth, dev_env, errs);
+    const de_backend_json *jl = de_backend_json_get(root, "json_limits");
+    if (jl)
+        validate_json_limits(jl, errs);
     const de_backend_json *rl = de_backend_json_get(root, "rate_limits");
     if (rl) {
         if (!tc->rl) {
@@ -504,7 +564,7 @@ static void validate(de_backend_tenancy *tc, const de_backend_json *root, const 
         const de_str k = de_backend_json_key_at(root, i);
         if (de_str_eq(k, DE_STR("id")) || de_str_eq(k, DE_STR("version")) ||
             de_str_eq(k, DE_STR("max_body_bytes")) || de_str_eq(k, DE_STR("auth")) ||
-            de_str_eq(k, DE_STR("rate_limits")) ||
+            de_str_eq(k, DE_STR("rate_limits")) || de_str_eq(k, DE_STR("json_limits")) ||
             de_str_eq(k, DE_STR("environment")))
             continue;
         const section *s = find_section(tc, k);
@@ -570,7 +630,8 @@ static de_result apply_valid(de_backend_tenancy *tc, const de_backend_json *root
     (void)is_int(de_backend_json_get(root, "max_body_bytes"), 1, MAX_BODY_LIMIT, &mb);
     de_backend_tenant_info info;
     const bool exists = server_tenant(tc, id, &info);
-    de_backend_tenant_desc td = {id, (u32)mb, exists ? info.user : NULL};
+    de_backend_tenant_desc td = {id, (u32)mb, exists ? info.user : NULL,
+                                 read_json_limits(de_backend_json_get(root, "json_limits"))};
     DE_TRY(exists ? de_backend_server_update_tenant(tc->srv, &td)
                   : de_backend_server_add_tenant(tc->srv, &td));
     if (created)
@@ -920,7 +981,7 @@ de_result de_backend_tenancy_add_section(de_backend_tenancy *tc,
     const de_str k = de_str_from_cstr(d->key);
     if (de_str_eq(k, DE_STR("id")) || de_str_eq(k, DE_STR("version")) ||
         de_str_eq(k, DE_STR("max_body_bytes")) || de_str_eq(k, DE_STR("auth")) ||
-        de_str_eq(k, DE_STR("rate_limits")) ||
+        de_str_eq(k, DE_STR("rate_limits")) || de_str_eq(k, DE_STR("json_limits")) ||
             de_str_eq(k, DE_STR("environment")))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenancy_add_section: '%s' is built in",
                        d->key);

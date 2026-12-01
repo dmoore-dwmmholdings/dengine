@@ -29,12 +29,15 @@ typedef void *(*de__json_push_fn)(void *user, size_t size, size_t align);
  *   max_string   decoded bytes of one string or key; over it: reason "string_too_long"
  *   max_array    elements of one array; over it: reason "too_many_elements"
  *   max_members  members of one object; over it: reason "too_many_members"
- *   reject_nul   refuse "\u0000" in strings and keys: reason "nul_in_string" */
+ *   reject_nul   refuse "\u0000" in strings and keys: reason "nul_in_string"
+ *   max_values   values in the whole document, the root included (every element and member
+ *                value; keys are not values); over it: reason "too_many_values" (DENG-1149) */
 typedef struct de__json_limits {
     size_t max_string;
     u32 max_array;
     u32 max_members;
     bool reject_nul;
+    u32 max_values;
 } de__json_limits;
 
 /* Parses `text` (no input-size check: the caller applies it) with every allocation from `push`.

@@ -47,6 +47,10 @@ typedef struct de_backend_json_doc de_backend_json_doc;
 #define DE_BACKEND_JSON_STRING_DEFAULT  8388608u
 #define DE_BACKEND_JSON_ARRAY_DEFAULT   65536u
 #define DE_BACKEND_JSON_MEMBERS_DEFAULT 8192u
+/** Default cap on the values in one whole request body, the root included (DENG-1149). A value
+ * costs about 80 bytes of request arena, so this bounds one body's tree to about 20 MiB even when
+ * a tenant raises max_body_bytes to 64 MiB. A 64 KiB body cannot reach it. */
+#define DE_BACKEND_JSON_VALUES_DEFAULT 262144u
 
 /** Where and why a parse failed. `reason` is a static string such as "invalid_escape". */
 typedef struct de_backend_json_error {
@@ -233,7 +237,24 @@ typedef struct de_backend_limits {
                                     reason "too_many_elements" */
     u32 max_json_members;      /**< members of one object [DE_BACKEND_JSON_MEMBERS_DEFAULT];
                                     reason "too_many_members" */
+    u32 max_json_values;       /**< values in the whole body, the root included: every element
+                                    and member value, not keys [DE_BACKEND_JSON_VALUES_DEFAULT];
+                                    reason "too_many_values" (DENG-1149) */
 } de_backend_limits;
+
+/**
+ * One tenant's JSON request-body caps (DENG-1149, DBE-R30: "overridable per tenant only
+ * downward"). A zero field keeps the server's limit. A non-zero field applies only when it is
+ * lower than the server's de_backend_limits value; a higher one is clamped to the server's, so a
+ * tenant can never raise a JSON limit.
+ */
+typedef struct de_backend_json_caps {
+    u32 max_depth;        /**< lowers limits.max_json_depth */
+    u32 max_string_bytes; /**< lowers limits.max_json_string_bytes */
+    u32 max_array_len;    /**< lowers limits.max_json_array_len */
+    u32 max_members;      /**< lowers limits.max_json_members */
+    u32 max_values;       /**< lowers limits.max_json_values */
+} de_backend_json_caps;
 
 /** One structured request log line. Never holds headers, the query string or the body. */
 typedef struct de_backend_log_line {
@@ -346,6 +367,8 @@ typedef struct de_backend_tenant_desc {
     const char *id;     /**< `^[a-z][a-z0-9_-]{1,31}$`, not "account" */
     u32 max_body_bytes; /**< default body limit of this tenant's routes; 0 = the server's */
     void *user;         /**< returned by de_backend_request_tenant_user() */
+    de_backend_json_caps json; /**< downward-only JSON caps of this tenant's requests; zero = the
+                                    server's limits (DENG-1149) */
 } de_backend_tenant_desc;
 
 /**
@@ -366,7 +389,7 @@ typedef enum de_backend_tenant_state {
 } de_backend_tenant_state;
 
 /**
- * Changes a tenant's body limit and user pointer while the server runs (no restart).
+ * Changes a tenant's body limit, JSON caps and user pointer while the server runs (no restart).
  * @return DE_OK, DE_ERR_INVALID_ARGUMENT or DE_ERR_NOT_FOUND.
  */
 DE_API de_result de_backend_server_update_tenant(de_backend_server *srv,
@@ -391,6 +414,7 @@ typedef struct de_backend_tenant_info {
     void *user;
     /** 1-based, grows with each tenant added and is never reused: a stable paging key. */
     u32 order;
+    de_backend_json_caps json; /**< as given (before clamping to the server's limits) */
 } de_backend_tenant_info;
 
 /** The number of tenants (removed ones are not counted). */
@@ -526,7 +550,8 @@ DE_API de_str de_backend_request_body(const de_backend_request *req);
 /** "req_" and 16 hex digits; also sent as X-Request-Id and in error bodies. */
 DE_API const char *de_backend_request_id(const de_backend_request *req);
 /**
- * Parses the body as JSON (the server's depth limit). On failure writes 400 invalid_json (or
+ * Parses the body as JSON under the server's JSON limits, each lowered (never raised) by the
+ * request tenant's de_backend_json_caps (DENG-1149). On failure writes 400 invalid_json (or
  * 415 unsupported_media_type when the Content-Type is not application/json) to `resp` and
  * returns DE_ERR_PARSE; the handler should just return.
  */
@@ -979,7 +1004,12 @@ DE_API de_result de_backend_service_uninstall(const char *name);
  *    "auth": {"providers": ["apple", "steam", "device"], "apple_audiences": ["com.x.cards"],
  *             "steam_app_id": 480, "steam_identity": "cards"},
  *    "rate_limits": {...as de_backend_ratelimit_set_tenant_json...},
+ *    "json_limits": {"max_depth": 16, "max_string_bytes": 65536, "max_array_len": 1024,
+ *                    "max_members": 256, "max_values": 16384},
  *    ...one key per section that a module adds with de_backend_tenancy_add_section}
+ * "json_limits" (every key optional; max_depth 1..256, the others 1..4294967295) lowers the
+ * server's JSON request-body limits for this tenant only: a value above the server's limit is
+ * clamped to it, never raising it (DBE-R30, DENG-1149; see de_backend_json_caps).
  * "environment" is "production" (the default) or "dev". The "dev" sign-in provider is refused
  * unless the environment is "dev" and the deployment runs in dev mode (DBE-R26.AC3).
  *
