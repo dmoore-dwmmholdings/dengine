@@ -513,6 +513,13 @@ if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
     target_include_directories(test_editor_safety PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-1210: the light and decal tools' shape handles (world.shapeHandles, protocol 1.38).
+if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol AND DE_HAS_RENDER)
+    de_add_test(NAME editor_shape_handles SOURCES test_editor_shape_handles.c
+        LIBS de_host de_render de_tp_dide_protocol LABELS unit host CONFIGURATIONS Debug Dev Release)
+    target_include_directories(test_editor_shape_handles PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-642: session modes, step, snapshots, diff and transactional edits through the handlers.
 if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
     de_add_test(NAME editor_service SOURCES test_editor_service.c

@@ -2168,6 +2168,10 @@ void de__ed_views_register(de__editor *ed) {
         de__ed_add_capability(ed, "views.prefabScene");
     }
 #endif
+#if DE_HAS_RENDER
+    /* DENG-1210 (1.38): the light and decal tools' shape handles, drawn and dragged on the CPU. */
+    de__ed_add_capability(ed, "world.shapeHandles");
+#endif
     de__ed_on(ed, DE_EP_METHOD_VIEW_CREATE, on_create);
     de__ed_on(ed, DE_EP_METHOD_VIEW_RESIZE, on_resize);
     de__ed_on(ed, DE_EP_METHOD_VIEW_RELEASE, on_release);

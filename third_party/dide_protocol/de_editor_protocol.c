@@ -5428,6 +5428,86 @@ void de_ep_read_events_params(mpack_reader_t *r, de_ep_arena *a, de_ep_events_pa
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_exposure_at_params(mpack_writer_t *w, const de_ep_exposure_at_params *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "view");
+    mpack_write_u32(w, v->view);
+    mpack_write_cstr(w, "x");
+    mpack_write_float(w, v->x);
+    mpack_write_cstr(w, "y");
+    mpack_write_float(w, v->y);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_exposure_at_params(mpack_reader_t *r, de_ep_arena *a, de_ep_exposure_at_params *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "view")) {
+            seen |= (uint64_t)1 << 0;
+            out->view = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "x")) {
+            seen |= (uint64_t)1 << 1;
+            out->x = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "y")) {
+            seen |= (uint64_t)1 << 2;
+            out->y = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
+void de_ep_write_exposure_sample(mpack_writer_t *w, const de_ep_exposure_sample *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "luminance");
+    mpack_write_float(w, v->luminance);
+    mpack_write_cstr(w, "ev100");
+    mpack_write_float(w, v->ev100);
+    mpack_write_cstr(w, "exposureEv100");
+    mpack_write_float(w, v->exposure_ev100);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_exposure_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_exposure_sample *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "luminance")) {
+            seen |= (uint64_t)1 << 0;
+            out->luminance = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "ev100")) {
+            seen |= (uint64_t)1 << 1;
+            out->ev100 = mpack_expect_float(r);
+        } else if (de_ep_str_eq(k, "exposureEv100")) {
+            seen |= (uint64_t)1 << 2;
+            out->exposure_ev100 = mpack_expect_float(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(7)) != UINT64_C(7))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_field_change(mpack_writer_t *w, const de_ep_field_change *v) {
     uint32_t n = 0;
     ++n;
@@ -19692,6 +19772,52 @@ void de_ep_read_unsubscribe_params(mpack_reader_t *r, de_ep_arena *a, de_ep_unsu
         mpack_reader_flag_error(r, mpack_error_data);
 }
 
+void de_ep_write_view_accumulation(mpack_writer_t *w, const de_ep_view_accumulation *v) {
+    uint32_t n = 0;
+    ++n;
+    ++n;
+    ++n;
+    ++n;
+    mpack_start_map(w, n);
+    mpack_write_cstr(w, "renderMode");
+    de_ep_write_str(w, v->render_mode);
+    mpack_write_cstr(w, "samples");
+    mpack_write_u32(w, v->samples);
+    mpack_write_cstr(w, "target");
+    mpack_write_u32(w, v->target);
+    mpack_write_cstr(w, "converged");
+    mpack_write_bool(w, v->converged);
+    mpack_finish_map(w);
+}
+
+void de_ep_read_view_accumulation(mpack_reader_t *r, de_ep_arena *a, de_ep_view_accumulation *out) {
+    memset(out, 0, sizeof(*out));
+    (void)a;
+    uint64_t seen = 0;
+    uint32_t n = mpack_expect_map(r);
+    for (uint32_t i = 0; i < n && mpack_reader_error(r) == mpack_ok; ++i) {
+        de_ep_str k = de_ep_read_key(r);
+        if (de_ep_str_eq(k, "renderMode")) {
+            seen |= (uint64_t)1 << 0;
+            de_ep_read_str(r, &out->render_mode);
+        } else if (de_ep_str_eq(k, "samples")) {
+            seen |= (uint64_t)1 << 1;
+            out->samples = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "target")) {
+            seen |= (uint64_t)1 << 2;
+            out->target = mpack_expect_u32(r);
+        } else if (de_ep_str_eq(k, "converged")) {
+            seen |= (uint64_t)1 << 3;
+            out->converged = mpack_expect_bool(r);
+        } else {
+            mpack_discard(r);
+        }
+    }
+    mpack_done_map(r);
+    if ((seen & UINT64_C(15)) != UINT64_C(15))
+        mpack_reader_flag_error(r, mpack_error_data);
+}
+
 void de_ep_write_view_camera_params(mpack_writer_t *w, const de_ep_view_camera_params *v) {
     uint32_t n = 0;
     ++n;
@@ -20934,8 +21060,10 @@ static const char *const de_ep__methods[DE_EP_METHOD_COUNT] = {
     "ui.themeVars",
     "ui.themes",
     "unsubscribe",
+    "view.accumulation",
     "view.create",
     "view.destroy",
+    "view.exposureAt",
     "view.release",
     "view.resize",
     "view.setCamera",
@@ -21115,8 +21243,10 @@ static const char *const de_ep__capabilities[DE_EP_METHOD_COUNT] = {
     "ui.editor",
     "ui.editor",
     NULL,
+    "views.pathTracedReference",
     "views.sharedTexture",
     "views.sharedTexture",
+    "views.exposureReadout",
     "views.sharedTexture",
     "views.sharedTexture",
     "views.sharedTexture",
@@ -23242,6 +23372,19 @@ void de_ep_write_response_unsubscribe(mpack_writer_t *w, uint64_t id, const de_e
     de_ep_write_result_end(w);
 }
 
+bool de_ep_read_params_view_accumulation(const de_ep_request *req, de_ep_arena *a, de_ep_view_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_view_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_view_accumulation(mpack_writer_t *w, uint64_t id, const de_ep_view_accumulation *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_view_accumulation(w, result);
+    de_ep_write_result_end(w);
+}
+
 bool de_ep_read_params_view_create(const de_ep_request *req, de_ep_arena *a, de_ep_view_create_params *out) {
     mpack_reader_t r;
     de_ep__params_reader(req, &r);
@@ -23265,6 +23408,19 @@ bool de_ep_read_params_view_destroy(const de_ep_request *req, de_ep_arena *a, de
 void de_ep_write_response_view_destroy(mpack_writer_t *w, uint64_t id, const de_ep_empty *result) {
     de_ep_write_result_begin(w, id);
     de_ep_write_empty(w, result);
+    de_ep_write_result_end(w);
+}
+
+bool de_ep_read_params_view_exposure_at(const de_ep_request *req, de_ep_arena *a, de_ep_exposure_at_params *out) {
+    mpack_reader_t r;
+    de_ep__params_reader(req, &r);
+    de_ep_read_exposure_at_params(&r, a, out);
+    return mpack_reader_destroy(&r) == mpack_ok;
+}
+
+void de_ep_write_response_view_exposure_at(mpack_writer_t *w, uint64_t id, const de_ep_exposure_sample *result) {
+    de_ep_write_result_begin(w, id);
+    de_ep_write_exposure_sample(w, result);
     de_ep_write_result_end(w);
 }
 
