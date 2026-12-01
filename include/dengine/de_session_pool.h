@@ -28,6 +28,11 @@
  *           (for match history and game-specific bookkeeping).
  *   timeout a session that nobody joined within `join_timeout_ms` is closed as aborted and
  *           reported like any other.
+ *   hosts   several session host processes may share one deployment database (DENG-1106): the
+ *           `place` hook decides, when a lobby starts, whether this pool runs it; a pool whose
+ *           `adopt` hook claims a lobby creates its session when the first player joins (the
+ *           join ticket is redeemed from the shared database). de_session_service.h does this
+ *           with host_id.
  *
  *   crash   each worker runs in its own sandboxed child process (DENG-1099, DBE-R17.AC3) where
  *           the platform has them (POSIX; see de_session_pool_isolation). A worker only receives
@@ -104,6 +109,28 @@ typedef struct de_session_pool_content {
 typedef bool (*de_session_pool_content_fn)(const char *tenant, i64 item, i64 version, void *user,
                                            de_session_pool_content *out);
 
+/** Several session host processes (DENG-1106). Called when a lobby of a pooled tenant starts,
+ * before its session is made: true = this pool creates the session now, false = another session
+ * host process runs it (that host creates it when the first player joins, see
+ * de_session_pool_adopt_fn). Called inside the assign_host hook: it must be quick and must not
+ * call back into the lobbies. */
+typedef bool (*de_session_pool_place_fn)(const char *tenant, i64 lobby_id, void *user);
+
+/** A started lobby's session inputs, filled by de_session_pool_adopt_fn (DENG-1106). */
+typedef struct de_session_pool_lobby {
+    i64 accounts[DE_SESSION_SEATS_MAX]; /**< seated accounts in seat order (the assign_host order) */
+    u32 count;                          /**< 1 to DE_SESSION_SEATS_MAX */
+    i64 content_item;                   /**< 0 = no content */
+    i64 content_version;
+} de_session_pool_lobby;
+
+/** Several session host processes (DENG-1106). A JOIN's backend ticket (already redeemed) names a
+ * lobby this pool has no session for. Return true and fill `out` when this host runs the lobby:
+ * the pool creates the session on the least loaded worker and admits the connection. false = the
+ * connection is refused, as without the hook. */
+typedef bool (*de_session_pool_adopt_fn)(const char *tenant, i64 lobby_id, void *user,
+                                         de_session_pool_lobby *out);
+
 /** Where workers run. */
 typedef enum de_session_pool_isolation {
     /** PROCESS where the platform has worker processes (POSIX), IN_PROCESS elsewhere (Windows). */
@@ -153,6 +180,15 @@ typedef struct de_session_pool_desc {
      * then go out at that point, not during the message call. Creates, admits and closes still
      * wait. false = one round trip per call (the default). Ignored by IN_PROCESS workers. */
     bool pipeline;
+    /** Optional, additive (DENG-1106): several session host processes on one deployment database
+     * (de_session_service.h host_id). NULL = every lobby of a pooled tenant runs in this pool
+     * (one host, the default). */
+    de_session_pool_place_fn place;
+    void *place_user;
+    /** Optional, additive (DENG-1106): creates the session of a lobby another host placed here
+     * when its first player joins. NULL = a ticket for a lobby without a session is refused. */
+    de_session_pool_adopt_fn adopt;
+    void *adopt_user;
 } de_session_pool_desc;
 
 /** A tenant's pool settings (tenant config). */

@@ -17,6 +17,14 @@
  *   loop     one tick polls the HTTP server and the UDP transport, then advances the pool by the
  *            elapsed time (de_session_pool_update, which runs de_session_host_update on every
  *            worker).
+ *   hosts    host_id = 0 (the default) runs one session host. host_id > 0 runs one of several
+ *            hosts on the same database (DENG-1106, DBE-R16): each host writes its row (id,
+ *            public_address, capacity) to the `session_host` table and refreshes it every second.
+ *            A lobby start places the session on the live host with the fewest lobbies and
+ *            records the choice in `session_host_lobby`; the ticket's session_address is that
+ *            host's public_address. The chosen host creates the session when the first client
+ *            joins. Tickets are redeemed through the shared database, so any host can redeem
+ *            any ticket. A public_address that ends in ":0" means the bound UDP port.
  *   health   GET /v1/_health (the database, DBE-R46) and GET /v1/_session_health: 200 with each
  *            tenant's pool counters, or 503 `unavailable` when a tenant has no running worker.
  *   stop     de_session_service_run() uses de_backend_service_run(): SIGTERM or SIGINT on POSIX,
@@ -44,6 +52,8 @@
  *   pipeline = false                 # DENG-1122: pool pipeline (process isolation only; refused
  *                                    # with isolation = "in_process")
  *   tick_ms = 5                      # longest wait in one loop iteration, 1 to 100
+ *   host_id = 0                      # DENG-1106 (DBE-R16): 0 = a single session host; 1 to
+ *                                    # 65535 = one of several hosts on the same database
  *
  *   [[tenant]]                       # 1 to DE_SESSION_SERVICE_TENANTS_MAX tables
  *   id = "playfoil"                  # required: the de_backend tenant id
@@ -113,6 +123,7 @@ typedef struct de_session_service_config {
     u32 tick_ms;
     u32 tenant_count;
     de_session_service_tenant tenants[DE_SESSION_SERVICE_TENANTS_MAX];
+    u32 host_id; /**< DENG-1106: 0 = single host (the default); else this host's id */
 } de_session_service_config;
 
 /**

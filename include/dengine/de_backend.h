@@ -1843,6 +1843,22 @@ DE_API void de_backend_lobbies_destroy(de_backend_lobbies *l);
 DE_API de_result de_backend_lobbies_redeem_ticket(de_backend_lobbies *l, const char *tenant,
                                                   const char *ticket,
                                                   de_backend_join_ticket *out);
+/** A started lobby's session inputs (DENG-1106), for a session host in another process that
+ * creates the session when the first player joins. */
+typedef struct de_backend_lobby_session {
+    i64 accounts[DE_BACKEND_LOBBY_SEATS_MAX]; /**< seated accounts in seat order */
+    u32 count;
+    de_backend_lobby_content content; /**< item 0 = no content */
+    i64 session_host;                 /**< the value assign_host chose (else the lobby host) */
+} de_backend_lobby_session;
+
+/**
+ * For the session host (DENG-1106): the seats and content of a started lobby, in the same order
+ * the assign_host hook got them. Additive. DE_ERR_NOT_FOUND when the lobby does not exist or is
+ * not started (open or closed).
+ */
+DE_API de_result de_backend_lobbies_session(de_backend_lobbies *l, const char *tenant,
+                                            i64 lobby_id, de_backend_lobby_session *out);
 /** Closes a lobby (the session ended) and unpins its content version. */
 DE_API de_result de_backend_lobbies_close(de_backend_lobbies *l, const char *tenant,
                                           i64 lobby_id);

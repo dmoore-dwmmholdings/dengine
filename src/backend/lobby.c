@@ -1606,6 +1606,43 @@ de_result de_backend_lobbies_redeem_ticket(de_backend_lobbies *l, const char *te
     return r;
 }
 
+de_result de_backend_lobbies_session(de_backend_lobbies *l, const char *tenant, i64 lobby_id,
+                                     de_backend_lobby_session *out) {
+    if (!l || !tenant || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_lobbies_session: NULL argument");
+    memset(out, 0, sizeof *out);
+    const de_str t = de_str_from_cstr(tenant);
+    lobby lb;
+    bool found = false;
+    DE_TRY(lobby_load(l->db, t, lobby_id, &lb, &found));
+    if (!found || lb.state != LOBBY_STARTED)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "de_backend_lobbies_session: no started lobby %lld",
+                       (long long)lobby_id);
+    de_backend_stmt *st = NULL;
+    const arg a_l[] = {AI(lobby_id)};
+    DE_TRY(tstmt(l->db,
+                 "SELECT account_id FROM lobby_seat WHERE tenant = ?1 AND lobby_id = ?2"
+                 " ORDER BY seat",
+                 t, a_l, 1, &st));
+    de_result r = DE_OK;
+    while (out->count < DE_BACKEND_LOBBY_SEATS_MAX) {
+        bool row = false;
+        r = de_backend_stmt_step(st, &row);
+        if (r != DE_OK || !row)
+            break;
+        out->accounts[out->count++] = de_backend_stmt_column_i64(st, 0);
+    }
+    de_backend_stmt_finalize(st);
+    if (r != DE_OK) {
+        memset(out, 0, sizeof *out);
+        return r;
+    }
+    out->content.item = lb.item > 0 ? lb.item : 0;
+    out->content.version = lb.item > 0 ? lb.version : 0;
+    out->session_host = lb.session_host;
+    return DE_OK;
+}
+
 de_result de_backend_lobbies_close(de_backend_lobbies *l, const char *tenant, i64 lobby_id) {
     if (!l || !tenant)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_lobbies_close: NULL argument");

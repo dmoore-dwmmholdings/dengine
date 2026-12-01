@@ -468,6 +468,8 @@ static u32 w_count(const sp_tenant *t, u32 k) {
 }
 
 static de_result start_worker(de_session_pool *p, sp_tenant *t, u32 k);
+static bool create_match(de_session_pool *p, sp_tenant *t, i64 lobby_id, const i64 *accounts,
+                         u32 count, i64 item, i64 item_version);
 
 /* Ends every session of a dead worker as aborted, disconnects its clients and restarts it. Runs
  * at the end of the public entry points, never inside a worker call. */
@@ -588,6 +590,20 @@ static void route_join(de_session_pool *p, sp_tenant *t, u64 conn, const u8 *m, 
         return;
     }
     sp_match *mt = find_match_lobby(t, lobby_id);
+    if (!mt && p->desc.adopt) {
+        /* Several session host processes (DENG-1106): a lobby placed on this host by another
+         * one gets its session when its first player joins here. */
+        de_session_pool_lobby lob;
+        memset(&lob, 0, sizeof lob);
+        if (p->desc.adopt(t->name, lobby_id, p->desc.adopt_user, &lob) && lob.count > 0 &&
+            lob.count <= DE_SESSION_SEATS_MAX &&
+            create_match(p, t, lobby_id, lob.accounts, lob.count,
+                         lob.content_item > 0 ? lob.content_item : 0,
+                         lob.content_item > 0 ? lob.content_version : 0))
+            mt = find_match_lobby(t, lobby_id);
+        if (!find_conn(p, conn))
+            return; /* reaped meanwhile */
+    }
     u32 seat = DE_SESSION_SEATS_MAX;
     if (mt) {
         for (u32 s = 0; s < mt->seats; ++s) {
@@ -932,6 +948,21 @@ i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *
     }
     if (find_match_lobby(t, lobby_id))
         return 0; /* already running */
+    /* Several session host processes (DENG-1106): another host may run this lobby. It creates the
+     * session when the first player joins there (desc.adopt). */
+    if (p->desc.place && !p->desc.place(tenant, lobby_id, p->desc.place_user)) {
+        DE_INFO(p->log_cat, "lobby %lld (tenant %s): placed on another session host",
+                (long long)lobby_id, t->name);
+        return 0;
+    }
+    const i64 item = content && content->item > 0 ? content->item : 0;
+    (void)create_match(p, t, lobby_id, accounts, count, item, item ? content->version : 0);
+    return 0;
+}
+
+/* Creates a lobby's session on the tenant's least loaded worker. False (logged) when it cannot. */
+static bool create_match(de_session_pool *p, sp_tenant *t, i64 lobby_id, const i64 *accounts,
+                         u32 count, i64 item, i64 item_version) {
     u32 best = t->worker_count;
     u32 best_n = 0;
     for (u32 k = 0; k < t->worker_count; ++k) {
@@ -946,24 +977,23 @@ i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *
     if (best == t->worker_count) {
         DE_WARN(p->log_cat, "lobby %lld (tenant %s): every worker is full", (long long)lobby_id,
                 t->name);
-        return 0;
+        return false;
     }
     if (!grow(p->alloc, (void **)&t->matches, &t->match_cap, t->match_count + 1,
               sizeof(sp_match))) {
         DE_WARN(p->log_cat, "lobby %lld (tenant %s): out of memory", (long long)lobby_id, t->name);
-        return 0;
+        return false;
     }
     /* The lobby's content picks the session's config and log header version (DENG-1095). */
-    const i64 item = content && content->item > 0 ? content->item : 0;
     de_session_pool_content sc = {0};
     char version[256];
-    if (item && t->content && t->content(t->name, item, content->version, t->content_user, &sc)) {
+    if (item && t->content && t->content(t->name, item, item_version, t->content_user, &sc)) {
         if (sc.content_version) {
             const size_t n = strlen(sc.content_version);
             if (n > 255u) {
                 DE_WARN(p->log_cat, "lobby %lld (tenant %s): content version too long",
                         (long long)lobby_id, t->name);
-                return 0;
+                return false;
             }
             memcpy(version, sc.content_version, n + 1u);
             sc.content_version = version;
@@ -978,7 +1008,7 @@ i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *
                  &sid) != DE_OK) {
         warn_error(p, "session create failed", t->name, lobby_id);
         reap(p);
-        return 0;
+        return false;
     }
     sp_match *m = &t->matches[t->match_count++];
     memset(m, 0, sizeof *m);
@@ -987,12 +1017,12 @@ i64 de_session_pool_assign_host_ex(const char *tenant, i64 lobby_id, const i64 *
     m->session_id = sid;
     m->seats = count;
     m->content_item = item;
-    m->content_version = item ? content->version : 0;
+    m->content_version = item ? item_version : 0;
     memcpy(m->accounts, accounts, sizeof(i64) * count);
     DE_INFO(p->log_cat, "lobby %lld (tenant %s): session %u on worker %u", (long long)lobby_id,
             t->name, sid, best);
     reap(p);
-    return 0;
+    return true;
 }
 
 bool de_session_pool_route(void *pool, const de_session_udp_peer *peer, de_session_endpoint *out) {

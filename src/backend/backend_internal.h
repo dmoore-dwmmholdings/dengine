@@ -618,5 +618,8 @@ int de_backend_conformance_crash_isolation(const de_backend_conformance_plugins_
 /* The HTTP server of a session host service (session_service.c, DENG-1089), for tests. */
 struct de_session_service;
 de_backend_server *de__session_service_server(struct de_session_service *s);
+/* Its session pool (DENG-1106), for tests. */
+struct de_session_pool;
+struct de_session_pool *de__session_service_pool(struct de_session_service *s);
 
 #endif /* DE_BACKEND_INTERNAL_H */
