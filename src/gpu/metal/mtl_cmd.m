@@ -263,9 +263,9 @@ void de__mtl_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u3
         if (de__mtl_query_encoder_samples(c, &sb, &start, &end)) {
             MTLRenderPassSampleBufferAttachmentDescriptor *sa = rp.sampleBufferAttachments[0];
             sa.sampleBuffer = (__bridge id<MTLCounterSampleBuffer>)sb;
-            sa.startOfVertexSampleIndex = (NSUInteger)start;
+            sa.startOfVertexSampleIndex = MTLCounterDontSample;
             sa.endOfVertexSampleIndex = MTLCounterDontSample;
-            sa.startOfFragmentSampleIndex = MTLCounterDontSample;
+            sa.startOfFragmentSampleIndex = (NSUInteger)start; /* DENG-1203 */
             sa.endOfFragmentSampleIndex = (NSUInteger)end;
         }
         id<MTLRenderCommandEncoder> enc =
