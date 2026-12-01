@@ -647,3 +647,196 @@ TEST_F(ui_draw, optional_text_geometry_preserves_defaults_and_clip, ui_fx) {
     EXPECT_FLOAT_EQ(offset.x, 0, 0);
     EXPECT_FLOAT_EQ(width, 80, 0);
 }
+#if DE_HAS_RENDER
+/* ---- DENG-1139: an image from a runtime texture (de_texture_create_from_pixels) ---------- */
+static void runtime_image_renderer(ui_fx *f, de_gpu_backend backend) {
+    de_asset_system_desc assets = {.types = f->types};
+#if !DE_HAS_COOKER
+    assets.mode = DE_ASSET_MODE_PACKED;
+#endif
+    ASSERT_EQ(de_asset_system_create(&assets, &f->assets), DE_OK); /* runtime textures need it */
+    draw_renderer(f, backend);
+}
+static de_entity runtime_image_node(ui_fx *f, de_texture texture) {
+    de_entity root = ui_node(f, (de_entity){0});
+    dimensions(f, root, 512, 512); /* explicit: an auto size measures zero before the copy */
+    DeUiImage *image = de_entity_add(f->world, root, f->ui->ids.image);
+    *image = (DeUiImage){.texture = texture, .uv_rect = {0, 0, 1, 1}, .tint = {1, 1, 1, 1}};
+    return root;
+}
+static void runtime_image_camera(ui_fx *f) {
+    de_component camera = de_component_find(f->world, "DeCamera");
+    de_builtin_component_ids bi = de_builtin_components(f->world);
+    de_component components[] = {camera, bi.transform};
+    de_entity e;
+    ASSERT_EQ(de_entity_spawn_with(f->world, components, 2, &e), DE_OK);
+    *(DeTransform *)de_entity_get(f->world, e, bi.transform) = de_transform_identity();
+    *(DeCamera *)de_entity_get(f->world, e, camera) =
+        (DeCamera){.projection = DE_PROJ_ORTHOGRAPHIC, .ortho_height = 2, .near_z = .1f};
+}
+/* Rendered frames until the last create or update of `t` is visible. */
+static void runtime_image_wait(ui_fx *f, de_texture t) {
+    for (u32 i = 0; i < 120 && de_texture_pixels_pending(f->renderer, t); ++i) {
+        de_renderer_pump_uploads(f->renderer);
+        draw_kick(f);
+        de_gpu_wait_idle(f->device);
+    }
+    ASSERT_FALSE(de_texture_pixels_pending(f->renderer, t));
+}
+static const de_ui_draw_cmd *runtime_image_cmd(ui_fx *f) {
+    struct de_ui_render *r = render(f);
+    ASSERT_TRUE(r->published < DE_UI_RENDER_SNAPSHOTS);
+    ASSERT_TRUE(r->snapshots[r->published].count >= 1u);
+    return &r->snapshots[r->published].commands[0];
+}
+static void runtime_image_fill(u8 *px, u32 count, u8 r, u8 g, u8 b) {
+    for (u32 i = 0; i < count; ++i) {
+        px[i * 4 + 0] = r;
+        px[i * 4 + 1] = g;
+        px[i * 4 + 2] = b;
+        px[i * 4 + 3] = 255;
+    }
+}
+TEST_F(ui_draw, runtime_texture_image_extract_swap_and_destroy, ui_fx) {
+    runtime_image_renderer(f, DE_GPU_NULL);
+    runtime_image_camera(f);
+    u8 px[8 * 8 * 4];
+    runtime_image_fill(px, 64, 255, 0, 0);
+    const de_texture_pixels all = {.data = px, .width = 8, .height = 8};
+    de_texture t = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->renderer, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM}, &all, &t),
+              DE_OK);
+    runtime_image_node(f, t);
+
+    /* Before the first copy is complete the handle resolves to nothing: no texture, no lease. */
+    const bool pending = de_texture_pixels_pending(f->renderer, t);
+    ui_frame(f);
+    ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
+    if (pending) {
+        EXPECT_EQ(runtime_image_cmd(f)->gpu.texture, UINT32_MAX);
+        EXPECT_EQ(runtime_image_cmd(f)->texture_lease.id, 0u);
+    }
+    ASSERT_EQ(de__render_extract_and_kick(f->renderer, f->world), DE_OK);
+    runtime_image_wait(f, t);
+
+    /* Extract: no asset pin (no slot), the published GPU texture leased and bound. */
+    draw_kick(f);
+    const de_gpu_texture first = de_render_texture_gpu(f->renderer, t);
+    ASSERT_TRUE(first.id);
+    const de_ui_draw_cmd *c = runtime_image_cmd(f);
+    EXPECT_EQ(c->image.id, t.id);
+    EXPECT_EQ(c->pins & 1u, 0u);
+    EXPECT_EQ(c->texture_lease.id, first.id);
+    EXPECT_EQ(c->gpu.texture, de_gpu_texture_bindless(f->device, first, 0, false));
+    EXPECT_NE(c->gpu.texture, UINT32_MAX);
+
+    /* Swap after an update: the same handle publishes another GPU texture; the next Extract
+     * names it, with no change to the component. */
+    runtime_image_fill(px, 64, 0, 0, 255);
+    ASSERT_EQ(de_texture_update_pixels(f->renderer, t, 0, 0, &all), DE_OK);
+    runtime_image_wait(f, t);
+    draw_kick(f);
+    const de_gpu_texture second = de_render_texture_gpu(f->renderer, t);
+    ASSERT_TRUE(second.id);
+    EXPECT_NE(second.id, first.id); /* the pool was empty: a new texture (DENG-1115) */
+    c = runtime_image_cmd(f);
+    EXPECT_EQ(c->texture_lease.id, second.id);
+    EXPECT_EQ(c->gpu.texture, de_gpu_texture_bindless(f->device, second, 0, false));
+
+    /* The dirty-rectangle form swaps too (a pooled texture may come back: whatever is current). */
+    for (u32 round = 0; round < 3; ++round) {
+        runtime_image_fill(px, 64, 0, (u8)(80 * round), 0);
+        ASSERT_EQ(de_texture_update_pixels_rect(f->renderer, t, &all,
+                                                (de_texture_rect){2, 2, 3, 3}),
+                  DE_OK);
+        runtime_image_wait(f, t);
+        draw_kick(f);
+        const de_gpu_texture now = de_render_texture_gpu(f->renderer, t);
+        ASSERT_TRUE(now.id);
+        c = runtime_image_cmd(f);
+        EXPECT_EQ(c->texture_lease.id, now.id);
+        EXPECT_EQ(c->gpu.texture, de_gpu_texture_bindless(f->device, now, 0, false));
+    }
+    EXPECT_EQ(de_ui_get_render_stats(f->ui).truncated, 0u);
+
+    /* Destroyed: the stale handle draws nothing; earlier packets release their leases as they
+     * retire, and the GPU textures go after them, with no use after free. */
+    de_texture_destroy(f->renderer, t);
+    for (u32 i = 0; i < 6; ++i) {
+        draw_kick(f);
+        de_gpu_wait_idle(f->device);
+        c = runtime_image_cmd(f);
+        EXPECT_EQ(c->image.id, t.id);
+        EXPECT_EQ(c->gpu.texture, UINT32_MAX);
+        EXPECT_EQ(c->texture_lease.id, 0u);
+    }
+    struct de_ui_render *r = render(f);
+    for (u32 i = 0; i < DE_UI_RENDER_SNAPSHOTS; ++i)
+        for (u32 k = 0; r->snapshots[i].valid && k < r->snapshots[i].count; ++k)
+            EXPECT_EQ(r->snapshots[i].commands[k].texture_lease.id, 0u);
+    /* A later runtime texture may reuse the entry: the old handle stays stale. */
+    de_texture again = {0};
+    ASSERT_EQ(
+        de_texture_create_from_pixels(f->renderer, &(de_texture_pixels_desc){0}, &all, &again),
+        DE_OK);
+    runtime_image_wait(f, again);
+    draw_kick(f);
+    EXPECT_EQ(runtime_image_cmd(f)->gpu.texture, UINT32_MAX);
+    de_texture_destroy(f->renderer, again);
+    draw_kick(f);
+    de_gpu_wait_idle(f->device);
+}
+#if DE_HAS_GPU_METAL
+TEST_F(ui_draw, metal_runtime_texture_image_pixels_follow_updates_and_destroy, ui_fx) {
+    runtime_image_renderer(f, DE_GPU_METAL);
+    de_gpu_buffer readback;
+    de_view view;
+    de_gpu_texture target = floating_view(f, &readback, &view);
+    draw_kick(f);
+    const de_vec4 background = read_float_pixel(f, target, readback, 256, 256);
+    u8 px[4 * 4 * 4];
+    runtime_image_fill(px, 16, 255, 0, 0);
+    const de_texture_pixels all = {.data = px, .width = 4, .height = 4};
+    de_texture t = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->renderer, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM}, &all, &t),
+              DE_OK);
+    runtime_image_node(f, t);
+    runtime_image_wait(f, t);
+    draw_kick(f);
+    de_vec4 p = read_float_pixel(f, target, readback, 256, 256);
+    EXPECT_FLOAT_EQ(p.x, 1, .01f);
+    EXPECT_FLOAT_EQ(p.y, 0, .01f);
+    EXPECT_FLOAT_EQ(p.z, 0, .01f);
+    /* Whole update, then the dirty-rectangle form: each swap shows with no component change. */
+    runtime_image_fill(px, 16, 0, 0, 255);
+    ASSERT_EQ(de_texture_update_pixels(f->renderer, t, 0, 0, &all), DE_OK);
+    runtime_image_wait(f, t);
+    draw_kick(f);
+    p = read_float_pixel(f, target, readback, 256, 256);
+    EXPECT_FLOAT_EQ(p.x, 0, .01f);
+    EXPECT_FLOAT_EQ(p.z, 1, .01f);
+    runtime_image_fill(px, 16, 0, 255, 0);
+    ASSERT_EQ(de_texture_update_pixels_rect(f->renderer, t, &all, (de_texture_rect){0}), DE_OK);
+    runtime_image_wait(f, t);
+    draw_kick(f);
+    p = read_float_pixel(f, target, readback, 256, 256);
+    EXPECT_FLOAT_EQ(p.x, 0, .01f);
+    EXPECT_FLOAT_EQ(p.y, 1, .01f);
+    EXPECT_FLOAT_EQ(p.z, 0, .01f);
+    /* Destroyed: the image draws nothing and the view shows its background again. */
+    de_texture_destroy(f->renderer, t);
+    for (u32 i = 0; i < 3; ++i) {
+        draw_kick(f);
+        de_gpu_wait_idle(f->device);
+    }
+    p = read_float_pixel(f, target, readback, 256, 256);
+    EXPECT_FLOAT_EQ(p.x, background.x, .001f);
+    EXPECT_FLOAT_EQ(p.y, background.y, .001f);
+    EXPECT_FLOAT_EQ(p.z, background.z, .001f);
+    de_gpu_buffer_destroy(f->device, readback);
+    de_gpu_texture_destroy(f->device, target);
+}
+#endif
+#endif

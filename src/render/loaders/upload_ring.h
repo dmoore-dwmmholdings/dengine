@@ -40,6 +40,7 @@
 
 #include "platform/de_atomic.h"
 #include "render/loaders/render_assets.h"
+#include "render/loaders/runtime_texture_id.h"
 
 DE_EXTERN_C_BEGIN
 
@@ -220,10 +221,7 @@ void de__uploader_retire(de_render_uploader *u, struct de__render_retire *node, 
 /* ---- Runtime textures (DENG-1004, runtime_texture.c) ---------------------------------------
  * Handles below 2^20 (asset texture handles have a generation in the high 12 bits, so never
  * are). The public API is in de_render.h. */
-/** True when `id` is a runtime texture handle (it may be stale). */
-static inline bool de__runtime_texture_is(u32 id) {
-    return id != 0u && (id >> 20) == 0u;
-}
+/* de__runtime_texture_is: render/loaders/runtime_texture_id.h (DENG-1139). */
 /** The published record of runtime texture `id`, or NULL (stale, or no copy complete yet). Any
  * thread; the record stays valid until the frames after its replacement complete. */
 const de_render_texture *de__runtime_texture_get(de_render_uploader *u, u32 id);

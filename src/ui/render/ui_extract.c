@@ -1,5 +1,8 @@
 #include "draw_list.h"
 #include "gpu/texture_lease_internal.h"
+#if DE_HAS_RENDER
+#include "render/loaders/runtime_texture_id.h"
+#endif
 #include "ui/world/world_internal.h"
 #include <string.h>
 void de_ui__packet_unpin(struct de_ui_render *r, de_ui_draw_list *packet) {
@@ -71,8 +74,15 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
         if (c->gpu.kind != DE_UI_QUAD_RECT)
             c->gpu.texture = UINT32_MAX;
 #if DE_HAS_RENDER
-        if (c->image.id && de_render_pin_asset(ui->desc.renderer, c->image.id)) {
-            c->pins |= 1u;
+        /* DENG-1139: a runtime texture (de_texture_create_from_pixels) has no asset slot to
+         * pin. Resolve it again on every Extract: an update publishes another GPU texture under
+         * the same handle (a pool of two, DENG-1115), and a destroyed handle resolves to nothing,
+         * so the quad samples no texture and draws nothing. The GPU lease below keeps the texture
+         * this packet names alive until the packet retires, as for an asset. */
+        const bool runtime = ui->desc.renderer && de__runtime_texture_is(c->image.id);
+        if (runtime || (c->image.id && de_render_pin_asset(ui->desc.renderer, c->image.id))) {
+            if (!runtime)
+                c->pins |= 1u;
             de_gpu_texture texture = de_render_texture_gpu(ui->desc.renderer, c->image);
             if (de__gpu_texture_pin(r->device, texture))
                 c->texture_lease = texture;
