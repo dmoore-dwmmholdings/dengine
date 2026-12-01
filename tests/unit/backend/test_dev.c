@@ -64,6 +64,76 @@ TEST(backend_game_config, parses_every_key) {
     EXPECT_EQ(parse("[game]\nname = \"x\"\n", &c, NULL, 0), DE_ERR_NOT_FOUND);
 }
 
+/* DENG-1150: [backend.json_limits] (tenant) and max_json_* (server) keys: parsed, defaulted,
+ * written to the tenant config, read back, and bad values refused with file, line and key. */
+TEST(backend_game_config, json_cap_keys) {
+    de_backend_game_config c;
+    char msg[512];
+    ASSERT_EQ(parse("[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n"
+                    "max_json_depth = 32\nmax_json_string_bytes = 4096\nmax_json_array_len = 50\n"
+                    "max_json_members = 20\nmax_json_values = 777\n"
+                    "[backend.json_limits]\nmax_depth = 8\nmax_string_bytes = 100\n"
+                    "max_array_len = 5\nmax_members = 4\nmax_values = 99\n",
+                    &c, NULL, 0),
+              DE_OK);
+    EXPECT_EQ(c.server_json.max_depth, 32u);
+    EXPECT_EQ(c.server_json.max_string_bytes, 4096u);
+    EXPECT_EQ(c.server_json.max_array_len, 50u);
+    EXPECT_EQ(c.server_json.max_members, 20u);
+    EXPECT_EQ(c.server_json.max_values, 777u);
+    EXPECT_EQ(c.json_limits.max_depth, 8u);
+    EXPECT_EQ(c.json_limits.max_string_bytes, 100u);
+    EXPECT_EQ(c.json_limits.max_array_len, 5u);
+    EXPECT_EQ(c.json_limits.max_members, 4u);
+    EXPECT_EQ(c.json_limits.max_values, 99u);
+    /* The tenant caps round-trip; the server caps are not part of the tenant config. */
+    de_backend_jw *jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    ASSERT_EQ(de_backend_game_config_write_tenant(&c, jw), DE_OK);
+    de_str text = {NULL, 0};
+    ASSERT_EQ(de_backend_jw_text(jw, &text), DE_OK);
+    de_backend_game_config back;
+    ASSERT_EQ(de_backend_game_config_from_tenant(text, &back), DE_OK);
+    EXPECT_EQ(memcmp(&back.json_limits, &c.json_limits, sizeof c.json_limits), 0);
+    EXPECT_EQ(back.server_json.max_values, 0u);
+    de_backend_jw_destroy(jw);
+    /* Defaults: every cap 0, no json_limits in the tenant config. */
+    ASSERT_EQ(parse("[backend]\ntenant = \"tiny\"\nproviders = [\"device\"]\n", &c, NULL, 0),
+              DE_OK);
+    EXPECT_EQ(c.json_limits.max_values, 0u);
+    EXPECT_EQ(c.server_json.max_depth, 0u);
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    ASSERT_EQ(de_backend_game_config_write_tenant(&c, jw), DE_OK);
+    ASSERT_EQ(de_backend_jw_text(jw, &text), DE_OK);
+    char copy[1024];
+    ASSERT_TRUE(text.len < sizeof copy);
+    memcpy(copy, text.ptr, text.len);
+    copy[text.len] = '\0';
+    EXPECT_TRUE(strstr(copy, "json_limits") == NULL);
+    de_backend_jw_destroy(jw);
+    /* Bad values. */
+    static const char head[] = "[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n";
+    static const struct {
+        const char *tail, *expect;
+    } bad[] = {
+        {"max_json_values = 0\n", ":4: backend.max_json_values:"},
+        {"max_json_depth = 257\n", ":4: backend.max_json_depth:"},
+        {"max_json_members = 4294967296\n", ":4: backend.max_json_members:"},
+        {"max_json_array_len = \"5\"\n", ":4: backend.max_json_array_len: must be an integer"},
+        {"[backend.json_limits]\nmax_values = 0\n", ":5: backend.json_limits.max_values:"},
+        {"[backend.json_limits]\nmax_depth = 300\n", ":5: backend.json_limits.max_depth:"},
+        {"[backend.json_limits]\nmax_members = 1.5\n", ":5: backend.json_limits.max_members:"},
+        {"[backend.json_limits]\nmax_nodes = 3\n", ":5: backend.json_limits.max_nodes: unknown"},
+        {"json_limits = 3\n", ":4: backend.json_limits: must be a table"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        char text2[256];
+        snprintf(text2, sizeof text2, "%s%s", head, bad[i].tail);
+        EXPECT_EQ(parse(text2, &c, msg, sizeof msg), DE_ERR_PARSE);
+        EXPECT_TRUE(strstr(msg, bad[i].expect) != NULL);
+    }
+}
+
 /* DBE-R23.AC1: an unknown key or an out-of-range value names the file, the line and the key. */
 TEST(backend_game_config, errors_name_file_line_key) {
     de_backend_game_config c;

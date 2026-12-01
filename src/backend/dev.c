@@ -94,6 +94,11 @@ de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev 
     sd.bind_address = addr;
     sd.port = desc->port ? desc->port : desc->game->dev_port;
     sd.allow_non_loopback = false;
+    sd.limits.max_json_depth = desc->game->server_json.max_depth;
+    sd.limits.max_json_string_bytes = desc->game->server_json.max_string_bytes;
+    sd.limits.max_json_array_len = desc->game->server_json.max_array_len;
+    sd.limits.max_json_members = desc->game->server_json.max_members;
+    sd.limits.max_json_values = desc->game->server_json.max_values;
     sd.enable_health = true;
     sd.enable_api_spec = true; /* GET /v1/_api for local tools and the conformance suite (DBE-R39) */
     de_result r = de_backend_server_create(&sd, &d->srv);
