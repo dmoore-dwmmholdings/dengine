@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.42"
-#define DE_EP_SCHEMA_HASH "a8a252d08a035391"
+#define DE_EP_PROTOCOL_VERSION "1.43"
+#define DE_EP_SCHEMA_HASH "7c24023cf8990700"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -187,6 +187,13 @@ typedef enum de_ep_nav_plane2d {
 } de_ep_nav_plane2d;
 const char *de_ep_nav_plane2d_name(de_ep_nav_plane2d v);
 bool de_ep_nav_plane2d_parse(de_ep_str s, de_ep_nav_plane2d *out);
+
+typedef enum de_ep_nav_source {
+    DE_EP_NAV_SOURCE_BAKED,
+    DE_EP_NAV_SOURCE_NAV_TILES,
+} de_ep_nav_source;
+const char *de_ep_nav_source_name(de_ep_nav_source v);
+bool de_ep_nav_source_parse(de_ep_str s, de_ep_nav_source *out);
 
 typedef enum de_ep_nav_tile_state {
     DE_EP_NAV_TILE_STATE_UNBAKED,
@@ -2642,6 +2649,8 @@ struct de_ep_nav_info {
     de_ep_nav_overlay_params overlay;
     bool has_plane2d;
     de_ep_nav_plane2d plane2d; /* 1.27: the 2D plane DeNavGrid2D grids lie on (de_plane_2d of the nav2d.grid system); absent: the engine has no 2D grid paths */
+    bool has_source;
+    de_ep_nav_source source; /* 1.43: where the tiles came from. baked: the engine baked them in this session; navTiles: it loaded them from the project's nav.tiles. Absent: an engine older than 1.43, or it does not say */
 };
 
 struct de_ep_nav_path {

@@ -245,7 +245,7 @@ TEST(editor_material_graph, hello_reports_server_protocol) {
     EXPECT_TRUE(str_is(r.server_protocol, DE_EP_PROTOCOL_VERSION));
     EXPECT_TRUE(r.has_schema);
     EXPECT_TRUE(str_is(r.schema, DE_EP_SCHEMA_HASH));
-    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.42"); /* dide f43eb81 (DENG-1242) */
+    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.43"); /* dide 18abb62 (DENG-1252) */
     fx_teardown(&f);
 }
 
