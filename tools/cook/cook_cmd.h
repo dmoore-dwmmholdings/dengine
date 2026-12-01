@@ -25,6 +25,19 @@
  *   4. The pack is built in memory with dpak_writer (entries sorted by ID, bundles from the
  *      manifest), the build ID is filled in, and `<out>/<pack-name>.dpak` is written atomically.
  *
+ * Split packs (DIDE-430). `--split-bundles` writes one pack per manifest bundle,
+ * `<out>/<pack-name>.<bundle>.dpak` (bytes of the bundle name outside A-Z a-z 0-9 _ - become
+ * `_`), and the base pack `<out>/<pack-name>.dpak` with every other asset. `--split-bundle
+ * <name>` (repeatable) splits only the named bundles; the others stay in the base pack. An asset
+ * goes to the pack of the bundle that lists it; an asset several bundles list goes to the one of
+ * them that all the others depend on, and to the base pack when there is none. A bundle's table
+ * entry is in its own pack (the base pack for bundles not split). The packs hold disjoint IDs and
+ * bundle names and load together: mount them all (a packed host mounts every .dpak in game:/).
+ * Without a split option the output is the single pack above, unchanged. Each pack has its own
+ * build ID (a hash of that pack) unless `--build-id` gives one for all. Every pack is built
+ * before any is written. Two bundles whose file names are equal ignoring case, or a bundle name
+ * over 128 bytes, are errors (exit 1) found before cooking.
+ *
  * Determinism: the same manifest, sources, importers, platform and options give a byte-identical
  * pack, with a cold or a warm cache and with any `--jobs`. Without `--build-id` the build ID is
  * XXH3-128 (seed 0, canonical byte order) of the whole pack with a zero build ID field. A pack

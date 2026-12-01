@@ -64,6 +64,9 @@
 #define CC_MAX_JOBS      1024u
 #define CC_PACK_NAME_MAX 64u
 #define CC_MSG_MAX       1024u
+/* DIDE-430: the bundle part of a split pack's file name, and the whole name with its NUL. */
+#define CC_BUNDLE_FILE_MAX 128u
+#define CC_PACK_FILE_MAX   (CC_PACK_NAME_MAX + 1u + CC_BUNDLE_FILE_MAX + 5u + 1u)
 
 /* Map the manifest's bundle priority to the pack's. A switch, not a _Static_assert on the
  * enum values: MSVC reports C5287 (mixed enum types) even through int casts. */
@@ -131,6 +134,9 @@ void de_cook_cook_usage(const de_cook_io *io, de_cook_stream s) {
         "  --build-id <hex>       build ID, 32 hex digits (default: a hash of the pack)\n"
         "  --strip-names          leave asset paths out of the pack (shipping)\n"
         "  --pack-name <name>     pack file name without .dpak (default: game)\n"
+        "  --split-bundles        write one pack per bundle, <pack-name>.<bundle>.dpak, and\n"
+        "                         the base pack <pack-name>.dpak with the other assets\n"
+        "  --split-bundle <name>  as --split-bundles, for this bundle only (repeatable)\n"
         "  --no-dictionaries      do not train zstd dictionaries per asset type\n"
         "  --verify-determinism   run every import twice and compare the outputs\n"
         "  --game <library>       load a game library (de_add_game) and register its asset\n"
@@ -200,6 +206,11 @@ typedef struct cc_options {
     const char *include_dirs[CC_MAX_INCLUDES];
     u32 include_dir_count;
     const char *game; /* DENG-394: --game <library>, a native path; NULL = none */
+    /* DIDE-430: --split-bundles (every bundle) or --split-bundle <name> (these; `split_names`
+     * has room for argc names and is freed by de_cook_cook_run). */
+    bool split_all;
+    const char **split_names;
+    u32 split_name_count;
 } cc_options;
 
 /* `--name value` or `--name=value`. Returns the value, or NULL if `arg` is not this option.
@@ -329,6 +340,18 @@ static int cc_parse_args(int argc, const char *const *argv, cc_options *o, const
                 return cc_usage_error(
                     io, "--pack-name takes 1 to 64 of A-Z a-z 0-9 _ - . (not first), not", v);
             o->pack_name = v;
+        } else if (strcmp(arg, "--split-bundles") == 0) {
+            o->split_all = true;
+        } else if ((v = cc_value_opt(argc, argv, &i, "--split-bundle", &missing)) != NULL ||
+                   missing) {
+            if (missing || v[0] == '\0')
+                return cc_usage_error(io, "missing value for", "--split-bundle");
+            if (o->split_names == NULL) {
+                o->split_names = (const char **)calloc((size_t)argc, sizeof *o->split_names);
+                if (o->split_names == NULL)
+                    return cc_usage_error(io, "out of memory", NULL);
+            }
+            o->split_names[o->split_name_count++] = v;
         } else if ((v = cc_value_opt(argc, argv, &i, "--game", &missing)) != NULL || missing) {
             if (missing || v[0] == '\0')
                 return cc_usage_error(io, "missing value for", "--game");
@@ -365,6 +388,8 @@ static int cc_parse_args(int argc, const char *const *argv, cc_options *o, const
         return cc_usage_error(io, "no --out directory given", NULL);
     if (o->no_cache && o->cache != NULL)
         return cc_usage_error(io, "--cache and --no-cache exclude each other", NULL);
+    if (o->split_all && o->split_name_count != 0)
+        return cc_usage_error(io, "--split-bundles and --split-bundle exclude each other", NULL);
     return -1; /* go on */
 }
 
@@ -455,12 +480,25 @@ typedef struct cc_run {
 
     cc_item *items;
     u32 item_count;
+
+    /* DIDE-430: the packs of a split cook (pack_count 0 = one pack, the default). Pack 0 is the
+     * base pack; pack k >= 1 holds split bundle pack_bundle[k]. */
+    u32 pack_count;
+    u32 *item_pack;   /* per manifest asset: its pack */
+    u32 *bundle_pack; /* per manifest bundle: the pack that holds its bundle table entry */
+    u32 *pack_bundle; /* per pack: its bundle, UINT32_MAX for the base pack */
+    char *pack_files; /* per pack: its file name, CC_PACK_FILE_MAX bytes each */
+
     de_mutex progress_lock;
     bool progress_lock_ok;
     u32 done;
 } cc_run;
 
 static void cc_cleanup(cc_run *run) {
+    free(run->item_pack);
+    free(run->bundle_pack);
+    free(run->pack_bundle);
+    free(run->pack_files);
     for (u32 i = 0; i < run->item_count; ++i)
         de_cook_result_free(&run->items[i].res);
     free(run->items);
@@ -917,6 +955,188 @@ static int cc_load_manifest(cc_run *run) {
     return -1;
 }
 
+/* ---- Splitting the pack by bundle (DIDE-430) ------------------------------------------------ */
+
+/* Which pack each asset goes to, when --split-bundles or --split-bundle is given.
+ *
+ * Rule: an asset that one bundle lists goes to that bundle's pack. An asset that several bundles
+ * list goes to the one among them that every other one depends on (directly or through other
+ * bundles): loading any of them loads that bundle too, so its pack is the one they all need.
+ * When no listing bundle is such a common dependency (unrelated bundles share the asset), or the
+ * owning bundle is not split, the asset goes to the base pack, as does every asset no bundle
+ * lists. Sub-assets go with their asset. Each bundle's table entry (members, depends) goes to the
+ * pack of that bundle; the base pack holds the entries of the bundles that are not split.
+ *
+ * So the packs hold disjoint IDs and bundle names, and a bundle loads when the base pack, its own
+ * pack and the packs of its depends are mounted; the runtime merges the bundle tables and finds
+ * each member in whichever pack holds it (mount_internal.h). A packed host mounts every .dpak in
+ * game:/ (host_packs.h), so shipping all of them together needs nothing else. */
+
+static bool cc_bundle_in_closure(const de__resolved_bundle *rb, u32 b) {
+    for (u32 i = 0; i < rb->depends_count; ++i)
+        if (rb->depends[i] == b)
+            return true;
+    return false;
+}
+
+/* The index of `id` in the manifest's assets, or UINT32_MAX. */
+static u32 cc_find_asset(const de__resolved *res, u64 hash) {
+    u32 lo = 0, hi = res->id_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (res->ids[mid].id.hash < hash)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < res->id_count && res->ids[lo].id.hash == hash ? res->ids[lo].asset : UINT32_MAX;
+}
+
+static int cc_lower(int c) {
+    return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c;
+}
+
+/* Case-insensitive: two names that differ only in case are one file on macOS and Windows. */
+static int cc_cmp_file(const char *a, const char *b) {
+    for (;; ++a, ++b) {
+        int x = cc_lower((unsigned char)*a), y = cc_lower((unsigned char)*b);
+        if (x != y || x == 0)
+            return x - y;
+    }
+}
+
+static const char *g_cc_sort_files; /* qsort has no user pointer; the plan runs on one thread */
+
+static int cc_cmp_pack_index(const void *pa, const void *pb) {
+    u32 a = *(const u32 *)pa, b = *(const u32 *)pb;
+    return cc_cmp_file(g_cc_sort_files + (size_t)a * CC_PACK_FILE_MAX,
+                       g_cc_sort_files + (size_t)b * CC_PACK_FILE_MAX);
+}
+
+static int cc_plan_split(cc_run *run) {
+    const cc_options *o = run->o;
+    const de_cook_io *io = run->io;
+    if (!o->split_all && o->split_name_count == 0)
+        return -1;
+    const de__resolved *res = run->resolved;
+    const u32 nb = res->bundle_count, na = run->manifest->asset_count;
+
+    run->bundle_pack = (u32 *)calloc(nb != 0 ? nb : 1, sizeof *run->bundle_pack);
+    run->item_pack = (u32 *)calloc(na != 0 ? na : 1, sizeof *run->item_pack);
+    run->pack_bundle = (u32 *)calloc((size_t)nb + 1, sizeof *run->pack_bundle);
+    run->pack_files = (char *)calloc((size_t)nb + 1, CC_PACK_FILE_MAX);
+    if (run->bundle_pack == NULL || run->item_pack == NULL || run->pack_bundle == NULL ||
+        run->pack_files == NULL)
+        return cc_io_error(io, "out of memory", NULL);
+
+    /* --split-bundle names must be bundles of the manifest. */
+    for (u32 k = 0; k < o->split_name_count; ++k)
+        if (de__resolved_find_bundle(res, o->split_names[k]) == NULL)
+            return cc_usage_error(io, "--split-bundle names no bundle of the manifest:",
+                                  o->split_names[k]);
+
+    /* The packs: the base pack, then the split bundles in manifest order. */
+    run->pack_bundle[0] = UINT32_MAX;
+    snprintf(run->pack_files, CC_PACK_FILE_MAX, "%s.dpak", o->pack_name);
+    u32 np = 1;
+    int rc = -1;
+    for (u32 b = 0; b < nb; ++b) {
+        const char *name = res->bundles[b].bundle->name;
+        bool split = o->split_all;
+        for (u32 k = 0; k < o->split_name_count && !split; ++k)
+            split = strcmp(o->split_names[k], name) == 0;
+        if (!split)
+            continue; /* bundle_pack[b] stays 0: the base pack */
+        size_t len = strlen(name);
+        if (len > CC_BUNDLE_FILE_MAX) {
+            cc_puts(io, DE_COOK_STDERR, "de-cook: error: bundle \"");
+            cc_put_message(run, DE_COOK_STDERR, name);
+            cc_printf(io, DE_COOK_STDERR,
+                      "\": a split pack's file name takes at most %u bytes of the bundle name\n",
+                      (unsigned)CC_BUNDLE_FILE_MAX);
+            rc = DE_COOK_EXIT_ERRORS;
+            continue;
+        }
+        /* <pack-name>.<bundle>.dpak, with every byte of the bundle name outside A-Z a-z 0-9 _ -
+         * written as '_' (a bundle name may hold '/', '.', spaces or UTF-8). */
+        char *f = run->pack_files + (size_t)np * CC_PACK_FILE_MAX;
+        size_t n = strlen(o->pack_name);
+        memcpy(f, o->pack_name, n);
+        f[n++] = '.';
+        for (size_t i = 0; i < len; ++i) {
+            char c = name[i];
+            bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+            f[n++] = keep ? c : '_';
+        }
+        memcpy(f + n, ".dpak", 6);
+        run->bundle_pack[b] = np;
+        run->pack_bundle[np] = b;
+        np++;
+    }
+    run->pack_count = np;
+    if (rc >= 0)
+        return rc;
+
+    /* Two bundles whose file names are equal (ignoring case) would overwrite each other. */
+    u32 *order = (u32 *)calloc(np, sizeof *order);
+    if (order == NULL)
+        return cc_io_error(io, "out of memory", NULL);
+    for (u32 p = 0; p < np; ++p)
+        order[p] = p;
+    g_cc_sort_files = run->pack_files;
+    qsort(order, np, sizeof *order, cc_cmp_pack_index);
+    for (u32 i = 1; i < np; ++i) {
+        const char *fa = run->pack_files + (size_t)order[i - 1] * CC_PACK_FILE_MAX;
+        const char *fb = run->pack_files + (size_t)order[i] * CC_PACK_FILE_MAX;
+        if (cc_cmp_file(fa, fb) != 0)
+            continue;
+        u32 ba = run->pack_bundle[order[i - 1]], bb = run->pack_bundle[order[i]];
+        cc_puts(io, DE_COOK_STDERR, "de-cook: error: bundles \"");
+        cc_put_message(run, DE_COOK_STDERR, res->bundles[ba < bb ? ba : bb].bundle->name);
+        cc_puts(io, DE_COOK_STDERR, "\" and \"");
+        cc_put_message(run, DE_COOK_STDERR, res->bundles[ba < bb ? bb : ba].bundle->name);
+        cc_puts(io, DE_COOK_STDERR, "\" would both be written to ");
+        cc_put_message(run, DE_COOK_STDERR, fb);
+        cc_puts(io, DE_COOK_STDERR, "\n");
+        rc = DE_COOK_EXIT_ERRORS;
+    }
+    free(order);
+    if (rc >= 0)
+        return rc;
+
+    /* The owner of every asset: a manifest bundle index + 1 in `owner` (0 = no bundle lists
+     * it, UINT32_MAX = listed by bundles without a common dependency among them).
+     * Pass 1 keeps a candidate per asset and moves it to a later lister that the candidate depends
+     * on, so a common dependency, once seen, stays the candidate (no lister of it can be in its
+     * own closure without a cycle, and a cycle stops the cook at --check). Pass 2 checks that
+     * every lister is the candidate or depends on it. */
+    u32 *owner = (u32 *)calloc(na != 0 ? na : 1, sizeof *owner);
+    if (owner == NULL)
+        return cc_io_error(io, "out of memory", NULL);
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (u32 b = 0; b < nb; ++b) {
+            const de__resolved_bundle *rb = &res->bundles[b];
+            for (u32 m = 0; m < rb->member_count; ++m) {
+                u32 a = cc_find_asset(res, rb->members[m].hash);
+                if (a == UINT32_MAX || owner[a] == UINT32_MAX)
+                    continue;
+                if (pass == 0) {
+                    if (owner[a] == 0 || cc_bundle_in_closure(&res->bundles[owner[a] - 1], b))
+                        owner[a] = b + 1;
+                } else if (owner[a] - 1 != b && !cc_bundle_in_closure(rb, owner[a] - 1)) {
+                    owner[a] = UINT32_MAX;
+                }
+            }
+        }
+    }
+    for (u32 a = 0; a < na; ++a)
+        run->item_pack[a] =
+            owner[a] == 0 || owner[a] == UINT32_MAX ? 0 : run->bundle_pack[owner[a] - 1];
+    free(owner);
+    return -1;
+}
+
 /* ---- Cooking ------------------------------------------------------------------------------ */
 
 static void cc_cook_one(cc_run *run, u32 i) {
@@ -1027,8 +1247,10 @@ typedef struct cc_totals {
 } cc_totals;
 
 /* Adds every entry, sorted by ID (the writer sorts too; this keeps the add order a function of
- * the inputs), and every bundle. */
-static de_result cc_fill_writer(cc_run *run, dpak_writer *w, cc_totals *t) {
+ * the inputs), and every bundle; with `pack` other than CC_ALL_PACKS, only the assets and the
+ * bundle entries of that split pack (DIDE-430). */
+#define CC_ALL_PACKS UINT32_MAX
+static de_result cc_fill_writer(cc_run *run, dpak_writer *w, cc_totals *t, u32 pack) {
     u32 count = 0;
     for (u32 i = 0; i < run->item_count; ++i)
         count += 1 + run->items[i].res.subasset_count;
@@ -1037,6 +1259,8 @@ static de_result cc_fill_writer(cc_run *run, dpak_writer *w, cc_totals *t) {
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "out of memory");
     u32 n = 0;
     for (u32 i = 0; i < run->item_count; ++i) {
+        if (pack != CC_ALL_PACKS && run->item_pack[i] != pack)
+            continue;
         const cc_item *it = &run->items[i];
         ents[n++] = (cc_entry){it->id.hash, i, UINT32_MAX};
         for (u32 s = 0; s < it->res.subasset_count; ++s)
@@ -1085,6 +1309,8 @@ static de_result cc_fill_writer(cc_run *run, dpak_writer *w, cc_totals *t) {
 
     const de__resolved *res = run->resolved;
     for (u32 b = 0; b < res->bundle_count && r == DE_OK; ++b) {
+        if (pack != CC_ALL_PACKS && run->bundle_pack[b] != pack)
+            continue;
         const de__resolved_bundle *rb = &res->bundles[b];
         const de__manifest_bundle *mb = rb->bundle;
         u64 *ids = (u64 *)calloc(rb->member_count != 0 ? rb->member_count : 1, sizeof *ids);
@@ -1101,7 +1327,9 @@ static de_result cc_fill_writer(cc_run *run, dpak_writer *w, cc_totals *t) {
     return r;
 }
 
-static int cc_write_pack(cc_run *run, cc_totals *t) {
+/* Builds one pack in memory (`pack` as cc_fill_writer takes it), fills in its build ID, and
+ * reads it back for the stored sizes. On success `*data` comes from run->a. */
+static int cc_build_pack(cc_run *run, u32 pack, cc_totals *t, void **out_data, u64 *out_size) {
     const de_cook_io *io = run->io;
     const cc_options *o = run->o;
     dpak_writer_desc wd;
@@ -1115,7 +1343,7 @@ static int cc_write_pack(cc_run *run, cc_totals *t) {
     dpak_writer *w = NULL;
     if (dpak_writer_create(&wd, &w) != DE_OK)
         return cc_io_error(io, "cannot create the pack writer", NULL);
-    de_result r = cc_fill_writer(run, w, t);
+    de_result r = cc_fill_writer(run, w, t, pack);
     void *data = NULL;
     u64 size = 0;
     if (r == DE_OK)
@@ -1156,20 +1384,68 @@ static int cc_write_pack(cc_run *run, cc_totals *t) {
         t->stored += e.stored_size;
     }
     dpak_close(rd);
+    *out_data = data;
+    *out_size = size;
+    return -1;
+}
 
-    int rc = -1;
+static int cc_mount_out(cc_run *run) {
+    const char *out = run->o->out;
+    if (cc_make_native_dir(out) != DE_OK)
+        return cc_io_error(run->io, "cannot create the output directory", out);
+    if (de_fs_mount(CC_OUT_ROOT, out, DE_MOUNT_WRITABLE, 0) != DE_OK)
+        return cc_io_error(run->io, "cannot open the output directory", out);
+    run->out_mounted = true;
+    return -1;
+}
+
+static int cc_write_pack(cc_run *run, cc_totals *t) {
+    void *data = NULL;
+    u64 size = 0;
+    int rc = cc_build_pack(run, CC_ALL_PACKS, t, &data, &size);
+    if (rc >= 0)
+        return rc;
     char vpath[DE_FS_PATH_MAX];
-    snprintf(vpath, sizeof vpath, "%s%s.dpak", CC_OUT_PREFIX, o->pack_name);
-    if (cc_make_native_dir(o->out) != DE_OK) {
-        rc = cc_io_error(io, "cannot create the output directory", o->out);
-    } else if (de_fs_mount(CC_OUT_ROOT, o->out, DE_MOUNT_WRITABLE, 0) != DE_OK) {
-        rc = cc_io_error(io, "cannot open the output directory", o->out);
-    } else {
-        run->out_mounted = true;
-        if (de_file_write_all_atomic(vpath, data, size) != DE_OK)
-            rc = cc_io_error(io, "cannot write the pack into", o->out);
-    }
+    snprintf(vpath, sizeof vpath, "%s%s.dpak", CC_OUT_PREFIX, run->o->pack_name);
+    rc = cc_mount_out(run);
+    if (rc < 0 && de_file_write_all_atomic(vpath, data, size) != DE_OK)
+        rc = cc_io_error(run->io, "cannot write the pack into", run->o->out);
     DE_FREE(run->a, data, size);
+    return rc;
+}
+
+/* DIDE-430: builds every split pack in memory first (so a failed build writes none), then
+ * writes each atomically. `pt` gets one cc_totals per pack, `t` their sum with the base pack's
+ * build ID. */
+static int cc_write_split_packs(cc_run *run, cc_totals *t, cc_totals *pt) {
+    const u32 np = run->pack_count;
+    void **data = (void **)calloc(np, sizeof *data);
+    u64 *size = (u64 *)calloc(np, sizeof *size);
+    int rc = data == NULL || size == NULL ? cc_io_error(run->io, "out of memory", NULL) : -1;
+    for (u32 p = 0; p < np && rc < 0; ++p) {
+        rc = cc_build_pack(run, p, &pt[p], &data[p], &size[p]);
+        t->assets += pt[p].assets;
+        t->subassets += pt[p].subassets;
+        t->bundles += pt[p].bundles;
+        t->raw += pt[p].raw;
+        t->stored += pt[p].stored;
+        t->file += pt[p].file;
+    }
+    memcpy(t->build_id, pt[0].build_id, sizeof t->build_id);
+    if (rc < 0)
+        rc = cc_mount_out(run);
+    for (u32 p = 0; p < np && rc < 0; ++p) {
+        char vpath[DE_FS_PATH_MAX];
+        snprintf(vpath, sizeof vpath, "%s%s", CC_OUT_PREFIX,
+                 run->pack_files + (size_t)p * CC_PACK_FILE_MAX);
+        if (de_file_write_all_atomic(vpath, data[p], size[p]) != DE_OK)
+            rc = cc_io_error(run->io, "cannot write the pack into", run->o->out);
+    }
+    for (u32 p = 0; data != NULL && p < np; ++p)
+        if (data[p] != NULL)
+            DE_FREE(run->a, data[p], size[p]);
+    free(data);
+    free(size);
     return rc;
 }
 
@@ -1247,13 +1523,23 @@ static int cc_cook(cc_run *run) {
     if (rc < 0)
         rc = cc_load_manifest(run);
     if (rc < 0)
+        rc = cc_plan_split(run);
+    if (rc < 0)
         rc = cc_cook_all(run);
     cc_totals t;
     memset(&t, 0, sizeof t);
-    if (rc < 0)
+    cc_totals *pt = NULL;
+    if (rc < 0 && run->pack_count != 0) {
+        pt = (cc_totals *)calloc(run->pack_count, sizeof *pt);
+        rc = pt == NULL ? cc_io_error(run->io, "out of memory", NULL)
+                        : cc_write_split_packs(run, &t, pt);
+    } else if (rc < 0) {
         rc = cc_write_pack(run, &t);
-    if (rc >= 0)
+    }
+    if (rc >= 0) {
+        free(pt);
         return rc;
+    }
 
     /* Summary (stdout). */
     const de_cook_io *io = run->io;
@@ -1282,7 +1568,29 @@ static int cc_cook(cc_run *run) {
     cc_puts(io, DE_COOK_STDOUT, "  build id: ");
     for (u32 i = 0; i < 16; ++i)
         cc_printf(io, DE_COOK_STDOUT, "%02x", (unsigned)t.build_id[i]);
-    cc_printf(io, DE_COOK_STDOUT, "\n  time: %llu ms\n", (unsigned long long)ms);
+    cc_puts(io, DE_COOK_STDOUT, "\n");
+    /* DIDE-430: one line per split pack. The bundle name comes last: it may hold any text. */
+    if (pt != NULL)
+        cc_printf(io, DE_COOK_STDOUT, "  packs: %u\n", (unsigned)run->pack_count);
+    for (u32 p = 0; pt != NULL && p < run->pack_count; ++p) {
+        cc_puts(io, DE_COOK_STDOUT, "  pack ");
+        cc_puts(io, DE_COOK_STDOUT, run->pack_files + (size_t)p * CC_PACK_FILE_MAX);
+        cc_printf(io, DE_COOK_STDOUT,
+                  ": assets %u (+%u sub-assets), bundles %u, raw %llu, stored %llu, pack %llu, ",
+                  (unsigned)pt[p].assets, (unsigned)pt[p].subassets, (unsigned)pt[p].bundles,
+                  (unsigned long long)pt[p].raw, (unsigned long long)pt[p].stored,
+                  (unsigned long long)pt[p].file);
+        if (run->pack_bundle[p] == UINT32_MAX) {
+            cc_puts(io, DE_COOK_STDOUT, "base\n");
+        } else {
+            cc_puts(io, DE_COOK_STDOUT, "bundle ");
+            cc_put_message(run, DE_COOK_STDOUT,
+                           run->resolved->bundles[run->pack_bundle[p]].bundle->name);
+            cc_puts(io, DE_COOK_STDOUT, "\n");
+        }
+    }
+    free(pt);
+    cc_printf(io, DE_COOK_STDOUT, "  time: %llu ms\n", (unsigned long long)ms);
     return DE_COOK_EXIT_OK;
 }
 
@@ -1293,6 +1601,7 @@ int de_cook_cook_run(int argc, const char *const *argv, const de_cook_io *io,
     if (rc >= 0) {
         if (rc == DE_COOK_EXIT_OK && o.help)
             de_cook_cook_usage(io, DE_COOK_STDOUT);
+        free((void *)o.split_names);
         return rc;
     }
     cc_run run;
@@ -1303,6 +1612,7 @@ int de_cook_cook_run(int argc, const char *const *argv, const de_cook_io *io,
     run.hooks = hooks;
     rc = cc_cook(&run);
     cc_cleanup(&run);
+    free((void *)o.split_names);
     return rc;
 }
 
