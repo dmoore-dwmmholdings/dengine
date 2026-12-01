@@ -384,6 +384,8 @@ de__hook_task *de__hook_lanes_submit(de__hook_lanes *l, const de__hook_job *job,
 bool de__hook_task_poll(de__hook_task *t, de__hook_outcome *out);
 /* The caller is done with `t`. A call still queued is dropped; a running one is killed. */
 void de__hook_task_release(de__hook_task *t);
+/* Tests only (DENG-1158): replaces the queue wait (DE__HOOK_QUEUE_WAIT_MS) of this lane set. */
+void de__hook_lanes_set_queue_wait_ms(de__hook_lanes *l, u32 ms);
 /* Lanes with a live thread (tests). */
 u32 de__hook_lanes_live(de__hook_lanes *l);
 

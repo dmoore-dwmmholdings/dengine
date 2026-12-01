@@ -571,6 +571,45 @@ static bool lane_wait(de__hook_task *t, de__hook_outcome *out, i64 max_ms) {
 }
 #endif
 
+/* DENG-1158: a call that waits in the queue past the queue wait answers BUSY. The wait is lowered
+ * to 150 ms through the test hook, so the 10 s default is not slept through. One call runs on the
+ * tenant's lane for 10 s; the queued one is not started, gives up, and is dropped from the queue. */
+TEST(backend_hook_worker, lane_queue_wait_expires_busy) {
+    NEED_WORKER();
+#if !defined(_WIN32)
+    de__hook_lanes *l = NULL;
+    ASSERT_EQ(de__hook_lanes_create(de_heap_allocator(), 0, &l), DE_OK);
+    de__hook_lanes_set_queue_wait_ms(l, 150);
+    u32 freed = 0;
+    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL};
+    de__hook_task *running = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
+    de__hook_task *waiting = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
+    ASSERT_TRUE(running != NULL && waiting != NULL);
+    de__hook_outcome o;
+    memset(&o, 0, sizeof o);
+    EXPECT_FALSE(de__hook_task_poll(waiting, &o)); /* inside the wait: still queued */
+    const struct timespec ts = {0, 300 * 1000000L};
+    (void)nanosleep(&ts, NULL);
+    EXPECT_TRUE(de__hook_task_poll(waiting, &o)); /* past it: answered at once */
+    EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_BUSY);
+    EXPECT_EQ(o.result, DE_BACKEND_HOOK_ERROR);
+    EXPECT_TRUE(de__hook_task_poll(waiting, &o)); /* the answer is stable */
+    EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_BUSY);
+    EXPECT_FALSE(de__hook_task_poll(running, &o)); /* the running call is not affected */
+    de__hook_task_release(waiting);
+    /* Another tenant's lane is unaffected by the first one's wait. */
+    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL};
+    de__hook_task *other = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
+    ASSERT_TRUE(other != NULL);
+    EXPECT_TRUE(lane_wait(other, &o, 3000));
+    EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_NONE);
+    de__hook_task_release(other);
+    de__hook_task_release(running);
+    de__hook_lanes_destroy(l);
+    EXPECT_EQ(freed, 3u);
+#endif
+}
+
 /* The lanes themselves: a tenant that fills its own lane gets BUSY, the other tenant's call runs
  * at once, a released running call is killed, and every task's inputs are freed once. */
 TEST(backend_hook_worker, lanes_full_queue_is_busy_per_tenant) {

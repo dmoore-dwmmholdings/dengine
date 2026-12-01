@@ -160,6 +160,9 @@ static de_result gc_hooks(gc_parser *p, const toml_datum_t *t) {
         if (key_is(t, i, "timeout_ms")) {
             DE_TRY(gc_int(p, v, path, 1, 60000, &n));
             c->hook_timeout_ms = (u32)n;
+        } else if (key_is(t, i, "cpu_ms")) {
+            DE_TRY(gc_int(p, v, path, 1, 60000, &n));
+            c->hook_cpu_ms = (u32)n;
         } else if (key_is(t, i, "memory_bytes")) {
             DE_TRY(gc_int(p, v, path, 65536, 1073741824, &n));
             c->hook_memory_bytes = (u32)n;
@@ -375,6 +378,10 @@ de_result de_backend_game_config_write_tenant(const de_backend_game_config *c, d
             de_backend_jw_key(jw, DE_STR("timeout_ms"));
             de_backend_jw_i64(jw, c->hook_timeout_ms);
         }
+        if (c->hook_cpu_ms) {
+            de_backend_jw_key(jw, DE_STR("cpu_ms"));
+            de_backend_jw_i64(jw, c->hook_cpu_ms);
+        }
         if (c->hook_memory_bytes) {
             de_backend_jw_key(jw, DE_STR("memory_bytes"));
             de_backend_jw_i64(jw, c->hook_memory_bytes);
@@ -456,6 +463,8 @@ de_result de_backend_game_config_from_tenant(de_str json, de_backend_game_config
         const de_backend_json *v;
         if (ok && (v = de_backend_json_get(h, "timeout_ms")) != NULL)
             ok = get_u32(v, 1, 60000, &out->hook_timeout_ms);
+        if (ok && (v = de_backend_json_get(h, "cpu_ms")) != NULL)
+            ok = get_u32(v, 1, 60000, &out->hook_cpu_ms);
         if (ok && (v = de_backend_json_get(h, "memory_bytes")) != NULL)
             ok = get_u32(v, 65536, 1073741824, &out->hook_memory_bytes);
         if (ok && (v = de_backend_json_get(h, "publish_default")) != NULL)

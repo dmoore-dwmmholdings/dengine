@@ -2190,7 +2190,9 @@ DE_API void de_backend_profiles_destroy(de_backend_profiles *p);
  *   apple_audiences = ["com.x.cards"]
  *   steam_app_id = 480
  *   max_body_bytes = 1048576
- *   [backend.hooks]                  # timeout_ms 1..60000, memory_bytes 65536..1073741824,
+ *   [backend.hooks]                  # timeout_ms 1..60000, cpu_ms 1..60000 (default timeout_ms;
+ *                                    # CPU time of one call in its worker, DENG-1152),
+ *                                    # memory_bytes 65536..1073741824,
  *   publish_default = "review"       # publish_default allow|review|deny, module, session_plugin
  *   [backend.dev]
  *   port = 8787                      # dev mode port, 1024..65535
@@ -2219,6 +2221,7 @@ typedef struct de_backend_game_config {
     u32 max_body_bytes; /**< 0 = the deployment default */
     bool has_hooks;     /**< a [backend.hooks] table was given */
     u32 hook_timeout_ms;   /**< 0 = the default (1000) */
+    u32 hook_cpu_ms;       /**< 0 = the default (hook_timeout_ms; DENG-1152) */
     u32 hook_memory_bytes; /**< 0 = the default (64 MiB) */
     char publish_default[8]; /**< "" = the default ("allow") */
     char hook_module[65];
