@@ -553,7 +553,8 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  * family (DBE-R29.AC1).
  *
  * Routes (tenant routes exist for every tenant; a tenant's auth config chooses its providers):
- *   POST /v1/{tenant}/auth/apple             {"identity_token", "nonce"?}       no token needed
+ *   POST /v1/{tenant}/auth/apple/nonce       {}  -> {"nonce","expires_in"}      no token needed
+ *   POST /v1/{tenant}/auth/apple             {"identity_token","nonce"}         no token needed
  *   POST /v1/{tenant}/auth/steam             {"ticket"}  (hex)                  no token needed
  *   POST /v1/{tenant}/auth/device/challenge  {}  -> {"challenge","expires_in"}  no token needed
  *   POST /v1/{tenant}/auth/device            {"public_key","challenge","signature"}
@@ -592,6 +593,12 @@ DE_API de_result de_backend_response_header(de_backend_response *resp, const cha
  * 16 merged accounts (409 merge_limit). The reply is 200 {"id","provider","linked_at","merged":
  * {"account_id","moved":[tenant...],"conflicts":[tenant...]}}. Link, unlink and merge each write
  * an auth audit record and an audit-log record.
+ *
+ * Sign in with Apple needs a server nonce (DENG-1006): the client asks auth/apple/nonce, passes
+ * the lowercase hex SHA-256 of the nonce (or the nonce itself) as the Apple request's nonce, and
+ * sends the nonce back with the identity token. A nonce is single use, valid for 120 s and only
+ * in the tenant that issued it; otherwise 401 invalid_credential. Linking an Apple credential
+ * takes a nonce of the access token's tenant the same way.
  *
  * Device keys are Monocypher EdDSA keys (BLAKE2b, crypto_eddsa_*). The device signs the bytes
  * DE_BACKEND_DEVICE_SIGN_PREFIX followed by the challenge string.

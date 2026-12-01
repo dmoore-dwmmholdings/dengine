@@ -1,7 +1,8 @@
 /* auth.c: de_backend authentication (DENG-939, Disegno DBE-R2, with DBE-R40, DBE-R42 and the
  * token model of DBE-R29 / DBE §8).
  *
- * Providers: Sign in with Apple (an RS256 identity token checked against Apple's JWKS), Steam (a
+ * Providers: Sign in with Apple (an RS256 identity token checked against Apple's JWKS whose nonce
+ * claim answers a single-use, tenant-scoped server nonce; DENG-1006), Steam (a
  * session ticket checked server-side through the Steam Web API AuthenticateUserTicket call) and
  * device keys (a Monocypher EdDSA signature over a single-use server challenge). Each verified
  * credential (provider, subject) belongs to exactly one deployment account; a first sign-in makes
@@ -129,6 +130,9 @@ static const de_backend_migration k_auth_migrations[] = {
     /* DENG-993, DBE-R42: the account another account was merged into. */
     {2, "ALTER TABLE account ADD COLUMN merged_into INTEGER;"
         "CREATE INDEX account_by_merged_into ON account(merged_into);"},
+    /* DENG-1006, DBE-R2: single-use Sign in with Apple nonces, each for one tenant. */
+    {3, "CREATE TABLE auth_apple_nonce(nonce TEXT PRIMARY KEY, tenant TEXT NOT NULL,"
+        " expires_at INTEGER NOT NULL);"},
 };
 
 /* ---------- Small helpers ---------- */
@@ -434,6 +438,7 @@ const char *de__auth_verify_apple(de__barena *arena, de_str token, const de__app
             memcmp(nonce.ptr, chk->nonce.ptr, nonce.len) != 0)
             return "nonce_mismatch";
     }
+    out->nonce = json_str(pl, "nonce");
     out->sub = sub;
     out->exp = exp;
     return NULL;
@@ -734,6 +739,42 @@ static void pct_append(de_strbuf *b, const char *s, bool *ok) {
     }
 }
 
+/* The token's nonce claim must answer a nonce this server issued to tenant `t` (DENG-1006): the
+ * claim is the nonce itself or the lowercase hex SHA-256 of it (Apple's documented pattern, where
+ * the app passes the hash to ASAuthorizationAppleIDRequest). The first good token consumes the
+ * nonce, so a replayed token, a nonce of another tenant and an expired nonce are all refused. */
+static bool apple_nonce_ok(de_backend_auth *a, de_backend_response *resp, const auth_tenant *t,
+                           de_str nonce, de_str claim, i64 now) {
+    if (!nonce.ptr || nonce.len == 0 || nonce.len > 64) {
+        fail(resp, 400, "invalid_request", "nonce (from auth/apple/nonce) is required");
+        return false;
+    }
+    u8 h[32];
+    char hex[65];
+    de__sha256(nonce.ptr, nonce.len, h);
+    for (u32 i = 0; i < 32; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    const bool raw = claim.len == nonce.len && memcmp(claim.ptr, nonce.ptr, nonce.len) == 0;
+    const bool hashed = claim.len == 64 && memcmp(claim.ptr, hex, 64) == 0;
+    if (!claim.ptr || (!raw && !hashed)) {
+        fail(resp, 401, "invalid_credential",
+             "the Apple identity token was refused (nonce_mismatch)");
+        return false;
+    }
+    const arg args[] = {AS(nonce), AC(t->id), AI(now)};
+    if (q(a->db,
+          "DELETE FROM auth_apple_nonce WHERE nonce = ? AND tenant = ? AND expires_at > ?", args,
+          3, NULL, 0, NULL) != DE_OK) {
+        fail_db(a, resp, false);
+        return false;
+    }
+    if (de_backend_db_changes(a->db) != 1) {
+        fail(resp, 401, "invalid_credential", "unknown, used or expired nonce");
+        return false;
+    }
+    return true;
+}
+
 static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
                          const auth_tenant *t, const de_backend_json *body, verified *v) {
     const de_str token = json_str(body, "identity_token");
@@ -742,6 +783,7 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
         fail(resp, 400, "invalid_request", "identity_token (string) is required");
         return false;
     }
+    const de_str nonce = nj ? de_backend_json_string(nj) : (de_str){NULL, 0};
     const i64 now = now_s(a);
     if (a->apple_count == 0 || now - a->apple_fetched_at > (i64)a->apple_ttl)
         (void)apple_fetch_keys(a, now);
@@ -749,9 +791,9 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
         fail(resp, 503, "provider_unavailable", "Apple's signing keys are not available");
         return false;
     }
-    de__apple_check chk = {a->apple,      a->apple_count, (const char *const *)t->aud,
-                           t->aud_count,  now,           nj ? de_backend_json_string(nj)
-                                                            : (de_str){NULL, 0}};
+    /* The nonce claim is checked below, against the server's nonce, after the signature. */
+    de__apple_check chk = {a->apple,     a->apple_count, (const char *const *)t->aud,
+                           t->aud_count, now,            {NULL, 0}};
     de__apple_claims claims;
     de__barena *ar = de__backend_request_arena(req);
     const char *why = de__auth_verify_apple(ar, token, &chk, &claims);
@@ -766,6 +808,8 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
         fail(resp, 401, "invalid_credential", msg);
         return false;
     }
+    if (!apple_nonce_ok(a, resp, t, nonce, claims.nonce, now))
+        return false;
     v->provider = "apple";
     memcpy(v->subject, claims.sub.ptr, claims.sub.len);
     v->subject[claims.sub.len] = 0;
@@ -1010,15 +1054,21 @@ static void h_dev(de_backend_request *req, de_backend_response *resp, void *user
     sign_in(user, req, resp, DE_BACKEND_AUTH_DEV);
 }
 
-static void h_device_challenge(de_backend_request *req, de_backend_response *resp, void *user) {
-    de_backend_auth *a = user;
-    const auth_tenant *t = find_tenant(a, de_backend_request_tenant(req));
-    if (!t || (t->providers & DE_BACKEND_AUTH_DEVICE) == 0) {
+/* Issues a single-use server challenge for `provider` (device: auth_challenge; Apple: a nonce in
+ * auth_apple_nonce, scoped to the request's tenant) and answers {"<key>", "expires_in"}. */
+static void issue_challenge(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
+                            u32 provider) {
+    const de_str tenant = de_backend_request_tenant(req);
+    const auth_tenant *t = find_tenant(a, tenant);
+    if (!t || (t->providers & provider) == 0) {
+        char details[64];
+        snprintf(details, sizeof details, "{\"provider\":\"%s\"}", provider_name(provider));
         de_backend_respond_error(resp, 403, "provider_disabled",
                                  "this sign-in provider is not enabled for the tenant",
-                                 DE_STR("{\"provider\":\"device\"}"));
+                                 de_str_from_cstr(details));
         return;
     }
+    const bool apple = provider == DE_BACKEND_AUTH_APPLE;
     u8 raw[32];
     char ch[48];
     if (de__backend_random(raw, sizeof raw) != DE_OK) {
@@ -1028,21 +1078,36 @@ static void h_device_challenge(de_backend_request *req, de_backend_response *res
     de__b64url_encode(raw, sizeof raw, ch);
     const i64 now = now_s(a);
     const arg old[] = {AI(now)};
-    const arg ins[] = {AC(ch), AI(now + CHALLENGE_TTL_S)};
-    if (q(a->db, "DELETE FROM auth_challenge WHERE expires_at <= ?", old, 1, NULL, 0, NULL) !=
-            DE_OK ||
-        q(a->db, "INSERT INTO auth_challenge(challenge, expires_at) VALUES(?,?)", ins, 2, NULL, 0,
-          NULL) != DE_OK) {
+    const arg ins[] = {AC(ch), AI(now + CHALLENGE_TTL_S), AC(t->id)};
+    de_result r;
+    if (apple)
+        r = q(a->db, "DELETE FROM auth_apple_nonce WHERE expires_at <= ?", old, 1, NULL, 0, NULL);
+    else
+        r = q(a->db, "DELETE FROM auth_challenge WHERE expires_at <= ?", old, 1, NULL, 0, NULL);
+    if (r == DE_OK && apple)
+        r = q(a->db, "INSERT INTO auth_apple_nonce(nonce, expires_at, tenant) VALUES(?,?,?)", ins,
+              3, NULL, 0, NULL);
+    else if (r == DE_OK)
+        r = q(a->db, "INSERT INTO auth_challenge(challenge, expires_at) VALUES(?,?)", ins, 2, NULL,
+              0, NULL);
+    if (r != DE_OK) {
         fail_db(a, resp, false);
         return;
     }
     de_backend_jw *w = de_backend_respond_writer(resp, 200);
     de_backend_jw_object_begin(w);
-    de_backend_jw_key(w, DE_STR("challenge"));
+    de_backend_jw_key(w, apple ? DE_STR("nonce") : DE_STR("challenge"));
     de_backend_jw_cstr(w, ch);
     de_backend_jw_key(w, DE_STR("expires_in"));
     de_backend_jw_i64(w, CHALLENGE_TTL_S);
     de_backend_jw_object_end(w);
+}
+
+static void h_device_challenge(de_backend_request *req, de_backend_response *resp, void *user) {
+    issue_challenge(user, req, resp, DE_BACKEND_AUTH_DEVICE);
+}
+static void h_apple_nonce(de_backend_request *req, de_backend_response *resp, void *user) {
+    issue_challenge(user, req, resp, DE_BACKEND_AUTH_APPLE);
 }
 
 static void h_refresh(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -1771,6 +1836,8 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
         bool open;
         de_backend_route_class cls; /* rate-limit class (DBE-R35) */
     } routes[] = {
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/apple/nonce", h_apple_nonce, true,
+         DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/apple", h_apple, true,
          DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "auth/steam", h_steam, true,
@@ -2024,6 +2091,7 @@ de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *use
              args, 1, NULL, 0, NULL));
     DE_TRY(raise_family_floor(db));
     DE_TRY(q(db, "DELETE FROM auth_family WHERE tenant = ?1", args, 1, NULL, 0, NULL));
+    DE_TRY(q(db, "DELETE FROM auth_apple_nonce WHERE tenant = ?1", args, 1, NULL, 0, NULL));
     return q(db, "DELETE FROM account_tenant WHERE tenant = ?1", args, 1, NULL, 0, NULL);
 }
 
