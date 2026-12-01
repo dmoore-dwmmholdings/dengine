@@ -102,6 +102,36 @@ public void de_transmission_resolve(inout SurfaceData s, DeGpuMaterial m, Vertex
     de_transmission_set_features(s);
 }
 
+/// DENG-1187: de_transmission_resolve for the thin G-buffer (the vis resolve), which keeps only
+/// the TRANSMISSION and DIFFUSE_TRANSMISSION flags (de_features_to_gb_flags): the transmission and
+/// diffuse-transmission factors with their texture samples, which set those flags, as there; the
+/// thickness and diffuse-transmission colour only as texture feedback (deferred lighting and the
+/// forward pass take them from the material record). VOLUME, which the G-buffer does not keep,
+/// is not set; the other transmission fields of `s` keep their defaults. The G-buffer and the
+/// feedback are bit-identical to de_transmission_resolve's.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_transmission_resolve_flag(inout SurfaceData s, DeGpuMaterial m, VertexAttribs v,
+                                         TextureLodInfo lod)
+{
+    s.transmission = saturate(m.clearcoat.w);
+    s.diffuse_transmission = saturate(m.extra.y);
+    float4 white = float4(1.0, 1.0, 1.0, 1.0);
+    if (s.transmission > 0.0)
+        s.transmission *= de_resolve_sample(m, DE_STD_TEX_TRANSMISSION, v, lod, white).r;
+    if (max(m.extra.x, 0.0) > 0.0)
+        de_resolve_feedback(m, DE_STD_TEX_THICKNESS, v, lod);
+    if (s.diffuse_transmission > 0.0)
+    {
+        s.diffuse_transmission *= de_resolve_sample(m, DE_STD_TEX_DIFFUSE_TRANSMISSION, v, lod,
+                                                    white).a;
+        de_resolve_feedback(m, DE_STD_TEX_DIFFUSE_TRANSMISSION_COLOR, v, lod);
+    }
+    de_transmission_set_features(s);
+    s.features &= ~DE_MATERIAL_FEATURE_VOLUME;
+}
+
 /// True when the surface's specular transmission refracts (a volume with an IOR other than 1);
 /// otherwise it is thin-walled.
 public bool de_transmission_refracts(SurfaceData s)

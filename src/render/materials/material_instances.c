@@ -109,6 +109,11 @@ static const de__material_permutation k_standard[] = {
     {DE__MATERIAL_FEATURE_CLEARCOAT, "cs_resolve_standard_clearcoat"},
     {DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN,
      "cs_resolve_standard_sheen_clearcoat"},
+    /* DENG-1186: the clearcoat lobes with the clearcoat texture's sample (the two before set the
+     * CLEARCOAT flag from the factor alone). */
+    {DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN |
+         DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE,
+     "cs_resolve_standard_sheen_clearcoat_texture"},
     {UINT32_MAX, "cs_resolve_standard"},
 };
 static const de__material_permutation k_unlit[] = {
@@ -157,6 +162,14 @@ u32 de__material_permutation_of(u32 model, u32 features) {
         if ((features & ~p[i].features) == 0u)
             return i;
     return n != 0 ? n - 1u : 0u;
+}
+
+u32 de__material_permutation_features(const de__material_params *p) {
+    u32 f = p->features;
+    if ((f & DE__MATERIAL_FEATURE_CLEARCOAT) != 0u &&
+        de__material_params_texture(p, DE_COOKED_TEX_CLEARCOAT) != 0u)
+        f |= DE__MATERIAL_PERMUTATION_CLEARCOAT_TEXTURE;
+    return f;
 }
 
 DE_STATIC_ASSERT(sizeof k_standard / sizeof k_standard[0] <= DE__MATERIAL_PERMUTATIONS_MAX,

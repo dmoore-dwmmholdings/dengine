@@ -101,6 +101,28 @@ public void de_clearcoat_resolve_flag(inout SurfaceData s, DeGpuMaterial m, Vert
         de_resolve_feedback(m, DE_STD_TEX_CLEARCOAT_NORMAL, v, lod);
 }
 
+/// DENG-1186: de_clearcoat_resolve_flag for a material without a clearcoat texture (the
+/// permutations without DE_STANDARD_PERMUTATION_CLEARCOAT_TEXTURE): the texture's fallback is
+/// white, so the flag is the factor's (saturate(factor) x 1 > 0) and the sample, which records
+/// no feedback without a texture, is skipped. The same flag and feedback.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public void de_clearcoat_resolve_flag_factor(inout SurfaceData s, DeGpuMaterial m,
+                                             VertexAttribs v, TextureLodInfo lod)
+{
+    float c = saturate(m.clearcoat.x);
+    de_resolve_feedback(m, DE_STD_TEX_CLEARCOAT_ROUGHNESS, v, lod);
+    if (!(c > 0.0))
+    {
+        s.features &= ~DE_MATERIAL_FEATURE_CLEARCOAT;
+        return;
+    }
+    s.features |= DE_MATERIAL_FEATURE_CLEARCOAT;
+    if (v.has_tangent)
+        de_resolve_feedback(m, DE_STD_TEX_CLEARCOAT_NORMAL, v, lod);
+}
+
 /// What evaluate, sample and pdf share for the coat of one surface and view direction.
 public struct ClearcoatLayer
 {
