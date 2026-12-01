@@ -919,6 +919,9 @@ typedef struct de__vis_resolve_stats {
     u32 feedback_count;  /**< entries of `feedback` */
 } de__vis_resolve_stats;
 de__vis_resolve_stats de__vis_view_resolve_stats(const de__vis_shared *s, u32 slot);
+/** DENG-1184: the indirect dispatches of the last vis.resolve built (one per material model
+ * that may have tiles; DE__GS_MATERIAL_MODELS before DENG-1184). */
+u32 de__vis_resolve_dispatches(const de__vis_shared *s);
 /** Test overrides of the resolve. */
 typedef struct de__vis_resolve_debug {
     bool targets;  /**< also write resolve_debug_pos / resolve_debug_uv */

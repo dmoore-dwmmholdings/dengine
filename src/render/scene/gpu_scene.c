@@ -203,6 +203,7 @@ struct de__gpu_scene {
     u64 *mesh_changed;
     u64 mat_epoch; /* the pool's epoch at the last full re-check */
     u32 perm_count[DE__GS_MATERIAL_MODELS][DE__MATERIAL_PERMUTATIONS_MAX];
+    u32 shadow_models; /* DENG-1184: the models of the READY referenced materials (shadow) */
     /* Views. */
     gs_view *views;
     de_gpu_buffer view_instances;
@@ -918,14 +919,21 @@ static void refresh_small_tables(de__gpu_scene *gs) {
     }
     memset(gs->mat_dirty, 0, (size_t)((gs->mat_cap + 63u) / 64u) * sizeof(u64));
     /* DENG-236: READY alpha-tested materials; DENG-302: each model's permutation this frame. */
-    u32 masks = 0;
+    u32 masks = 0, models = 0;
     for (u32 s = 0; s < at->count; ++s) {
         const de__gs_material *e =
             (const de__gs_material *)(const void *)(at->shadow + (size_t)s * at->stride);
-        masks += gs->mat_refs[s] != 0 && (e->flags & DE__GS_MATERIAL_READY) != 0 &&
-                 e->alpha_mode == 1u; /* mask */
+        if (gs->mat_refs[s] == 0 || (e->flags & DE__GS_MATERIAL_READY) == 0)
+            continue;
+        masks += e->alpha_mode == 1u; /* mask */
+        /* DENG-1184: the model as classify.slang entry_model reads it */
+        models |= 1u << (e->model & (DE__GS_MATERIAL_MODELS - 1u));
     }
     gs->stats.mask_materials = masks;
+    /* DENG-1184: the GPU tables take these at the next add_passes, maybe over several frames
+     * (deferred): until one frame uploads everything, the earlier frames' models stay in. */
+    gs->shadow_models = models;
+    gs->stats.material_models |= models;
     for (u32 m = 0; m < DE__GS_MATERIAL_MODELS; ++m) {
         u32 sel = 0;
         for (u32 p = 0; p < DE__MATERIAL_PERMUTATIONS_MAX; ++p)
@@ -1414,6 +1422,14 @@ static bool plan_runs(de__gpu_scene *gs, u64 budget, u64 *bytes_out, u32 scatter
     return true;
 }
 
+/* DENG-1184: no table has changes left for a later frame. */
+static bool tables_clean(const de__gpu_scene *gs) {
+    for (u32 t = 0; t < DE__GS_TABLE_COUNT; ++t)
+        if (gs->tables[t].all_dirty || gs->tables[t].dirty_count != 0)
+            return false;
+    return true;
+}
+
 static u64 align16(u64 v) {
     return (v + 15u) & ~(u64)15u;
 }
@@ -1679,6 +1695,8 @@ de_result de__gpu_scene_add_passes(de__gpu_scene *gs, de_rg *g) {
     }
     if (deferred)
         gs->stats.deferred_frames++;
+    else if (r == DE_OK && tables_clean(gs))
+        gs->stats.material_models = gs->shadow_models; /* DENG-1184: the GPU holds the shadow */
 
     /* Growths copy even when nothing else could be staged. */
     bool any_grow = false;
@@ -1996,6 +2014,10 @@ void de__gpu_scene_material_changed(de__gpu_scene *gs, de_material m) {
     const u32 s = gs != NULL && DE_HANDLE_VALID(m) ? map_get(&gs->mat_map, m.id) : DE__GS_NONE;
     if (s != DE__GS_NONE && s < gs->mat_cap)
         gs->mat_dirty[s / 64u] |= (u64)1 << (s % 64u);
+}
+
+u32 de__gpu_scene_material_models(const de__gpu_scene *gs) {
+    return gs != NULL ? gs->stats.material_models : ~0u;
 }
 
 u32 de__gpu_scene_material_permutation(const de__gpu_scene *gs, u32 model) {
