@@ -13,6 +13,9 @@
  * The stop flag and the running desc are process-wide (signal handlers and ServiceMain take no
  * user pointer), so one run at a time is allowed per process.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* sigaction, sigemptyset under -std=c11 */
+#endif
 #include "backend_internal.h"
 
 #include <signal.h>

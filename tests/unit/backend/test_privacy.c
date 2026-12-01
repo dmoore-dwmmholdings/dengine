@@ -10,6 +10,9 @@
  * DBE-R42.AC2 merge_needs_confirmation_*        DBE-R42.AC3 merge_moves_data_*
  * DBE-R42.AC4 merge_moves_data_* (audit rows), merge_is_refused_*
  * also: an operator cannot delete itself, the "deleted_user_content" content rule. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* mode_t under -std=c11 */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

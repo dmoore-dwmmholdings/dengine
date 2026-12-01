@@ -8,6 +8,9 @@
  *             builtin_transport_offline
  * also: the recovery defaults, the health route (200 and 503), the service loop (start, tick,
  * stop, errors, request_stop, SIGTERM), and install refused off Windows. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* sigaction, kill under -std=c11 */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

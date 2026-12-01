@@ -1,5 +1,8 @@
 /* nav_tiles.c: the editor bake file "DNVT", `nav.tiles` (DENG-864). See nav_build.h and
  * docs/formats/nav_tiles.md. Pure byte code: no libm (the nav module is deterministic). */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS /* snprintf */
 #endif

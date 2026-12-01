@@ -34,6 +34,9 @@
  * backup inside it. Every restore, full or single-tenant, ends with a consistency check: each
  * account reference in the restored database names an account in the restored account store.
  * The RTO (4 h to a new server) is met by the runbook in tools/backend_service/README.md. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* fileno under -std=c11 */
+#endif
 #define _CRT_SECURE_NO_WARNINGS /* fopen, getenv */
 #include "backend_internal.h"
 

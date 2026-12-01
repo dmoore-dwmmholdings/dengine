@@ -4,6 +4,9 @@
  * match the blob layout, bad input fails with DE_ERR_PARSE or DE_ERR_INVALID_ARGUMENT, and the
  * de_gpu_texture_desc it fills is accepted by the null backend.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* setenv in loader_test_util.h under -std=c11 */
+#endif
 #include "de_test.h"
 
 #include <dengine/de_texture.h>

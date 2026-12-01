@@ -7,6 +7,9 @@
  * Each test works in its own directory of the scratch tree (ckt:/dc_<test>/), which it empties
  * first: CTest runs the tests as parallel processes, and the tree survives between runs.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* setenv, unsetenv under -std=c11 */
+#endif
 #include "cook_test_util.h"
 #include "de_test.h"
 
