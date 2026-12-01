@@ -4165,6 +4165,17 @@ static void h_queue_action(de_backend_request *req, de_backend_response *resp, v
     de_backend_jw_object_end(jw);
 }
 
+/* GET moderation/items/{id} (DENG-1247): the item in any state (held, private, taken down), for a
+ * moderator of this tenant only. The lookup is tenant-scoped, so another tenant's id is 404. */
+static void h_mod_item(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    item it;
+    if (!start(user, req, resp, &rc) || !moderator(&rc, req, resp, NULL) ||
+        !load_item(&rc, req, resp, &it))
+        return;
+    respond_item(&rc, resp, 200, it.id);
+}
+
 static void h_item_action(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     de_str reason;
@@ -4373,12 +4384,26 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     de_backend_page pg;
     if (!list_page(req, resp, 1, &pg))
         return;
-    const arg args[] = {AI(pg.keys[0]), AI((i64)pg.limit + 1)};
+    /* DENG-1248: "item" keeps the rows that target that item; "account" the rows it acted in,
+     * targeted, or (for an item action) owns the item of. 0 = no filter. */
+    i64 f_item = 0, f_account = 0;
+    const de_str q_item = de_backend_request_query(req, "item");
+    const de_str q_account = de_backend_request_query(req, "account");
+    if ((q_item.len && !parse_id(q_item, &f_item)) ||
+        (q_account.len && !parse_id(q_account, &f_account))) {
+        fail(resp, 400, "invalid_filter", "item and account are positive ids");
+        return;
+    }
+    const arg args[] = {AI(pg.keys[0]), AI(f_item), AI(f_account), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
               "SELECT id, at, actor, action, target_kind, target, reason, owner"
-              " FROM moderation_audit WHERE tenant = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-              rc.tenant, args, 2, &st) != DE_OK) {
+              " FROM moderation_audit WHERE tenant = ?1 AND id < ?2"
+              " AND (?3 = 0 OR (target_kind = 'item' AND target = ?3))"
+              " AND (?4 = 0 OR actor = ?4 OR (target_kind = 'account' AND target = ?4)"
+              "      OR (target_kind = 'item' AND owner = ?4))"
+              " ORDER BY id DESC LIMIT ?5",
+              rc.tenant, args, 4, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
     }
@@ -4668,6 +4693,7 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
         {DE_BACKEND_GET, "moderation/queue", h_queue, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "moderation/queue/{entry}/{action}", h_queue_action, 0,
          DE_BACKEND_CLASS_API},
+        {DE_BACKEND_GET, "moderation/items/{id}", h_mod_item, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "moderation/items/{id}/{action}", h_item_action, 0,
          DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "moderation/accounts/{account_id}/{action}", h_account_action, 0,
