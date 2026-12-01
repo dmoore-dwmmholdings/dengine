@@ -1,4 +1,4 @@
-# linux-sysroot.cmake: cross-compile to Linux x86-64 with Clang + lld and a Linux sysroot
+# linux-sysroot.cmake: cross-compile to Linux x86-64 or aarch64 with Clang + lld and a Linux sysroot
 # (SPEC §3.2: Windows host -> Linux). See docs/building.md, "Linux from a sysroot".
 #
 # The sysroot is a copy of a Linux root file system with the C runtime and the development
@@ -9,10 +9,20 @@
 # not visible. The resolved path is therefore also exported to the environment of this CMake
 # process and listed in CMAKE_TRY_COMPILE_PLATFORM_VARIABLES.
 
-set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_SYSTEM_PROCESSOR x86_64)
+# Target architecture: DE_LINUX_ARCH = x86_64 (default) or aarch64 (DENG-1136). Set it with
+# -DDE_LINUX_ARCH=... or in a preset. It is passed to try_compile like DE_LINUX_SYSROOT.
+set(DE_LINUX_ARCH "x86_64" CACHE STRING "Linux target architecture: x86_64 or aarch64")
+set_property(CACHE DE_LINUX_ARCH PROPERTY STRINGS x86_64 aarch64)
+if(NOT DE_LINUX_ARCH MATCHES "^(x86_64|aarch64)$")
+    message(FATAL_ERROR
+        "linux-sysroot.cmake: DE_LINUX_ARCH='${DE_LINUX_ARCH}' is not supported. Use x86_64 or aarch64.")
+endif()
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES DE_LINUX_ARCH)
 
-set(_de_triple x86_64-linux-gnu)
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR ${DE_LINUX_ARCH})
+
+set(_de_triple ${DE_LINUX_ARCH}-linux-gnu)
 
 if(DE_LINUX_SYSROOT)
     set(_de_sysroot "${DE_LINUX_SYSROOT}")
@@ -21,17 +31,17 @@ elseif(DEFINED ENV{DE_LINUX_SYSROOT} AND NOT "$ENV{DE_LINUX_SYSROOT}" STREQUAL "
 else()
     message(FATAL_ERROR
         "linux-sysroot.cmake: no Linux sysroot. Set the environment variable DE_LINUX_SYSROOT "
-        "(or pass -DDE_LINUX_SYSROOT=<dir>) to the root of an x86-64 Linux sysroot. "
+        "(or pass -DDE_LINUX_SYSROOT=<dir>) to the root of a ${DE_LINUX_ARCH} Linux sysroot. "
         "See docs/building.md, section \"Linux from a sysroot\".")
 endif()
 file(TO_CMAKE_PATH "${_de_sysroot}" _de_sysroot)
 if(NOT IS_DIRECTORY "${_de_sysroot}/usr/include")
     message(FATAL_ERROR
         "linux-sysroot.cmake: DE_LINUX_SYSROOT='${_de_sysroot}' has no usr/include directory. "
-        "It must point at the root of an x86-64 Linux sysroot. "
+        "It must point at the root of a ${DE_LINUX_ARCH} Linux sysroot. "
         "See docs/building.md, section \"Linux from a sysroot\".")
 endif()
-set(DE_LINUX_SYSROOT "${_de_sysroot}" CACHE PATH "Root of the x86-64 Linux sysroot")
+set(DE_LINUX_SYSROOT "${_de_sysroot}" CACHE PATH "Root of the Linux sysroot for DE_LINUX_ARCH")
 set(ENV{DE_LINUX_SYSROOT} "${_de_sysroot}")
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES DE_LINUX_SYSROOT)
 

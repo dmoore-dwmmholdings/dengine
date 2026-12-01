@@ -100,7 +100,7 @@ that can use it (a `condition` on the host system), so `cmake --list-presets` on
 | Windows MSVC | `windows-msvc-debug`, `windows-msvc-release` | Windows | none (`cl` from the VS prompt) | portability check |
 | Windows headless | `windows-headless-release` | Windows | none (`clang-cl`) | `DE_HEADLESS=ON` (server) |
 | Windows cross | `windows-xwin-debug`, `windows-xwin-dev` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
-| Linux cross | `linux-sysroot-debug`, `linux-sysroot-dev` | macOS, Windows | `linux-sysroot.cmake` | build only: needs `DE_LINUX_SYSROOT` ([Linux from a sysroot](#linux-from-a-sysroot)); the output is a Linux binary |
+| Linux cross | `linux-sysroot-debug`, `linux-sysroot-dev` (x86_64); `linux-sysroot-arm64-debug`, `linux-sysroot-arm64-dev` (aarch64) | macOS, Windows | `linux-sysroot.cmake` | build only: needs `DE_LINUX_SYSROOT` ([Linux from a sysroot](#linux-from-a-sysroot)); the output is a Linux binary |
 | iOS / iPadOS | `ios-sim-debug`, `ios-sim-dev`, `ios-device-debug`, `ios-device-release` | macOS | `ios-simulator-arm64.cmake`, `ios-arm64.cmake` | build only: no tests or tools; see [iOS and iPadOS](#ios-and-ipados) |
 | Host alias | `dev` | macOS | `macos-arm64.cmake` | same settings as `macos-dev`, built in `build/dev/` |
 
@@ -215,8 +215,8 @@ Target `.pc` files belong under the sysroot's normal
 `usr/share/pkgconfig` directories (the corresponding `lib` and `usr/local` directories
 are included too).
 
-`cmake/toolchains/linux-sysroot.cmake` cross-compiles to Linux x86-64 with `clang
---target=x86_64-linux-gnu` and `lld`, against a Linux sysroot (SPEC §3.2: Windows host to
+`cmake/toolchains/linux-sysroot.cmake` cross-compiles to Linux x86-64 or aarch64 with `clang
+--target=<arch>-linux-gnu` and `lld`, against a Linux sysroot (SPEC §3.2: Windows host to
 Linux). The sysroot must have glibc 2.31 or newer and the development packages the build needs
 (for example a Debian 11 or Ubuntu 20.04 root made with `debootstrap`, or the Steam Runtime SDK).
 
@@ -238,11 +238,27 @@ cmake --build --preset linux-sysroot-dev --target de_platform test_mdns_avahi
 file build/linux-sysroot-dev/tests/unit/platform/test_mdns_avahi   # ELF 64-bit ... x86-64
 ```
 
+For aarch64 (arm64) Linux, build the arm64 sysroot from `tools/sysroot/debian-bookworm-arm64.json`
+(the same Debian snapshot and package versions, each `.deb` pinned by sha256) and use the
+`linux-sysroot-arm64-*` presets. They set the cache variable `DE_LINUX_ARCH=aarch64`:
+
+```sh
+tools/sysroot/fetch_linux_sysroot.py --manifest tools/sysroot/debian-bookworm-arm64.json
+export DE_LINUX_SYSROOT=/Volumes/Code/research/dengine/.sysroots/debian-bookworm-arm64
+cmake --preset linux-sysroot-arm64-dev   # also: linux-sysroot-arm64-debug
+cmake --build --preset linux-sysroot-arm64-dev
+file build/linux-sysroot-arm64-dev/tests/unit/platform/test_mdns_avahi   # ELF 64-bit ... ARM aarch64
+```
+
+`DE_LINUX_ARCH` is `x86_64` (the default, so the x86-64 presets are unchanged) or `aarch64`. The
+sysroot must match it: `DE_LINUX_SYSROOT` for an arm64 preset must be the arm64 sysroot. To
+configure directly, add `-DDE_LINUX_ARCH=aarch64`. The arm64 binaries are built and linked only;
+running them on arm64 Linux is not verified.
+
 To update the pins, change `snapshot_base` and the `path` and `sha256` of each package in the
 manifest (from the `Packages.xz` index of that snapshot), then run the script again. The
 toolchain uses `llvm-ar` and `llvm-ranlib` when it finds them, because Apple's `ar` does not
-index ELF objects. Only x86-64 is supported; the sysroot toolchain is fixed to
-`x86_64-linux-gnu`. The binaries cannot run on the macOS host.
+index ELF objects. Update both manifests together. The binaries cannot run on the macOS host.
 
 The presets above are shortcuts. To configure the toolchain directly:
 
