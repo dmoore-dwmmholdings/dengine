@@ -254,9 +254,8 @@ static void output_stage(de__view_frame *vf, void *user) {
     const DeCamera *camera = vf->camera ? &vf->camera->camera : NULL;
     de_tonemapper mapper = camera ? camera->tonemapper : (de_tonemapper){0};
     /* DENG-1215: DeCamera.tonemap by name; AgX (0) is the zero-handle default, so it is not looked up. */
-    if (camera != NULL && !DE_HANDLE_VALID(mapper) && (u32)camera->tonemap > (u32)DE_TM_AGX &&
-        (u32)camera->tonemap <= (u32)DE_TM_NONE)
-        mapper = de_tonemapper_builtin(vf->renderer, camera->tonemap);
+    if (camera != NULL && !DE_HANDLE_VALID(mapper) && (u32)camera->tonemap > (u32)DE_TM_AGX)
+        mapper = de__tonemapper_from_enum(vf->renderer, (u32)camera->tonemap); /* DENG-1243 */
     if (vf->display.disabled_features & DE_VIEW_DISABLE_POST_EFFECTS)
         mapper = de_tonemapper_builtin(vf->renderer, DE_TM_NONE);
     const de_rg_resource out =

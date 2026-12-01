@@ -276,3 +276,12 @@ The engine model `layered` puts up to 4 masked layers, each with its own blend, 
 and cheap thin-film iridescence, over a Standard base. The view direction and an app tilt vector
 drive the film. The model, the `.mat.toml` keys, the API, the packing, the shader cost and the
 limitations are in `docs/render/layered-material.md`.
+
+## Tonemapper select (DENG-1243)
+
+`DeCamera.tonemap` is the reflected enum `de_builtin_tonemapper` (agx 0, aces 1, pbr_neutral 2,
+reinhard 3, none 4). `de_tonemapper_register` appends each custom mapper to that enum by name
+(value 5 and up, in registration order) in the renderer's type registry, so editors that read the
+enum see it in the select. The built-in values and the `DeCamera` layout do not change. A value
+with no registered mapper renders as AgX. Register custom mappers before loading scenes that name
+them. `DeCamera.tonemapper` (the runtime handle) still wins when it is set.
