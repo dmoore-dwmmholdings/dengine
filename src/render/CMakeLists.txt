@@ -71,7 +71,8 @@ endif()
 if(TARGET de_render)
     target_sources(de_render PRIVATE
         components_internal.h
-        components.c)
+        components.c
+        particle_params.c) # DENG-1195: exposed particle effect params (de_particle_*)
 endif()
 
 # DENG-175: the render world (world/render_world.c: the f32 render-world buffers, slot pools and the

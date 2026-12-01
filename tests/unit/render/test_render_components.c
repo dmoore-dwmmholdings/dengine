@@ -52,7 +52,7 @@ static const struct {
     {"DeSky", 15, offsetof(DeRenderComponents, sky)},
     {"DeFogVolume", 7, offsetof(DeRenderComponents, fog_volume)},
     {"DeDecal", 4, offsetof(DeRenderComponents, decal)},
-    {"DeParticleSystem", 4, offsetof(DeRenderComponents, particle_system)},
+    {"DeParticleSystem", 5, offsetof(DeRenderComponents, particle_system)},
     {"DeTerrain", 9, offsetof(DeRenderComponents, terrain)},
     {"DeWater", 12, offsetof(DeRenderComponents, water)},
     {"DeFoliage", 3, offsetof(DeRenderComponents, foliage)},
@@ -568,6 +568,10 @@ TEST_F(render_components, defaults, cfx) {
         EXPECT_TRUE(ps.playing);
         EXPECT_FLOAT_EQ(ps.time_scale, 1.0, 0);
         EXPECT_EQ(ps.seed, 0u);
+        for (u32 i = 0; i < DE_PARTICLE_PARAMS; ++i) { /* DENG-1195: no overrides */
+            EXPECT_EQ(ps.params[i].count, 0u);
+            EXPECT_EQ(ps.params[i].name[0], 0);
+        }
 
         DeTerrain tr;
         construct_from(f, "DeTerrain", &tr, sizeof tr, fill);
@@ -1107,4 +1111,136 @@ TEST_F(render_components, foliage_v1_binary_layer_migrates_to_pages, cfx) {
     de_query_each(f->w, q2, tally_pages, &t);
     de_query_destroy(f->w, q2);
     EXPECT_EQ(t.pages, 2u);
+}
+
+/* ---- DENG-1195: exposed particle effect params ------------------------------------------------
+ */
+
+TEST_F(render_components, particle_params_declare_resolve_override, cfx) {
+    (void)f;
+    static const char k_effect[] = "kind = \"particle_effect\"\nversion = 1\n"
+                                   "[[param]]\nname = \"intensity\"\ndefault = 2.5\n"
+                                   "[[param]]\nname = \"tint\"\ndefault = [1, 0.5, 0.25, 1]\n"
+                                   "[[param]]\nname = \"wind\"\ndefault = [0, 3]\n"
+                                   "[[emitter]]\nname = \"sparks\"\n";
+    de_particle_param decl[4];
+    u32 n = 0;
+    ASSERT_EQ(de_particle_effect_params(k_effect, sizeof k_effect - 1, decl, 4, &n), DE_OK);
+    ASSERT_EQ(n, 3u);
+    EXPECT_STREQ(decl[0].name, "intensity");
+    EXPECT_EQ(decl[0].count, 1u);
+    EXPECT_FLOAT_EQ(decl[0].value.x, 2.5, 0);
+    EXPECT_STREQ(decl[1].name, "tint");
+    EXPECT_EQ(decl[1].count, 4u);
+    EXPECT_FLOAT_EQ(decl[1].value.z, 0.25, 0);
+    EXPECT_EQ(decl[2].count, 2u);
+    EXPECT_FLOAT_EQ(decl[2].value.y, 3.0, 0);
+    /* Counting only. */
+    u32 only = 0;
+    ASSERT_EQ(de_particle_effect_params(k_effect, sizeof k_effect - 1, NULL, 0, &only), DE_OK);
+    EXPECT_EQ(only, 3u);
+    /* No params: none declared. */
+    ASSERT_EQ(de_particle_effect_params("version = 1\n", 12, decl, 4, &n), DE_OK);
+    EXPECT_EQ(n, 0u);
+
+    /* Bad declarations. */
+    static const char *const k_bad[] = {
+        "[[param]]\ndefault = 1\n",                         /* no name */
+        "[[param]]\nname = \"a\"\n",                        /* no default */
+        "[[param]]\nname = \"a\"\ndefault = []\n",          /* no values */
+        "[[param]]\nname = \"a\"\ndefault = [1,2,3,4,5]\n", /* too many */
+        "[[param]]\nname = \"a\"\ndefault = [1, inf]\n",    /* not finite */
+        "[[param]]\nname = \"a\"\ndefault = 1\n[[param]]\nname = \"a\"\ndefault = 2\n",
+        "[[param]]\nname = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndefault = 1\n",
+        "[[param\n",
+    };
+    for (u32 i = 0; i < (u32)(sizeof k_bad / sizeof k_bad[0]); ++i)
+        EXPECT_EQ(de_particle_effect_params(k_bad[i], strlen(k_bad[i]), decl, 4, &n), DE_ERR_PARSE);
+    EXPECT_EQ(de_particle_effect_params(NULL, 0, decl, 4, &n), DE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(de_particle_effect_params(k_effect, sizeof k_effect - 1, decl, 4, &n), DE_OK);
+
+    /* Overrides on the instance. */
+    DeParticleSystem ps;
+    memset(&ps, 0, sizeof ps);
+    de_particle_param out[4];
+    EXPECT_EQ(de_particle_resolve_params(decl, n, &ps, out), 0u);
+    EXPECT_FLOAT_EQ(out[0].value.x, 2.5, 0);
+    const f32 hot = 7.0f, tint2[2] = {0.0f, 0.75f}, wind4[4] = {9, 8, 7, 6};
+    ASSERT_EQ(de_particle_system_set_param(&ps, "intensity", &hot, 1), DE_OK);
+    ASSERT_EQ(de_particle_system_set_param(&ps, "tint", tint2, 2), DE_OK);
+    ASSERT_EQ(de_particle_system_set_param(&ps, "wind", wind4, 4), DE_OK);
+    ASSERT_EQ(de_particle_system_set_param(&ps, "gone", &hot, 1), DE_OK); /* not declared */
+    EXPECT_EQ(de_particle_resolve_params(decl, n, &ps, out), 3u);
+    EXPECT_FLOAT_EQ(out[0].value.x, 7.0, 0);
+    /* A shorter override keeps the default's other components. */
+    EXPECT_FLOAT_EQ(out[1].value.x, 0.0, 0);
+    EXPECT_FLOAT_EQ(out[1].value.y, 0.75, 0);
+    EXPECT_FLOAT_EQ(out[1].value.z, 0.25, 0);
+    EXPECT_EQ(out[1].count, 4u);
+    /* A longer one is cut to the declared count. */
+    EXPECT_EQ(out[2].count, 2u);
+    EXPECT_FLOAT_EQ(out[2].value.x, 9.0, 0);
+    EXPECT_FLOAT_EQ(out[2].value.z, 0.0, 0);
+    /* Setting again reuses the slot; non-finite override components are ignored. */
+    ASSERT_EQ(de_particle_system_set_param(&ps, "intensity", tint2 + 1, 1), DE_OK);
+    EXPECT_STREQ(ps.params[1].name, "tint");
+    EXPECT_FLOAT_EQ(ps.params[0].value.x, 0.75, 0);
+    ps.params[0].value.x = NAN;
+    (void)de_particle_resolve_params(decl, n, &ps, out);
+    EXPECT_FLOAT_EQ(out[0].value.x, 2.5, 0);
+    /* In place, and NULL instance. */
+    de_particle_param same[4];
+    memcpy(same, decl, sizeof same);
+    EXPECT_EQ(de_particle_resolve_params(same, n, NULL, same), 0u);
+    EXPECT_FLOAT_EQ(same[1].value.y, 0.5, 0);
+
+    /* Clear, bad arguments, full. */
+    EXPECT_TRUE(de_particle_system_clear_param(&ps, "intensity"));
+    EXPECT_FALSE(de_particle_system_clear_param(&ps, "intensity"));
+    EXPECT_EQ(ps.params[0].count, 0u);
+    const f32 inf = INFINITY;
+    EXPECT_EQ(de_particle_system_set_param(&ps, "x", &inf, 1), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_particle_system_set_param(&ps, "x", &hot, 5), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_particle_system_set_param(&ps, "", &hot, 1), DE_ERR_INVALID_ARGUMENT);
+    for (u32 i = 0; i < DE_PARTICLE_PARAMS; ++i) {
+        char name[16];
+        snprintf(name, sizeof name, "p%u", (unsigned)i);
+        (void)de_particle_system_set_param(&ps, name, &hot, 1);
+    }
+    EXPECT_EQ(de_particle_system_set_param(&ps, "one_more", &hot, 1), DE_ERR_BUSY);
+}
+
+TEST_F(render_components, particle_params_scene_text, cfx) {
+    ASSERT_EQ(de_render_register_components(f->w), DE_OK);
+    const de_type_id t = type_of(f, "DeParticleSystem");
+    /* A scene saved before DENG-1195 (no params) still loads: no overrides. */
+    static const char k_old[] = "playing = false\ntime_scale = 2\nseed = 7\n";
+    DeParticleSystem ps;
+    ASSERT_EQ(de_type_construct(f->types, t, &ps), DE_OK);
+    de_mem_reader mr;
+    de_mem_reader_init(&mr, k_old, sizeof k_old - 1);
+    de_reader rd = de_reader_from_mem(&mr);
+    ASSERT_EQ(de_deserialize_object(f->types, t, &ps, NULL, &rd), DE_OK);
+    EXPECT_FALSE(ps.playing);
+    EXPECT_EQ(ps.seed, 7u);
+    EXPECT_EQ(ps.params[0].count, 0u);
+    /* Overrides as the inspector writes them: an array of inline tables, short is fine. */
+    static const char k_new[] =
+        "params = [{ name = \"intensity\", count = 1, value = [4, 0, 0, 0] }]\n";
+    de_mem_reader_init(&mr, k_new, sizeof k_new - 1);
+    rd = de_reader_from_mem(&mr);
+    ASSERT_EQ(de_deserialize_object(f->types, t, &ps, NULL, &rd), DE_OK);
+    EXPECT_STREQ(ps.params[0].name, "intensity");
+    EXPECT_EQ(ps.params[0].count, 1u);
+    EXPECT_FLOAT_EQ(ps.params[0].value.x, 4.0, 0);
+    EXPECT_EQ(ps.params[1].count, 0u);
+    /* The field and the element type are what the inspector reads. */
+    const de_field_info *fi = field_of(f, "DeParticleSystem", "params");
+    ASSERT_TRUE(fi != NULL);
+    EXPECT_EQ(fi->kind, DE_FK_FIXED_ARRAY);
+    EXPECT_EQ(fi->attrs.array_count, DE_PARTICLE_PARAMS);
+    EXPECT_STREQ(fi->attrs.nested_type, "de_particle_param");
+    const de_field_info *cnt = field_of(f, "de_particle_param", "count");
+    ASSERT_TRUE(cnt != NULL);
+    EXPECT_FLOAT_EQ(cnt->attrs.max, 4.0, 0);
 }

@@ -285,3 +285,21 @@ reinhard 3, none 4). `de_tonemapper_register` appends each custom mapper to that
 enum see it in the select. The built-in values and the `DeCamera` layout do not change. A value
 with no registered mapper renders as AgX. Register custom mappers before loading scenes that name
 them. `DeCamera.tonemapper` (the runtime handle) still wins when it is set.
+
+## Particle effect params (DENG-1195)
+
+An effect TOML (`kind = "particle_effect"`) declares exposed params as `[[param]]` tables with
+`name` and `default` (a float, or an array of 1 to 4 floats). `DeParticleSystem.params` holds up to
+`DE_PARTICLE_PARAMS` (8) per-entity overrides, reflected as an array of `de_particle_param`
+(`name`, `count` 0..4, `value` vec4). A slot with count 0 or an empty name is unused. The field is
+appended, so scenes saved before it load with no overrides.
+
+- `de_particle_effect_params` reads the declarations (at most 64; duplicates, missing names and
+  non-finite defaults are DE_ERR_PARSE). Any thread.
+- `de_particle_resolve_params` gives the values a simulation uses: the defaults, with the first
+  min(override count, declared count) components replaced by the matching override. Overrides that
+  name no declared param, and non-finite components, are ignored.
+- `de_particle_system_set_param` and `de_particle_system_clear_param` edit the slots from game code.
+
+There is no 3D particle simulation yet (`src/world/vfx` is a stub). The simulation calls
+`de_particle_resolve_params` once per instance when it is built.
