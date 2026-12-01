@@ -2160,6 +2160,16 @@ DE_API void de_backend_profiles_destroy(de_backend_profiles *p);
  *   publish_default = "review"       # publish_default allow|review|deny, module, session_plugin
  *   [backend.dev]
  *   port = 8787                      # dev mode port, 1024..65535
+ *   [backend.json_limits]            # this tenant's JSON body caps (DENG-1150, DBE-R30), each
+ *   max_depth = 16                   # optional; only lower the server's: max_depth 1..256, the
+ *   max_string_bytes = 65536         # others 1..4294967295 (a higher value is clamped per request)
+ *   max_array_len = 1024
+ *   max_members = 256
+ *   max_values = 100000
+ * The server's own JSON caps (the de_backend_limits fields, used by dev mode) are flat keys of
+ * [backend]: max_json_depth (1..256), max_json_string_bytes, max_json_array_len,
+ * max_json_members and max_json_values (each 1..4294967295). They are not part of the tenant
+ * config. Omitted keys keep the defaults.
  * An unknown key or an out-of-range value fails with DE_ERR_PARSE and the message
  * "<file>:<line>: backend.<key>: <why>" (DBE-R23.AC1).
  */
@@ -2180,6 +2190,11 @@ typedef struct de_backend_game_config {
     char hook_module[65];
     char session_plugin[65];
     u16 dev_port; /**< 0 = an ephemeral port */
+    /** [backend.json_limits]: the tenant's JSON caps; 0 = the server's limit. */
+    de_backend_json_caps json_limits;
+    /** max_json_* keys of [backend]: the dev server's de_backend_limits JSON caps (0 = the
+     * default). Not part of the tenant config. */
+    de_backend_json_caps server_json;
 } de_backend_game_config;
 
 /** Parses the [backend] table of a game.toml text. `source` names the file in errors (NULL =

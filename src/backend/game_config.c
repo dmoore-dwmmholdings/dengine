@@ -10,6 +10,7 @@
 #include "core/de_toml_internal.h"
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -95,6 +96,56 @@ static u32 provider_bit(const char *s, size_t n) {
             return k[i].bit;
     }
     return 0;
+}
+
+/* One JSON cap: its key in [backend.json_limits] (tenant) and as max_json_* in [backend] (server),
+ * its upper bound and its field in de_backend_json_caps. */
+typedef struct gc_json_cap {
+    const char *tenant_key;
+    const char *server_key;
+    i64 hi;
+    size_t off;
+} gc_json_cap;
+
+static const gc_json_cap k_json_caps[] = {
+    {"max_depth", "max_json_depth", DE_BACKEND_JSON_DEPTH_MAX,
+     offsetof(de_backend_json_caps, max_depth)},
+    {"max_string_bytes", "max_json_string_bytes", 0xffffffffll,
+     offsetof(de_backend_json_caps, max_string_bytes)},
+    {"max_array_len", "max_json_array_len", 0xffffffffll,
+     offsetof(de_backend_json_caps, max_array_len)},
+    {"max_members", "max_json_members", 0xffffffffll,
+     offsetof(de_backend_json_caps, max_members)},
+    {"max_values", "max_json_values", 0xffffffffll, offsetof(de_backend_json_caps, max_values)},
+};
+#define GC_JSON_CAPS (sizeof k_json_caps / sizeof k_json_caps[0])
+
+static u32 *json_cap_field(de_backend_json_caps *c, const gc_json_cap *k) {
+    return (u32 *)(void *)((char *)c + k->off);
+}
+
+static u32 json_cap_get(const de_backend_json_caps *c, const gc_json_cap *k) {
+    return *(const u32 *)(const void *)((const char *)c + k->off);
+}
+
+static de_result gc_json_limits(gc_parser *p, const toml_datum_t *t) {
+    for (int32_t i = 0; i < t->u.tab.size; ++i) {
+        const toml_datum_t *v = &t->u.tab.value[i];
+        char path[GC_PATH_MAX];
+        snprintf(path, sizeof path, "backend.json_limits.%.*s",
+                 t->u.tab.len[i] > 48 ? 48 : t->u.tab.len[i], t->u.tab.key[i]);
+        const gc_json_cap *k = NULL;
+        for (size_t c = 0; c < GC_JSON_CAPS; ++c) {
+            if (key_is(t, i, k_json_caps[c].tenant_key))
+                k = &k_json_caps[c];
+        }
+        if (!k)
+            return gc_fail(p, v, path, "unknown key");
+        i64 n = 0;
+        DE_TRY(gc_int(p, v, path, 1, k->hi, &n));
+        *json_cap_field(&p->cfg->json_limits, k) = (u32)n;
+    }
+    return DE_OK;
 }
 
 static de_result gc_hooks(gc_parser *p, const toml_datum_t *t) {
@@ -197,6 +248,10 @@ static de_result gc_backend(gc_parser *p, const toml_datum_t *b) {
         } else if (key_is(b, i, "max_body_bytes")) {
             DE_TRY(gc_int(p, v, path, 1, 67108864, &n));
             c->max_body_bytes = (u32)n;
+        } else if (key_is(b, i, "json_limits")) {
+            if (v->type != TOML_TABLE)
+                return gc_fail(p, v, path, "must be a table");
+            DE_TRY(gc_json_limits(p, v));
         } else if (key_is(b, i, "hooks")) {
             if (v->type != TOML_TABLE)
                 return gc_fail(p, v, path, "must be a table");
@@ -206,7 +261,15 @@ static de_result gc_backend(gc_parser *p, const toml_datum_t *b) {
                 return gc_fail(p, v, path, "must be a table");
             DE_TRY(gc_dev(p, v));
         } else {
-            return gc_fail(p, v, path, "unknown key");
+            const gc_json_cap *k = NULL;
+            for (size_t c = 0; c < GC_JSON_CAPS; ++c) {
+                if (key_is(b, i, k_json_caps[c].server_key))
+                    k = &k_json_caps[c];
+            }
+            if (!k)
+                return gc_fail(p, v, path, "unknown key");
+            DE_TRY(gc_int(p, v, path, 1, k->hi, &n));
+            *json_cap_field(&c->server_json, k) = (u32)n;
         }
     }
     if (!has_tenant)
@@ -289,6 +352,22 @@ de_result de_backend_game_config_write_tenant(const de_backend_game_config *c, d
         de_backend_jw_i64(jw, c->steam_app_id);
     }
     de_backend_jw_object_end(jw);
+    bool any_cap = false;
+    for (size_t i = 0; i < GC_JSON_CAPS; ++i) {
+        any_cap = any_cap || json_cap_get(&c->json_limits, &k_json_caps[i]) != 0;
+    }
+    if (any_cap) {
+        de_backend_jw_key(jw, DE_STR("json_limits"));
+        de_backend_jw_object_begin(jw);
+        for (size_t i = 0; i < GC_JSON_CAPS; ++i) {
+            const u32 val = json_cap_get(&c->json_limits, &k_json_caps[i]);
+            if (val) {
+                de_backend_jw_key(jw, de_str_from_cstr(k_json_caps[i].tenant_key));
+                de_backend_jw_i64(jw, val);
+            }
+        }
+        de_backend_jw_object_end(jw);
+    }
     if (c->has_hooks) {
         de_backend_jw_key(jw, DE_STR("hooks"));
         de_backend_jw_object_begin(jw);
@@ -385,6 +464,15 @@ de_result de_backend_game_config_from_tenant(de_str json, de_backend_game_config
             ok = copy_str(v, out->hook_module, sizeof out->hook_module);
         if (ok && (v = de_backend_json_get(h, "session_plugin")) != NULL)
             ok = copy_str(v, out->session_plugin, sizeof out->session_plugin);
+    }
+    const de_backend_json *jl = de_backend_json_get(root, "json_limits");
+    for (size_t i = 0; ok && jl && i < GC_JSON_CAPS; ++i) {
+        const de_backend_json *v = de_backend_json_get(jl, k_json_caps[i].tenant_key);
+        u32 n = 0;
+        if (v) {
+            ok = get_u32(v, 1, k_json_caps[i].hi, &n);
+            *json_cap_field(&out->json_limits, &k_json_caps[i]) = n;
+        }
     }
     de_backend_json_doc_destroy(doc);
     if (!ok) {
