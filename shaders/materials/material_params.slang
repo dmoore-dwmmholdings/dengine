@@ -64,12 +64,18 @@ public struct DeGpuMaterial
 };
 
 /// The bindless index of texture slot `s` (< DE_GPU_MATERIAL_TEXTURES) of `m`, 0 = none.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public uint de_material_texture(DeGpuMaterial m, uint s)
 {
     return m.textures[s >> 2][s & 3u] & ~(DE_GPU_MATERIAL_TEXTURE_UV1|DE_GPU_MATERIAL_TEXTURE_POINT);
 }
 
 /// The UV set (0 or 1) texture slot `s` of `m` samples.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public uint de_material_texcoord(DeGpuMaterial m, uint s)
 {
     return m.textures[s >> 2][s & 3u] >> 31;

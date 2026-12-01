@@ -72,11 +72,20 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
 {
     public typealias Params = DeGpuMaterial;
 
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
     public static Params load_params(DeGpuMaterial material)
     {
         return material;
     }
 
+    // DENG-1162: on Metal the resolve kernel (DE_VIS_RESOLVE_INLINE) inlines this and the
+    // material helpers it calls; as calls, the by-value DeGpuMaterial and SurfaceData went
+    // through thread memory and doubled vis.resolve. Other targets and the math are unchanged.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+    [ForceInline]
+#endif
     public static SurfaceData resolve_gbuffer(Params m, VertexAttribs v, TextureLodInfo lod)
     {
         if (m.model == DE_GPU_MATERIAL_MODEL_SPRITE) {

@@ -121,6 +121,9 @@ public struct SurfaceData
 /// tangent, no emission, Standard, no features, specular 1 (white), IOR 1.5, no LUT, no layers
 /// (clearcoat 0 with the shading normal, no sheen, no anisotropy, no iridescence). Models and
 /// passes start from it so fields added later have a value.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public SurfaceData de_surface_default()
 {
     SurfaceData s;
@@ -202,6 +205,9 @@ public interface IMaterialSplitModel : IMaterialModel
 
 /// Samples `texture` (bindless index; `fallback` when DE_BINDLESS_INVALID) with UV set `set` of
 /// `v` and its derivatives in `lod`, and records the mip in the feedback when `lod.record`.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public float4 de_material_sample(TextureLodInfo lod, VertexAttribs v, uint texture, uint set,
                                  float4 fallback)
 {
@@ -222,6 +228,9 @@ public ShadingFrame de_surface_frame(SurfaceData s)
 }
 
 /// The G-buffer flags of a feature set.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public uint de_features_to_gb_flags(uint features)
 {
     uint f = 0u;
@@ -240,6 +249,9 @@ public uint de_features_to_gb_flags(uint features)
 }
 
 /// What the thin G-buffer keeps of `s` (gb0/gb1/gb2_encode store it).
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
 public DeGbSurface de_surface_to_gb(SurfaceData s)
 {
     DeGbSurface g;
