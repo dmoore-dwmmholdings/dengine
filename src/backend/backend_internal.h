@@ -222,6 +222,31 @@ void *de__backend_request_auth(const de_backend_request *req);
 de__barena *de__backend_request_arena(de_backend_request *req);
 const de_allocator *de__backend_server_alloc(const de_backend_server *srv);
 
+/* ---------- Deferred responses (server.c, DENG-1005, DBE-R2) ----------
+ * A handler that has to wait for work on another thread (the auth provider fetches) parks its
+ * request instead of blocking the poll thread. The server keeps polling other connections; on
+ * each poll it asks `ready` whether the wait is over and then runs the same handler again, on the
+ * poll thread, with the same request (route, tenant, body, arena and principal). Whatever the
+ * handler wrote before it deferred is dropped. The admin gate, auth hook, limiter and
+ * Idempotency-Key check run once, before the first handler run. */
+typedef struct de__backend_wait_ops {
+    /* True when the parked request should run again. Poll thread; `now_ns` is de_time_now_ns(). */
+    bool (*ready)(void *wait, u64 now_ns);
+    /* The server holds one reference to `wait` from defer until release; it releases it after the
+     * handler's next run, or when the request is cancelled or its connection is freed. */
+    void (*release)(void *wait);
+} de__backend_wait_ops;
+
+/* Parks `req` on `wait` when the handler returns (call it from a handler, at most once per run). */
+void de__backend_request_defer(de_backend_request *req, const de__backend_wait_ops *ops,
+                               void *wait, void *owner);
+/* The wait the request was parked on, during the handler run that follows it; else NULL. */
+void *de__backend_request_wait(const de_backend_request *req);
+/* Answers every request parked by `owner` with 503 `code`, `message` and releases its wait. For
+ * the owner's destroy: after it, the server holds no wait of `owner`. */
+void de__backend_server_cancel_waits(de_backend_server *srv, const void *owner, const char *code,
+                                     const char *message);
+
 /* ---------- Server hooks for rate limits (server.c, DENG-940) ---------- */
 
 typedef enum de__limit_phase {

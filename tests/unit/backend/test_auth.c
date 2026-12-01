@@ -18,6 +18,8 @@
 #include "auth_test_support.h"
 #include "de_test.h"
 
+#include <dengine/de_platform.h>
+
 #define T0 1700000100
 
 /* ---------- fakes ---------- */
@@ -64,11 +66,14 @@ typedef struct env {
     bt_resp r;
 } env;
 
-static void env_open(env *e, bool steam_key) {
+/* `fetch` NULL = fake_fetch. */
+static void env_open_with(env *e, bool steam_key, de_backend_fetch_fn fetch, void *fetch_user,
+                          u32 fetch_timeout_ms) {
     memset(&g_net, 0, sizeof g_net);
     g_net.now = T0;
     g_net.status = 200;
     de_backend_server_desc d = {0};
+    d.enable_health = true;
     ASSERT_EQ(de_backend_server_create(&d, &e->srv), DE_OK);
     de_backend_tenant_desc t = {0};
     t.id = "cards";
@@ -82,7 +87,9 @@ static void env_open(env *e, bool steam_key) {
     ad.keys = &key;
     ad.key_count = 1;
     ad.clock = fake_clock;
-    ad.fetch = fake_fetch;
+    ad.fetch = fetch ? fetch : fake_fetch;
+    ad.fetch_user = fetch_user;
+    ad.fetch_timeout_ms = fetch_timeout_ms;
     ad.steam_web_api_key = steam_key ? "SECRET KEY/1" : NULL;
     ad.steam_api_base = "https://steam.test";
     ad.apple_jwks_url = "https://apple.test/auth/keys";
@@ -107,6 +114,10 @@ static void env_open(env *e, bool steam_key) {
     td.apple_audiences = NULL;
     ASSERT_EQ(de_backend_auth_set_tenant(e->auth, &td), DE_OK);
     ASSERT_EQ(de_backend_server_listen(e->srv), DE_OK);
+}
+
+static void env_open(env *e, bool steam_key) {
+    env_open_with(e, steam_key, NULL, NULL, 0);
 }
 
 static void env_close(env *e) {
@@ -1183,4 +1194,298 @@ TEST(backend_auth, steam_reply_parser) {
                            "\"18446744073709551616\"}}}"),
                     id, &banned) != NULL);
     de__barena_reset(&ar);
+}
+
+/* ---------- Async provider fetches (DENG-1005, DBE-R2) ----------
+ * A gated fake: each call counts itself, then blocks until the test opens the gate. It runs on
+ * an auth worker thread, so it reads and writes only the gate, under the gate's mutex. */
+
+typedef struct gate {
+    de_mutex m;
+    de_cond c;
+    bool open;
+    u32 calls;
+    u16 status;
+    bool fail;
+    char body[8192];
+} gate;
+
+static de_result gated_fetch(const char *url, char *body, size_t cap, size_t *len, u16 *status,
+                             void *user) {
+    (void)url;
+    gate *g = (gate *)user;
+    de_mutex_lock(&g->m);
+    g->calls++;
+    de_cond_broadcast(&g->c);
+    while (!g->open)
+        de_cond_wait(&g->c, &g->m);
+    const bool fail = g->fail;
+    const size_t n = strlen(g->body);
+    if (!fail && n <= cap) {
+        memcpy(body, g->body, n);
+        *len = n;
+        *status = g->status;
+    }
+    de_mutex_unlock(&g->m);
+    if (fail || n > cap)
+        return DE_FAIL(DE_ERR_NETWORK, "gated fetch: down");
+    return DE_OK;
+}
+
+static void gate_init(gate *g) {
+    memset(g, 0, sizeof *g);
+    de_mutex_init(&g->m);
+    de_cond_init(&g->c);
+    g->status = 200;
+}
+
+static void gate_destroy(gate *g) {
+    de_cond_destroy(&g->c);
+    de_mutex_destroy(&g->m);
+}
+
+static u32 gate_calls(gate *g) {
+    de_mutex_lock(&g->m);
+    const u32 n = g->calls;
+    de_mutex_unlock(&g->m);
+    return n;
+}
+
+/* Waits (up to 3 s) until the fake has been called `n` times. */
+static bool gate_wait_calls(gate *g, u32 n) {
+    bool ok;
+    de_mutex_lock(&g->m);
+    for (u32 i = 0; g->calls < n && i < 300; ++i)
+        (void)de_cond_wait_timeout(&g->c, &g->m, 10u * 1000000u);
+    ok = g->calls >= n;
+    de_mutex_unlock(&g->m);
+    return ok;
+}
+
+static void gate_open(gate *g, const char *body, u16 status, bool fail) {
+    de_mutex_lock(&g->m);
+    if (body)
+        snprintf(g->body, sizeof g->body, "%s", body);
+    g->status = status;
+    g->fail = fail;
+    g->open = true;
+    de_cond_broadcast(&g->c);
+    de_mutex_unlock(&g->m);
+}
+
+/* Sends a POST on an open connection (the response is read later). */
+static bool send_post(env *e, bt_conn *c, const char *path, const char *json) {
+    char req[4096];
+    snprintf(req, sizeof req,
+             "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
+             path, strlen(json), json);
+    return bt_send_cstr(e->srv, c, req);
+}
+
+static const char *k_steam_ok = "{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":"
+                                "\"76561197960287930\",\"publisherbanned\":false}}}";
+
+TEST(backend_auth, apple_fetch_does_not_block_other_requests) {
+    gate g;
+    gate_init(&g);
+    env e = {0};
+    env_open_with(&e, true, gated_fetch, &g, 0);
+    char body[2600];
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "s", body,
+                     sizeof body);
+    bt_conn a;
+    ASSERT_TRUE(bt_open(e.srv, &a));
+    ASSERT_TRUE(send_post(&e, &a, "/v1/cards/auth/apple", body));
+    bt_resp r;
+    EXPECT_FALSE(bt_read(e.srv, &a, &r, 40)); /* parked on the JWKS fetch */
+    ASSERT_TRUE(gate_wait_calls(&g, 1));
+    /* The fetch is blocked in the fake: the poll thread still answers other requests. */
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(at_request(e.srv, "GET", "/v1/_health", NULL, "", &e.r));
+        EXPECT_EQ(e.r.status, 200);
+    }
+    char nonce[64];
+    apple_nonce(&e, "cards", nonce); /* another auth route also answers */
+    EXPECT_TRUE(nonce[0] != 0);
+    char jwks[2048];
+    at_jwks("TESTKID1", jwks, sizeof jwks);
+    gate_open(&g, jwks, 200, false);
+    ASSERT_TRUE(bt_read(e.srv, &a, &r, 3000));
+    EXPECT_EQ(r.status, 200);
+    EXPECT_EQ(gate_calls(&g), 1u);
+    bt_close(&a);
+    env_close(&e);
+    gate_destroy(&g);
+}
+
+TEST(backend_auth, concurrent_requests_share_one_fetch) {
+    gate g;
+    gate_init(&g);
+    env e = {0};
+    env_open_with(&e, true, gated_fetch, &g, 0);
+    char b1[2600], b2[2600];
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "s1", b1, sizeof b1);
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "s2", b2, sizeof b2);
+    bt_conn c1, c2, c3, c4;
+    bt_resp r;
+    ASSERT_TRUE(bt_open(e.srv, &c1) && bt_open(e.srv, &c2));
+    ASSERT_TRUE(send_post(&e, &c1, "/v1/cards/auth/apple", b1));
+    EXPECT_FALSE(bt_read(e.srv, &c1, &r, 30));
+    ASSERT_TRUE(send_post(&e, &c2, "/v1/cards/auth/apple", b2));
+    EXPECT_FALSE(bt_read(e.srv, &c2, &r, 30));
+    /* The same Steam ticket twice: one Web API call. */
+    ASSERT_TRUE(bt_open(e.srv, &c3) && bt_open(e.srv, &c4));
+    ASSERT_TRUE(send_post(&e, &c3, "/v1/cards/auth/steam", "{\"ticket\":\"00ff\"}"));
+    EXPECT_FALSE(bt_read(e.srv, &c3, &r, 30));
+    ASSERT_TRUE(send_post(&e, &c4, "/v1/cards/auth/steam", "{\"ticket\":\"00ff\"}"));
+    EXPECT_FALSE(bt_read(e.srv, &c4, &r, 30));
+    ASSERT_TRUE(gate_wait_calls(&g, 2));
+    /* One body serves both providers: the JWKS parser and the Steam parser each read theirs. */
+    char both[4096], jwks[2048];
+    at_jwks("TESTKID1", jwks, sizeof jwks);
+    snprintf(both, sizeof both, "%s", jwks);
+    gate_open(&g, both, 200, false);
+    ASSERT_TRUE(bt_read(e.srv, &c1, &r, 3000));
+    EXPECT_EQ(r.status, 200);
+    ASSERT_TRUE(bt_read(e.srv, &c2, &r, 3000));
+    EXPECT_EQ(r.status, 200);
+    ASSERT_TRUE(bt_read(e.srv, &c3, &r, 3000));
+    EXPECT_EQ(r.status, 401); /* a JWKS is not a Steam reply; both waiters get the same answer */
+    ASSERT_TRUE(bt_read(e.srv, &c4, &r, 3000));
+    EXPECT_EQ(r.status, 401);
+    EXPECT_EQ(gate_calls(&g), 2u); /* one JWKS fetch and one Steam call */
+    bt_close(&c1);
+    bt_close(&c2);
+    bt_close(&c3);
+    bt_close(&c4);
+    env_close(&e);
+    gate_destroy(&g);
+}
+
+TEST(backend_auth, fetch_failure_and_timeout_are_typed_errors) {
+    gate g;
+    gate_init(&g);
+    env e = {0};
+    env_open_with(&e, true, gated_fetch, &g, 150);
+    char body[2600], buf[64];
+    /* Failure: the fetch returns an error. */
+    gate_open(&g, "", 200, true);
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "s", body,
+                     sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_unavailable");
+    EXPECT_TRUE(strstr(e.r.body, "not available") != NULL);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, "{\"ticket\":\"00ff\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_TRUE(strstr(e.r.body, "did not answer") != NULL);
+    gate_open(&g, k_steam_ok, 500, false);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, "{\"ticket\":\"00ff\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_unavailable");
+    EXPECT_EQ(gate_calls(&g), 3u);
+
+    /* Timeout: the fetch hangs past fetch_timeout_ms (150 ms). */
+    de_mutex_lock(&g.m);
+    g.open = false;
+    de_mutex_unlock(&g.m);
+    g_net.now += 61; /* past the JWKS retry throttle */
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", g_net.now + 600, "s", body,
+                     sizeof body);
+    const u64 t0 = de_time_now_ns();
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_unavailable");
+    EXPECT_TRUE(strstr(e.r.body, "did not arrive in time") != NULL);
+    EXPECT_GE(de_time_now_ns() - t0, (u64)140 * 1000000u);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, "{\"ticket\":\"00ee\"}",
+                           &e.r));
+    EXPECT_EQ(e.r.status, 503);
+    EXPECT_TRUE(strstr(e.r.body, "did not answer in time") != NULL);
+
+    /* The late JWKS still fills the cache: the next sign-in needs no fetch. */
+    char jwks[2048];
+    at_jwks("TESTKID1", jwks, sizeof jwks);
+    gate_open(&g, jwks, 200, false);
+    const u32 calls = gate_calls(&g);
+    bool ok = false;
+    for (int i = 0; i < 100 && !ok; ++i) {
+        apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", g_net.now + 600, "s", body,
+                         sizeof body);
+        ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+        ok = e.r.status == 200;
+        if (!ok)
+            de_sleep_ns(10u * 1000000u);
+    }
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(gate_calls(&g), calls);
+    env_close(&e);
+    gate_destroy(&g);
+}
+
+static i32 open_gate_later(void *user) {
+    de_sleep_ns(100u * 1000000u);
+    gate_open((gate *)user, "", 200, true);
+    return 0;
+}
+
+TEST(backend_auth, destroy_with_fetches_in_progress_is_clean) {
+    gate g;
+    gate_init(&g);
+    env e = {0};
+    env_open_with(&e, true, gated_fetch, &g, 0);
+    char body[2600], buf[64];
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "s", body,
+                     sizeof body);
+    bt_conn a, b, c;
+    bt_resp r;
+    ASSERT_TRUE(bt_open(e.srv, &a) && bt_open(e.srv, &b) && bt_open(e.srv, &c));
+    ASSERT_TRUE(send_post(&e, &a, "/v1/cards/auth/apple", body));
+    EXPECT_FALSE(bt_read(e.srv, &a, &r, 30));
+    ASSERT_TRUE(send_post(&e, &b, "/v1/cards/auth/steam", "{\"ticket\":\"00ff\"}"));
+    EXPECT_FALSE(bt_read(e.srv, &b, &r, 30));
+    ASSERT_TRUE(send_post(&e, &c, "/v1/cards/auth/steam", "{\"ticket\":\"0a0b\"}"));
+    EXPECT_FALSE(bt_read(e.srv, &c, &r, 30));
+    ASSERT_TRUE(gate_wait_calls(&g, 3)); /* three fetches blocked in the fake */
+    /* Destroy waits for the fetches in progress; a helper thread lets them return. */
+    de_thread *t = NULL;
+    ASSERT_EQ(de_thread_create(open_gate_later, &g, "gate", DE_THREAD_NORMAL, 0, &t), DE_OK);
+    de_backend_auth_destroy(e.auth);
+    e.auth = NULL;
+    (void)de_thread_join(t);
+    /* Every parked request was answered before the auth module went away. */
+    bt_conn *cs[3] = {&a, &b, &c};
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(bt_read(e.srv, cs[i], &r, 3000));
+        EXPECT_EQ(r.status, 503);
+        EXPECT_STREQ(code_of(&r, buf), "provider_unavailable");
+        bt_close(cs[i]);
+    }
+    de_backend_server_destroy(e.srv);
+    gate_destroy(&g);
+}
+
+TEST(backend_auth, destroy_with_a_fetch_queued_and_no_waiter_is_clean) {
+    gate g;
+    gate_init(&g);
+    env e = {0};
+    env_open_with(&e, true, gated_fetch, &g, 50);
+    /* Five Steam calls (more than the 4 workers), each timed out: the jobs outlive their
+     * requests, one stays queued, and destroy frees them all. */
+    char req[64];
+    for (int i = 0; i < 5; ++i) {
+        snprintf(req, sizeof req, "{\"ticket\":\"%02x\"}", i);
+        ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/steam", NULL, req, &e.r));
+        EXPECT_EQ(e.r.status, 503);
+    }
+    ASSERT_TRUE(gate_wait_calls(&g, 4));
+    de_thread *t = NULL;
+    ASSERT_EQ(de_thread_create(open_gate_later, &g, "gate", DE_THREAD_NORMAL, 0, &t), DE_OK);
+    env_close(&e);
+    (void)de_thread_join(t);
+    EXPECT_LE(gate_calls(&g), 5u);
+    gate_destroy(&g);
 }
