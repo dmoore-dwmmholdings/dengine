@@ -286,6 +286,16 @@ de_result de__upload_poll(de_render_uploader *u, de__upload *up);
  * before destroying the targets. Any thread. NULL is ignored.
  */
 void de__upload_release(de_render_uploader *u, de__upload *up);
+/**
+ * DENG-1132: like de__upload_release, for an upload that a newer one replaced before it was
+ * published. When every copy of it is submitted (true is returned), its acquire barriers stay: the
+ * graphics queue still takes the targets over at the next acquire, so they may then be returned
+ * (de__uploader_return) and reused. When false, nothing is handed over and the targets are not
+ * to be reused. Main thread.
+ */
+bool de__upload_release_handoff(de_render_uploader *u, de__upload *up);
+/** DENG-1132: drops the pending acquire of texture `tex` (it is being destroyed). */
+void de__uploader_handoff_cancel(de_render_uploader *u, de_gpu_texture tex);
 
 /** Tests: the uploader sees the fence's completed value as at most `cap` (UINT64_MAX = off), as
  * if the GPU were late. */

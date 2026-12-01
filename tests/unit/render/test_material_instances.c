@@ -1239,6 +1239,43 @@ TEST_F(materials, runtime_texture_mips, mfx) {
     de_texture_destroy(f->r, chain);
 }
 
+/* (DENG-1132) Rapid updates: a second update before the first is visible supersedes the pending
+ * record. Its texture is pooled too once its copy is done and the graphics queue took it over, so
+ * the live texture count stays bounded with an update on every frame, and with two on every
+ * frame (the first is always replaced before it is published), with no waiting for fences. */
+TEST_F(materials, runtime_texture_rapid_updates_bounded, mfx) {
+    start(f, "rtrapid", (start_opts){.materials = 1});
+    const u32 textures0 = rt_live_textures(f);
+    static u8 img[64 * 64 * 4];
+    const de_texture_pixels full = {.data = img, .width = 64, .height = 64};
+    de_texture t = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_RGBA8_UNORM, .name = "rapid"},
+                  &full, &t),
+              DE_OK);
+    u32 peak = 0;
+    for (u32 n = 0; n < 60; ++n) {
+        const u32 per_frame = n < 30 ? 1u : 2u;
+        for (u32 k = 0; k < per_frame; ++k) {
+            img[(8u * 64u + 8u) * 4u] = (u8)(n * 3u + k);
+            ASSERT_EQ(de_texture_update_pixels_rect(f->r, t, &full, (de_texture_rect){0}), DE_OK);
+        }
+        frame(f); /* one frame: no fence wait of ours */
+        const u32 live = rt_live_textures(f);
+        peak = live > peak ? live : peak;
+    }
+    /* The published texture, the pool (two) and the few still held by the frames in flight. */
+    EXPECT_TRUE(peak <= textures0 + 7u);
+    for (u32 i = 0; i < 6; ++i)
+        frame(f);
+    EXPECT_FALSE(de_texture_pixels_pending(f->r, t));
+    EXPECT_TRUE(rt_live_textures(f) <= textures0 + 3u);
+    de_texture_destroy(f->r, t);
+    for (u32 i = 0; i < 6; ++i)
+        frame(f);
+    EXPECT_EQ(rt_live_textures(f), textures0);
+}
+
 /* (DENG-1115) Dirty rectangles and texture reuse: a retired GPU texture of the same size returns
  * to its entry once the frames and the graphics queue are done with it, and an update into it
  * stages only what changed since that texture last held the image. */

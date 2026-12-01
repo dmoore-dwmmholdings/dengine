@@ -399,17 +399,22 @@ de_result de__upload_poll(de_render_uploader *u, de__upload *up) {
     return r;
 }
 
-void de__upload_release(de_render_uploader *u, de__upload *up) {
+/* `keep_handoff`: the upload's copies are all submitted, so its acquire barriers stay and the
+ * graphics queue takes the targets over as usual (DENG-1132). */
+static bool upload_release(de_render_uploader *u, de__upload *up, bool keep_handoff) {
     if (up == NULL)
-        return;
+        return false;
     de_mutex_lock(&u->lock);
+    const bool handed = keep_handoff && (up->state == DE__UPLOAD_RECORDED ||
+                                         up->state == DE__UPLOAD_DONE);
     if (up->state == DE__UPLOAD_QUEUED) {
         q_unlink(u, up);
         /* Its copies submitted so far read the reservation until `submitted` completes. */
         if (up->in_ring)
             record_close(u, up->record, u->submitted);
     }
-    releases_drop(u, up);
+    if (!handed)
+        releases_drop(u, up);
     up->state = DE__UPLOAD_CANCELLED;
     u8 *spill = up->spill;
     up->spill = NULL;
@@ -417,6 +422,15 @@ void de__upload_release(de_render_uploader *u, de__upload *up) {
     if (spill != NULL)
         DE_FREE(u->alloc, spill, (size_t)up->staged_size);
     DE_FREE(u->alloc, up, up->block_size);
+    return handed;
+}
+
+void de__upload_release(de_render_uploader *u, de__upload *up) {
+    (void)upload_release(u, up, false);
+}
+
+bool de__upload_release_handoff(de_render_uploader *u, de__upload *up) {
+    return upload_release(u, up, true);
 }
 
 /* ---- Flush (main thread) ----------------------------------------------------------------------
@@ -901,5 +915,17 @@ void de__uploader_return_cancel(de_render_uploader *u, de_gpu_texture tex) {
         else
             ++i;
     }
+    de_mutex_unlock(&u->lock);
+}
+
+void de__uploader_handoff_cancel(de_render_uploader *u, de_gpu_texture tex) {
+    if (u == NULL || !DE_HANDLE_VALID(tex))
+        return;
+    de_mutex_lock(&u->lock);
+    u32 w = 0;
+    for (u32 i = 0; i < u->release_count; ++i)
+        if (u->releases[i].barrier.texture.id != tex.id)
+            u->releases[w++] = u->releases[i];
+    u->release_count = w;
     de_mutex_unlock(&u->lock);
 }

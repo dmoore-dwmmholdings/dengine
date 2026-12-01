@@ -225,8 +225,10 @@ static void record_free(de_render_uploader *u, de_render_texture *rec) {
         return;
     de__upload_release(u, rec->upload_); /* first: no copy into a dead texture */
     rec->upload_ = NULL;
-    if (DE_HANDLE_VALID(rec->texture))
+    if (DE_HANDLE_VALID(rec->texture)) {
+        de__uploader_handoff_cancel(u, rec->texture); /* DENG-1132: a kept acquire */
         de_gpu_texture_destroy(u->dev, rec->texture);
+    }
     DE_FREE(u->alloc, rec, rec->block_size_);
 }
 
@@ -256,6 +258,20 @@ static void record_retire(de_render_uploader *u, de_render_texture *rec, bool po
     de__upload_release(u, rec->upload_);
     rec->upload_ = NULL;
     ((rt_record *)rec)->poolable = poolable;
+    de__uploader_retire(u, &rec->retire_, rec, record_retired);
+}
+
+/* DENG-1132: a pending record that a newer update replaced. Its copy may still be in flight, and
+ * the graphics queue has not taken the texture over. When every copy is submitted, the acquire
+ * stays, and the record is poolable like a replaced published one: after the frames, the return
+ * (graphics release, then the copy queue's acquire half) follows that acquire, and a reuse waits
+ * for the return. When not (queued, failed), the texture is only freed. */
+static void record_retire_superseded(de_render_uploader *u, de_render_texture *rec) {
+    if (rec == NULL)
+        return;
+    const bool handed = de__upload_release_handoff(u, rec->upload_);
+    rec->upload_ = NULL;
+    ((rt_record *)rec)->poolable = handed;
     de__uploader_retire(u, &rec->retire_, rec, record_retired);
 }
 
@@ -482,7 +498,7 @@ static de_result entry_upload(de_render_uploader *u, de__runtime_textures *t, rt
     if (r != DE_OK)
         return r;
     if (e->pending != NULL)
-        record_retire(u, e->pending, false); /* superseded: its pixels are in the new one too */
+        record_retire_superseded(u, e->pending); /* its pixels are in the new one too */
     else
         t->pending++;
     e->pending = rec;
