@@ -51,7 +51,7 @@ struct de_backend_ratelimit {
     de_backend_rate_config defaults; /* resolved: every field set */
     de_backend_rate_config ceiling;  /* resolved */
     u8 seed[32];
-    u8 (*trusted)[16];
+    de__bs_net *trusted;
     u32 trusted_count;
     bool trust_loopback;
     char *fwd_header;
@@ -220,11 +220,65 @@ static bool is_loopback(const u8 ip[16]) {
     return (is_v4_mapped(ip) && ip[12] == 127) || memcmp(ip, v6, 16) == 0;
 }
 
-static bool is_trusted(const u8 ip[16], const u8 (*trusted)[16], u32 count, bool loopback) {
+/* ---------- Address blocks (DENG-1021, DBE-R35) ---------- */
+
+bool de__bs_parse_net(de_str text, bool strict, de__bs_net *out) {
+    if (!text.ptr || text.len == 0 || memchr(text.ptr, '\0', text.len))
+        return false;
+    const char *slash = (const char *)memchr(text.ptr, '/', text.len);
+    const size_t alen = slash ? (size_t)(slash - text.ptr) : text.len;
+    de__bs_net n;
+    memset(&n, 0, sizeof n);
+    if (!de__bs_parse_ip((de_str){text.ptr, alen}, n.addr))
+        return false;
+    /* The notation decides the prefix's range: dotted quad = IPv4, anything with ':' = IPv6. */
+    const bool v4 = is_v4_mapped(n.addr) && memchr(text.ptr, ':', alen) == NULL;
+    const u32 max = v4 ? 32u : 128u;
+    u32 bits = max;
+    if (slash) {
+        const char *p = slash + 1;
+        const size_t plen = text.len - alen - 1;
+        if (plen == 0 || plen > 3 || (plen > 1 && p[0] == '0'))
+            return false;
+        bits = 0;
+        for (size_t i = 0; i < plen; ++i) {
+            if (p[i] < '0' || p[i] > '9')
+                return false;
+            bits = bits * 10u + (u32)(p[i] - '0');
+        }
+        if (bits > max)
+            return false;
+    }
+    n.bits = v4 ? bits + 96u : bits;
+    /* Clear (or, when strict, refuse) the host bits past the prefix. */
+    for (u32 i = 0; i < 16; ++i) {
+        const u32 lo = i * 8u;
+        const u8 keep = n.bits >= lo + 8u ? 0xFFu
+                        : n.bits <= lo    ? 0x00u
+                                          : (u8)(0xFFu << (8u - (n.bits - lo)));
+        if (strict && (n.addr[i] & (u8)~keep))
+            return false;
+        n.addr[i] &= keep;
+    }
+    *out = n;
+    return true;
+}
+
+bool de__bs_net_contains(const de__bs_net *n, const u8 ip[16]) {
+    const u32 full = n->bits / 8u, rest = n->bits % 8u;
+    if (memcmp(n->addr, ip, full) != 0)
+        return false;
+    if (!rest)
+        return true;
+    const u8 mask = (u8)(0xFFu << (8u - rest));
+    return (n->addr[full] & mask) == (ip[full] & mask);
+}
+
+static bool is_trusted(const u8 ip[16], const de__bs_net *trusted, u32 count, bool loopback) {
     if (loopback && is_loopback(ip))
         return true;
     for (u32 i = 0; i < count; ++i) {
-        if (memcmp(trusted[i], ip, 16) == 0)
+        if (de__bs_net_contains(&trusted[i], ip))
             return true;
     }
     return false;
@@ -232,7 +286,7 @@ static bool is_trusted(const u8 ip[16], const u8 (*trusted)[16], u32 count, bool
 
 static bool is_space(char ch) { return ch == ' ' || ch == '\t'; }
 
-void de__rl_client_addr(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+void de__rl_client_addr(const u8 peer[16], de_str fwd, const de__bs_net *trusted, u32 count,
                         bool trust_loopback, u8 out[16]) {
     memcpy(out, peer, 16);
     if (fwd.ptr && is_trusted(out, trusted, count, trust_loopback)) {
@@ -259,7 +313,7 @@ void de__rl_client_addr(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], 
     }
 }
 
-void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+void de__rl_client_ip(const u8 peer[16], de_str fwd, const de__bs_net *trusted, u32 count,
                       bool trust_loopback, u8 out[16]) {
     de__rl_client_addr(peer, fwd, trusted, count, trust_loopback, out);
     if (!is_v4_mapped(out))
@@ -490,7 +544,7 @@ static bool limit_hook(de_backend_request *req, de_backend_response *resp, de__l
 
     u8 ip[16];
     const de_str fwd = de__backend_request_last_header(req, rl->fwd_header);
-    de__rl_client_ip(de__backend_request_peer(req), fwd, (const u8(*)[16])rl->trusted,
+    de__rl_client_ip(de__backend_request_peer(req), fwd, rl->trusted,
                      rl->trusted_count, rl->trust_loopback, ip);
 
     if (phase == DE__LIMIT_AUTH_FAILED) {
@@ -625,19 +679,21 @@ de_result de_backend_ratelimit_create(de_backend_server *srv, const de_backend_r
     rl->table = (bucket *)DE_ALLOC(alloc, sizeof(bucket) * cap, 8, tag);
     rl->fwd_header = (char *)DE_ALLOC(alloc, fwd_len + 1, 1, tag);
     if (d->trusted_proxy_count)
-        rl->trusted = (u8(*)[16])DE_ALLOC(alloc, 16u * d->trusted_proxy_count, 1, tag);
+        rl->trusted = (de__bs_net *)DE_ALLOC(alloc, sizeof(de__bs_net) * d->trusted_proxy_count,
+                                             DE_ALIGNOF(de__bs_net), tag);
+    if (rl->trusted)
+        rl->trusted_count = d->trusted_proxy_count; /* the size destroy frees */
     if (!rl->table || !rl->fwd_header || (d->trusted_proxy_count && !rl->trusted)) {
         r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_ratelimit_create: no memory");
     } else {
         memset(rl->table, 0, sizeof(bucket) * cap);
         memcpy(rl->fwd_header, fwd, fwd_len + 1);
-        rl->trusted_count = d->trusted_proxy_count;
         for (u32 i = 0; i < d->trusted_proxy_count && r == DE_OK; ++i) {
             const char *p = d->trusted_proxies[i];
-            if (!p || !de__bs_parse_ip(de_str_from_cstr(p), rl->trusted[i]))
+            if (!p || !de__bs_parse_net(de_str_from_cstr(p), true, &rl->trusted[i]))
                 r = DE_FAIL(DE_ERR_INVALID_ARGUMENT,
                             "de_backend_ratelimit_create: trusted proxy %u is not a numeric "
-                            "address",
+                            "address or CIDR range",
                             (unsigned)i);
         }
     }
@@ -674,7 +730,7 @@ void de_backend_ratelimit_destroy(de_backend_ratelimit *rl) {
     if (rl->fwd_header)
         DE_FREE(a, rl->fwd_header, strlen(rl->fwd_header) + 1);
     if (rl->trusted)
-        DE_FREE(a, rl->trusted, 16u * rl->trusted_count);
+        DE_FREE(a, rl->trusted, sizeof(de__bs_net) * rl->trusted_count);
     DE_FREE(a, rl, sizeof *rl);
 }
 

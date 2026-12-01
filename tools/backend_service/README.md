@@ -144,7 +144,9 @@ that only the proxy can reach. Configure the proxy as follows:
 - When the service is down, the proxy returns 503 at once. Do not queue requests. Clients then
   report offline and continue local play.
 - Send `X-Forwarded-For`. Give the proxy address in `--trusted-proxy` if the proxy is not on
-  loopback.
+  loopback. For a pool of load balancers, give a CIDR range, for example
+  `--trusted-proxy 10.0.0.0/8` or `--trusted-proxy fd00::/8`. A range with bits set past its
+  prefix, such as `10.0.0.1/8`, is refused.
 
 ## Restart test (AC1)
 

@@ -761,8 +761,11 @@ typedef struct de_backend_ratelimit_desc {
     /** IP and account buckets kept in memory [65536]. When the table is full, buckets that have
      * refilled are dropped first, then the least recently used. 64 to 4194304. */
     u32 max_entries;
-    /** Numeric addresses of the reverse proxies whose forwarded header is trusted. NULL (count 0)
-     * = loopback addresses only, the usual setup with the proxy on the same server. */
+    /** The reverse proxies whose forwarded header is trusted: numeric addresses ("10.0.0.5",
+     * "2001:db8::7") or CIDR ranges ("10.0.0.0/8", "fd00::/8") for a load-balancer pool
+     * (DENG-1021). A range must have no bits set past its prefix ("10.0.0.1/8" is refused).
+     * NULL (count 0) = loopback addresses only, the usual setup with the proxy on the same
+     * server. At most 256. */
     const char *const *trusted_proxies;
     u32 trusted_proxy_count;
     /** The forwarded header; NULL = "X-Forwarded-For". */
@@ -1406,7 +1409,8 @@ typedef struct de_backend_admin_desc {
      * only (127.0.0.0/8 and ::1). */
     const char *const *allowed_networks;
     u32 allowed_network_count;
-    /** Proxies whose forwarded header is believed (numeric addresses). 0 = loopback proxies. */
+    /** Proxies whose forwarded header is believed: numeric addresses or CIDR ranges, as for
+     * de_backend_ratelimit_desc.trusted_proxies (DENG-1021). 0 = loopback proxies. */
     const char *const *trusted_proxies;
     u32 trusted_proxy_count;
     const char *forwarded_header; /**< NULL = "X-Forwarded-For" */

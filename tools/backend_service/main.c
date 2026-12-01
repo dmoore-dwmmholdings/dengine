@@ -3,7 +3,7 @@
  *
  *   de-backend-service run --db <file> (--signing-key-file <file> | --signing-key-store <name>)
  *                          [--kid <id>] [--bind <addr>]
- *                          [--port <n>] [--admin-network <cidr>]... [--trusted-proxy <addr>]...
+ *                          [--port <n>] [--admin-network <cidr>]... [--trusted-proxy <cidr>]...
  *                          [--name <service>]
  *   de-backend-service install --name <service> --exe <path> [--display-name <text>]
  *                              [--account <account>] -- <run options>
@@ -59,7 +59,7 @@ static void usage(void) {
     fputs("usage: de-backend-service run --db <file>\n"
           "           (--signing-key-file <file> | --signing-key-store <name>) [--kid <id>]\n"
           "           [--bind <addr>] [--port <n>] [--admin-network <cidr>]...\n"
-          "           [--trusted-proxy <addr>]... [--name <service>]\n"
+          "           [--trusted-proxy <cidr>]... [--name <service>]\n"
           "       de-backend-service install --name <service> --exe <path>\n"
           "           [--display-name <text>] [--account <account>] -- <run options>\n"
           "       de-backend-service reconfigure --name <service> --exe <path>\n"

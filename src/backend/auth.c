@@ -133,6 +133,11 @@ static const de_backend_migration k_auth_migrations[] = {
     /* DENG-1006, DBE-R2: single-use Sign in with Apple nonces, each for one tenant. */
     {3, "CREATE TABLE auth_apple_nonce(nonce TEXT PRIMARY KEY, tenant TEXT NOT NULL,"
         " expires_at INTEGER NOT NULL);"},
+    /* DENG-1148, DBE-R2: device challenges are scoped to the issuing tenant, like the Apple
+     * nonces. Challenges outstanding at the upgrade (at most CHALLENGE_TTL_S old) carry no tenant
+     * and are dropped; their clients get a 401 and ask for a new one. */
+    {4, "DELETE FROM auth_challenge;"
+        "ALTER TABLE auth_challenge ADD COLUMN tenant TEXT NOT NULL DEFAULT '';"},
 };
 
 /* ---------- Small helpers ---------- */
@@ -877,7 +882,7 @@ static bool verify_steam(de_backend_auth *a, de_backend_request *req, de_backend
     return true;
 }
 
-static bool verify_device(de_backend_auth *a, de_backend_response *resp,
+static bool verify_device(de_backend_auth *a, de_backend_response *resp, const auth_tenant *t,
                           const de_backend_json *body, verified *v) {
     const de_str pk = json_str(body, "public_key"), ch = json_str(body, "challenge"),
                  sg = json_str(body, "signature");
@@ -898,10 +903,12 @@ static bool verify_device(de_backend_auth *a, de_backend_response *resp,
         fail(resp, 401, "invalid_credential", "the device signature does not verify");
         return false;
     }
-    /* Single use: the challenge is consumed by the first good signature. */
-    const arg args[] = {AS(ch), AI(now_s(a))};
-    if (q(a->db, "DELETE FROM auth_challenge WHERE challenge = ? AND expires_at > ?", args, 2,
-          NULL, 0, NULL) != DE_OK) {
+    /* Single use: the challenge is consumed by the first good signature, and only in the tenant
+     * that issued it (DENG-1148): a challenge of another tenant is refused like an unknown one. */
+    const arg args[] = {AS(ch), AC(t->id), AI(now_s(a))};
+    if (q(a->db,
+          "DELETE FROM auth_challenge WHERE challenge = ? AND tenant = ? AND expires_at > ?",
+          args, 3, NULL, 0, NULL) != DE_OK) {
         fail_db(a, resp, false);
         return false;
     }
@@ -952,7 +959,7 @@ static bool verify_credential(de_backend_auth *a, de_backend_request *req,
     case DE_BACKEND_AUTH_APPLE: return verify_apple(a, req, resp, t, body, v);
     case DE_BACKEND_AUTH_STEAM: return verify_steam(a, req, resp, t, body, v);
     case DE_BACKEND_AUTH_DEV: return verify_dev(resp, body, v);
-    default: return verify_device(a, resp, body, v);
+    default: return verify_device(a, resp, t, body, v);
     }
 }
 
@@ -1055,7 +1062,7 @@ static void h_dev(de_backend_request *req, de_backend_response *resp, void *user
 }
 
 /* Issues a single-use server challenge for `provider` (device: auth_challenge; Apple: a nonce in
- * auth_apple_nonce, scoped to the request's tenant) and answers {"<key>", "expires_in"}. */
+ * auth_apple_nonce), scoped to the request's tenant, and answers {"<key>", "expires_in"}. */
 static void issue_challenge(de_backend_auth *a, de_backend_request *req, de_backend_response *resp,
                             u32 provider) {
     const de_str tenant = de_backend_request_tenant(req);
@@ -1088,8 +1095,8 @@ static void issue_challenge(de_backend_auth *a, de_backend_request *req, de_back
         r = q(a->db, "INSERT INTO auth_apple_nonce(nonce, expires_at, tenant) VALUES(?,?,?)", ins,
               3, NULL, 0, NULL);
     else if (r == DE_OK)
-        r = q(a->db, "INSERT INTO auth_challenge(challenge, expires_at) VALUES(?,?)", ins, 2, NULL,
-              0, NULL);
+        r = q(a->db, "INSERT INTO auth_challenge(challenge, expires_at, tenant) VALUES(?,?,?)",
+              ins, 3, NULL, 0, NULL);
     if (r != DE_OK) {
         fail_db(a, resp, false);
         return;
@@ -2092,6 +2099,7 @@ de_result de__auth_tenant_purge(de_backend_db *db, const char *tenant, void *use
     DE_TRY(raise_family_floor(db));
     DE_TRY(q(db, "DELETE FROM auth_family WHERE tenant = ?1", args, 1, NULL, 0, NULL));
     DE_TRY(q(db, "DELETE FROM auth_apple_nonce WHERE tenant = ?1", args, 1, NULL, 0, NULL));
+    DE_TRY(q(db, "DELETE FROM auth_challenge WHERE tenant = ?1", args, 1, NULL, 0, NULL));
     return q(db, "DELETE FROM account_tenant WHERE tenant = ?1", args, 1, NULL, 0, NULL);
 }
 

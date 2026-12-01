@@ -133,6 +133,20 @@ de_result de__bs_listen(const char *addr, u16 port, de__bsock *out, u16 *bound_p
 de__bsock de__bs_accept(de__bsock listener, u8 peer[16]);
 /* Parses a numeric IPv4 or IPv6 address (no port, no brackets, no zone) into the 16-byte form. */
 bool de__bs_parse_ip(de_str text, u8 out[16]);
+/* An address block over the 16-byte form: `bits` leading bits of `addr` (an IPv4 /n is
+ * ::ffff:a.b.c.d/(96 + n)). The bits past the prefix are 0. */
+typedef struct de__bs_net {
+    u8 addr[16];
+    u32 bits;
+} de__bs_net;
+/* Parses "a.b.c.d/n" (n 0..32), "x::y/n" (n 0..128) or a single address (a /32 or /128) into
+ * `out` (ratelimit.c; DENG-1021, DBE-R35). The prefix is decimal without a sign or leading zeros.
+ * An IPv4-mapped address written in IPv6 form ("::ffff:10.0.0.0/104") takes an IPv6 prefix.
+ * `strict` refuses an address with bits set past the prefix ("10.0.0.1/8", usually a typo);
+ * otherwise those bits are cleared. */
+bool de__bs_parse_net(de_str text, bool strict, de__bs_net *out);
+/* Whether `ip` (16-byte form) is inside `n`. */
+bool de__bs_net_contains(const de__bs_net *n, const u8 ip[16]);
 /* > 0 bytes, 0 at end of stream, -1 would block, -2 error (reset). */
 i64 de__bs_recv(de__bsock s, void *buf, size_t n);
 i64 de__bs_send(de__bsock s, const void *buf, size_t n);
@@ -278,13 +292,14 @@ de_result de__auditlog_list(de_backend_db *db, int which, de_str tenant, i64 bef
 
 /* The client address of a request: `peer`, or, when `peer` is trusted, the rightmost address of
  * the forwarded header `fwd` (comma-separated) that is not trusted. An entry that does not parse
- * stops the walk (the address to its right is used). `trusted` holds `count` 16-byte addresses;
- * `trust_loopback` also trusts 127.0.0.0/8 and ::1. */
-void de__rl_client_ip(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+ * stops the walk (the address to its right is used). `trusted` holds `count` address blocks
+ * (single addresses or CIDR ranges, DENG-1021); `trust_loopback` also trusts 127.0.0.0/8 and
+ * ::1. */
+void de__rl_client_ip(const u8 peer[16], de_str fwd, const de__bs_net *trusted, u32 count,
                       bool trust_loopback, u8 out[16]);
 /* de__rl_client_ip without the /64 bucketing of IPv6: the full client address, for the admin
  * network allow-list (DENG-957). */
-void de__rl_client_addr(const u8 peer[16], de_str fwd, const u8 (*trusted)[16], u32 count,
+void de__rl_client_addr(const u8 peer[16], de_str fwd, const de__bs_net *trusted, u32 count,
                         bool trust_loopback, u8 out[16]);
 
 /* Parses a tenant's JSON rate config (see de_backend_ratelimit_set_tenant_json) into `out`.
