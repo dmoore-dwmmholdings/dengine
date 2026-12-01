@@ -239,13 +239,19 @@ endif()
 # ---- DNS-SD service discovery (DENG-1088) ----
 # mdns_common.c (name and type checks, TXT helpers) on every platform. The system backend is
 # mdns_dnssd.c (dns_sd in libSystem, no extra link) on Apple platforms, mdns_win32.c (dnsapi) on
-# Windows, and mdns_stub.c (DE_ERR_UNSUPPORTED) everywhere else. Tests inject their own backend.
+# Windows, mdns_avahi.c on Linux (DENG-1110: libavahi-client loaded with dlopen at run time, so no
+# Avahi headers or link; the dl library is linked above), and mdns_stub.c (DE_ERR_UNSUPPORTED)
+# everywhere else. Tests inject their own backend.
 if(TARGET de_platform)
     target_sources(de_platform PRIVATE mdns_internal.h mdns_common.c)
     if(APPLE)
         target_sources(de_platform PRIVATE mdns_dnssd.c)
     elseif(WIN32)
         target_sources(de_platform PRIVATE mdns_win32.c)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(de_platform PRIVATE mdns_avahi.h mdns_avahi.c)
+        set_source_files_properties(mdns_avahi.c PROPERTIES COMPILE_DEFINITIONS
+                                    DE_MDNS_AVAHI_SYSTEM=1)
     else()
         target_sources(de_platform PRIVATE mdns_stub.c)
     endif()

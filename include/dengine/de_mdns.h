@@ -13,6 +13,9 @@
  *     type in NSBonjourServices (de_ios_bundle LAN_DISCOVERY, cmake/DeIos.cmake).
  *   - Windows 10 1809 and later, so every supported Windows: DnsServiceRegister, DnsServiceBrowse and DnsServiceResolve
  *     (dnsapi, src/platform/mdns_win32.c).
+ *   - Linux: avahi-daemon through libavahi-client, loaded at run time with dlopen
+ *     (src/platform/mdns_avahi.c, DENG-1110). DE_ERR_UNSUPPORTED when the Avahi libraries are not
+ *     installed or avahi-daemon is not running.
  *   - everywhere else: none; de_mdns_system_create() returns DE_ERR_UNSUPPORTED
  *     (src/platform/mdns_stub.c).
  * A de_mdns_backend is a table of functions, so tests and tools can inject their own (an in-process
