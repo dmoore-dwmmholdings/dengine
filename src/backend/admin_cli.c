@@ -393,7 +393,7 @@ static de_result send_all(de__bsock s, const char *p, size_t n) {
             continue;
         }
         if (k == -1) {
-            de__bpoll pf = {s, false, true, false, false, false};
+            de__bpoll pf = {s, false, true, false, false, false, false};
             if (de__bs_poll(&pf, 1, HTTP_TIMEOUT_MS) > 0)
                 continue;
         }
@@ -459,7 +459,7 @@ de_result de_backend_admin_http_send(void *user, const char *method, const char 
         if (k == 0)
             break;
         if (k == -1) {
-            de__bpoll pf = {s, true, false, false, false, false};
+            de__bpoll pf = {s, true, false, false, false, false, false};
             if (de__bs_poll(&pf, 1, HTTP_TIMEOUT_MS) <= 0)
                 r = DE_FAIL(DE_ERR_TIMEOUT, "de-backend-admin: no reply");
             continue;

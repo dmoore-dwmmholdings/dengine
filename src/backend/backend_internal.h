@@ -123,6 +123,8 @@ typedef struct de__bpoll {
     de__bsock sock;
     bool want_read, want_write;
     bool readable, writable, hangup; /* out */
+    bool error; /* out: POLLERR or POLLNVAL only (a reset on Linux); hangup also holds POLLHUP,
+                 * which macOS reports for a peer that only half-closed (DENG-1154) */
 } de__bpoll;
 
 de_result de__bs_startup(void);
@@ -157,6 +159,9 @@ bool de__bs_parse_net(de_str text, bool strict, de__bs_net *out);
 bool de__bs_net_contains(const de__bs_net *n, const u8 ip[16]);
 /* > 0 bytes, 0 at end of stream, -1 would block, -2 error (reset). */
 i64 de__bs_recv(de__bsock s, void *buf, size_t n);
+/* Looks at the next byte without taking it (MSG_PEEK): the same results as de__bs_recv. Used to
+ * watch a parked request's connection without touching its input (DENG-1154). */
+i64 de__bs_peek(de__bsock s);
 i64 de__bs_send(de__bsock s, const void *buf, size_t n);
 void de__bs_shutdown_write(de__bsock s);
 void de__bs_close(de__bsock s);

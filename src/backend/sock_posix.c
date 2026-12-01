@@ -192,6 +192,20 @@ i64 de__bs_recv(de__bsock s, void *buf, size_t n) {
     }
 }
 
+i64 de__bs_peek(de__bsock s) {
+    char b;
+    for (;;) {
+        const ssize_t r = recv((int)s, &b, 1, MSG_PEEK);
+        if (r >= 0)
+            return (i64)r;
+        if (errno == EINTR)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return -1;
+        return -2;
+    }
+}
+
 i64 de__bs_send(de__bsock s, const void *buf, size_t n) {
 #if defined(MSG_NOSIGNAL)
     const int flags = MSG_NOSIGNAL;
@@ -252,6 +266,7 @@ int de__bs_poll(de__bpoll *fds, u32 count, int timeout_ms) {
             f->readable = (re & (POLLIN | POLLHUP | POLLERR)) != 0;
             f->writable = (re & (POLLOUT | POLLERR)) != 0;
             f->hangup = (re & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            f->error = (re & (POLLERR | POLLNVAL)) != 0;
             if (re)
                 total++;
         }
