@@ -663,7 +663,12 @@ typedef enum de_backend_auth_provider {
  * An HTTPS GET done by the deployment (the service has no TLS client of its own). Writes up to
  * `cap` bytes of the reply body to `body`, its length to `*body_len` and the HTTP status to
  * `*status`. Returns DE_OK when a reply arrived (any status), an error when none did. The Steam URL
- * holds the publisher Web API key in its query: never log the URL. Called on the poll thread.
+ * holds the publisher Web API key in its query: never log the URL.
+ *
+ * Called on an auth worker thread, never on the poll thread (DENG-1005): up to 4 calls can run at
+ * once, so the function and `user` must be thread-safe. A request waiting on a fetch is answered
+ * 503 after de_backend_auth_desc.fetch_timeout_ms; de_backend_auth_destroy() waits for calls in
+ * progress to return, so a fetch function must itself time out.
  */
 typedef de_result (*de_backend_fetch_fn)(const char *url, char *body, size_t cap,
                                          size_t *body_len, u16 *status, void *user);
@@ -692,6 +697,7 @@ typedef struct de_backend_auth_desc {
     u32 apple_keys_ttl_s;          /**< refetch the JWKS after this; 0 = 86400 */
     const char *steam_web_api_key; /**< the publisher key; NULL = Steam is unavailable */
     const char *steam_api_base;    /**< NULL = "https://partner.steam-api.com" */
+    u32 fetch_timeout_ms; /**< a request waits this long for a fetch, then gets 503; 0 = 10000 */
     /** Registers POST auth/dev and lets tenants enable DE_BACKEND_AUTH_DEV. Set only by dev mode
      * (de_backend_dev_create); a tenant config must also say environment "dev" (DBE-R26.AC3). */
     bool allow_dev_provider;

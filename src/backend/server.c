@@ -6,6 +6,9 @@
  * (DBE-R1.AC1). A connection that answers before reading its body closes afterwards: the server
  * shuts down its write side and drains the input for a short time, so the client sees the
  * response instead of a reset. Keep-alive and pipelining work one request at a time.
+ * A handler may defer (DENG-1005): its connection parks in CS_PENDING until the wait it named is
+ * ready, and the handler then runs again on this thread, so slow outbound work (the auth provider
+ * fetches) never blocks the poll loop.
  *
  * Logs (DBE-R1 "structured logs without secrets"): one line per request with the id, method,
  * path, tenant, route, status, error code, duration and sizes. Never headers, the query string
@@ -21,6 +24,7 @@
 
 #define MAX_SEGMENTS   16u
 #define DRAIN_MS       1000u
+#define PENDING_POLL_MS 5
 #define READ_CHUNK     4096u
 #define ID_LEN         21u /* "req_" + 16 hex + NUL */
 #define ERR_CODE_MAX   48u
@@ -63,7 +67,26 @@ typedef struct tenant {
     de_backend_json_caps json; /* as given; clamped per request (DENG-1149) */
 } tenant;
 
-typedef enum conn_state { CS_READ_HEAD, CS_READ_BODY, CS_WRITE, CS_DRAIN, CS_DEAD } conn_state;
+#define IDEMPOTENCY_KEY_MAX 64u
+#define IDEMPOTENCY_TTL_S   86400
+
+typedef struct idem {
+    bool active;
+    i64 account_id;
+    de_str tenant, key;
+    char method_path[600];
+    char body_hash[65]; /* SHA-256 of the request body, hex */
+} idem;
+
+/* CS_PENDING: the handler deferred (DENG-1005); the connection waits for its wait to be ready. */
+typedef enum conn_state {
+    CS_READ_HEAD,
+    CS_READ_BODY,
+    CS_PENDING,
+    CS_WRITE,
+    CS_DRAIN,
+    CS_DEAD
+} conn_state;
 
 struct de_backend_response {
     u16 status;
@@ -91,6 +114,11 @@ struct de_backend_request {
     char id[ID_LEN];
     de__barena arena;
     void *auth; /* the auth module's principal for this request (DENG-939) */
+    /* Deferred responses (DENG-1005): set by de__backend_request_defer during a handler run. */
+    const de__backend_wait_ops *defer_ops;
+    void *defer_wait;
+    void *defer_owner;
+    void *resumed_wait; /* the wait of the run after a resume, for de__backend_request_wait */
 };
 
 struct conn {
@@ -113,6 +141,12 @@ struct conn {
     de__http_header *headers; /* limits.max_headers entries */
     struct de_backend_request req;
     struct de_backend_response resp;
+    /* While CS_PENDING: what the handler waits on and the state dispatch kept for the rerun. */
+    const de__backend_wait_ops *wait_ops;
+    void *wait;
+    void *wait_owner;
+    idem im;
+    bool gated;
 };
 
 struct de_backend_server {
@@ -718,6 +752,9 @@ static conn *conn_new(de_backend_server *srv, de__bsock s, u64 now) {
 }
 
 static void conn_free(de_backend_server *srv, conn *c) {
+    if (c->wait_ops) /* a parked request whose connection goes away (DENG-1005) */
+        c->wait_ops->release(c->wait);
+    c->wait_ops = NULL;
     de__bs_close(c->sock);
     de_strbuf_free(&c->in);
     de_strbuf_free(&c->out);
@@ -1338,16 +1375,6 @@ static void early_error(de_backend_server *srv, conn *c, u64 now, u16 status, co
  * idempotency_key_mismatch, and on another route 409 idempotency_key_reused (DBE-R28.AC2).
  * Account-scope keys are kept under the tenant "" (no tenant id is empty). */
 
-#define IDEMPOTENCY_KEY_MAX 64u
-#define IDEMPOTENCY_TTL_S   86400
-
-typedef struct idem {
-    bool active;
-    i64 account_id;
-    de_str tenant, key;
-    char method_path[600];
-    char body_hash[65]; /* SHA-256 of the request body, hex */
-} idem;
 
 static bool idem_key_ok(de_str k) {
     if (k.len < 1 || k.len > IDEMPOTENCY_KEY_MAX)
@@ -1493,6 +1520,101 @@ static void idem_end(de_backend_server *srv, de_backend_response *resp, const id
     de_error_clear();
 }
 
+/* After the handler (or instead of it): keep an idempotent answer, audit an admin request and
+ * queue the response. */
+static void complete_request(de_backend_server *srv, conn *c, u64 now) {
+    de_backend_request *req = &c->req;
+    de_backend_response *resp = &c->resp;
+    g_current_request = req;
+    idem_end(srv, resp, &c->im);
+    /* Every admin request the gate let in is audited, refused or not (DBE-R36.AC2). */
+    if (c->gated && srv->admin_after)
+        srv->admin_after(req, resp, srv->admin_user);
+    g_current_request = NULL;
+    c->im.active = false;
+    c->gated = false;
+    finish_response(srv, c, now);
+}
+
+/* Runs the route's handler. A handler that defers parks the connection (DENG-1005); the wait it
+ * resumed from, if any, is released after the run either way. */
+static void run_handler(de_backend_server *srv, conn *c, u64 now) {
+    de_backend_request *req = &c->req;
+    de_backend_response *resp = &c->resp;
+    const de__backend_wait_ops *old_ops = c->wait_ops;
+    void *old_wait = c->wait;
+    c->wait_ops = NULL;
+    c->wait = NULL;
+    c->wait_owner = NULL;
+    req->resumed_wait = old_ops ? old_wait : NULL;
+    req->defer_ops = NULL;
+    req->defer_wait = NULL;
+    req->defer_owner = NULL;
+    g_current_request = req;
+    resp->written = false;
+    req->rt->handler(req, resp, req->rt->user);
+    g_current_request = NULL;
+    req->resumed_wait = NULL;
+    if (old_ops)
+        old_ops->release(old_wait);
+    if (req->defer_ops) {
+        c->wait_ops = req->defer_ops;
+        c->wait = req->defer_wait;
+        c->wait_owner = req->defer_owner;
+        req->defer_ops = NULL;
+        /* Drop whatever the handler wrote: the rerun writes the answer. */
+        de_strbuf_clear(&resp->headers);
+        respond_reset(resp);
+        resp->status = 0;
+        resp->written = false;
+        c->state = CS_PENDING;
+        c->last_io_ns = now;
+        return;
+    }
+    complete_request(srv, c, now);
+}
+
+/* A parked request whose wait is over runs its handler again. */
+static void resume_if_ready(de_backend_server *srv, conn *c, u64 now) {
+    if (c->state == CS_PENDING && c->wait_ops && c->wait_ops->ready(c->wait, now))
+        run_handler(srv, c, now);
+}
+
+void de__backend_request_defer(de_backend_request *req, const de__backend_wait_ops *ops,
+                               void *wait, void *owner) {
+    if (!req || !ops || !ops->ready || !ops->release)
+        return;
+    if (req->defer_ops) /* a second defer in one run: keep the first */
+        ops->release(wait);
+    else {
+        req->defer_ops = ops;
+        req->defer_wait = wait;
+        req->defer_owner = owner;
+    }
+}
+
+void *de__backend_request_wait(const de_backend_request *req) {
+    return req ? req->resumed_wait : NULL;
+}
+
+void de__backend_server_cancel_waits(de_backend_server *srv, const void *owner, const char *code,
+                                     const char *message) {
+    if (!srv)
+        return;
+    const u64 now = de_time_now_ns();
+    for (u32 i = 0; i < srv->conn_count; ++i) {
+        conn *c = srv->conns[i];
+        if (c->state != CS_PENDING || c->wait_owner != owner)
+            continue;
+        c->wait_ops->release(c->wait);
+        c->wait_ops = NULL;
+        c->wait = NULL;
+        c->wait_owner = NULL;
+        de_backend_respond_error(&c->resp, 503, code, message, (de_str){NULL, 0});
+        complete_request(srv, c, now);
+    }
+}
+
 static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     de_backend_request *req = &c->req;
     de_backend_response *resp = &c->resp;
@@ -1536,20 +1658,15 @@ static void dispatch(de_backend_server *srv, conn *c, u64 now) {
     }
     if (run && srv->limiter)
         run = srv->limiter(req, resp, DE__LIMIT_AFTER_AUTH, srv->limiter_user);
-    idem im = {0};
+    c->im = (idem){0};
     if (run)
-        run = idem_begin(srv, req, resp, &im);
-    g_current_request = req;
+        run = idem_begin(srv, req, resp, &c->im);
+    c->gated = gated;
     if (run) {
-        resp->written = false;
-        req->rt->handler(req, resp, req->rt->user);
-        idem_end(srv, resp, &im);
+        run_handler(srv, c, now);
+        return;
     }
-    /* Every admin request the gate let in is audited, refused or not (DBE-R36.AC2). */
-    if (gated && srv->admin_after)
-        srv->admin_after(req, resp, srv->admin_user);
-    g_current_request = NULL;
-    finish_response(srv, c, now);
+    complete_request(srv, c, now);
 }
 
 /* Handles a complete head in c->in. */
@@ -1805,6 +1922,7 @@ static void check_timeouts(de_backend_server *srv, conn *c, u64 now) {
         if (now - c->last_io_ns > (u64)DRAIN_MS * ms)
             c->state = CS_DEAD;
         break;
+    case CS_PENDING: /* the wait owner bounds the wait (the auth fetch timeout, DENG-1005) */
     case CS_DEAD: break;
     }
 }
@@ -1856,6 +1974,12 @@ de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
                                 pending_out, false, false, false};
     }
     int wait = timeout_ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)timeout_ms;
+    /* A parked request has no socket event to wake the poll: look at its wait every few ms
+     * (DENG-1005). */
+    for (u32 i = 0; i < srv->conn_count && wait > PENDING_POLL_MS; ++i) {
+        if (srv->conns[i]->state == CS_PENDING)
+            wait = PENDING_POLL_MS;
+    }
     const int ready = de__bs_poll(ps, srv->conn_count + 1, wait);
     if (ready < 0)
         return DE_FAIL(DE_ERR_NETWORK, "de_backend_server_poll: poll failed");
@@ -1866,6 +1990,8 @@ de_result de_backend_server_poll(de_backend_server *srv, u32 timeout_ms) {
         const de__bpoll *p = &ps[i + 1];
         if (p->readable && c->state != CS_DEAD)
             read_input(srv, c, now);
+        if (c->state == CS_PENDING)
+            resume_if_ready(srv, c, now);
         if (c->state != CS_DEAD && c->out_off < c->out.len)
             flush_output(srv, c, now); /* also writes what read_input just produced */
         if (c->state != CS_DEAD)
@@ -1906,6 +2032,13 @@ de_result de__backend_server_feed(de_backend_server *srv, const u8 peer[16], con
     size_t off = 0;
     de_result r = DE_OK;
     for (;;) {
+        /* A parked request (DENG-1005): this caller has no poll loop, so wait here. */
+        while (c->state == CS_PENDING) {
+            if (c->wait_ops->ready(c->wait, de_time_now_ns()))
+                run_handler(srv, c, now_ns);
+            else
+                de_sleep_ns((u64)PENDING_POLL_MS * 1000000u);
+        }
         /* Hand over what a socket would have sent; after_write may answer a pipelined request. */
         while (c->state == CS_WRITE) {
             if (r == DE_OK && c->out.len)

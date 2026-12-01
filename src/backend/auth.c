@@ -16,8 +16,12 @@
  *           the family's access tokens at once too.
  *
  * The service has no TLS client: the deployment passes a fetch function for the two outbound
- * HTTPS calls (Apple's JWKS and the Steam Web API). It runs on the poll thread. */
+ * HTTPS calls (Apple's JWKS and the Steam Web API). It runs on auth worker threads, never on the
+ * poll thread: a request that needs a fetch is parked and answered when the fetch ends or times
+ * out (DENG-1005, see "Provider fetches" below). */
 #include "backend_internal.h"
+
+#include <dengine/de_platform.h>
 
 #include <monocypher.h>
 
@@ -37,6 +41,9 @@
 #define STEAM_TICKET_MAX    4096u
 #define APPLE_TOKEN_MAX     16384u
 #define ACCESS_TOKEN_MAX    2048u
+#define FETCH_WORKERS_MAX   4u     /* auth worker threads for provider fetches (DENG-1005) */
+#define FETCH_JOBS_MAX      64u    /* fetches queued, running or waiting to be read */
+#define FETCH_TIMEOUT_MS    10000u /* de_backend_auth_desc.fetch_timeout_ms = 0 */
 
 /* ---------- Types ---------- */
 
@@ -81,7 +88,20 @@ struct de_backend_auth {
     auth_tenant *tenants;
     u32 tenant_count;
     u32 tenant_cap;
-    char *fetch_buf; /* DE_BACKEND_FETCH_MAX + 1 */
+    /* Provider fetches (DENG-1005). `lock` guards the queue, every job's state and result, the
+     * worker counts and `stopping`; the job list and everything else stay on the poll thread. */
+    de_mutex lock;
+    de_cond wake; /* workers wait here for a queued job */
+    de_thread *workers[FETCH_WORKERS_MAX];
+    u32 worker_count;
+    u32 idle_workers;
+    u32 queued; /* jobs in the queue */
+    bool stopping;
+    struct fetch_job *queue_head, *queue_tail;
+    struct fetch_job *jobs; /* every live job */
+    u32 job_count;
+    struct fetch_job *apple_job; /* the JWKS fetch new waiters join */
+    u64 fetch_timeout_ns;
     de__auth_operator_fn operator_fn; /* admin scope: is this account an operator? (DENG-949) */
     void *operator_user;
     bool allow_dev; /* the dev provider may be enabled (dev mode only, DBE-R26) */
@@ -700,33 +720,256 @@ static void respond_tokens(de_backend_auth *a, de_backend_response *resp, i64 ac
 
 /* ---------- Provider verification ---------- */
 
-static bool apple_fetch_keys(de_backend_auth *a, i64 now) {
-    if (!a->fetch || (a->apple_tried && now - a->apple_last_try < APPLE_RETRY_S))
-        return false;
-    a->apple_tried = true;
-    a->apple_last_try = now;
-    size_t len = 0;
-    u16 status = 0;
-    if (a->fetch(a->jwks_url, a->fetch_buf, DE_BACKEND_FETCH_MAX, &len, &status, a->fetch_user) !=
-            DE_OK ||
-        status != 200 || len > DE_BACKEND_FETCH_MAX) {
-        de_error_clear();
-        return false;
+/* ---------- Provider fetches (DENG-1005, DBE-R2) ----------
+ * The deployment's fetch function blocks for a whole HTTPS round trip, so it runs on a small pool
+ * of auth worker threads (de_thread, started on first use, at most FETCH_WORKERS_MAX). A request
+ * that needs a fetch parks on its job (de__backend_request_defer) and the poll thread goes on
+ * serving other connections. When the job is done or its deadline has passed, the server runs the
+ * handler again and the handler reads the job's result.
+ *
+ * All job memory is allocated and freed on the poll thread; a worker only runs the fetch and
+ * stores its result under `lock`. Every request that waits for Apple's keys shares one JWKS fetch,
+ * and identical Steam calls (the same URL) share one fetch. A fetch past its deadline answers its
+ * waiters 503; a late JWKS still refreshes the key cache when it arrives. */
+
+typedef enum job_state { JOB_QUEUED, JOB_RUNNING, JOB_DONE } job_state;
+
+typedef struct fetch_job {
+    struct fetch_job *next;  /* a->jobs */
+    struct fetch_job *qnext; /* a->queue_head.. (under lock) */
+    de_backend_auth *a;
+    bool apple;
+    bool applied; /* apple: the result has been offered to the key cache */
+    u8 url_hash[32];
+    char *url; /* the Steam URL holds the publisher key: wiped on free */
+    size_t url_size;
+    char *body; /* DE_BACKEND_FETCH_MAX + 1 */
+    /* Written by the worker under lock before `state` becomes JOB_DONE. */
+    size_t len;
+    u16 status;
+    bool ok; /* the fetch function returned DE_OK */
+    job_state state;
+    u64 deadline_ns; /* de_time_now_ns() */
+    u32 waiters;     /* parked requests that hold the job */
+    i64 started_s;   /* auth clock at the start: the JWKS fetched_at */
+} fetch_job;
+
+static i32 fetch_worker(void *user) {
+    de_backend_auth *a = (de_backend_auth *)user;
+    de_mutex_lock(&a->lock);
+    for (;;) {
+        while (!a->queue_head && !a->stopping) {
+            a->idle_workers++;
+            de_cond_wait(&a->wake, &a->lock);
+            a->idle_workers--;
+        }
+        if (a->stopping)
+            break; /* queued jobs are freed by destroy */
+        fetch_job *j = a->queue_head;
+        a->queue_head = j->qnext;
+        a->queued--;
+        if (!a->queue_head)
+            a->queue_tail = NULL;
+        j->qnext = NULL;
+        j->state = JOB_RUNNING;
+        de_mutex_unlock(&a->lock);
+        size_t len = 0;
+        u16 status = 0;
+        const bool ok =
+            a->fetch(j->url, j->body, DE_BACKEND_FETCH_MAX, &len, &status, a->fetch_user) == DE_OK;
+        if (!ok)
+            de_error_clear();
+        de_mutex_lock(&a->lock);
+        j->len = len;
+        j->status = status;
+        j->ok = ok;
+        j->state = JOB_DONE;
     }
+    de_mutex_unlock(&a->lock);
+    return 0;
+}
+
+static job_state job_state_of(fetch_job *j) {
+    de_mutex_lock(&j->a->lock);
+    const job_state st = j->state;
+    de_mutex_unlock(&j->a->lock);
+    return st;
+}
+
+/* Joinable: not finished and not past its deadline. */
+static bool job_live(fetch_job *j) {
+    return job_state_of(j) != JOB_DONE && de_time_now_ns() < j->deadline_ns;
+}
+
+static void job_free(de_backend_auth *a, fetch_job *j) {
+    if (j->url) {
+        crypto_wipe(j->url, j->url_size);
+        DE_FREE(a->alloc, j->url, j->url_size);
+    }
+    if (j->body)
+        DE_FREE(a->alloc, j->body, DE_BACKEND_FETCH_MAX + 1u);
+    DE_FREE(a->alloc, j, sizeof *j);
+}
+
+/* A finished JWKS fetch replaces the cached keys when it holds a usable key; otherwise the cache
+ * keeps what it had (the same rule as the synchronous fetch before DENG-1005). */
+static void apple_apply(de_backend_auth *a, fetch_job *j) {
+    j->applied = true;
+    if (!j->ok || j->status != 200 || j->len > DE_BACKEND_FETCH_MAX)
+        return;
     de__barena ar;
     de__barena_init(&ar, a->alloc, (size_t)8 * 1024 * 1024, a->tag);
     de__apple_key *tmp = (de__apple_key *)de__barena_push(&ar, sizeof a->apple, 16);
     u32 count = 0;
-    bool ok = tmp && de__auth_parse_jwks(&ar, (de_str){a->fetch_buf, len}, tmp,
-                                         DE__APPLE_KEYS_MAX, &count) == DE_OK &&
-              count > 0;
+    const bool ok = tmp &&
+                    de__auth_parse_jwks(&ar, (de_str){j->body, j->len}, tmp, DE__APPLE_KEYS_MAX,
+                                        &count) == DE_OK &&
+                    count > 0;
     if (ok) {
         memcpy(a->apple, tmp, sizeof(de__apple_key) * count);
         a->apple_count = count;
-        a->apple_fetched_at = now;
+        a->apple_fetched_at = j->started_s;
+    } else {
+        de_error_clear();
     }
     de__barena_reset(&ar);
-    return ok;
+}
+
+/* Applies finished JWKS fetches and frees finished jobs nobody waits on. Poll thread. */
+static void jobs_reap(de_backend_auth *a) {
+    fetch_job **pp = &a->jobs;
+    while (*pp) {
+        fetch_job *j = *pp;
+        if (job_state_of(j) == JOB_DONE) {
+            if (j->apple && !j->applied)
+                apple_apply(a, j);
+            if (j->waiters == 0) {
+                if (a->apple_job == j)
+                    a->apple_job = NULL;
+                *pp = j->next;
+                a->job_count--;
+                job_free(a, j);
+                continue;
+            }
+        }
+        pp = &j->next;
+    }
+}
+
+static bool job_ready(void *wait, u64 now_ns) {
+    fetch_job *j = (fetch_job *)wait;
+    return now_ns >= j->deadline_ns || job_state_of(j) == JOB_DONE;
+}
+
+static void job_release(void *wait) {
+    fetch_job *j = (fetch_job *)wait;
+    j->waiters--;
+    jobs_reap(j->a);
+}
+
+static const de__backend_wait_ops k_job_wait = {job_ready, job_release};
+
+static void job_wait(de_backend_auth *a, de_backend_request *req, fetch_job *j) {
+    j->waiters++;
+    de__backend_request_defer(req, &k_job_wait, j, a);
+}
+
+/* Queues a fetch of `url`; NULL when it cannot (no memory, too many fetches, no thread). */
+static fetch_job *job_start(de_backend_auth *a, const char *url, bool apple, i64 now) {
+    if (a->job_count >= FETCH_JOBS_MAX)
+        return NULL;
+    fetch_job *j = DE_NEW(a->alloc, fetch_job, a->tag);
+    if (!j)
+        return NULL;
+    memset(j, 0, sizeof *j);
+    j->a = a;
+    j->apple = apple;
+    j->started_s = now;
+    j->url_size = strlen(url) + 1;
+    j->url = (char *)DE_ALLOC(a->alloc, j->url_size, 1, a->tag);
+    j->body = (char *)DE_ALLOC(a->alloc, DE_BACKEND_FETCH_MAX + 1u, 1, a->tag);
+    if (!j->url || !j->body) {
+        job_free(a, j);
+        return NULL;
+    }
+    memcpy(j->url, url, j->url_size);
+    de__sha256(url, j->url_size - 1, j->url_hash);
+    j->deadline_ns = de_time_now_ns() + a->fetch_timeout_ns;
+    de_mutex_lock(&a->lock);
+    /* One more worker unless an idle one is free for this job too. */
+    if (a->queued >= a->idle_workers && a->worker_count < FETCH_WORKERS_MAX) {
+        if (de_thread_create(fetch_worker, a, "de_backend auth fetch", DE_THREAD_NORMAL, 0,
+                             &a->workers[a->worker_count]) == DE_OK)
+            a->worker_count++;
+        else
+            de_error_clear(); /* the running workers take it */
+    }
+    if (a->worker_count == 0) {
+        de_mutex_unlock(&a->lock);
+        job_free(a, j);
+        return NULL;
+    }
+    if (a->queue_tail)
+        a->queue_tail->qnext = j;
+    else
+        a->queue_head = j;
+    a->queue_tail = j;
+    a->queued++;
+    de_cond_signal(&a->wake);
+    de_mutex_unlock(&a->lock);
+    j->next = a->jobs;
+    a->jobs = j;
+    a->job_count++;
+    return j;
+}
+
+/* Parks `req` on a JWKS fetch: the one in flight, or a new one unless the last try was less than
+ * APPLE_RETRY_S ago. False when the request is not parked (no fetch, throttled or no room). */
+static bool apple_fetch_begin(de_backend_auth *a, de_backend_request *req, i64 now) {
+    fetch_job *j = a->apple_job && job_live(a->apple_job) ? a->apple_job : NULL;
+    if (!j) {
+        if (!a->fetch || (a->apple_tried && now - a->apple_last_try < APPLE_RETRY_S))
+            return false;
+        a->apple_tried = true;
+        a->apple_last_try = now;
+        j = job_start(a, a->jwks_url, true, now);
+        if (!j)
+            return false;
+        a->apple_job = j;
+    }
+    job_wait(a, req, j);
+    return true;
+}
+
+/* A Steam call in flight with the same URL, or a new one. */
+static fetch_job *steam_fetch_begin(de_backend_auth *a, const char *url, i64 now) {
+    u8 h[32];
+    de__sha256(url, strlen(url), h);
+    for (fetch_job *j = a->jobs; j; j = j->next) {
+        if (!j->apple && memcmp(j->url_hash, h, sizeof h) == 0 && job_live(j))
+            return j;
+    }
+    return job_start(a, url, false, now);
+}
+
+/* Stops the workers (waiting for fetches in progress to return) and frees every job. */
+static void jobs_shutdown(de_backend_auth *a) {
+    de_mutex_lock(&a->lock);
+    a->stopping = true;
+    de_cond_broadcast(&a->wake);
+    de_mutex_unlock(&a->lock);
+    for (u32 i = 0; i < a->worker_count; ++i)
+        (void)de_thread_join(a->workers[i]);
+    a->worker_count = 0;
+    while (a->jobs) {
+        fetch_job *j = a->jobs;
+        a->jobs = j->next;
+        job_free(a, j);
+    }
+    a->job_count = 0;
+    a->apple_job = NULL;
+    a->queue_head = a->queue_tail = NULL;
+    a->queued = 0;
 }
 
 static void pct_append(de_strbuf *b, const char *s, bool *ok) {
@@ -790,10 +1033,17 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
     }
     const de_str nonce = nj ? de_backend_json_string(nj) : (de_str){NULL, 0};
     const i64 now = now_s(a);
-    if (a->apple_count == 0 || now - a->apple_fetched_at > (i64)a->apple_ttl)
-        (void)apple_fetch_keys(a, now);
+    /* A resumed request (DENG-1005) reads the keys its JWKS fetch left; it starts no new fetch. A
+     * parked request returns false with no response: the server runs the handler again later. */
+    fetch_job *w = (fetch_job *)de__backend_request_wait(req);
+    jobs_reap(a);
+    if (!w && (a->apple_count == 0 || now - a->apple_fetched_at > (i64)a->apple_ttl) &&
+        apple_fetch_begin(a, req, now))
+        return false;
     if (a->apple_count == 0) {
-        fail(resp, 503, "provider_unavailable", "Apple's signing keys are not available");
+        fail(resp, 503, "provider_unavailable",
+             w && job_state_of(w) != JOB_DONE ? "Apple's signing keys did not arrive in time"
+                                              : "Apple's signing keys are not available");
         return false;
     }
     /* The nonce claim is checked below, against the server's nonce, after the signature. */
@@ -802,11 +1052,8 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
     de__apple_claims claims;
     de__barena *ar = de__backend_request_arena(req);
     const char *why = de__auth_verify_apple(ar, token, &chk, &claims);
-    if (why && claims.unknown_kid && apple_fetch_keys(a, now)) {
-        chk.keys = a->apple;
-        chk.key_count = a->apple_count;
-        why = de__auth_verify_apple(ar, token, &chk, &claims);
-    }
+    if (why && claims.unknown_kid && !w && apple_fetch_begin(a, req, now))
+        return false; /* verified again with the new keys when the fetch ends */
     if (why) {
         char msg[96];
         snprintf(msg, sizeof msg, "the Apple identity token was refused (%s)", why);
@@ -818,6 +1065,30 @@ static bool verify_apple(de_backend_auth *a, de_backend_request *req, de_backend
     v->provider = "apple";
     memcpy(v->subject, claims.sub.ptr, claims.sub.len);
     v->subject[claims.sub.len] = 0;
+    return true;
+}
+
+/* Reads a finished Steam fetch (poll thread; the job's result is final once JOB_DONE). */
+static bool steam_finish(de_backend_request *req, de_backend_response *resp, fetch_job *j,
+                         verified *v) {
+    if (!j->ok || j->status != 200 || j->len > DE_BACKEND_FETCH_MAX) {
+        fail(resp, 503, "provider_unavailable", "the Steam Web API did not answer");
+        return false;
+    }
+    char steamid[24];
+    bool banned = false;
+    const char *why = de__auth_parse_steam_reply(de__backend_request_arena(req),
+                                                 (de_str){j->body, j->len}, steamid, &banned);
+    if (why) {
+        fail(resp, 401, "invalid_credential", "the Steam ticket was refused");
+        return false;
+    }
+    if (banned) {
+        fail(resp, 403, "provider_banned", "the Steam account is banned by the publisher");
+        return false;
+    }
+    v->provider = "steam";
+    snprintf(v->subject, sizeof v->subject, "%s", steamid);
     return true;
 }
 
@@ -838,6 +1109,14 @@ static bool verify_steam(de_backend_auth *a, de_backend_request *req, de_backend
         fail(resp, 503, "provider_unavailable", "Steam verification is not configured");
         return false;
     }
+    fetch_job *w = (fetch_job *)de__backend_request_wait(req);
+    if (w && !w->apple) {
+        if (job_state_of(w) != JOB_DONE) {
+            fail(resp, 503, "provider_unavailable", "the Steam Web API did not answer in time");
+            return false;
+        }
+        return steam_finish(req, resp, w, v);
+    }
     de_strbuf url;
     de_strbuf_init(&url, a->alloc);
     bool ok = de_strbuf_append_cstr(&url, a->steam_base) == DE_OK &&
@@ -850,36 +1129,18 @@ static bool verify_steam(de_backend_auth *a, de_backend_request *req, de_backend
         ok &= de_strbuf_append_cstr(&url, "&identity=") == DE_OK;
         pct_append(&url, t->steam_identity, &ok);
     }
-    size_t len = 0;
-    u16 status = 0;
-    de_result fr = DE_ERR_OUT_OF_MEMORY;
-    if (ok)
-        fr = a->fetch(de_strbuf_cstr(&url), a->fetch_buf, DE_BACKEND_FETCH_MAX, &len, &status,
-                      a->fetch_user);
+    fetch_job *j = ok ? steam_fetch_begin(a, de_strbuf_cstr(&url), now_s(a)) : NULL;
     /* The URL holds the publisher key. */
     if (url.ptr)
         memset(url.ptr, 0, url.len);
     de_strbuf_free(&url);
-    if (fr != DE_OK || status != 200 || len > DE_BACKEND_FETCH_MAX) {
+    if (!j) {
         de_error_clear();
         fail(resp, 503, "provider_unavailable", "the Steam Web API did not answer");
         return false;
     }
-    char steamid[24];
-    bool banned = false;
-    const char *why = de__auth_parse_steam_reply(de__backend_request_arena(req),
-                                                 (de_str){a->fetch_buf, len}, steamid, &banned);
-    if (why) {
-        fail(resp, 401, "invalid_credential", "the Steam ticket was refused");
-        return false;
-    }
-    if (banned) {
-        fail(resp, 403, "provider_banned", "the Steam account is banned by the publisher");
-        return false;
-    }
-    v->provider = "steam";
-    snprintf(v->subject, sizeof v->subject, "%s", steamid);
-    return true;
+    job_wait(a, req, j);
+    return false; /* parked: answered from steam_finish when the fetch ends */
 }
 
 static bool verify_device(de_backend_auth *a, de_backend_response *resp, const auth_tenant *t,
@@ -1728,6 +1989,14 @@ static void free_tenant(de_backend_auth *a, auth_tenant *t) {
 void de_backend_auth_destroy(de_backend_auth *a) {
     if (!a)
         return;
+    /* Requests parked on a fetch are answered 503 first, then the workers are joined: this waits
+     * for any fetch function call in progress to return (DENG-1005). */
+    if (a->srv)
+        de__backend_server_cancel_waits(a->srv, a, "provider_unavailable",
+                                        "the server is shutting down");
+    jobs_shutdown(a);
+    de_cond_destroy(&a->wake);
+    de_mutex_destroy(&a->lock);
     if (a->srv)
         (void)de_backend_server_set_auth(a->srv, NULL, NULL);
     for (u32 i = 0; i < a->tenant_count; ++i)
@@ -1737,8 +2006,6 @@ void de_backend_auth_destroy(de_backend_auth *a) {
     free_cstr(a, a->jwks_url);
     free_cstr(a, a->steam_key);
     free_cstr(a, a->steam_base);
-    if (a->fetch_buf)
-        DE_FREE(a->alloc, a->fetch_buf, DE_BACKEND_FETCH_MAX + 1u);
     const de_allocator *alloc = a->alloc;
     crypto_wipe(a, sizeof *a);
     DE_FREE(alloc, a, sizeof *a);
@@ -1798,6 +2065,8 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
     if (!a)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_create: no memory");
     memset(a, 0, sizeof *a);
+    de_mutex_init(&a->lock);
+    de_cond_init(&a->wake);
     a->alloc = alloc;
     a->tag = tag;
     a->db = de_backend_server_db(srv);
@@ -1820,10 +2089,10 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
                                                      : "https://partner.steam-api.com");
     a->steam_key = desc->steam_web_api_key ? dup_cstr(a, desc->steam_web_api_key) : NULL;
     a->allow_dev = desc->allow_dev_provider;
-    a->fetch_buf = (char *)DE_ALLOC(alloc, DE_BACKEND_FETCH_MAX + 1u, 1, tag);
+    a->fetch_timeout_ns =
+        (u64)(desc->fetch_timeout_ms ? desc->fetch_timeout_ms : FETCH_TIMEOUT_MS) * 1000000u;
     de_result r = DE_OK;
-    if (!a->jwks_url || !a->steam_base || (desc->steam_web_api_key && !a->steam_key) ||
-        !a->fetch_buf)
+    if (!a->jwks_url || !a->steam_base || (desc->steam_web_api_key && !a->steam_key))
         r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_backend_auth_create: no memory");
     if (r == DE_OK)
         r = de_backend_db_migrate(a->db, "auth", k_auth_migrations,

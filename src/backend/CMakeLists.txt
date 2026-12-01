@@ -8,6 +8,8 @@
 # Authentication (DENG-939, DBE-R2): auth.c verifies Apple, Steam and device credentials, keeps
 # accounts and linked credentials, and issues access and refresh tokens; crypto.c holds SHA-256,
 # HMAC, base64url and RS256 verification. Device keys use Monocypher (de_tp_monocypher).
+# The Apple JWKS and Steam Web API fetches run on auth worker threads (de_thread, at most 4);
+# a request that needs one is parked by server.c and run again when the fetch ends (DENG-1005).
 #
 # Rate limits (DENG-940, DBE-R35): ratelimit.c keeps token buckets per IP, account and tenant
 # for each route class and refuses with 429 before the auth hook or the body run.
