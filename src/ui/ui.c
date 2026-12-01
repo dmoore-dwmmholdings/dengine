@@ -482,6 +482,22 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
         ++ui->stats.total_nodes;
         if (ui->viewport_dirty)
             r->dirty = r->measure_dirty = true;
+#if DE_HAS_RENDER
+        /* A runtime texture measures as zero until its first copy completes; re-measure when the
+         * size becomes known or changes (DENG-1145). */
+        if (r->measure_mask && ui->desc.renderer &&
+            de_entity_has(ui->world, r->entity, ui->ids.image)) {
+            const DeUiImage *im = de_entity_get_const(ui->world, r->entity, ui->ids.image);
+            u32 w = 0, h = 0;
+            if (im)
+                (void)de_render_texture_size(ui->desc.renderer, im->texture, &w, &h);
+            if (w != r->image_width || h != r->image_height) {
+                r->image_width = w;
+                r->image_height = h;
+                r->dirty = r->measure_dirty = true;
+            }
+        }
+#endif
         u32 last = DE_UI_NONE_INDEX;
         for (de_entity child = de_entity_children_first(ui->world, r->entity); child.bits;
              child = de_entity_children_next(ui->world, child)) {

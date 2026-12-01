@@ -367,6 +367,52 @@ static de_result ui_read(void *arg, void *data, size_t count, size_t *read) {
     *read = count;
     return DE_OK;
 }
+TEST_F(ui_tree, image_remeasures_when_texture_becomes_ready, ui_fx) {
+#if defined(DE_UI_ASSET_ROOT) && DE_HAS_RENDER
+    ASSERT_EQ(de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_NULL}, &f->device),
+              DE_OK);
+    de_asset_system_desc desc = {0};
+#if !DE_HAS_COOKER
+    desc.mode = DE_ASSET_MODE_PACKED;
+#endif
+    ASSERT_EQ(de_asset_system_create(&desc, &f->assets), DE_OK);
+    ASSERT_EQ(de_renderer_create(
+                  &(de_renderer_desc){.device = f->device, .assets = f->assets, .types = f->types},
+                  &f->renderer),
+              DE_OK);
+    f->ui->desc.renderer = f->renderer;
+    ASSERT_EQ(de_fs_mount("uiassets", DE_UI_ASSET_ROOT, DE_MOUNT_READ_ONLY, 0), DE_OK);
+    ASSERT_EQ(de_asset_manifest_load(f->assets, "uiassets:/tests/unit/ui/assets.toml"), DE_OK);
+#if !DE_HAS_COOKER
+    text_fixture_pack(f->assets, "uiassets:/tests/data/fonts/latin/", f->asset_pack);
+#endif
+    de_asset_id id = de_asset_id_from("ui/checker");
+    de_texture texture = de_asset_texture(f->assets, id);
+    de_entity root = ui_node(f, (de_entity){0});
+    ui_node_edit(f, root)->align_items = DE_UI_ALIGN_START;
+    de_entity image = ui_node(f, root);
+    DeUiImage *component = de_entity_add(f->world, image, f->ui->ids.image);
+    component->texture = texture;
+    component->uv_rect = (de_vec4){0, 0, .5f, 1};
+    ui_frame(f);
+    expect_rect(ui_rect(f, image), 0, 0, 0, 0);
+    f->load = de_asset_load(f->assets, id, 0);
+    u64 end = de_time_now_ns() + 30000000000ULL;
+    while ((de_asset_status(f->assets, f->load, NULL) == DE_LOAD_PENDING ||
+            de_asset_status(f->assets, f->load, NULL) == DE_LOAD_LOADING) &&
+           de_time_now_ns() < end) {
+        de_render_uploader_flush(f->renderer->uploader);
+        de_render_uploader_acquire_submit(f->renderer->uploader);
+        de_asset_system_update(f->assets, NULL);
+        de_sleep_ns(100000);
+    }
+    ASSERT_EQ(de_asset_status(f->assets, f->load, NULL), (int)DE_LOAD_READY);
+    ui_frame(f);
+    expect_rect(ui_rect(f, image), 0, 0, 8, 8);
+#else
+    SKIP("source texture importer or renderer disabled");
+#endif
+}
 TEST_F(ui_tree, authored_reflection_roundtrip_excludes_computed_and_runtime_pointer, ui_fx) {
     DeUiNode node = {.width = {DE_UI_PERCENT, 50}, .gap = 7, .computed_rect = {1, 2, 3, 4}};
     ui_serial_buffer buffer = {0};
