@@ -37,13 +37,14 @@ typedef enum de_upscaler {
     DE_UPSCALE_AUTO
 } de_upscaler;
 /**
- * Spatial anti-aliasing (DENG-1113). It runs on the tonemapped colour at the internal resolution,
+ * Spatial anti-aliasing (DENG-1113, SMAA DENG-1118). It runs on the tonemapped colour at the internal resolution,
  * only when no temporal upscaler runs (`upscaler` None, or a view the upscaler skips); TAA and the
  * vendor upscalers anti-alias already. DE_AA_NONE (zero) is the default in every preset.
  */
 typedef enum de_antialias {
     DE_AA_NONE, /**< no spatial pass */
-    DE_AA_FXAA  /**< FXAA (luma edge search, one pass) */
+    DE_AA_FXAA, /**< FXAA (luma edge search, one pass) */
+    DE_AA_SMAA  /**< SMAA 1x (luma edges, area-texture weights, neighbourhood blend; DENG-1118) */
 } de_antialias;
 /** The largest `render_scale`: 2.0 (2 x 2 supersampling), with `upscaler` None only. */
 #define DE_RENDER_SCALE_MAX 2.0f
@@ -117,7 +118,7 @@ DE_API de_render_settings de_render_settings_auto(de_renderer *r);
  * `r.ao_quality`, `r.reflection_quality`, `r.gi_quality`, `r.volumetric_quality`,
  * `r.sss_quality` (off .. ultra), `r.rt_shadows`, `r.rt_ao`, `r.rt_reflections`, `r.rt_gi`,
  * `r.rt_refraction`, `r.upscaler`, `r.render_scale`, `r.dynamic_res_target_ms`, `r.path_tracer`,
- * `r.path_max_bounces`, `r.aa` (none, fxaa), `r.anisotropy` (1 to 16). Choosing a preset in `r.quality` sets every
+ * `r.path_max_bounces`, `r.aa` (none, fxaa, smaa), `r.anisotropy` (1 to 16). Choosing a preset in `r.quality` sets every
  * per-effect value; changing a per-effect cvar makes `r.quality` name the preset the settings now
  * equal, or "custom". The renderer writes the settings it applies (clamped) back to the
  * per-effect cvars. With several renderers in one process, only the first one created reads and

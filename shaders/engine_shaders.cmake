@@ -133,6 +133,8 @@ de_engine_shader(post_tonemap post/tonemap_pass.slang)
 de_engine_shader(post_taa post/taa.slang)
 # DENG-1113: opt-in FXAA without a temporal upscaler (src/render/post/fxaa.c).
 de_engine_shader(post_fxaa post/fxaa.slang)
+# DENG-1118: opt-in SMAA 1x (src/render/post/smaa.c), three compute entry points.
+de_engine_shader(post_smaa post/smaa.slang)
 # DENG-206: the physical sky (src/world/sky/sky_luts.c).
 de_engine_shader(sky_transmittance  sky/transmittance_lut.slang)
 de_engine_shader(sky_multiscatter   sky/multiscatter_lut.slang)

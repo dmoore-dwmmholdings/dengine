@@ -114,6 +114,8 @@ typedef enum de__view_slot {
 /** Order of FXAA inside DE__VIEW_SLOT_POST: after the tonemapper (and DE_HOOK_AFTER_TONEMAP), on
  * display-linear colour (DENG-1113). */
 #define DE__VIEW_ORDER_FXAA (DE__VIEW_ORDER_TONEMAP + 10)
+/** Order of SMAA inside DE__VIEW_SLOT_POST, next to FXAA (DENG-1118; a view runs at most one). */
+#define DE__VIEW_ORDER_SMAA (DE__VIEW_ORDER_TONEMAP + 11)
 /** Order of the engine's UI composite inside DE__VIEW_SLOT_OUTPUT (DE_HOOK_UI runs after it). */
 #define DE__VIEW_ORDER_UI 0
 /** DENG-1140: order of "view.output_resolve", first in DE__VIEW_SLOT_OUTPUT: it composites the
@@ -336,6 +338,18 @@ typedef struct de__fxaa de__fxaa;
  */
 de_result de__fxaa_create(de_renderer *r, de__fxaa **out);
 void de__fxaa_destroy(de_renderer *r, de__fxaa *f);
+
+/* ---------- SMAA 1x (DENG-1118; src/render/post/smaa.c) ---------- */
+
+typedef struct de__smaa de__smaa;
+/**
+ * Creates SMAA and registers its stage "post.smaa" (DE__VIEW_ORDER_SMAA). The stage runs three
+ * passes (edges, blending weights, neighbourhood blend) on the tonemapped colour of a lit view
+ * whose effective settings have aa = DE_AA_SMAA and that runs no temporal upscaler. The shader,
+ * pipelines and lookup textures are made at first use.
+ */
+de_result de__smaa_create(de_renderer *r, de__smaa **out);
+void de__smaa_destroy(de_renderer *r, de__smaa *s);
 
 DE_EXTERN_C_END
 
