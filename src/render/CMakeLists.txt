@@ -40,6 +40,8 @@ if(TARGET de_render) # not built in headless builds (DE_HEADLESS)
         loaders/loaders_internal.h
         loaders/texture_loader.c
         loaders/runtime_texture.c
+        loaders/runtime_texture_mips.c
+        loaders/runtime_texture_mips.h
         loaders/mesh_loader.c
         loaders/material_loader.c
         loaders/material_graph_loader.c

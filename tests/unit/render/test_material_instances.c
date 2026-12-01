@@ -33,6 +33,9 @@
  *                                            done; a sub-rectangle update swaps in a new texture
  *                                            while the block keeps the old one; as a layered
  *                                            mask_tex; destroy, stale handles, no leak
+ *   runtime_texture_mips                     (DENG-1116) the opt-in `mips` flag: one level by
+ *                                            default, the full chain with it, the levels in
+ *                                            the shadow, rebuilt by an update
  *
  * Null backend, the real asset system (DMSH, DMAT, DTEX blobs from loader_test_util.h), the real
  * ECS loop with r.pipelined = 0: a frame is the asset update, PostUpdate, Extract and the kick,
@@ -1188,4 +1191,50 @@ TEST_F(materials, runtime_texture_from_pixels, mfx) {
     EXPECT_EQ(rt_live_textures(f), textures0);
     /* One left live: the renderer's teardown frees it (the tracking allocator checks). */
     ASSERT_EQ(de_texture_create_from_pixels(f->r, &r8, &p43, &t), DE_OK);
+}
+
+/* (DENG-1116) The opt-in mip chain: levels in the record, levels in the shadow, rebuilt on update. */
+TEST_F(materials, runtime_texture_mips, mfx) {
+    start(f, "rtmip", (start_opts){.materials = 1});
+    de_render_uploader *u = de__renderer_uploader(f->r);
+    ASSERT_TRUE(u != NULL);
+    u8 px[5 * 3];
+    memset(px, 40, sizeof px);
+    px[0] = 0;
+    const de_texture_pixels p53 = {.data = px, .width = 5, .height = 3};
+    de_texture flat = {0}, chain = {0};
+    ASSERT_EQ(de_texture_create_from_pixels(f->r, &(de_texture_pixels_desc){.format = DE_FMT_R8_UNORM},
+                                            &p53, &flat),
+              DE_OK);
+    ASSERT_EQ(de_texture_create_from_pixels(
+                  f->r, &(de_texture_pixels_desc){.format = DE_FMT_R8_UNORM, .mips = true}, &p53,
+                  &chain),
+              DE_OK);
+    frame(f);
+    frame(f);
+    const de_render_texture *r0 = de_render_texture_get(f->s, flat);
+    const de_render_texture *r1 = de_render_texture_get(f->s, chain);
+    ASSERT_TRUE(r0 != NULL && r1 != NULL);
+    EXPECT_EQ(r0->mip_count, 1u); /* zero-init keeps one level */
+    EXPECT_EQ(r1->mip_count, 3u); /* 5x3, 2x1, 1x1 */
+    EXPECT_EQ(r1->width, 5u);
+    EXPECT_EQ(r1->gpu_bytes, 15u + 2u + 1u);
+    /* Shadow: mip 1 follows mip 0 (3 rows of the 256-byte pitch); 2x1: boxes of columns [0,3) and [2,5) over all 3 rows. */
+    u32 pitch = 0;
+    const u8 *sh = de__runtime_texture_shadow(u, chain.id, &pitch);
+    ASSERT_TRUE(sh != NULL);
+    EXPECT_EQ(pitch, 256u);
+    const u8 *m1 = sh + 3u * 256u;
+    EXPECT_EQ(m1[0], 36u); /* the 3x3 box: (0 + 8 * 40) / 9 = 35.6 */
+    EXPECT_EQ(m1[1], 40u);
+    /* An update rebuilds the chain from the new mip 0. */
+    u8 one = 120;
+    ASSERT_EQ(de_texture_update_pixels(f->r, chain, 0, 0,
+                                       &(de_texture_pixels){.data = &one, .width = 1, .height = 1}),
+              DE_OK);
+    sh = de__runtime_texture_shadow(u, chain.id, &pitch);
+    EXPECT_EQ(sh[0], 120u);
+    EXPECT_EQ(sh[3u * 256u], 49u); /* (120 + 8 * 40) / 9 = 48.9 */
+    de_texture_destroy(f->r, flat);
+    de_texture_destroy(f->r, chain);
 }

@@ -5,7 +5,9 @@
  * create). A handle is (generation << 12) | index, below 2^20, so it never equals an asset
  * texture handle (de_render_texture_get sends these here). Each entry keeps:
  *   - a CPU SHADOW of the pixels in the copy layout (rows padded to 256 bytes), so an update of a
- *     sub-rectangle edits the shadow and the whole of mip 0 is copied from it;
+ *     sub-rectangle edits the shadow and the whole of mip 0 is copied from it. With the `mips`
+ *     flag (DENG-1116) the shadow also holds the lower levels, each after the one above it with
+ *     its own 256-byte row pitch, rebuilt from mip 0 (box filter) on every create and update;
  *   - a PUBLISHED record (de_render_texture, what lookups return) and a PENDING record (a new GPU
  *     texture whose copy is queued or in flight).
  * Each create or update makes a new pending record: a new GPU texture and one upload through the
@@ -18,6 +20,7 @@
  */
 
 #include "render/loaders/loaders_internal.h"
+#include "render/loaders/runtime_texture_mips.h"
 
 #include "render/formats/de_cooked_texture.h"
 #include "render/renderer_internal.h"
@@ -44,11 +47,12 @@ typedef struct rt_entry {
     u32 gen;  /**< 1..RT_GEN_MAX; the handle's generation */
     bool live;
     bool pixel_art;
+    u32 mip_count; /**< 1, or the full chain of the opt-in `mips` flag */
     u32 format; /**< de_gpu_format */
     u32 width, height;
     u32 texel;  /**< bytes per texel */
-    u32 pitch;  /**< shadow row pitch: width * texel rounded up to 256 */
-    u8 *shadow; /**< pitch * height bytes */
+    u32 pitch;  /**< shadow row pitch of mip 0: width * texel rounded up to 256 */
+    u8 *shadow; /**< mip 0 (pitch * height bytes), then the lower levels */
     size_t shadow_size;
     de_render_texture *published; /**< under the table lock */
     de_render_texture *pending;
@@ -75,6 +79,51 @@ static u32 texel_bytes(de_gpu_format f) {
         return 4u;
     default:
         return 0u;
+    }
+}
+
+/* Row pitch and byte offset in the shadow of level `level` (0 = mip 0, offset 0). */
+static void level_layout(const rt_entry *e, u32 level, u32 *pitch, u64 *offset, u32 *lw, u32 *lh) {
+    u64 off = 0;
+    u32 w = e->width, h = e->height;
+    u32 p = e->pitch;
+    for (u32 l = 0; l < level; ++l) {
+        off += (u64)p * h;
+        de__mip_level_size(e->width, e->height, l + 1u, &w, &h);
+        p = (u32)((((u64)w * e->texel) + RT_PITCH_ALIGN - 1u) & ~(u64)(RT_PITCH_ALIGN - 1u));
+    }
+    if (level != 0u)
+        de__mip_level_size(e->width, e->height, level, &w, &h);
+    if (pitch != NULL)
+        *pitch = p;
+    if (offset != NULL)
+        *offset = off;
+    if (lw != NULL)
+        *lw = w;
+    if (lh != NULL)
+        *lh = h;
+}
+
+/* Total shadow bytes for a texture of `w` x `h` with `mips` levels. */
+static u64 shadow_bytes(u32 w, u32 h, u32 texel, u32 mips) {
+    rt_entry probe = {.width = w, .height = h, .texel = texel};
+    probe.pitch = (u32)((((u64)w * texel) + RT_PITCH_ALIGN - 1u) & ~(u64)(RT_PITCH_ALIGN - 1u));
+    u64 off, last;
+    u32 p, lh;
+    level_layout(&probe, mips - 1u, &p, &off, NULL, &lh);
+    last = (u64)p * lh;
+    return off + last;
+}
+
+/* Rebuilds levels 1.. of the shadow from level above it (box filter). */
+static void shadow_build_mips(rt_entry *e) {
+    for (u32 l = 1u; l < e->mip_count; ++l) {
+        u32 sp, dp, sw, sh, dw, dh;
+        u64 so, dof;
+        level_layout(e, l - 1u, &sp, &so, &sw, &sh);
+        level_layout(e, l, &dp, &dof, &dw, &dh);
+        de__mip_downsample(e->texel, e->format == (u32)DE_FMT_RGBA8_SRGB, e->shadow + so, sw, sh,
+                           sp, e->shadow + dof, dw, dh, dp);
     }
 }
 
@@ -156,7 +205,7 @@ static de_result record_make(de_render_uploader *u, const rt_entry *e, de_render
     rec->width = e->width;
     rec->height = e->height;
     rec->layers = 1u;
-    rec->mip_count = 1u;
+    rec->mip_count = e->mip_count;
     rec->flags = (e->format == (u32)DE_FMT_RGBA8_SRGB ? (u32)DE_COOKED_TEXTURE_SRGB : 0u) |
                  (e->pixel_art ? (u32)DE_COOKED_TEXTURE_PIXEL_ART : 0u) |
                  (e->format == (u32)DE_FMT_RGBA8_SRGB || e->format == (u32)DE_FMT_RGBA8_UNORM
@@ -164,14 +213,18 @@ static de_result record_make(de_render_uploader *u, const rt_entry *e, de_render
                       : 0u);
     rec->usage = e->format == (u32)DE_FMT_RGBA8_SRGB ? (u32)DE_COOKED_TEXTURE_USAGE_COLOR
                                                       : (u32)DE_COOKED_TEXTURE_USAGE_MASK;
-    rec->gpu_bytes = (u64)e->width * e->texel * e->height;
+    for (u32 l = 0; l < e->mip_count; ++l) {
+        u32 lw, lh;
+        de__mip_level_size(e->width, e->height, l, &lw, &lh);
+        rec->gpu_bytes += (u64)lw * e->texel * lh;
+    }
 
     const de_gpu_texture_desc td = {.dim = DE_TEX_2D,
                                     .format = (de_gpu_format)e->format,
                                     .width = e->width,
                                     .height = e->height,
                                     .depth_or_layers = 1u,
-                                    .mip_count = 1u,
+                                    .mip_count = e->mip_count,
                                     .usage =
                                         DE_USAGE_SAMPLED | DE_USAGE_COPY_DST | DE_USAGE_COPY_SRC,
                                     .name = e->name};
@@ -185,7 +238,7 @@ static de_result record_make(de_render_uploader *u, const rt_entry *e, de_render
     }
     rec->bindless = de_gpu_texture_bindless(u->dev, rec->texture, 0, false);
 
-    de__upload *up = de__upload_new(u, 1u);
+    de__upload *up = de__upload_new(u, e->mip_count);
     if (up == NULL) {
         record_free(u, rec);
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "runtime texture: no memory for the upload");
@@ -193,12 +246,17 @@ static de_result record_make(de_render_uploader *u, const rt_entry *e, de_render
     rec->upload_ = up;
     up->targets[0].texture = rec->texture;
     up->target_count = 1u;
-    up->pieces[0].blob_off = 0u;
-    up->pieces[0].size = e->shadow_size;
-    up->pieces[0].row_pitch = e->pitch;
-    up->pieces[0].mip = 0u;
-    up->pieces[0].layer = 0u;
-    up->pieces[0].target = 0u;
+    for (u32 l = 0; l < e->mip_count; ++l) {
+        u32 lp, lh;
+        u64 lo;
+        level_layout(e, l, &lp, &lo, NULL, &lh);
+        up->pieces[l].blob_off = lo;
+        up->pieces[l].size = (u64)lp * lh;
+        up->pieces[l].row_pitch = lp;
+        up->pieces[l].mip = l;
+        up->pieces[l].layer = 0u;
+        up->pieces[l].target = 0u;
+    }
     de_result r = de__upload_layout(u, up);
     if (r == DE_OK)
         r = de__upload_submit(u, up, e->shadow);
@@ -310,8 +368,10 @@ de_result de_texture_create_from_pixels(de_renderer *r, const de_texture_pixels_
     /* Sizes: at most 16384 * 4 bytes a row rounds to 65536, times 16384 rows: fits in u64. */
     const u64 pitch64 =
         ((u64)pixels->width * texel + RT_PITCH_ALIGN - 1u) & ~(u64)(RT_PITCH_ALIGN - 1u);
-    const u64 bytes = pitch64 * pixels->height;
-    if (bytes > u->ring_size || bytes > (u64)SIZE_MAX)
+    const u64 base_bytes = pitch64 * pixels->height; /* mip 0: the largest single copy */
+    const u32 mips = desc->mips ? de__mip_count(pixels->width, pixels->height) : 1u;
+    const u64 bytes = shadow_bytes(pixels->width, pixels->height, texel, mips);
+    if (base_bytes > u->ring_size || bytes > (u64)SIZE_MAX)
         return DE_FAIL(DE_ERR_UNSUPPORTED,
                        "%s: %ux%u needs %llu staging bytes; the upload ring has %llu "
                        "(asset ring size)",
@@ -335,6 +395,7 @@ de_result de_texture_create_from_pixels(de_renderer *r, const de_texture_pixels_
     e->live = true;
     e->pixel_art = desc->pixel_art;
     e->format = (u32)format;
+    e->mip_count = mips;
     e->width = pixels->width;
     e->height = pixels->height;
     e->texel = texel;
@@ -348,6 +409,7 @@ de_result de_texture_create_from_pixels(de_renderer *r, const de_texture_pixels_
     else
         snprintf(e->name, sizeof e->name, "runtime texture %u", index);
     shadow_write(e, 0u, 0u, pixels);
+    shadow_build_mips(e);
     res = entry_upload(u, t, e);
     if (res != DE_OK) {
         entry_release(u, t, e);
@@ -383,11 +445,14 @@ de_result de_texture_update_pixels(de_renderer *r, de_texture tex, u32 x, u32 y,
         memcpy(keep + (size_t)j * row,
                e->shadow + (size_t)(y + j) * e->pitch + (size_t)x * e->texel, row);
     shadow_write(e, x, y, pixels);
+    shadow_build_mips(e);
     res = entry_upload(u, t, e);
-    if (res != DE_OK)
+    if (res != DE_OK) {
         shadow_write(e, x, y,
                      &(de_texture_pixels){
                          .data = keep, .width = pixels->width, .height = pixels->height});
+        shadow_build_mips(e);
+    }
     DE_FREE(u->alloc, keep, keep_size);
     return res;
 }
