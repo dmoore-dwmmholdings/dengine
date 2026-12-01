@@ -8,7 +8,7 @@ page is the check on a real network, which only the owner runs.
 ## What it proves
 
 1. The host advertises `_dengine-lan._udp` through the OS DNS-SD service (dns_sd on Apple,
-   `DnsServiceRegister` on Windows), and the other device sees it.
+   `DnsServiceRegister` on Windows, avahi-daemon on Linux), and the other device sees it.
 2. The joining device gets a join ticket and a connect token over the encrypted ticket connection
    (DENG-1097 token, DENG-1105 `de_session_udp_client_create_from_ticket`), joins and gets
    WELCOME for seat 1.
@@ -32,7 +32,7 @@ de-lan-probe join   (--code <6 digits> | --no-auth) [--address <ip:port>] [--pla
 `--no-auth` is the explicit opt-out from host authentication. Use it only in step 8.
 
 Exit codes: 0 pass, 1 fail (nothing found, refused, timed out), 2 usage error, 3 no DNS-SD on this
-platform (Linux has none yet).
+platform (on Linux: Avahi is not installed or avahi-daemon is not running).
 
 ## Before you start
 
@@ -138,10 +138,45 @@ Run each pass twice: once with the Mac as host and once with the Windows PC as h
     authenticated=1`. On a dual-stack LAN the address stays IPv4 (step 2 above). Record the
     address that `FOUND` printed.
 
+## Linux (Avahi, DENG-1110)
+
+The Linux backend (`src/platform/mdns_avahi.c`) loads `libavahi-client.so.3` and
+`libavahi-common.so.3` at run time and talks to avahi-daemon. The build needs no Avahi package.
+Without the libraries, or with the daemon stopped, `de-lan-probe` exits with code 3. The unit test
+`ctest -R mdns_avahi` covers that path and the address translation, without a daemon.
+
+Setup on the Linux machine (Debian or Ubuntu names; Fedora: `avahi`, `nss-mdns`):
+```sh
+sudo apt install avahi-daemon libavahi-client3
+systemctl is-active avahi-daemon          # expect: active
+cmake --preset linux-clang-dev
+cmake --build --preset linux-clang-dev --target de-lan-probe
+# binary: build/linux-clang-dev/tools/lan_probe/de-lan-probe
+```
+Allow UDP in on the host for the game port and for 5353 (mDNS). With ufw:
+`sudo ufw allow 5353/udp` and allow the port that `de-lan-probe host` prints.
+
+Then:
+
+1. Run steps 1 to 6 above with the Linux machine as host and a Mac or Windows PC as joiner, and
+   again the other way round.
+2. While `de-lan-probe host` runs on Linux, `avahi-browse -rt _dengine-lan._udp` (package
+   `avahi-utils`) lists the instance with the TXT keys of step 3 and both an IPv4 and an IPv6
+   address.
+3. Name collision: start `de-lan-probe host --name test` on two Linux machines (or on Linux and a
+   Mac). The second one is renamed (`test #2`) and both show up in `browse`.
+4. Daemon stop: `sudo systemctl stop avahi-daemon avahi-daemon.socket`, then
+   `de-lan-probe browse`. Expect exit code 3 and the message "avahi-daemon is not reachable".
+   Start it again with `sudo systemctl start avahi-daemon`.
+5. Optional: step 10 (IPv6-only) on Linux. A link-local address carries the interface index from
+   Avahi: `[fe80::...%2]:<port>`.
+
 ## Recording the result
 
 Comment on DENG-1088 with, for each direction (Mac host and Windows host): the OS versions, pass
-or fail for steps 2 to 6, and the output of any failing step.
+or fail for steps 2 to 6, and the output of any failing step. Record the Linux run on DENG-1110:
+the distribution, the Avahi version (`avahi-daemon --version`), and pass or fail for each Linux
+step.
 
 ## iOS
 

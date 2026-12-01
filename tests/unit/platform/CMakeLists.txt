@@ -156,6 +156,20 @@ if(TARGET test_mdns_address)
     target_include_directories(test_mdns_address PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-1110: the Linux Avahi backend without avahi-daemon: missing libraries or symbols give
+# DE_ERR_UNSUPPORTED, and the address, TXT and error translations. No multicast. On Linux the
+# backend is in de_platform; elsewhere on POSIX the test compiles mdns_avahi.c itself.
+if(NOT WIN32)
+    de_add_test(NAME mdns_avahi SOURCES test_mdns_avahi.c LIBS de_platform)
+    if(TARGET test_mdns_avahi)
+        target_include_directories(test_mdns_avahi PRIVATE "${DE_ROOT_DIR}/src")
+        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(test_mdns_avahi PRIVATE "${DE_ROOT_DIR}/src/platform/mdns_avahi.c")
+        endif()
+        target_link_libraries(test_mdns_avahi PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endif()
+
 # Device motion and Reduce Motion (DENG-1004): fusion, Reduce Motion events, argument checks.
 # Headless.
 de_add_test(NAME motion SOURCES test_motion.c LIBS de_platform)
