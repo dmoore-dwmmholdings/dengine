@@ -562,7 +562,11 @@ enum {
 };
 /** Opens (or starts) the archive of desc->pipeline_cache_dir at device creation. Never fails:
  * without one, pipelines are compiled every time. */
-void de__mtl_archive_open(de_gpu_device *d, const de_gpu_device_desc *desc);
+void de__mtl_archive_open(de_gpu_device *d, const de_gpu_device_desc *desc,
+                          const de_gpu_caps *caps);
+/** DENG-1133: whether the binary archive (and its save) may be used: the device meets the Base
+ * tier and reports a device architecture. Pure. */
+bool de__mtl_archive_supported(bool base_tier_ok, bool architecture_nil);
 /** Device destroy: waits for a queued background write, logs the creation totals, and writes
  * the archive back (atomically) when pipelines were added since the last write. */
 void de__mtl_archive_save(de_gpu_device *d);
