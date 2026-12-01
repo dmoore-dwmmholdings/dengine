@@ -1029,6 +1029,8 @@ typedef enum de_ui_dock {
  * - Keyboard: the title bar is focusable. While it has focus, the arrow keys move the panel by
  *   `key_step` reference pixels and Return or Space toggles `collapsed`. Moving to an edge with
  *   the keys docks the panel there.
+ * - Stacking (DENG-1160): a press anywhere in a panel, or focus moving into it, raises it above the
+ *   other floating panels. See de_ui_floating_panel_raise().
  * - DE_UI_EV_PANEL_RECT is sent when a drag ends, an arrow key moves the panel, or Return or
  *   Space toggles it. Read the state with de_ui_floating_panel_get(), save it, and give it back
  *   to de_ui_floating_panel_set() on the next run.
@@ -1056,6 +1058,14 @@ DE_API bool de_ui_floating_panel_get(const de_ui *ui, de_entity panel, de_ui_pan
  * is then kept inside the safe area. Sends no event. Main thread. False when `panel` has no
  * DeUiFloatingPanel, `state` is NULL or a value is not finite. */
 DE_API bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_panel_rect *state);
+/** Draw `panel` above the other floating panels (DENG-1160). The player does the same by pressing
+ * anywhere in a panel or by moving focus into it. A raised panel draws and takes the pointer
+ * above every root that was never raised, and below popups, menus, modals and tooltips (nodes
+ * with DeUiPopup). Once any panel was raised, those popups draw and take the pointer above all
+ * roots. The order of other roots does not change. Raising the top
+ * panel again does nothing. Not saved: the order starts again at the creation order on a restart.
+ * Main thread. False when `panel` has no DeUiFloatingPanel. */
+DE_API bool de_ui_floating_panel_raise(de_ui *ui, de_entity panel);
 
 #define DE_UI_COMPLETE_MAX 8
 #define DE_UI_COMPLETE_TEXT 64

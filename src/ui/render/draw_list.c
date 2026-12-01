@@ -1,4 +1,5 @@
 #include "draw_list.h"
+#include "ui/widgets/advanced_internal.h"
 #include "ui/world/world_internal.h"
 #include <math.h>
 #include <string.h>
@@ -42,6 +43,8 @@ u32 de_ui__nine_slice(de_vec4 r, de_vec4 uv, de_vec4 in, u32 width, u32 height, 
     return count;
 }
 static bool less(const de_ui_draw_node *a, const de_ui_draw_node *b) {
+    if (a->layer != b->layer)
+        return a->layer < b->layer;
     if (a->root != b->root)
         return a->root < b->root;
     if (a->popup != b->popup)
@@ -240,6 +243,11 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
         r->build.roots[ordinal] =
             (de_ui_root_list){.entity = record->entity,
                               .world = panel.id && de_entity_has(ui->world, record->entity, panel)};
+        /* Raised panels form a band above normal roots; popups, menus, modals and tooltips (nodes
+         * with DeUiPopup, and what is under them) form a band above that. Without a raised panel
+         * every layer is 0 and the order is the plain root order. */
+        const bool raised = ui->advanced && ui->advanced->panel_stack;
+        const u32 root_layer = de_ui__panel_layer(ui, record->entity);
         u32 index = root;
         for (;;) {
             de_ui_record *v = &ui->records[index];
@@ -262,7 +270,8 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
                 v->node.computed_rect.w > 0 && inherited.clip.z > 0 && inherited.clip.w > 0) {
                 u32 tree = r->node_count;
                 r->nodes[r->node_count++] =
-                    (de_ui_draw_node){index, ordinal, inherited.popup, tree, v->node.z_order};
+                    (de_ui_draw_node){index, ordinal, inherited.popup, tree, v->node.z_order,
+                                      raised && inherited.popup ? UINT32_MAX : root_layer};
             }
             if (v->first_child != DE_UI_NONE_INDEX) {
                 index = v->first_child;

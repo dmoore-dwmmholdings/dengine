@@ -144,6 +144,7 @@ typedef struct de_ui_panel_state {
     de_vec4 bounds;             /* safe area of the last frame */
     de_ui_len height, min_height; /* authored heights while collapsed */
     u32 dock;
+    u32 stack; /* raise order: 0 = never raised, else the value of de_ui_advanced.panel_stack */
     bool placed, dragging, moved, collapsed;
 } de_ui_panel_state;
 typedef struct de_ui_panel_part {
@@ -167,6 +168,8 @@ typedef struct de_ui_advanced {
     de_entity grid_map_owner; /* The focused grid whose "ui.grid" map is pushed. */
     de_action_map panel_map;
     de_entity panel_map_owner; /* The focused title bar whose "ui.panel" map is pushed. */
+    u32 panel_stack;           /* Last raise order handed out (DENG-1160). */
+    de_entity panel_focus;     /* The panel that held focus last frame, to raise on a change. */
     de_entity active_input;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
@@ -267,6 +270,10 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e);
 void de_ui__panel_frame(de_ui *ui);
 bool de_ui__panel_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
 void de_ui__panel_release_map(de_ui *ui);
+/* Raise the floating panel that holds `e` (a press on it). False when `e` is in no panel. */
+bool de_ui__panel_raise_at(de_ui *ui, de_entity e);
+/* Draw layer of root `root`: its raise order when it is a raised floating panel, else 0. */
+u32 de_ui__panel_layer(const de_ui *ui, de_entity root);
 void de_ui__tooltip_prepare(de_ui *ui, de_entity e, f32 dt);
 de_entity de_ui__advanced_node(de_ui *ui, de_entity parent, f32 width, f32 height);
 typedef struct de_ui_popup_context {
