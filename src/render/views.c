@@ -293,6 +293,47 @@ static de__views *views_of(const de_renderer *r) {
     return r != NULL ? r->views : NULL;
 }
 
+/* ---------- The output resolve (DENG-1140) ---------- */
+
+/* Composites `color` (the internal size, or another texture a stage made) into `output` (the
+ * viewport, in output pixels) when they differ; from then on the view draws on its output. */
+static void resolve_to_output(de__view_frame *vf, de__views *vs, de_arena *arena) {
+    if (vf->color.id == vf->output.id || !DE_HANDLE_VALID(vf->color))
+        return;
+    const de__composite_item it = {
+        .src = vf->color, .rect = {0.0f, 0.0f, (f32)vf->output_width, (f32)vf->output_height}};
+    if (de__composite_add(vs->composite, vf->graph, arena, "view.resolve", vf->output,
+                          DE__VIEW_OUTPUT_FORMAT, (const f32[4]){0.0f, 0.0f, 0.0f, 1.0f}, &it,
+                          1) == NULL)
+        return;
+    vf->color = vf->output;
+    vf->color_format = DE__VIEW_OUTPUT_FORMAT;
+    vf->width = vf->output_width;
+    vf->height = vf->output_height;
+}
+
+/* True when the overlays of DE__VIEW_SLOT_OUTPUT can draw on `color` as it is: a render target
+ * at the output size. */
+static bool color_is_output_ready(const de__view_frame *vf) {
+    if (vf->width != vf->output_width || vf->height != vf->output_height)
+        return false;
+    const u32 index = de__rg_resource_index(vf->graph, vf->color);
+    return index < vf->graph->resource_count &&
+           (vf->graph->resources[index].tex.usage & DE_USAGE_RENDER_TARGET) != 0;
+}
+
+/* "view.output_resolve": first in DE__VIEW_SLOT_OUTPUT, after the scale, upscale and AA passes.
+ * When `color` is not at the output size (render scale) or is not a render target (an FXAA or
+ * SMAA result is a storage texture), it resolves to the output here, so the UI composite, text
+ * and DE_HOOK_UI draw in output pixels on a render target. Otherwise it does nothing and the
+ * end-of-graph resolve copies the result as before. */
+static void output_resolve_stage(de__view_frame *vf, void *user) {
+    (void)user;
+    de__views *vs = views_of(vf->renderer);
+    if (vs != NULL && !color_is_output_ready(vf))
+        resolve_to_output(vf, vs, vf->graph->arena);
+}
+
 static bool viewport_ok(const f32 vp[4], f32 out[4]) {
     if (vp[0] == 0.0f && vp[1] == 0.0f && vp[2] == 0.0f && vp[3] == 0.0f) {
         out[0] = 0.0f, out[1] = 0.0f, out[2] = 1.0f, out[3] = 1.0f;
@@ -1034,12 +1075,9 @@ void de__views_freeze(de_renderer *r, de__render_world_frame *world) {
         viewport_px(m->viewport, tw, th, vf.viewport_px);
         internal_px(r, vf.viewport_px[2], vf.viewport_px[3], eff.render_scale, &vf.width,
                     &vf.height);
-        vf.output_width = vf.width;
-        vf.output_height = vf.height;
-        if (de__upscaler_policy(&eff, &m->display, m->pixel_art, m->capture)) {
-            vf.output_width = vf.viewport_px[2];
-            vf.output_height = vf.viewport_px[3];
-        }
+        /* DENG-1140: the output is the viewport, whatever the internal size. */
+        vf.output_width = vf.viewport_px[2];
+        vf.output_height = vf.viewport_px[3];
         if (m->pixel_art) {
             vf.pixel_art = &m->pixel;
             u32 border = m->pixel.smooth_subpixel_scroll ? 2 : 0;
@@ -1102,12 +1140,9 @@ bool de_view_layout_info(de_renderer *r, de_view view, de_view_frame_info *out) 
     settings = effective_settings(r, m, &settings);
     internal_px(r, vf.viewport_px[2], vf.viewport_px[3], settings.render_scale, &vf.width,
                 &vf.height);
-    vf.output_width = vf.width;
-    vf.output_height = vf.height;
-    if (de__upscaler_policy(&settings, &m->display, m->pixel_art, m->capture)) {
-        vf.output_width = vf.viewport_px[2];
-        vf.output_height = vf.viewport_px[3];
-    }
+    /* DENG-1140: the output is the viewport, whatever the internal size. */
+    vf.output_width = vf.viewport_px[2];
+    vf.output_height = vf.viewport_px[3];
     if (m->pixel_art) {
         vf.pixel_art = &m->pixel;
         u32 border = m->pixel.smooth_subpixel_scroll ? 2 : 0;
@@ -1177,10 +1212,10 @@ static bool ensure_objects(de_renderer *r, view_rs *s) {
             return false;
         }
     }
-    const bool temporal =
-        de__upscaler_policy(&s->eff, &s->copy.display, s->copy.pixel_art, s->copy.capture);
-    u32 output_w = s->copy.pixel_art || temporal ? s->vp[2] : s->w,
-        output_h = s->copy.pixel_art || temporal ? s->vp[3] : s->h;
+    /* DENG-1140: the output is always the viewport in output pixels, whatever the internal size
+     * (render_scale, upscaler, pixel art): the view renders internally, "view.output_resolve"
+     * scales into it, and the UI is drawn on it at full output resolution. */
+    const u32 output_w = s->vp[2], output_h = s->vp[3];
     if (DE_HANDLE_VALID(s->output) && s->out_w == output_w && s->out_h == output_h)
         return true;
     if (DE_HANDLE_VALID(s->output))
@@ -1420,8 +1455,10 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
     vf.output = de_rg_import_texture(g, s->output, s->out_access);
     de_rg_set_name(g, vf.output, "view.output");
     vf.color = vf.output;
-    if (s->copy.pixel_art ||
-        (vf.temporal_enabled && (vf.width != vf.output_width || vf.height != vf.output_height))) {
+    /* DENG-1140: a view whose internal size is not its output size renders into a transient
+     * (pixel art, a temporal upscaler, render_scale != 1); "view.output_resolve" brings it to the
+     * output before the UI. */
+    if (s->copy.pixel_art || vf.width != vf.output_width || vf.height != vf.output_height) {
         vf.color = de_rg_create_texture(
             g, &(de_gpu_texture_desc){.width = s->w,
                                       .height = s->h,
@@ -1470,13 +1507,9 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
     vs->building = NULL;
     de__gpu_scene_view_instances(r->gpu_scene, (de_gpu_buffer){0});
 
-    if (vf.color.id != vf.output.id && DE_HANDLE_VALID(vf.color)) {
-        const de__composite_item it = {.src = vf.color,
-                                       .rect = {0.0f, 0.0f, (f32)s->out_w, (f32)s->out_h}};
-        (void)de__composite_add(vs->composite, g, arena, "view.resolve", vf.output,
-                                DE__VIEW_OUTPUT_FORMAT, (const f32[4]){0.0f, 0.0f, 0.0f, 1.0f}, &it,
-                                1);
-    }
+    /* "view.output_resolve" normally did this before the UI; a later stage that replaced
+     * `color` still reaches the output. */
+    resolve_to_output(&vf, vs, arena);
     if (rtt) {
         const de__composite_item it = {
             .src = vf.output, .rect = {(f32)s->vp[0], (f32)s->vp[1], (f32)s->vp[2], (f32)s->vp[3]}};
@@ -1780,6 +1813,11 @@ de_result de__views_create(de_renderer *r) {
     /* Temporary view content until the visibility buffer (S13): a debug clear. */
     res = de__view_register_stage(r, DE__VIEW_SLOT_VISIBILITY, INT32_MIN, "view.debug_clear",
                                   debug_clear_stage, NULL);
+    if (res != DE_OK)
+        return res;
+    /* DENG-1140: the internal colour reaches the output before anything of the output slot. */
+    res = de__view_register_stage(r, DE__VIEW_SLOT_OUTPUT, DE__VIEW_ORDER_OUTPUT_RESOLVE,
+                                  "view.output_resolve", output_resolve_stage, NULL);
     if (res != DE_OK)
         return res;
     /* DENG-229: the visibility-buffer frame registers its stage "vis.frame". */
