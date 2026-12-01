@@ -206,6 +206,16 @@ typedef struct de_texture_pixels_desc {
     de_gpu_format format;
     bool pixel_art;   /**< sample with nearest filtering */
     const char *name; /**< optional debug name of the GPU texture */
+    /** (DENG-1116) Build the full mip chain on the CPU, down to 1x1, so a large texture shown
+     * small does not alias. false (the zero default) makes one level only. Each level is the box
+     * filter of the one above it: the mean of the texels it covers, in linear light for
+     * RGBA8_SRGB colour (alpha and the other formats average as stored). A level is
+     * max(1, floor(size / 2)) wide and high; the odd last texel of a level takes in the extra
+     * source texel, so non-power-of-two and odd sizes lose no data. The chain is rebuilt from the
+     * whole of mip 0 on every de_texture_create_from_pixels and de_texture_update_pixels (an
+     * update of a sub-rectangle costs a pass over the whole texture), and costs about a third more
+     * memory (CPU shadow and GPU). */
+    bool mips;
 } de_texture_pixels_desc;
 /**
  * Makes a runtime texture of `pixels->width` x `pixels->height` texels from `pixels`.

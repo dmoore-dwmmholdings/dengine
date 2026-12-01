@@ -800,6 +800,18 @@ if(TARGET test_render_material_instances)
         "$<$<AND:$<CONFIG:Debug,Dev>,$<TARGET_EXISTS:de_cooker>>:de_cooker>")
 endif()
 
+# DENG-1116: the CPU mip chain of runtime textures (src/render/loaders/runtime_texture_mips.c),
+# executable test_render_runtime_texture_mips; CTest names render_runtime_texture_mips.mips.<test>:
+# level count, level sizes, box filter values (even, odd, channels, sRGB). Pure: no device.
+de_add_test(NAME render_runtime_texture_mips
+    SOURCES test_runtime_texture_mips.c
+    LIBS de_render
+    LABELS unit render
+    TIMEOUT 60)
+if(TARGET test_render_runtime_texture_mips)
+    target_include_directories(test_render_runtime_texture_mips PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-935: the layered material's CPU side (src/render/materials/layered_material.c, the DMAT v3
 # layer section), executable test_render_layered; CTest names render_layered.layered.<test>:
 # validation, the half and unorm packing, pack / unpack, NaN- and denormal-free words, the
