@@ -22,4 +22,18 @@ void de__mip_level_size(u32 width, u32 height, u32 level, u32 *out_w, u32 *out_h
 void de__mip_downsample(u32 texel, bool srgb, const u8 *src, u32 sw, u32 sh, u32 spitch, u8 *dst,
                         u32 dw, u32 dh, u32 dpitch);
 
+/**
+ * Like de__mip_downsample, but writes only the destination texels in the box (rx, ry, rw, rh)
+ * (clamped to the level). Each texel it writes is bit-identical to the full downsample.
+ */
+void de__mip_downsample_rect(u32 texel, bool srgb, const u8 *src, u32 sw, u32 sh, u32 spitch,
+                             u8 *dst, u32 dw, u32 dh, u32 dpitch, u32 rx, u32 ry, u32 rw, u32 rh);
+/**
+ * The box of a `dw` x `dh` level that depends on the box (x, y, w, h) of the `sw` x `sh` level
+ * above it: every destination texel whose box filter reads the box, so whole parent boxes, and
+ * the last texel of an odd size (which takes the extra source texel) is included when the
+ * box touches it. The result replaces (x, y, w, h) and is never empty.
+ */
+void de__mip_dirty_box(u32 *x, u32 *y, u32 *w, u32 *h, u32 sw, u32 sh, u32 dw, u32 dh);
+
 #endif

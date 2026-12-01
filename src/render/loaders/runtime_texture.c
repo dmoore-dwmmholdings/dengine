@@ -7,7 +7,7 @@
  *   - a CPU SHADOW of the pixels in the copy layout (rows padded to 256 bytes), so an update of a
  *     sub-rectangle edits the shadow and only the changed texels are copied (below). With the `mips`
  *     flag (DENG-1116) the shadow also holds the lower levels, each after the one above it with
- *     its own 256-byte row pitch, rebuilt from mip 0 (box filter) on every create and update;
+ *     its own 256-byte row pitch, built from mip 0 (box filter) on create; an update rebuilds only the region the dirty rectangle reaches on each level;
  *   - a PUBLISHED record (de_render_texture, what lookups return) and a PENDING record (a new GPU
  *     texture whose copy is queued or in flight).
  * Each create or update makes a new pending record (a new GPU texture, or one from the pool) and one upload through the
@@ -28,7 +28,8 @@
  * newer than the record's serial is copied as one box per mip (on a lower mip, the texels the box
  * filter makes from that rectangle). When the history does not reach back that far, the whole
  * texture is copied. A new record (empty pool) copies the whole texture, as before. The CPU mip
- * chain is still rebuilt in full on each update (see shadow_build_mips).
+ * chain is rebuilt only below the dirty rectangle on an update (shadow_build_mips_rect), the
+ * same boxes as the copy, and the result equals a full rebuild.
  */
 
 #include "render/loaders/loaders_internal.h"
@@ -164,6 +165,20 @@ static void shadow_build_mips(rt_entry *e) {
     }
 }
 
+/* Rebuilds, on each level 1.., only the texels that read the box (x, y, w, h) of mip 0: the box
+ * grows to whole parent boxes per level (de__mip_dirty_box). Equal to shadow_build_mips. */
+static void shadow_build_mips_rect(rt_entry *e, u32 x, u32 y, u32 w, u32 h) {
+    for (u32 l = 1u; l < e->mip_count; ++l) {
+        u32 sp, dp, sw, sh, dw, dh;
+        u64 so, dof;
+        level_layout(e, l - 1u, &sp, &so, &sw, &sh);
+        level_layout(e, l, &dp, &dof, &dw, &dh);
+        de__mip_dirty_box(&x, &y, &w, &h, sw, sh, dw, dh);
+        de__mip_downsample_rect(e->texel, e->format == (u32)DE_FMT_RGBA8_SRGB, e->shadow + so, sw,
+                                sh, sp, e->shadow + dof, dw, dh, dp, x, y, w, h);
+    }
+}
+
 static de_render_uploader *uploader_of(de_renderer *r) {
     return de__renderer_uploader(r);
 }
@@ -272,19 +287,6 @@ static rt_record *pool_take(de_render_uploader *u, rt_entry *e) {
     return NULL;
 }
 
-/* The box of level `level` (size lw x lh) made from the box (x, y, w, h) of the level above it
- * (size sw x sh): every texel whose box filter reads the box (runtime_texture_mips.c spans). */
-static void box_down(u32 *x, u32 *y, u32 *w, u32 *h, u32 sw, u32 sh, u32 lw, u32 lh) {
-    const u64 x0 = ((u64)*x * lw) / sw, y0 = ((u64)*y * lh) / sh;
-    u64 x1 = (((u64)*x + *w) * lw + sw - 1u) / sw, y1 = (((u64)*y + *h) * lh + sh - 1u) / sh;
-    x1 = x1 > lw ? lw : x1;
-    y1 = y1 > lh ? lh : y1;
-    *x = (u32)x0;
-    *y = (u32)y0;
-    *w = (u32)(x1 > x0 ? x1 - x0 : 1u);
-    *h = (u32)(y1 > y0 ? y1 - y0 : 1u);
-}
-
 /* The union of the rectangles of the updates after `serial`; false when the history does not
  * reach back that far (copy the whole texture). */
 static bool dirty_since(const rt_entry *e, u64 serial, u32 *x, u32 *y, u32 *w, u32 *h) {
@@ -390,7 +392,7 @@ static de_result record_queue(de_render_uploader *u, const rt_entry *e, rt_recor
         p->target = 0u;
         if (box) {
             if (l != 0u)
-                box_down(&bx, &by, &bw, &bh, sw, sh, lw, lh);
+                de__mip_dirty_box(&bx, &by, &bw, &bh, sw, sh, lw, lh);
             const u32 row = bw * e->texel;
             const u32 pitch = (row + RT_PITCH_ALIGN - 1u) & ~(RT_PITCH_ALIGN - 1u);
             p->blob_off = lo + (u64)by * lp + (u64)bx * e->texel;
@@ -617,7 +619,7 @@ static de_result entry_update(de_render_uploader *u, de__runtime_textures *t, rt
         memcpy(keep + (size_t)j * row,
                e->shadow + (size_t)(y + j) * e->pitch + (size_t)x * e->texel, row);
     shadow_write(e, x, y, pixels);
-    shadow_build_mips(e);
+    shadow_build_mips_rect(e, x, y, pixels->width, pixels->height);
     /* DENG-1115: a new serial and its rectangle (kept on failure too: a wider copy later is
      * harmless). */
     e->serial++;
@@ -627,7 +629,7 @@ static de_result entry_update(de_render_uploader *u, de__runtime_textures *t, rt
         shadow_write(e, x, y,
                      &(de_texture_pixels){
                          .data = keep, .width = pixels->width, .height = pixels->height});
-        shadow_build_mips(e);
+        shadow_build_mips_rect(e, x, y, pixels->width, pixels->height);
     }
     DE_FREE(u->alloc, keep, keep_size);
     return res;
