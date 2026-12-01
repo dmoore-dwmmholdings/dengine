@@ -1783,6 +1783,13 @@ typedef struct DeIrradianceVolume {
 DE_API u32 de_renderer_path_samples(const de_renderer *r, de_view view);
 /** Request reset before this view's next path-traced frame. */
 DE_API void de_renderer_path_reset(de_renderer *r, de_view view);
+/** (DENG-1212) Main thread: the view stops accumulating at `samples` samples per pixel and keeps
+ * presenting the converged image until a reset. 0: follow `r.pt.max_samples` again (the default).
+ * Destroying the view clears it. */
+DE_API void de_renderer_path_set_target(de_renderer *r, de_view view, u32 samples);
+/** The samples per pixel at which `view` stops accumulating: its own target, else
+ * `r.pt.max_samples`; 0 when unbounded. */
+DE_API u32 de_renderer_path_target(const de_renderer *r, de_view view);
 
 #if (defined(DE_DEBUG) || defined(DE_DEV)) && !defined(DE_SHIPPING)
 /** Write normalized, unexposed linear RGBA32F beauty and optional named first-hit AOV channels.

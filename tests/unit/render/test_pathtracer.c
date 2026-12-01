@@ -496,6 +496,26 @@ TEST_F(pathtracer, directional_power_split_preserves_samples, pt_fixture) {
     EXPECT_TRUE(signal > 1);
     EXPECT_TRUE(maximum_error <= .001);
 }
+/* DENG-1212: a per-view target stops accumulation and keeps the converged count; 0 restores
+ * r.pt.max_samples (unbounded by default). */
+TEST_F(pathtracer, per_view_target, pt_fixture) {
+    EXPECT_EQ(de_renderer_path_target(f->rt.r, f->rt.view), 0u);
+    de_renderer_path_set_target(f->rt.r, f->rt.view, 3);
+    EXPECT_EQ(de_renderer_path_target(f->rt.r, f->rt.view), 3u);
+    for (u32 i = 0; i < 5; ++i)
+        pt_frame(f);
+    EXPECT_EQ(de_renderer_path_samples(f->rt.r, f->rt.view), 3u);
+    de_renderer_path_reset(f->rt.r, f->rt.view);
+    pt_frame(f);
+    EXPECT_EQ(de_renderer_path_samples(f->rt.r, f->rt.view), 1u);
+    de_renderer_path_set_target(f->rt.r, f->rt.view, 0);
+    EXPECT_EQ(de_renderer_path_target(f->rt.r, f->rt.view), 0u);
+    for (u32 i = 0; i < 4; ++i)
+        pt_frame(f);
+    EXPECT_EQ(de_renderer_path_samples(f->rt.r, f->rt.view), 5u);
+    de_renderer_path_set_target(f->rt.r, (de_view){0}, 7);
+    EXPECT_EQ(de_renderer_path_target(f->rt.r, (de_view){0}), 0u);
+}
 TEST_F(pathtracer, progressive_hdr_and_reset, pt_fixture) {
     pt_frame(f);
     ASSERT_EQ(de_renderer_path_samples(f->rt.r, f->rt.view), 1u);

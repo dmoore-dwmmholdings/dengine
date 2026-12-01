@@ -113,3 +113,37 @@ TEST(editor_view_modes, view_requests_preserve_span_and_default_contracts) {
     EXPECT_FALSE(de__ed_view_render_mode_request(wire, sizeof wire, true, &mode));
     EXPECT_EQ(mode, DE_VIEW_RENDER_WIREFRAME);
 }
+
+/* DENG-1212: pathTraced is a Scene-view mode behind views.pathTracedReference, rendered lit. */
+TEST(editor_view_modes, path_traced_reference) {
+    const char *name = DE__ED_VIEW_PATH_TRACED;
+    EXPECT_TRUE(de__ed_view_render_mode_is_path_traced(name, strlen(name)));
+    EXPECT_FALSE(de__ed_view_render_mode_is_path_traced("pathTrace", 9));
+    EXPECT_FALSE(de__ed_view_render_mode_is_path_traced("pathTracedX", 11));
+    EXPECT_FALSE(de__ed_view_render_mode_is_path_traced(NULL, 10));
+    de_view_render_mode mode = DE_VIEW_RENDER_NORMALS;
+    EXPECT_FALSE(de__ed_view_render_mode_parse(name, strlen(name), &mode));
+    EXPECT_EQ(mode, DE_VIEW_RENDER_NORMALS);
+
+    bool pt = false;
+    EXPECT_TRUE(de__ed_view_render_mode_request_pt(name, strlen(name), false, true, &mode, &pt));
+    EXPECT_EQ(mode, DE_VIEW_RENDER_LIT);
+    EXPECT_TRUE(pt);
+    /* Not offered, or a Game view: rejected, outputs untouched. */
+    mode = DE_VIEW_RENDER_NORMALS;
+    pt = false;
+    EXPECT_FALSE(de__ed_view_render_mode_request_pt(name, strlen(name), false, false, &mode, &pt));
+    EXPECT_FALSE(de__ed_view_render_mode_request_pt(name, strlen(name), true, true, &mode, &pt));
+    EXPECT_EQ(mode, DE_VIEW_RENDER_NORMALS);
+    EXPECT_FALSE(pt);
+    /* Raster modes switch back and clear the flag, with lightComplexity unchanged (DENG-1211). */
+    pt = true;
+    EXPECT_TRUE(de__ed_view_render_mode_request_pt("lightComplexity", 15, false, true, &mode, &pt));
+    EXPECT_EQ(mode, DE_VIEW_RENDER_LIGHT_COMPLEXITY);
+    EXPECT_FALSE(pt);
+    pt = true;
+    EXPECT_TRUE(de__ed_view_render_mode_request_pt("", 0, true, true, &mode, &pt));
+    EXPECT_EQ(mode, DE_VIEW_RENDER_LIT);
+    EXPECT_FALSE(pt);
+    EXPECT_FALSE(de__ed_view_render_mode_request_pt("unlit", 5, true, true, &mode, &pt));
+}
