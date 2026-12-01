@@ -41,6 +41,8 @@
  *   isolation = "default"            # "default", "process" or "in_process"
  *   join_timeout_ms = 120000
  *   worker_timeout_ms = 10000
+ *   pipeline = false                 # DENG-1122: pool pipeline (process isolation only; refused
+ *                                    # with isolation = "in_process")
  *   tick_ms = 5                      # longest wait in one loop iteration, 1 to 100
  *
  *   [[tenant]]                       # 1 to DE_SESSION_SERVICE_TENANTS_MAX tables
@@ -107,6 +109,7 @@ typedef struct de_session_service_config {
     de_session_pool_isolation isolation;
     u32 join_timeout_ms;
     u32 worker_timeout_ms;
+    bool pipeline; /**< de_session_pool_desc.pipeline (DENG-1102); false = off */
     u32 tick_ms;
     u32 tenant_count;
     de_session_service_tenant tenants[DE_SESSION_SERVICE_TENANTS_MAX];

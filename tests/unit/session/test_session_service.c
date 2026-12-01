@@ -195,6 +195,7 @@ TEST(config, parses_defaults_and_tenants) {
     EXPECT_EQ(c.tick_ms, 5u);
     EXPECT_EQ(c.join_timeout_ms, 120000u);
     EXPECT_EQ((int)c.isolation, (int)DE_SESSION_POOL_ISOLATION_DEFAULT);
+    EXPECT_FALSE(c.pipeline);
     ASSERT_EQ(c.tenant_count, 2u);
     EXPECT_STREQ(c.tenants[0].id, "playfoil");
     EXPECT_EQ(c.tenants[0].pool_size, 1u);
@@ -226,6 +227,8 @@ TEST(config, refuses_bad_configs_naming_the_key) {
         {"http_port = 70000\n", tenant, "http_port: must be 0 to 65535"},
         {"tick_ms = 0\n", tenant, "tick_ms"},
         {"isolation = \"thread\"\n", tenant, "isolation"},
+        {"pipeline = 1\n", tenant, "pipeline: must be true or false"},
+        {"pipeline = true\nisolation = \"in_process\"\n", tenant, "pipeline: needs isolation"},
         {"name = \"bad name\"\n", tenant, "name"},
         {"signing_key_store = \"x\"\n", tenant, "signing_key_file"},
         {"public_address = \"nocolon\"\n", tenant, "public_address"},
@@ -278,6 +281,26 @@ TEST(config, refuses_bad_configs_naming_the_key) {
         EXPECT_TRUE(named);
         EXPECT_EQ(c.tenant_count, 0u);
         de_error_clear();
+    }
+}
+
+TEST(config, pipeline_key_parses) {
+    static const char base[] = "database = \"d.db\"\n"
+                               "signing_key_file = \"s.key\"\n"
+                               "connect_key_file = \"c.key\"\n"
+                               "public_address = \"127.0.0.1:7777\"\n"
+                               "log_dir = \"logs\"\n";
+    static const char tenant[] = "[[tenant]]\nid = \"alpha\"\nplugin = \"p.so\"\n";
+    static const char *const tops[] = {"pipeline = true\n", "pipeline = true\nisolation = \"process\"\n",
+                                       "pipeline = false\nisolation = \"in_process\"\n"};
+    static const bool want[] = {true, true, false};
+    for (size_t i = 0; i < 3; ++i) {
+        char text[1024];
+        const int n = snprintf(text, sizeof text, "%s%s%s", base, tops[i], tenant);
+        ASSERT_GT(n, 0);
+        static de_session_service_config c;
+        ASSERT_EQ(de_session_service_config_parse(text, (size_t)n, "t.toml", &c), DE_OK);
+        EXPECT_EQ(c.pipeline, want[i]);
     }
 }
 

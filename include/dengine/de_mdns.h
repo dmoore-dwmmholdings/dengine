@@ -24,9 +24,17 @@
  * Threading: a backend belongs to one thread. Its event callbacks run inside its poll function,
  * on that thread, even where the OS calls back on its own threads (Windows).
  *
- * Addresses. A FOUND event carries one numeric address with the port (`192.168.1.20:7777`). The
- * system backends report the first IPv4 address of the instance's host; IPv6-only networks are not
- * covered yet.
+ * Addresses. A FOUND event carries one numeric address with the port: `192.168.1.20:7777`, or
+ * `[fd00::5]:7777` for IPv6. IPv4 is preferred. Each backend picks one address of the instance's
+ * host with de__mdns_ip_rank (src/platform/mdns_common.c, DENG-1111). From best to worst:
+ * IPv4 (a link-local 169.254.x.x address ranks below the others), a global or ULA IPv6 address,
+ * then a link-local IPv6 address (fe80::/10). A link-local IPv6 address has the interface index
+ * as its scope, written `[fe80::1%4]:7777`, and is dropped when its scope is unknown. The
+ * backends never report unspecified, loopback, multicast, IPv4-mapped or IPv4 0.x, 127.x and
+ * 224+ addresses. The dns_sd (Apple) and Avahi (Linux) backends look up IPv4 and IPv6 and deliver
+ * an IPv4 address at once. They keep IPv6 answers for a short time first, so an IPv4 answer that
+ * follows wins, and then deliver the best one. The Windows backend takes the IPv4 address of the
+ * instance, or its IPv6 address when it has none.
  *
  * TXT records (RFC 6763 §6): a list of strings, each one length byte and then `key=value` (or
  * just `key`). de_mdns_txt_add() writes one, de_mdns_txt_find() reads one and

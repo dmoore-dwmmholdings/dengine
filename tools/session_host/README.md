@@ -61,10 +61,12 @@ Notes:
 
 ### Opt-in settings
 
-- `pipeline` (DENG-1102): a field of `de_session_pool_desc`. It lets the pool write calls to the
-  worker processes without waiting for each answer. Results and logs stay the same, but client
-  replies go out at the next update. It works with process isolation only, and the default is
-  off. The config file has no key for it yet, so `de-session-host` always runs with it off. See
+- `pipeline = true` (DENG-1102, DENG-1122): a top-level boolean key. It lets the pool write calls
+  to the worker processes without waiting for each answer. Results and logs stay the same, but
+  client replies go out at the next update. It works with process isolation only, and the
+  default is off (`false`). The parser refuses a value that is not `true` or `false`. It also
+  refuses `pipeline = true` with `isolation = "in_process"`. With `isolation = "default"`, it
+  takes effect only where the default is process isolation (POSIX). See
   `docs/testing/session-host.md` for the measured gain.
 - `match_history` (DENG-1094): a tenant config section in the database, not in this file. It
   sets `keep_days` (1 to 3650, default 365) and `max_per_account` (1 to 10000, default 1000).
@@ -274,5 +276,4 @@ The data, release and key folders stay on the disk.
 - The Windows install, reconfigure and uninstall paths compile and their arguments are tested
   with `--dry-run`. No test has run them against a real service manager yet. The systemd unit
   has not run on a real Linux host either. Both need an owner check.
-- The `pipeline` pool setting has no config key.
 - Run one `de-session-host` per process. A service belongs to one thread.
