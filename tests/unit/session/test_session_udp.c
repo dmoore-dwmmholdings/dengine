@@ -392,11 +392,13 @@ TEST(session_udp, per_connection_memory) {
         join(&f, 0, connect_client(&f, i), sid, i);
     const de_session_udp_stats st = de_session_udp_get_stats(f.udp);
     EXPECT_EQ(st.connections, 4u);
-    /* The de_net channel keeps fixed send and receive windows inline (about 4.3 MB per
-     * connection today, follow-up DENG-1096); this bound catches growth past that. */
+    /* DENG-1096: a joined, mostly idle connection measures about 191 KiB (a 97 KiB channel
+     * block, the 64 KiB reassembly pool and its metadata, and the first payload chunk); it was
+     * about 4.3 MB with inline windows. Message storage grows with traffic, so the bound has
+     * headroom but stays well under the old size. */
     const size_t per = st.channel_bytes / 4u;
     EXPECT_GT(per, (size_t)0u);
-    EXPECT_LT(per, (size_t)8u * 1024u * 1024u);
+    EXPECT_LT(per, (size_t)256u * 1024u);
     fx_close(&f);
 }
 

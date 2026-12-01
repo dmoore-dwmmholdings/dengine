@@ -7,13 +7,35 @@
 #include <string.h>
 
 #define TICK_PACKETS 64u
-typedef struct message {
+/* DENG-1096: message payloads live in fixed-size buffers from a per-connection pool that grows
+ * in chunks on demand (at most 6 x window buffers) and is kept until destroy, so a warm
+ * connection allocates nothing more. An idle connection holds no payload buffers. */
+#define PAYLOAD_STRIDE ((DE__CHAN_MESSAGE_MAX + 15u) & ~15u)
+#define PAYLOAD_CHUNK  8u
+#define CHUNK_HEADER   16u
+/* Sent-packet message references live in one ring that grows on demand (doubling) up to the
+ * worst case: every retained packet (plus the one being replaced) full of reliable references.
+ * Retaining every reference keeps acknowledgement behaviour identical to the old inline arrays. */
+#define REFS_MIN 64u
+#define REFS_MAX ((u64)(DE__CHAN_ACK_WINDOW + 1u) * DE__CHAN_PACKET_MESSAGES)
+typedef struct out_message {
     u64 last_sent, expires;
-    u32 bytes, serial, application_bytes;
-    u16 id;
+    u8 *data; /* pool buffer while used, NULL otherwise */
+    u32 serial, application_bytes;
+    u16 id, bytes;
     bool used, sent, fragmented;
-    u8 data[DE__CHAN_MESSAGE_MAX];
-} message;
+} out_message;
+typedef struct in_message {
+    u8 *data; /* pool buffer while used, NULL otherwise */
+    u16 id, bytes;
+    bool used, fragmented;
+} in_message;
+typedef struct payload_chunk {
+    struct payload_chunk *next;
+    u32 count;
+} payload_chunk;
+_Static_assert(sizeof(payload_chunk) <= CHUNK_HEADER, "chunk header must fit before buffers");
+_Static_assert(DE__CHAN_MESSAGE_MAX <= 0xffffu, "message bytes are stored in 16 bits");
 typedef struct reference {
     // Full generation: a late ack of an older packet cannot clear a new message
     // reusing its 16-bit id. A 1024-packet ring cannot retain 2^32 message generations.
@@ -22,17 +44,27 @@ typedef struct reference {
 } reference;
 typedef struct sent_packet {
     u64 time, generation;
+    u64 refs; /* absolute index of the first reliable reference in the ring */
     u32 bytes, count, stats_serial;
     u16 sequence;
     bool valid, loss_reported;
     bool probe, full_size;
     u32 wire_bytes;
-    reference messages[DE__CHAN_PACKET_MESSAGES];
 } sent_packet;
 struct de__conn {
     de__chan_desc desc;
     de__chan_stats stats;
-    message outgoing[3][DE__CHAN_WINDOW], incoming[3][DE__CHAN_WINDOW];
+    size_t allocation; /* this block: the struct plus the trailing slot arrays */
+    u32 window;        /* power of two, at most DE__CHAN_WINDOW */
+    out_message *outgoing[3]; /* window slots each, in this block */
+    in_message *incoming[3];
+    payload_chunk *chunks;
+    u8 *free_payload; /* free list threaded through the buffers */
+    u32 payload_free, payload_total, payload_limit;
+    size_t payload_bytes;
+    reference *refs;
+    u64 ref_head, ref_tail, ref_capacity;
+    u16 ref_seq; /* oldest packet sequence that may still own references */
     sent_packet packets[DE__CHAN_ACK_WINDOW];
     de__chan_sequence_window received, unordered;
     de__chan_rtt rtt;
@@ -53,7 +85,107 @@ struct de__conn {
     u16 ordered_fragments_left, ordered_fragment_index;
 };
 static de_result send_fragmented(de__conn *, de_channel, const void *, u32);
-_Static_assert(sizeof(de__conn) <= 5u * 1024u * 1024u, "channel storage must remain bounded");
+_Static_assert(sizeof(de__conn) <= 64u * 1024u, "fixed channel state must stay small (DENG-1096)");
+static size_t conn_bytes(u32 window) {
+    return sizeof(de__conn) + (size_t)window * 3u * (sizeof(out_message) + sizeof(in_message));
+}
+static void layout(de__conn *c) {
+    out_message *o = (out_message *)(void *)(c + 1);
+    in_message *in = (in_message *)(void *)(o + 3u * c->window);
+    for (u32 ch = 0; ch < 3; ++ch) {
+        c->outgoing[ch] = o + ch * c->window;
+        c->incoming[ch] = in + ch * c->window;
+    }
+}
+static void update_allocated(de__conn *c) {
+    c->stats.allocated_bytes = c->allocation + c->payload_bytes +
+                               (size_t)c->ref_capacity * sizeof(reference) +
+                               de__fragment_get_stats(c->fragments).allocated_bytes;
+}
+static void payload_put(de__conn *c, u8 *b) {
+    memcpy(b, &c->free_payload, sizeof c->free_payload);
+    c->free_payload = b;
+    c->payload_free++;
+}
+static u8 *payload_take(de__conn *c) {
+    u8 *b = c->free_payload; /* the caller reserved it */
+    memcpy(&c->free_payload, b, sizeof c->free_payload);
+    c->payload_free--;
+    return b;
+}
+static void payload_release(de__conn *c, u8 **data) {
+    if (*data) {
+        payload_put(c, *data);
+        *data = NULL;
+    }
+}
+/* Makes at least n buffers free. Grows only during warm-up; false = pool limit or OOM. */
+static bool payload_reserve(de__conn *c, u32 n) {
+    if (c->payload_free >= n)
+        return true;
+    u32 grow = n - c->payload_free;
+    if (grow > c->payload_limit - c->payload_total)
+        return false;
+    if (grow < PAYLOAD_CHUNK)
+        grow = c->payload_limit - c->payload_total < PAYLOAD_CHUNK
+                   ? c->payload_limit - c->payload_total
+                   : PAYLOAD_CHUNK;
+    const size_t bytes = CHUNK_HEADER + (size_t)grow * PAYLOAD_STRIDE;
+    payload_chunk *k = DE_ALLOC(c->desc.allocator, bytes, 16, DE_MEM_NET);
+    if (!k)
+        return false;
+    k->next = c->chunks;
+    k->count = grow;
+    c->chunks = k;
+    for (u32 i = 0; i < grow; ++i)
+        payload_put(c, (u8 *)k + CHUNK_HEADER + (size_t)i * PAYLOAD_STRIDE);
+    c->payload_total += grow;
+    c->payload_bytes += bytes;
+    update_allocated(c);
+    return true;
+}
+/* Moves the ring tail past packets that can no longer be acknowledged with references. */
+static void refs_trim(de__conn *c) {
+    if ((u16)(c->packet_next - c->ref_seq) > DE__CHAN_ACK_WINDOW)
+        c->ref_seq = (u16)(c->packet_next - DE__CHAN_ACK_WINDOW);
+    for (; c->ref_seq != c->packet_next; ++c->ref_seq) {
+        const sent_packet *s = &c->packets[c->ref_seq % DE__CHAN_ACK_WINDOW];
+        if (s->valid && s->sequence == c->ref_seq && s->count) {
+            c->ref_tail = s->refs;
+            return;
+        }
+    }
+    c->ref_tail = c->ref_head;
+}
+/* Room for n more references. Grows only during warm-up; false = OOM (the message waits). */
+static bool refs_reserve(de__conn *c, u32 n) {
+    const u64 live = c->ref_head - c->ref_tail;
+    if (live + n <= c->ref_capacity)
+        return true;
+    refs_trim(c);
+    const u64 need = c->ref_head - c->ref_tail + n;
+    if (need <= c->ref_capacity)
+        return true;
+    u64 want = c->ref_capacity ? c->ref_capacity : REFS_MIN;
+    while (want < need)
+        want *= 2u;
+    if (want > REFS_MAX)
+        want = REFS_MAX;
+    if (want < need)
+        return false;
+    reference *r = DE_ALLOC(c->desc.allocator, (size_t)want * sizeof *r, DE_ALIGNOF(reference),
+                            DE_MEM_NET);
+    if (!r)
+        return false;
+    for (u64 i = c->ref_tail; i < c->ref_head; ++i)
+        r[i % want] = c->refs[i % c->ref_capacity];
+    if (c->refs)
+        DE_FREE(c->desc.allocator, c->refs, (size_t)c->ref_capacity * sizeof *r);
+    c->refs = r;
+    c->ref_capacity = want;
+    update_allocated(c);
+    return true;
+}
 static u64 clock_now(const de__conn *c) {
     return c->desc.now_ns ? c->desc.now_ns(c->desc.clock_user) : de_time_now_ns();
 }
@@ -78,13 +210,22 @@ de_result de__chan_create(const de__chan_desc *desc, de__conn **out) {
         *out = NULL;
     if (!desc || !out || !desc->send_packet)
         return DE_ERR_INVALID_ARGUMENT;
+    const u32 window = desc->window ? desc->window : DE__CHAN_WINDOW;
+    if (window > DE__CHAN_WINDOW || (window & (window - 1u)))
+        return DE_ERR_INVALID_ARGUMENT;
     const de_allocator *a = desc->allocator ? desc->allocator : de_heap_allocator();
-    de__conn *c = DE_ALLOC(a, sizeof *c, 16, DE_MEM_NET);
+    const size_t allocation = conn_bytes(window);
+    de__conn *c = DE_ALLOC(a, allocation, 16, DE_MEM_NET);
     if (!c)
         return DE_ERR_OUT_OF_MEMORY;
-    memset(c, 0, sizeof *c);
+    memset(c, 0, allocation);
     c->desc = *desc;
     c->desc.allocator = a;
+    c->desc.window = window;
+    c->allocation = allocation;
+    c->window = window;
+    c->payload_limit = 6u * window;
+    layout(c);
     const de__fragment_desc f = {
         .allocator = a,
         .max_message_bytes = desc->max_message_bytes
@@ -97,11 +238,16 @@ de_result de__chan_create(const de__chan_desc *desc, de__conn **out) {
                                           DE__FRAGMENT_SLICE, DE__FRAGMENT_MAX_POOL)};
     const de_result created = de__fragment_create(&f, &c->fragments);
     if (created != DE_OK) {
-        DE_FREE(a, c, sizeof *c);
+        DE_FREE(a, c, allocation);
         return created;
     }
     c->max_message_bytes = f.max_message_bytes;
-    c->stats.allocated_bytes = sizeof *c + de__fragment_get_stats(c->fragments).allocated_bytes;
+    update_allocated(c);
+    if (desc->preallocate &&
+        (!payload_reserve(c, c->payload_limit) || !refs_reserve(c, (u32)REFS_MAX))) {
+        de__chan_destroy(c);
+        return DE_ERR_OUT_OF_MEMORY;
+    }
     de__mtu_init(&c->mtu);
     if (!desc->max_bandwidth_kbps) {
         const de_cvar_desc cv = {.name = "net.max_bandwidth_kbps",
@@ -119,24 +265,40 @@ de_result de__chan_create(const de__chan_desc *desc, de__conn **out) {
 void de__chan_reset(de__conn *c) {
     if (!c)
         return;
-    const de__chan_desc desc = c->desc;
-    const de_cvar cv = c->bandwidth_cvar;
-    de__fragment_pool *fragments = c->fragments;
-    const u32 max_message = c->max_message_bytes;
-    de__fragment_reset(fragments);
-    memset(c, 0, sizeof *c);
-    c->desc = desc;
-    c->bandwidth_cvar = cv;
-    c->fragments = fragments;
-    c->max_message_bytes = max_message;
-    c->stats.allocated_bytes = sizeof *c + de__fragment_get_stats(fragments).allocated_bytes;
-    de__cc_init(&c->cc, bandwidth(c), desc.tick_rate_hz, de__mtu_payload(c));
+    /* The warm payload pool and reference ring are kept: a reused slot does not allocate. */
+    const de__conn keep = *c;
+    de__fragment_reset(keep.fragments);
+    memset(c, 0, keep.allocation);
+    c->desc = keep.desc;
+    c->bandwidth_cvar = keep.bandwidth_cvar;
+    c->fragments = keep.fragments;
+    c->max_message_bytes = keep.max_message_bytes;
+    c->allocation = keep.allocation;
+    c->window = keep.window;
+    c->chunks = keep.chunks;
+    c->payload_total = keep.payload_total;
+    c->payload_limit = keep.payload_limit;
+    c->payload_bytes = keep.payload_bytes;
+    c->refs = keep.refs;
+    c->ref_capacity = keep.ref_capacity;
+    layout(c);
+    for (payload_chunk *k = c->chunks; k; k = k->next)
+        for (u32 i = 0; i < k->count; ++i)
+            payload_put(c, (u8 *)k + CHUNK_HEADER + (size_t)i * PAYLOAD_STRIDE);
+    update_allocated(c);
+    de__cc_init(&c->cc, bandwidth(c), c->desc.tick_rate_hz, de__mtu_payload(c));
 }
 void de__chan_destroy(de__conn *c) {
     if (c) {
         const de_allocator *a = c->desc.allocator;
         de__fragment_destroy(c->fragments);
-        DE_FREE(a, c, sizeof *c);
+        for (payload_chunk *k = c->chunks, *next; k; k = next) {
+            next = k->next;
+            DE_FREE(a, k, CHUNK_HEADER + (size_t)k->count * PAYLOAD_STRIDE);
+        }
+        if (c->refs)
+            DE_FREE(a, c->refs, (size_t)c->ref_capacity * sizeof(reference));
+        DE_FREE(a, c, c->allocation);
     }
 }
 de_result de__chan_send(de__conn *c, de_channel ch, const void *data, u32 bytes) {
@@ -147,16 +309,24 @@ de_result de__chan_send(de__conn *c, de_channel ch, const void *data, u32 bytes)
         return DE_ERR_NETWORK;
     if (bytes > DE__CHAN_MESSAGE_MAX)
         return send_fragmented(c, ch, data, bytes);
-    message *m = &c->outgoing[ch][c->next[ch] % DE__CHAN_WINDOW];
+    out_message *m = &c->outgoing[ch][c->next[ch] & (c->window - 1u)];
     if (m->used) {
         if (ch != DE_CHANNEL_UNRELIABLE)
             return DE_ERR_BUSY;
         c->stats.channel[ch].dropped++;
         return DE_OK;
     }
+    if (!payload_reserve(c, 1)) {
+        /* Out of memory: refuse reliable data, drop unreliable data, change nothing else. */
+        if (ch != DE_CHANNEL_UNRELIABLE)
+            return DE_ERR_OUT_OF_MEMORY;
+        c->stats.channel[ch].dropped++;
+        return DE_OK;
+    }
+    m->data = payload_take(c);
     m->serial = c->next[ch]++;
     m->id = (u16)m->serial;
-    m->bytes = bytes;
+    m->bytes = (u16)bytes;
     m->used = true;
     m->sent = false;
     m->fragmented = false;
@@ -183,10 +353,11 @@ static void acknowledge(de__conn *c, const de__chan_packet *p) {
         else if (s->full_size)
             de__mtu_full_ack(&c->mtu, s->generation);
         for (u32 i = 0; i < s->count; ++i) {
-            const reference r = s->messages[i];
-            message *m = &c->outgoing[r.channel][r.serial % DE__CHAN_WINDOW];
+            const reference r = c->refs[(s->refs + i) % c->ref_capacity];
+            out_message *m = &c->outgoing[r.channel][r.serial & (c->window - 1u)];
             if (m->used && m->serial == r.serial) {
                 m->used = false;
+                payload_release(c, &m->data);
                 c->stats.pending[r.channel]--;
             }
         }
@@ -259,29 +430,48 @@ de_result de__conn_read_payload(de__conn *c, const void *data, u32 bytes) {
             const u16 d = (u16)(m->id - c->ordered_next);
             if (d >= 0x8000u)
                 continue; // delivered already
-            if (d >= DE__CHAN_WINDOW) {
+            if (d >= c->window) {
                 c->stats.backpressure++;
                 return DE_ERR_BUSY;
             }
-            const u32 index = m->id % DE__CHAN_WINDOW;
+            const u32 index = m->id & (c->window - 1u);
             keep[i] = !c->incoming[m->channel][index].used && !ordered[index];
             ordered[index] = true;
         } else if (m->channel == DE_CHANNEL_RELIABLE_UNORDERED) {
             if (de__chan_sequence_seen(&seen, m->id))
                 continue;
-            if (unordered_count == DE__CHAN_WINDOW) {
+            if (unordered_count == c->window) {
                 c->stats.backpressure++;
                 return DE_ERR_BUSY;
             }
             de__chan_sequence_mark(&seen, m->id);
             unordered_count++;
             keep[i] = true;
-        } else if (unreliable_count < DE__CHAN_WINDOW) {
+        } else if (unreliable_count < c->window) {
             unreliable_count++;
             keep[i] = true;
         } else {
             dropped++;
         }
+    }
+    /* Payload storage is part of the preflight. Out of memory refuses reliable data exactly
+     * like a full window (not acknowledged, so the peer resends) and drops unreliable data. */
+    u32 needed = 0, reliable = 0;
+    for (u32 i = 0; i < p.count; ++i)
+        if (keep[i]) {
+            needed++;
+            reliable += p.messages[i].channel != DE_CHANNEL_UNRELIABLE;
+        }
+    if (!payload_reserve(c, needed)) {
+        if (!payload_reserve(c, reliable)) {
+            c->stats.backpressure++;
+            return DE_ERR_BUSY;
+        }
+        for (u32 i = 0; i < p.count; ++i)
+            if (keep[i] && p.messages[i].channel == DE_CHANNEL_UNRELIABLE) {
+                keep[i] = false;
+                dropped++;
+            }
     }
     for (u32 i = 0; i < p.count; ++i) {
         if (!keep[i])
@@ -289,13 +479,14 @@ de_result de__conn_read_payload(de__conn *c, const void *data, u32 bytes) {
         const de__chan_message_view *v = &p.messages[i];
         const u32 ch = (u32)v->channel;
         const u32 index = ch == DE_CHANNEL_RELIABLE_ORDERED
-                              ? v->id % DE__CHAN_WINDOW
-                              : (c->head[ch] + c->count[ch]) % DE__CHAN_WINDOW;
-        message *m = &c->incoming[ch][index];
+                              ? v->id & (c->window - 1u)
+                              : (c->head[ch] + c->count[ch]) & (c->window - 1u);
+        in_message *m = &c->incoming[ch][index];
         m->used = true;
         m->id = v->id;
-        m->bytes = v->bytes;
+        m->bytes = (u16)v->bytes;
         m->fragmented = v->fragmented;
+        m->data = payload_take(c);
         memcpy(m->data, v->data, v->bytes);
         c->count[ch]++;
     }
@@ -325,9 +516,10 @@ void de__chan_receive(de__conn *c, de__chan_message_fn fn, void *user) {
     de__fragment_expire(c->fragments, clock_now(c));
     for (u32 ch = 0; ch < 3 && !c->protocol_error; ++ch) {
         while (c->count[ch]) {
-            const u32 index =
-                ch == DE_CHANNEL_RELIABLE_ORDERED ? c->ordered_next % DE__CHAN_WINDOW : c->head[ch];
-            message *m = &c->incoming[ch][index];
+            const u32 index = ch == DE_CHANNEL_RELIABLE_ORDERED
+                                  ? c->ordered_next & (c->window - 1u)
+                                  : c->head[ch];
+            in_message *m = &c->incoming[ch][index];
             if (!m->used || (ch == DE_CHANNEL_RELIABLE_ORDERED && m->id != c->ordered_next))
                 break;
             if (m->fragmented) {
@@ -362,19 +554,20 @@ void de__chan_receive(de__conn *c, de__chan_message_fn fn, void *user) {
             } else
                 deliver_message(&d, (de_channel)ch, m->data, m->bytes);
             m->used = false;
+            payload_release(c, &m->data);
             c->count[ch]--;
             if (ch == DE_CHANNEL_RELIABLE_ORDERED)
                 c->ordered_next++;
             else
-                c->head[ch] = (c->head[ch] + 1u) % DE__CHAN_WINDOW;
+                c->head[ch] = (c->head[ch] + 1u) & (c->window - 1u);
         }
     }
 }
 static void discard_unreliable(de__conn *c, u64 now) {
     u32 dropped[DE__CHAN_WINDOW], count = 0;
-    for (u32 i = 0; i < DE__CHAN_WINDOW; ++i) {
+    for (u32 i = 0; i < c->window; ++i) {
         if (c->outgoing[0][i].used) {
-            const message *m = &c->outgoing[0][i];
+            out_message *m = &c->outgoing[0][i];
             if (m->fragmented && now < m->expires)
                 continue;
             if (m->fragmented) {
@@ -389,7 +582,8 @@ static void discard_unreliable(de__conn *c, u64 now) {
                 }
             } else
                 c->stats.channel[0].dropped++;
-            c->outgoing[0][i].used = false;
+            m->used = false;
+            payload_release(c, &m->data);
             c->stats.pending[0]--;
         }
     }
@@ -426,6 +620,7 @@ static de_result write_probe(de__conn *c, u32 wire, u64 now, bool *sent) {
                        .sequence = c->packet_next++,
                        .valid = true,
                        .probe = true,
+                       .refs = c->ref_head,
                        .wire_bytes = wire};
     if (c->mtu.candidate == wire)
         de__mtu_probe_sent(&c->mtu, p->sequence, now);
@@ -478,9 +673,9 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
         if (capacity < DE__CHAN_HEADER)
             break;
         u8 data[DE__CHAN_PACKET_MAX];
-        message *selected[DE__CHAN_PACKET_MESSAGES];
-        reference refs[DE__CHAN_PACKET_MESSAGES];
-        u32 bytes = DE__CHAN_HEADER, count = 0;
+        out_message *selected[DE__CHAN_PACKET_MESSAGES];
+        reference picked[DE__CHAN_PACKET_MESSAGES];
+        u32 bytes = DE__CHAN_HEADER, count = 0, reliable = 0;
         bool resend_pending = false;
         // Globally stable priority: reliable resends, then new reliable, then unreliable.
         for (u32 phase = 0; phase < 3; ++phase) {
@@ -490,9 +685,9 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
                 break;
             const u32 first = phase == 2 ? 0 : 1, end = phase == 2 ? 1 : 3;
             for (u32 ch = first; ch < end; ++ch) {
-                for (u32 offset = 0; offset < DE__CHAN_WINDOW; ++offset) {
-                    const u16 id = (u16)(c->next[ch] - DE__CHAN_WINDOW + offset);
-                    message *m = &c->outgoing[ch][id % DE__CHAN_WINDOW];
+                for (u32 offset = 0; offset < c->window; ++offset) {
+                    const u16 id = (u16)(c->next[ch] - c->window + offset);
+                    out_message *m = &c->outgoing[ch][id & (c->window - 1u)];
                     if (!m->used || m->id != id || count == DE__CHAN_PACKET_MESSAGES)
                         continue;
                     if (ch == DE_CHANNEL_UNRELIABLE && m->fragmented && now >= m->expires)
@@ -501,6 +696,9 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
                         (!m->sent || now < m->last_sent || now - m->last_sent < resend))
                         continue;
                     if (phase == 1 && m->sent)
+                        continue;
+                    /* Out of memory for the acknowledgement ring: the message waits. */
+                    if (ch != DE_CHANNEL_UNRELIABLE && !refs_reserve(c, reliable + 1u))
                         continue;
                     const u32 n =
                         m->fragmented
@@ -514,7 +712,8 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
                         continue;
                     }
                     selected[count] = m;
-                    refs[count++] = (reference){m->serial, (u8)ch};
+                    picked[count++] = (reference){m->serial, (u8)ch};
+                    reliable += ch != DE_CHANNEL_UNRELIABLE;
                     bytes += n;
                 }
             }
@@ -539,11 +738,12 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
         packet->wire_bytes = bytes + wire_overhead;
         packet->full_size = bytes >= limit;
         packet->count = 0;
+        packet->refs = c->ref_head;
         packet->stats_serial = de__stats_packet_out(&c->rates, now, bytes, count != 0);
         de__cc_sent(&c->cc, bytes);
         for (u32 i = 0; i < count; ++i) {
-            message *m = selected[i];
-            de__chan_counters *st = &c->stats.channel[refs[i].channel];
+            out_message *m = selected[i];
+            de__chan_counters *st = &c->stats.channel[picked[i].channel];
             if (m->sent)
                 st->resends++;
             else if (m->application_bytes) {
@@ -551,15 +751,17 @@ de_result de__conn_write_packets(de__conn *c, u64 now) {
                 st->bytes_out += m->application_bytes;
             }
             if (m->sent || m->application_bytes)
-                de__stats_channel(&c->rates, now, (de_channel)refs[i].channel, m->application_bytes,
-                                  false, m->sent);
+                de__stats_channel(&c->rates, now, (de_channel)picked[i].channel,
+                                  m->application_bytes, false, m->sent);
             m->sent = true;
             m->last_sent = now;
-            if (refs[i].channel == DE_CHANNEL_UNRELIABLE) {
+            if (picked[i].channel == DE_CHANNEL_UNRELIABLE) {
                 m->used = false;
+                payload_release(c, &m->data);
                 c->stats.pending[0]--;
             } else {
-                packet->messages[packet->count++] = refs[i];
+                c->refs[c->ref_head++ % c->ref_capacity] = picked[i];
+                packet->count++;
             }
         }
         c->stats.packets_out++;
@@ -602,24 +804,32 @@ static de_result send_fragmented(de__conn *c, de_channel ch, const void *data, u
     _Static_assert(DE__CHAN_MESSAGE_MAX >= DE__FRAGMENT_HEADER + DE__FRAGMENT_SLICE,
                    "a stable fragment must fit the fallback MTU");
     const u32 count = (bytes + DE__FRAGMENT_SLICE - 1u) / DE__FRAGMENT_SLICE;
-    if (count > DE__CHAN_WINDOW)
+    if (count > c->window)
         return DE_ERR_INVALID_ARGUMENT;
     /* All-or-nothing admission: never consume IDs or queue a partial reliable message. */
     for (u32 i = 0; i < count; ++i) {
-        if (c->outgoing[ch][(c->next[ch] + i) % DE__CHAN_WINDOW].used) {
+        if (c->outgoing[ch][(c->next[ch] + i) & (c->window - 1u)].used) {
             if (ch != DE_CHANNEL_UNRELIABLE)
                 return DE_ERR_BUSY;
             c->stats.channel[ch].dropped++;
             return DE_OK;
         }
     }
+    if (!payload_reserve(c, count)) {
+        if (ch != DE_CHANNEL_UNRELIABLE)
+            return DE_ERR_OUT_OF_MEMORY;
+        c->stats.channel[ch].dropped++;
+        return DE_OK;
+    }
     const u32 logical_id = c->next[ch];
     const u64 now = clock_now(c);
     const u64 expiry =
         UINT64_MAX - now < DE__FRAGMENT_TIMEOUT_NS ? UINT64_MAX : now + DE__FRAGMENT_TIMEOUT_NS;
     for (u32 i = 0; i < count; ++i) {
-        message *m = &c->outgoing[ch][c->next[ch] % DE__CHAN_WINDOW];
-        m->bytes = de__fragment_write(m->data, sizeof m->data, logical_id, (u16)i, data, bytes);
+        out_message *m = &c->outgoing[ch][c->next[ch] & (c->window - 1u)];
+        m->data = payload_take(c);
+        m->bytes =
+            (u16)de__fragment_write(m->data, DE__CHAN_MESSAGE_MAX, logical_id, (u16)i, data, bytes);
         m->serial = c->next[ch]++;
         m->id = (u16)m->serial;
         m->used = true;
