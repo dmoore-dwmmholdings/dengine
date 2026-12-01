@@ -1,0 +1,17 @@
+# Example config for de-session-host (format: include/dengine/de_session_service.h).
+# The paths follow the Linux layout in README.md. Change them for your host.
+name = "de_session_host"
+database = "/var/lib/de_session_host/backend.db"
+signing_key_file = "/etc/de_session_host/signing.key"
+connect_key_file = "/etc/de_session_host/connect.key"
+http_bind = "127.0.0.1"
+http_port = 8444
+udp_bind = "0.0.0.0:7777"
+public_address = "play.example.com:7777"
+log_dir = "/var/lib/de_session_host/input-logs"
+
+[[tenant]]
+id = "example"
+plugin = "/opt/de_session_host/plugins/example_rules.so"
+pool_size = 2
+sessions_per_worker = 256
