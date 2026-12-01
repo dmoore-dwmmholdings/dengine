@@ -197,6 +197,8 @@ typedef struct de__view_frame {
 typedef void (*de__view_stage_fn)(de__view_frame *vf, void *user);
 /** Share an already immutable policy (editor Scene views share one list). Main thread. */
 de_result de__view_set_hidden_policy(de_renderer *r, de_view v, const de__view_hidden *policy);
+/** DENG-1208: the view's de_view_set_light_mask selection (~0u for a stale view). Main thread. */
+u32 de__view_light_mask(de_renderer *r, de_view v);
 
 /**
  * Adds a stage to the registration list of `r`. `name` is copied (for messages). Main thread,

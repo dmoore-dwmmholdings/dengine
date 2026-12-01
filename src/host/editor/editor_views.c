@@ -32,6 +32,7 @@
 #include "render/renderer_internal.h"
 #include "render/world/render_world.h"
 #include "render/views_internal.h"
+#include "ecs/ecs_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -144,6 +145,13 @@ typedef struct ed_view {
     f64 cam_pos[3];
     f32 cam_rot[4];
     char render_mode[32];
+    /* DENG-1208: a prefab-mode view of this isolated scene (0: a level Scene view). `members`
+     * is the scene's entities, `scoped` every other live entity (this view's hidden policy);
+     * both are rebuilt by scope_refresh. Until the scene's bounds exist, frame_pending. */
+    u64 scene;
+    const de__view_hidden *members, *scoped;
+    bool frame_pending;
+    u32 frame_ticks;
     /* Readback ring, written on the render thread. */
     de_gpu_buffer rb[ED_RB_SLOTS];
     const u8 *rb_map[ED_RB_SLOTS];
@@ -178,6 +186,13 @@ typedef struct de__ed_views {
     ed_pick picks[ED_MAX_PICKS];
     u64 next_pick;
     const de__view_hidden *hidden;
+    /* DENG-1208: every isolated scene's entities, and what level Scene views hide (hidden and
+     * iso). The signature of the last rebuild: scene revision and the entity table's size. */
+    const de__view_hidden *iso, *level;
+    u64 sig_rev;
+    u32 sig_records, sig_free, scope_ticks;
+    de_entity rig[2]; /* the prefab views' neutral lights (ED_RIG_BIT) */
+    bool main_masked; /* the main view's light mask lost ED_RIG_BIT for the rig */
     de_component c_camera;
 #if ED_VIEWS
     ed_bridge bridge;
@@ -256,6 +271,8 @@ bool de__ed_entity_bounds(de__editor *ed, u64 e, de_dvec3 *min, de_dvec3 *max) {
 }
 
 bool de__ed_views_owns(u64 entity) {
+    if (entity != 0 && (g_views.rig[0].bits == entity || g_views.rig[1].bits == entity))
+        return true;
     for (u32 i = 0; i < ED_MAX_VIEWS; ++i)
         if (g_views.views[i].id != 0 && !g_views.views[i].game &&
             g_views.views[i].cam.bits == entity && entity != 0)
@@ -263,17 +280,45 @@ bool de__ed_views_owns(u64 entity) {
     return false;
 }
 
-/* The editor views' own camera entities (no icon, no frame): their count. */
+/* The editor views' own camera entities and the prefab lights (no icon, no frame): their count. */
+#define ED_OWNED (ED_MAX_VIEWS + 2)
 #if DE_HAS_RENDER
-static u32 editor_cameras(u64 out[ED_MAX_VIEWS]) {
+static u32 editor_cameras(u64 out[ED_OWNED]) {
     u32 n = 0;
     for (u32 i = 0; i < ED_MAX_VIEWS; ++i)
         if (g_views.views[i].id != 0 && !g_views.views[i].game)
             out[n++] = g_views.views[i].cam.bits;
+    for (u32 i = 0; i < 2; ++i)
+        if (g_views.rig[i].bits != 0)
+            out[n++] = g_views.rig[i].bits;
     return n;
 }
 
 #endif
+
+/* DENG-1208: whether `e` belongs in Scene view `v`: a prefab view shows its isolated scene only,
+ * a level view everything but the isolated scenes. Drawing, handles and picks follow it. */
+static bool in_view_scene(const ed_view *v, u64 e) {
+#if ED_VIEWS
+    if (v->scene != 0)
+        return de__view_hidden_contains(v->members, e);
+    return !de__view_hidden_contains(g_views.iso, e);
+#else
+    (void)v;
+    (void)e;
+    return true;
+#endif
+}
+
+static bool scope_pred(u64 e, void *user) {
+    return in_view_scene((const ed_view *)user, e);
+}
+
+/* Scopes the gizmo module to `v` until de__ed_gizmo_scope(NULL, NULL). */
+static void view_scope(ed_view *v) {
+    if (v != NULL && !v->game)
+        de__ed_gizmo_scope(scope_pred, v);
+}
 
 /* The view's camera, for the gizmo and the overlays (source pixels). */
 static void cam_of(const ed_view *v, de__ed_cam *c) {
@@ -598,10 +643,12 @@ static void overlay(ed_view *v, u8 *map, u32 pitch, u32 w, u32 h) {
     /* The grid, outlines, camera frames and the gizmo. */
     de__ed_cam c;
     cam_of(v, &c);
-    u64 skip[ED_MAX_VIEWS];
+    u64 skip[ED_OWNED];
     const u32 ns = editor_cameras(skip);
     const de__ed_canvas cv = {map, pitch, w, h};
+    view_scope(v);
     de__ed_gizmo_draw(ed, v->id, &c, &cv, v->show, skip, ns);
+    de__ed_gizmo_scope(NULL, NULL);
 }
 
 /* Converts `src` (rows of `pitch` bytes, linear RGBA16F) to sRGB RGBA8 in the newest ring. */
@@ -884,6 +931,8 @@ static void view_release_all(de__editor *ed, ed_view *v) {
     }
 #if ED_VIEWS
     view_gpu_free(v);
+    de__view_hidden_release(v->members);
+    de__view_hidden_release(v->scoped);
 #endif
     const bool was_game = v->game;
     memset(v, 0, sizeof *v);
@@ -894,6 +943,263 @@ static void view_release_all(de__editor *ed, ed_view *v) {
     (void)was_game;
 #endif
 }
+
+/* ---------- Prefab-mode views (DENG-1208) ----------
+ *
+ * view.create's optional `scene`, an isolated scene from prefab.open, makes a Scene view that
+ * renders only that scene: every other live entity is in its hidden policy, which also drops the
+ * world's analytic lights, and two editor-owned directional lights light it neutrally. Those
+ * lights carry only ED_RIG_BIT: level Scene views select that bit away, and so does the main view
+ * while they live. Level Scene views also hide every isolated scene's entities. The environment
+ * and probes stay world-scoped (de_view_set_hidden). The sets are rebuilt when isolated-scene
+ * membership or the entity table changes, and every ED_SCOPE_PERIOD ticks while a prefab view is
+ * open (a despawn and a spawn in one tick keep the table's size). */
+
+/* The vendored 1.37 codec drops keys it doesn't know, so `scene` comes from the raw params until
+ * DIDE's IDL carries it. false: present and not an unsigned integer. */
+static bool param_scene(const de_ep_request *req, u64 *scene) {
+    *scene = 0;
+    if (req->params.ptr == NULL || req->params.len == 0)
+        return true;
+    mpack_tree_t tree;
+    mpack_tree_init_data(&tree, req->params.ptr, req->params.len);
+    mpack_tree_parse(&tree);
+    const mpack_node_t root = mpack_tree_root(&tree);
+    bool ok = true;
+    if (mpack_tree_error(&tree) == mpack_ok && mpack_node_type(root) == mpack_type_map &&
+        mpack_node_map_contains_cstr(root, "scene")) {
+        const mpack_node_t n = mpack_node_map_cstr(root, "scene");
+        if (mpack_node_type(n) == mpack_type_uint)
+            *scene = mpack_node_u64(n);
+        else
+            ok = mpack_node_type(n) == mpack_type_nil;
+    }
+    (void)mpack_tree_destroy(&tree);
+    return ok;
+}
+
+/* Reads and checks `scene`; on failure writes the error. */
+static bool view_scene(const de_ep_request *req, mpack_writer_t *w, bool game, u64 *scene) {
+    if (!param_scene(req, scene)) {
+        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "view_create: scene is a scene id");
+        return false;
+    }
+    if (*scene != 0 && game) {
+        de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "a game view can't show a prefab scene");
+        return false;
+    }
+    if (*scene != 0 && !de__ed_scene_isolated(*scene, NULL)) {
+        de__ed_error(w, req->id, DE_EP_ERR_NOT_FOUND, "scene %llu is not open in prefab mode",
+                     (unsigned long long)*scene);
+        return false;
+    }
+    return true;
+}
+
+#if ED_VIEWS
+#define ED_RIG_BIT      (1u << 31)
+#define ED_SCOPE_PERIOD 30u
+#define ED_FRAME_TICKS  30u
+
+/* A prefab view never shows the game's UI: it is not part of the prefab. */
+static u32 view_show(const ed_view *v) {
+    return v->scene != 0 ? v->show & ~DE__ED_SHOW_UI : v->show;
+}
+
+static const de__view_hidden *set_of(const u64 *ids, u32 n) {
+    const de__view_hidden *s = NULL;
+    if (de__view_hidden_create(de_heap_allocator(), ids, n, &s) != DE_OK)
+        de_error_clear(); /* no set: the view shows more, never less */
+    return s;
+}
+
+static void set_swap(const de__view_hidden **slot, const de__view_hidden *s) {
+    de__view_hidden_release(*slot);
+    *slot = s;
+}
+
+static bool any_prefab_view(void) {
+    for (u32 i = 0; i < ED_MAX_VIEWS; ++i)
+        if (g_views.views[i].id != 0 && g_views.views[i].scene != 0)
+            return true;
+    return false;
+}
+
+/* The asset preview's key and fill (editor_preview.c), while a prefab view is open. */
+static void rig_sync(de__editor *ed, bool want) {
+    de_world *w = ed->e->world;
+    de_renderer *r = ed->e->renderer;
+    if (w == NULL || r == NULL)
+        return;
+    const de_view main = de_renderer_main_view(r);
+    if (!want) {
+        for (u32 i = 0; i < 2; ++i) {
+            if (g_views.rig[i].bits != 0 && de_entity_alive(w, g_views.rig[i]))
+                de_entity_despawn(w, g_views.rig[i]);
+            g_views.rig[i] = DE_ENTITY_NULL;
+        }
+        if (g_views.main_masked)
+            (void)de_view_set_light_mask(r, main, de__view_light_mask(r, main) | ED_RIG_BIT);
+        g_views.main_masked = false;
+        return;
+    }
+    const de_component light = de_component_find(w, "DeLight");
+    const de_builtin_component_ids b = de_builtin_components(w);
+    for (u32 i = 0; i < 2 && light.id != 0; ++i) {
+        if (g_views.rig[i].bits != 0 && de_entity_alive(w, g_views.rig[i]))
+            continue;
+        const de_entity e = de_entity_spawn(w);
+        (void)de_entity_add(w, e, b.transform);
+        (void)de_entity_add(w, e, light);
+        DeTransform *t = (DeTransform *)de_entity_get(w, e, b.transform);
+        DeLight *l = (DeLight *)de_entity_get(w, e, light);
+        if (t == NULL || l == NULL) {
+            de_error_clear();
+            de_entity_despawn(w, e);
+            g_views.rig[i] = DE_ENTITY_NULL;
+            continue;
+        }
+        *t = de_transform_identity();
+        t->rotation = de_quat_axis_angle((de_vec3){1, 0, 0}, i ? .8f : -.4f);
+        memset(l, 0, sizeof *l);
+        l->kind = DE_LIGHT_DIRECTIONAL;
+        l->color = (de_vec3){1, 1, 1};
+        l->intensity = i ? 1.5f : 4.0f;
+        l->view_mask = ED_RIG_BIT;
+        g_views.rig[i] = e;
+    }
+    /* Again each refresh: the game may set its own mask meanwhile. */
+    const u32 m = de__view_light_mask(r, main);
+    if (m & ED_RIG_BIT) {
+        (void)de_view_set_light_mask(r, main, m & ~ED_RIG_BIT);
+        g_views.main_masked = true;
+    }
+}
+
+static void policy_apply(de__editor *ed, const ed_view *v) {
+    if (v->game || !DE_HANDLE_VALID(v->rv) || ed->e->renderer == NULL)
+        return;
+    const de__view_hidden *level = g_views.level != NULL ? g_views.level : g_views.hidden;
+    (void)de__view_set_hidden_policy(ed->e->renderer, v->rv, v->scene ? v->scoped : level);
+    (void)de_view_set_light_mask(ed->e->renderer, v->rv, v->scene ? ~0u : ~ED_RIG_BIT);
+}
+
+/* Every live entity of `w` that `keep` lacks, but the rig: a prefab view's hidden policy. */
+static u32 scoped_ids(de_world *w, const de__view_hidden *keep, u64 *out, u32 cap) {
+    u32 n = 0;
+    for (u32 i = 0; i < w->records.count && n < cap; ++i) {
+        const ecs_record *rec = (const ecs_record *)de_array_at(&w->records, i);
+        const de_entity e = ecs_entity_make(i, rec->generation);
+        if (rec->generation == 0 || !de_entity_alive(w, e) || de__ed_views_owns(e.bits) ||
+            de__view_hidden_contains(keep, e.bits))
+            continue;
+        out[n++] = e.bits;
+    }
+    return n;
+}
+
+/* Rebuilds the scoped sets when the signature moved (`force`: anyway) and applies them to every
+ * Scene view. */
+static void scope_refresh(de__editor *ed, bool force) {
+    de_world *w = ed->e->world;
+    if (w == NULL || ed->e->renderer == NULL)
+        return;
+    const bool prefab = any_prefab_view();
+    rig_sync(ed, prefab);
+    const u64 rev = de__ed_scene_revision();
+    const u32 records = w->records.count, free_count = w->free_indices.count;
+    if (!force && rev == g_views.sig_rev && records == g_views.sig_records &&
+        free_count == g_views.sig_free)
+        return;
+    g_views.scope_ticks = 0;
+    g_views.sig_rev = rev;
+    g_views.sig_records = records;
+    g_views.sig_free = free_count;
+    const u32 n_iso = de__ed_scene_members(0, NULL, 0);
+    const u32 n_user = de__view_hidden_count(g_views.hidden);
+    const u32 cap = (n_iso + n_user > records ? n_iso + n_user : records) + 1;
+    const de_allocator *al = de_heap_allocator();
+    u64 *buf = (u64 *)DE_ALLOC(al, sizeof(u64) * cap, 8, DE_MEM_GENERAL);
+    if (buf == NULL) {
+        de_error_clear();
+        return;
+    }
+    (void)de__ed_scene_members(0, buf, n_iso);
+    set_swap(&g_views.iso, set_of(buf, n_iso));
+    if (n_iso == 0) {
+        set_swap(&g_views.level, de__view_hidden_retain(g_views.hidden));
+    } else {
+        if (n_user != 0)
+            memcpy(buf + n_iso, de__view_hidden_ids(g_views.hidden), sizeof(u64) * n_user);
+        set_swap(&g_views.level, set_of(buf, n_iso + n_user));
+    }
+    for (u32 i = 0; i < ED_MAX_VIEWS; ++i) {
+        ed_view *v = &g_views.views[i];
+        if (v->id == 0 || v->game)
+            continue;
+        if (v->scene != 0) {
+            const u32 n = de__ed_scene_members(v->scene, buf, cap);
+            set_swap(&v->members, set_of(buf, n < cap ? n : cap));
+            set_swap(&v->scoped, set_of(buf, scoped_ids(w, v->members, buf, cap)));
+        }
+        policy_apply(ed, v);
+    }
+    DE_FREE(al, buf, sizeof(u64) * cap);
+}
+
+/* Frames the prefab: a three-quarter view of its bounds, or of its root without any (after
+ * ED_FRAME_TICKS). The IDE's own view.setCamera wins: it clears frame_pending. */
+static bool frame_scene(de__editor *ed, ed_view *v, bool fallback) {
+    de_dvec3 lo = {0, 0, 0}, hi = {0, 0, 0};
+    bool any = false;
+    const u32 n = de__view_hidden_count(v->members);
+    const u64 *ids = de__view_hidden_ids(v->members);
+    for (u32 i = 0; i < n; ++i) {
+        de_dvec3 a, b;
+        if (!de__ed_entity_bounds(ed, ids[i], &a, &b))
+            continue;
+        lo = any ? (de_dvec3){fmin(lo.x, a.x), fmin(lo.y, a.y), fmin(lo.z, a.z)} : a;
+        hi = any ? (de_dvec3){fmax(hi.x, b.x), fmax(hi.y, b.y), fmax(hi.z, b.z)} : b;
+        any = true;
+    }
+    if (!any) {
+        u64 root = 0;
+        const DeTransform *t =
+            fallback && de__ed_scene_isolated(v->scene, &root)
+                ? (const DeTransform *)de_entity_get_const(
+                      ed->e->world, (de_entity){root},
+                      de_builtin_components(ed->e->world).transform)
+                : NULL;
+        if (t == NULL)
+            return false;
+        lo = (de_dvec3){t->position.x - 0.5, t->position.y - 0.5, t->position.z - 0.5};
+        hi = (de_dvec3){t->position.x + 0.5, t->position.y + 0.5, t->position.z + 0.5};
+    }
+    const f64 c[3] = {(lo.x + hi.x) * .5, (lo.y + hi.y) * .5, (lo.z + hi.z) * .5};
+    const f64 dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
+    f64 radius = .5 * sqrt(dx * dx + dy * dy + dz * dz);
+    if (!(radius > 0.05))
+        radius = 0.05;
+    /* The protocol's camera looks along +Y with +Z up: yaw about Z, then pitch down about X. */
+    const f32 yaw = (f32)(DE_PI * 0.25), pitch = (f32)(-DE_PI / 6.0);
+    const f64 fwd[3] = {-cos(pitch) * sin(yaw), cos(pitch) * cos(yaw), sin(pitch)};
+    const bool ortho = v->camera.has_ortho_height || v->camera.fov_y <= 0;
+    const f64 half = ortho ? 0.5 : (f64)v->camera.fov_y * 0.5;
+    const f64 dist = ortho ? radius * 3.0 : radius * 1.15 / sin(half > 0.05 ? half : 0.05);
+    if (ortho)
+        v->camera.ortho_height = (f32)(radius * 2.3);
+    for (u32 i = 0; i < 3; ++i)
+        v->cam_pos[i] = c[i] - fwd[i] * dist;
+    const de_quat q = de_quat_mul(de_quat_axis_angle((de_vec3){0, 0, 1}, yaw),
+                                  de_quat_axis_angle((de_vec3){1, 0, 0}, pitch));
+    v->cam_rot[0] = q.x;
+    v->cam_rot[1] = q.y;
+    v->cam_rot[2] = q.z;
+    v->cam_rot[3] = q.w;
+    v->cam_dirty = true;
+    return true;
+}
+#endif /* ED_VIEWS */
 
 #if ED_VIEWS
 static void write_surfaces(ed_view *v, de_ep_arena *a, u32 *generation, de_ep_list_surface *out) {
@@ -945,6 +1251,9 @@ static de_view_display display_policy(de_view_render_mode mode, u32 show) {
 
 static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
     DE__ED_PARAMS(view_create, de_ep_view_create_params, q);
+    u64 scene = 0;
+    if (!view_scene(req, w, q.has_game && q.game, &scene))
+        return;
 #if ED_VIEWS
     if (ed->e->renderer == NULL || ed->e->gpu == NULL) {
         de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "this session has no renderer");
@@ -988,6 +1297,8 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
     v->h = q.height ? q.height : 1;
     v->scale = q.scale;
     v->show = de__ed_show_flags(&q.show_flags);
+    v->scene = scene;
+    v->frame_pending = scene != 0;
     snprintf(v->render_mode, sizeof v->render_mode, "%.*s", (int)q.render_mode.len,
              q.render_mode.ptr);
     camera_store(v, &q.camera);
@@ -1023,9 +1334,9 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
                     : (de_view){0};
         if (DE_HANDLE_VALID(v->rv)) {
             de_view_set_render_scale(ed->e->renderer, v->rv, 1.0f);
-            const de_view_display display = display_policy(mode, v->show);
+            const de_view_display display = display_policy(mode, view_show(v));
             (void)de_view_set_display(ed->e->renderer, v->rv, &display);
-            (void)de__view_set_hidden_policy(ed->e->renderer, v->rv, g_views.hidden);
+            policy_apply(ed, v);
             const de_builtin_component_ids b = de_builtin_components(ed->e->world);
             v->cam = de_entity_spawn(ed->e->world);
             (void)de_entity_add(ed->e->world, v->cam, b.transform);
@@ -1051,6 +1362,8 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
         de_render_add_hook(ed->e->renderer, DE_HOOK_UI, hook_ui, NULL);
         g_views.hook = true;
     }
+    if (v->scene != 0)
+        scope_refresh(ed, true); /* before its first frame: the scene alone, and the rig */
     DE_INFO(ed->log, "view.create: view %u ready (%ux%u)", v->id, v->sw, v->sh);
     de_ep_view_created r;
     memset(&r, 0, sizeof r);
@@ -1060,6 +1373,7 @@ static void on_create(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
 #else
     (void)ed;
     (void)q;
+    (void)scene;
     de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "shared surfaces need Windows (D3D12)");
 #endif
 }
@@ -1127,9 +1441,9 @@ static void on_resize(de__editor *ed, const de_ep_request *req, de_ep_arena *a, 
         de_view_set_paused(ed->e->renderer, v->rv, v->paused);
         de_view_render_mode mode = DE_VIEW_RENDER_LIT;
         (void)render_mode(de_ep_cstr(v->render_mode), &mode);
-        const de_view_display display = display_policy(mode, v->show);
+        const de_view_display display = display_policy(mode, view_show(v));
         (void)de_view_set_display(ed->e->renderer, v->rv, &display);
-        (void)de__view_set_hidden_policy(ed->e->renderer, v->rv, g_views.hidden);
+        policy_apply(ed, v);
     }
     v->consumed = de_atomic_load_u64(&v->produced, DE_ATOMIC_ACQUIRE);
     de_ep_view_resized r;
@@ -1185,6 +1499,7 @@ static void on_set_camera(de__editor *ed, const de_ep_request *req, de_ep_arena 
     if (!v->game) {
         camera_store(v, &q.camera);
         camera_apply(ed, v);
+        v->frame_pending = false; /* the IDE frames it itself */
     }
     empty_response(w, req->id);
 }
@@ -1202,7 +1517,7 @@ static void on_render_mode(de__editor *ed, const de_ep_request *req, de_ep_arena
         return;
     }
 #if ED_VIEWS
-    const de_view_display display = display_policy(mode, v->show);
+    const de_view_display display = display_policy(mode, view_show(v));
     if (!v->game && de_view_set_display(ed->e->renderer, v->rv, &display) != DE_OK) {
         de__ed_error(w, req->id, DE_EP_ERR_INTERNAL, "could not apply render mode");
         return;
@@ -1224,7 +1539,8 @@ static void on_show_flags(de__editor *ed, const de_ep_request *req, de_ep_arena 
 #if ED_VIEWS
     de_view_render_mode mode = DE_VIEW_RENDER_LIT;
     (void)render_mode(de_ep_cstr(v->render_mode), &mode);
-    const de_view_display display = display_policy(mode, show);
+    const de_view_display display =
+        display_policy(mode, v->scene != 0 ? show & ~DE__ED_SHOW_UI : show);
     if (v->game && display.disabled_features) {
         de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED,
                      "Game views share the runtime output; display overrides are unavailable");
@@ -1321,13 +1637,10 @@ static void on_set_hidden(de__editor *ed, const de_ep_request *req, de_ep_arena 
             return;
         }
     }
-    for (u32 i = 0; i < ED_MAX_VIEWS; ++i) {
-        const ed_view *v = &g_views.views[i];
-        if (v->id && !v->game)
-            (void)de__view_set_hidden_policy(ed->e->renderer, v->rv, policy);
-    }
     de__view_hidden_release(g_views.hidden);
     g_views.hidden = policy;
+    /* Level views hide it with the isolated scenes; prefab views keep their scene. */
+    scope_refresh(ed, true);
     empty_response(w, req->id);
 #else
     de__ed_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "hidden rendering requires shared views");
@@ -1340,7 +1653,8 @@ static void on_set_hidden(de__editor *ed, const de_ep_request *req, de_ep_arena 
 /* Match rendering: editor visibility is Scene-only, never canonical Game output. */
 static bool hidden(const ed_view *v, u64 e) {
 #if ED_VIEWS
-    return v != NULL && !v->game && de__view_hidden_contains(g_views.hidden, e);
+    return v != NULL && !v->game &&
+           (!in_view_scene(v, e) || (v->scene == 0 && de__view_hidden_contains(g_views.hidden, e)));
 #else
     (void)v;
     (void)e;
@@ -1396,11 +1710,15 @@ static void pick_respond(de__editor *ed, mpack_writer_t *w, u64 req_id, const ed
     de_ep_write_response_pick(w, req_id, &r);
 }
 
-static void on_pick(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
+static void pick_in(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
     DE__ED_PARAMS(pick, de_ep_pick_params, q);
     ed_view *v = view_or_fail(req, w, q.view);
     if (v == NULL)
         return;
+#if ED_VIEWS
+    scope_refresh(ed, false);
+#endif
+    view_scope(v);
     ed_pick *p = NULL;
     for (u32 i = 0; i < ED_MAX_PICKS && p == NULL; ++i)
         if (!g_views.picks[i].pending)
@@ -1442,7 +1760,7 @@ static void on_pick(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mp
         de__ed_cam c;
         cam_of(v, &c);
         /* A camera's or a light's icon first: they draw nothing the GPU pick can hit. */
-        u64 not_icons[ED_MAX_VIEWS + ED_PICK_SKIP];
+        u64 not_icons[ED_OWNED + ED_PICK_SKIP];
         u32 ns = editor_cameras(not_icons);
         for (u32 i = 0; i < p->skip_count; ++i)
             not_icons[ns++] = p->skip[i];
@@ -1493,12 +1811,16 @@ static void picks_tick(de__editor *ed) {
     }
 }
 
-static void on_pick_rect(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+static void pick_rect_in(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
                          mpack_writer_t *w) {
     DE__ED_PARAMS(pick_rect, de_ep_pick_rect_params, q);
     ed_view *v = view_or_fail(req, w, q.view);
     if (v == NULL)
         return;
+#if ED_VIEWS
+    scope_refresh(ed, false);
+#endif
+    view_scope(v);
     if (q.rect.count != 4) {
         de__ed_error(w, req->id, DE_EP_ERR_INVALID_PARAMS, "rect is [x, y, width, height]");
         return;
@@ -1538,7 +1860,7 @@ static void on_pick_rect(de__editor *ed, const de_ep_request *req, de_ep_arena *
     if (out.entities.items != NULL && !v->game) {
         de__ed_cam c;
         cam_of(v, &c);
-        u64 skip[ED_MAX_VIEWS];
+        u64 skip[ED_OWNED];
         const u32 ns = editor_cameras(skip);
         u32 x0, y0, x1, y1;
         to_source(v, q.rect.items[0], q.rect.items[1], &x0, &y0);
@@ -1558,6 +1880,18 @@ static void on_pick_rect(de__editor *ed, const de_ep_request *req, de_ep_arena *
         }
     }
     de_ep_write_response_pick_rect(w, req->id, &out);
+}
+
+/* The handlers run scoped to their view (view_scope); the scope never outlives them. */
+static void on_pick(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
+    pick_in(ed, req, a, w);
+    de__ed_gizmo_scope(NULL, NULL);
+}
+
+static void on_pick_rect(de__editor *ed, const de_ep_request *req, de_ep_arena *a,
+                         mpack_writer_t *w) {
+    pick_rect_in(ed, req, a, w);
+    de__ed_gizmo_scope(NULL, NULL);
 }
 #else
 static void on_pick(de__editor *ed, const de_ep_request *req, de_ep_arena *a, mpack_writer_t *w) {
@@ -1628,8 +1962,13 @@ static void on_input(de__editor *ed, const de_ep_request *req, de_ep_arena *a, m
             cam_of(v, &c);
             const f32 sx = v->w ? (f32)v->sw / (f32)v->w : 1.0f,
                       sy = v->h ? (f32)v->sh / (f32)v->h : 1.0f;
+#if ED_VIEWS
+            scope_refresh(ed, false);
+#endif
+            view_scope(v);
             de__ed_gizmo_input(ed, v->id, &c, e, e->has_x ? e->x * sx : 0,
                                e->has_y ? e->y * sy : 0);
+            de__ed_gizmo_scope(NULL, NULL);
             continue;
         }
         if (!to_game)
@@ -1737,6 +2076,15 @@ static void quat_rotate(const f32 q[4], const f64 v[3], f64 out[3]) {
 /* ---------- Per frame ---------- */
 
 static void tick(de__editor *ed) {
+#if ED_VIEWS
+    const bool prefab = any_prefab_view();
+    const bool period = prefab && ++g_views.scope_ticks >= ED_SCOPE_PERIOD;
+    if (period || !prefab)
+        g_views.scope_ticks = 0;
+    if (prefab || g_views.rig[0].bits != 0 || g_views.rig[1].bits != 0 || g_views.iso != NULL ||
+        de__ed_scene_members(0, NULL, 0) != 0)
+        scope_refresh(ed, period);
+#endif
     picks_tick(ed);
 #if ED_VIEWS
     for (u32 i = 0; i < ED_MAX_VIEWS; ++i) {
@@ -1755,10 +2103,15 @@ static void tick(de__editor *ed) {
                 (void)readback_alloc(ed, v, ow, oh);
                 v->consumed = de_atomic_load_u64(&v->produced, DE_ATOMIC_ACQUIRE);
             }
-        } else if (v->cam_dirty) {
-            /* Only when it moved: each write is a change the IDE's deltas carry. */
-            v->cam_dirty = false;
-            camera_apply(ed, v);
+        } else {
+            if (v->frame_pending &&
+                frame_scene(ed, v, ++v->frame_ticks >= ED_FRAME_TICKS))
+                v->frame_pending = false;
+            if (v->cam_dirty) {
+                /* Only when it moved: each write is a change the IDE's deltas carry. */
+                v->cam_dirty = false;
+                camera_apply(ed, v);
+            }
         }
         const u64 produced = de_atomic_load_u64(&v->produced, DE_ATOMIC_ACQUIRE);
         /* The newest readback whose frame is complete: two newer ones were recorded since. */
@@ -1793,9 +2146,13 @@ static void reset(de__editor *ed) {
             view_release_all(ed, &g_views.views[i]);
     memset(g_views.picks, 0, sizeof g_views.picks);
 #if ED_VIEWS
+    rig_sync(ed, false);
+    set_swap(&g_views.iso, NULL);
+    set_swap(&g_views.level, NULL);
     de__view_hidden_release(g_views.hidden);
     g_views.hidden = NULL;
 #endif
+    de__ed_gizmo_scope(NULL, NULL);
     de__ed_gizmo_reset(ed);
 }
 
@@ -1807,6 +2164,8 @@ void de__ed_views_register(de__editor *ed) {
     if (ed->e->renderer != NULL && ed->e->gpu != NULL) {
         de__ed_add_capability(ed, "views.sharedTexture");
         de__ed_add_capability(ed, "views.frameRateLimit");
+        /* DENG-1208: view.create's `scene` (raw until the IDL carries it). */
+        de__ed_add_capability(ed, "views.prefabScene");
     }
 #endif
     de__ed_on(ed, DE_EP_METHOD_VIEW_CREATE, on_create);

@@ -78,6 +78,9 @@ typedef struct de__ed_scene {
 } de__ed_scene;
 
 static de__ed_scene g_scene;
+/* DENG-1208: bumped whenever isolated-scene membership may have changed, so a view's scoped
+ * hidden set is rebuilt only then. Kept out of g_scene so a reset never rewinds it. */
+static u64 g_scene_rev;
 
 /* ---------- Membership ---------- */
 
@@ -91,6 +94,7 @@ static ed_member *member_find(u64 entity) {
 static bool member_add(u64 entity, u64 scene, u64 sid) {
     ed_member *m = member_find(entity);
     if (m != NULL) {
+        g_scene_rev += m->scene != scene;
         m->scene = scene;
         m->sid = sid;
         return true;
@@ -109,6 +113,7 @@ static bool member_add(u64 entity, u64 scene, u64 sid) {
         g_scene.member_cap = cap;
     }
     g_scene.members[g_scene.member_count++] = (ed_member){entity, scene, sid};
+    ++g_scene_rev;
     return true;
 }
 
@@ -118,6 +123,7 @@ static void members_prune(de__editor *ed) {
     for (u32 i = 0; i < g_scene.member_count; ++i)
         if (de_entity_alive(ed->e->world, (de_entity){g_scene.members[i].entity}))
             g_scene.members[k++] = g_scene.members[i];
+    g_scene_rev += k != g_scene.member_count;
     g_scene.member_count = k;
 }
 
@@ -136,8 +142,10 @@ bool de__ed_scene_member_set(u64 entity, u64 scene, u64 sid) {
 
 void de__ed_scene_member_drop(u64 entity) {
     ed_member *m = member_find(entity);
-    if (m != NULL)
+    if (m != NULL) {
         *m = g_scene.members[--g_scene.member_count];
+        ++g_scene_rev;
+    }
 }
 
 static ed_scene *scene_find(u64 id);
@@ -5362,6 +5370,33 @@ static void session_free(ed_scene *s) {
     if (s->local != NULL)
         DE_FREE(de_heap_allocator(), s->local, sizeof(u64) * ED_LOCAL_CAP * 2);
     memset(s, 0, sizeof *s);
+    ++g_scene_rev;
+}
+
+u64 de__ed_scene_revision(void) {
+    return g_scene_rev;
+}
+
+bool de__ed_scene_isolated(u64 scene, u64 *root) {
+    const ed_scene *s = session_find(scene);
+    if (s == NULL)
+        return false;
+    if (root != NULL)
+        *root = s->root;
+    return true;
+}
+
+u32 de__ed_scene_members(u64 scene, u64 *out, u32 cap) {
+    u32 n = 0;
+    for (u32 i = 0; i < g_scene.member_count; ++i) {
+        const ed_member *m = &g_scene.members[i];
+        if (scene != 0 ? m->scene != scene : session_find(m->scene) == NULL)
+            continue;
+        if (n < cap)
+            out[n] = m->entity;
+        ++n;
+    }
+    return n;
 }
 
 /* Whether `d` is `key`, or a variant or nesting prefab of it. */
@@ -5436,6 +5471,7 @@ static void on_prefab_open(de__editor *ed, const de_ep_request *req, de_ep_arena
         memset(s, 0, sizeof *s);
         s->id = ++g_scene.next_scene;
         s->isolated = true;
+        ++g_scene_rev;
         snprintf(s->path, sizeof s->path, "%s", key);
         de_entity root = DE_ENTITY_NULL;
         de_ep_error code = DE_EP_OK;

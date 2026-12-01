@@ -3011,6 +3011,86 @@ TEST_F(editor_prefab_mode, errors_follow_the_check_order, safety_fx) {
     EXPECT_TRUE(text_eq(read_text(CRATE), crate));
 }
 
+/* DENG-1208: view.create's raw `scene` key (until the IDL carries it). Writes the typed params,
+ * then adds `scene` to the map; nil_scene writes nil and str_scene a string. */
+static i32 view_create_code(safety_fx *f, u64 scene, int kind, bool game) {
+    char params[512];
+    mpack_writer_t pw;
+    mpack_writer_init(&pw, params, sizeof params);
+    const de_ep_view_create_params q = {.width = 64,
+                                        .height = 48,
+                                        .scale = 1,
+                                        .render_mode = de_ep_cstr("lit"),
+                                        .has_game = game,
+                                        .game = game};
+    de_ep_write_view_create_params(&pw, &q);
+    mpack_write_cstr(&pw, "scene");
+    if (kind == 0)
+        mpack_write_u64(&pw, scene);
+    else if (kind == 1)
+        mpack_write_nil(&pw);
+    else
+        mpack_write_cstr(&pw, "one");
+    size_t size = mpack_writer_buffer_used(&pw);
+    ASSERT_EQ(mpack_writer_destroy(&pw), mpack_ok);
+    /* The typed writer emitted a fixmap: one more entry for `scene`. */
+    ASSERT_TRUE(((u8)params[0] & 0xf0u) == 0x80u && ((u8)params[0] & 0x0fu) < 15u);
+    params[0] = (char)((u8)params[0] + 1u);
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t root =
+        request(f, DE_EP_METHOD_VIEW_CREATE, (de_ep_raw){params, size}, &tree, response);
+    i32 code = 0;
+    if (mpack_node_map_contains_cstr(root, "error"))
+        code = mpack_node_i32(mpack_node_map_cstr(mpack_node_map_cstr(root, "error"), "code"));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    return code;
+}
+
+TEST_F(editor_prefab_mode, view_create_takes_only_an_open_isolated_scene, safety_fx) {
+    (void)prefab_world(f);
+    (void)spawn_prefab(f, "props/crate");
+    de__ed_views_register(&f->ed);
+    /* Advertised with shared views only: this session has no renderer. */
+    bool cap = false;
+    for (u32 i = 0; i < f->ed.cap_count; ++i)
+        cap = cap || strcmp(f->ed.caps[i], "views.prefabScene") == 0;
+    EXPECT_FALSE(cap);
+    EXPECT_EQ(view_create_code(f, 999, 0, false), (i32)DE_EP_ERR_NOT_FOUND);
+    EXPECT_EQ(view_create_code(f, 0, 2, false), (i32)DE_EP_ERR_INVALID_PARAMS);
+
+    const u64 rev0 = de__ed_scene_revision();
+    const pm_session s = pm_open_ok(f, "props/crate");
+    EXPECT_NE(de__ed_scene_revision(), rev0);
+    u64 root = 0;
+    ASSERT_TRUE(de__ed_scene_isolated(s.scene, &root));
+    EXPECT_EQ(root, s.root);
+    EXPECT_FALSE(de__ed_scene_isolated(999, NULL));
+    u64 members[64];
+    const u32 n = de__ed_scene_members(s.scene, members, 64);
+    ASSERT_TRUE(n >= 1u && n <= 64u);
+    bool has_root = false;
+    for (u32 i = 0; i < n; ++i)
+        has_root = has_root || members[i] == s.root;
+    EXPECT_TRUE(has_root);
+    EXPECT_EQ(de__ed_scene_members(0, NULL, 0), n);
+    EXPECT_EQ(de__ed_scene_members(999, members, 64), 0u);
+
+    EXPECT_EQ(view_create_code(f, s.scene, 0, true), (i32)DE_EP_ERR_INVALID_PARAMS);
+    /* Past the scene checks: a session without a renderer refuses views as before. */
+    const i32 ok = view_create_code(f, s.scene, 0, false);
+    EXPECT_NE(ok, (i32)DE_EP_ERR_INVALID_PARAMS);
+    EXPECT_NE(ok, (i32)DE_EP_ERR_NOT_FOUND);
+    EXPECT_EQ(view_create_code(f, 0, 1, false), ok); /* nil: a level view */
+
+    const u64 rev1 = de__ed_scene_revision();
+    pm_close_ok(f, s.scene);
+    EXPECT_NE(de__ed_scene_revision(), rev1);
+    EXPECT_FALSE(de__ed_scene_isolated(s.scene, NULL));
+    EXPECT_EQ(de__ed_scene_members(0, NULL, 0), 0u);
+    EXPECT_EQ(view_create_code(f, s.scene, 0, false), (i32)DE_EP_ERR_NOT_FOUND);
+}
+
 #endif /* DE_HAS_COOKER */
 
 #endif /* !DE_SHIPPING */

@@ -531,7 +531,23 @@ u32 de__ed_show_flags(const de_ep_list_str *names) {
 
 /* ---------- The selection in the world ---------- */
 
+/* DENG-1208: the entities the view being drawn or driven may show (NULL: all). Set by the views
+ * module around one view's overlay, input or pick; a prefab view scopes to its isolated scene. */
+static de__ed_scope_fn g_scope_fn;
+static void *g_scope_user;
+
+void de__ed_gizmo_scope(de__ed_scope_fn fn, void *user) {
+    g_scope_fn = fn;
+    g_scope_user = user;
+}
+
+static bool in_scope(u64 e) {
+    return g_scope_fn == NULL || g_scope_fn(e, g_scope_user);
+}
+
 static bool ent_of(de_world *w, u64 bits, gz_ent *out) {
+    if (!in_scope(bits))
+        return false;
     const de_builtin_component_ids b = de_builtin_components(w);
     const de_entity e = {bits};
     const DeTransform *l = (const DeTransform *)de_entity_get_const(w, e, b.transform);
@@ -959,7 +975,8 @@ static void snap_box(u64 e, de_dvec3 lo, de_dvec3 hi, const de__ed_mesh_geo *geo
 static void snap_origin_chunk(const de_query_chunk *ch, void *user) {
     const DeGlobalTransform *ts = (const DeGlobalTransform *)ch->columns[0];
     for (u32 r = 0; r < ch->count; ++r)
-        if (!dragged(ch->entities[r].bits) && !de__ed_views_owns(ch->entities[r].bits))
+        if (!dragged(ch->entities[r].bits) && !de__ed_views_owns(ch->entities[r].bits) &&
+            in_scope(ch->entities[r].bits))
             snap_point((snap_scan *)user, ts[r].position);
 }
 
@@ -1453,7 +1470,7 @@ static void origin_chunk(const de_query_chunk *ch, void *user) {
         f64 x, y;
         if (!proj(s->c, ts[r].position, &x, &y) || x < s->x0 || x > s->x1 || y < s->y0 || y > s->y1)
             continue;
-        bool skip = false;
+        bool skip = !in_scope(ch->entities[r].bits);
         for (u32 k = 0; k < s->skip_count && !skip; ++k)
             skip = s->skip[k] == ch->entities[r].bits;
         if (!skip)
@@ -1511,6 +1528,8 @@ static void sprite_chunk(const de_query_chunk *ch, void *user) {
     const DeSprite *sp = (const DeSprite *)ch->columns[0];
     const DeGlobalTransform *ts = (const DeGlobalTransform *)ch->columns[1];
     for (u32 r = 0; r < ch->count && s->n < s->cap; ++r) {
+        if (!in_scope(ch->entities[r].bits))
+            continue;
         gz_ent g;
         memset(&g, 0, sizeof g);
         g.e = ch->entities[r].bits;
@@ -1648,7 +1667,7 @@ static void cam_chunk(const de_query_chunk *ch, void *user) {
     const DeCamera *cams = (const DeCamera *)ch->columns[0];
     const DeGlobalTransform *ts = (const DeGlobalTransform *)ch->columns[1];
     for (u32 r = 0; r < ch->count; ++r) {
-        bool skip = false;
+        bool skip = !in_scope(ch->entities[r].bits);
         for (u32 s = 0; s < d->skip_count && !skip; ++s)
             skip = d->skip[s] == ch->entities[r].bits;
         if (skip)
@@ -1721,7 +1740,7 @@ static void icon_chunk(const de_query_chunk *ch, void *user) {
     const icon_walk *w = (const icon_walk *)user;
     const DeGlobalTransform *ts = (const DeGlobalTransform *)ch->columns[1];
     for (u32 r = 0; r < ch->count; ++r) {
-        bool skip = false;
+        bool skip = !in_scope(ch->entities[r].bits);
         for (u32 s = 0; s < w->skip_count && !skip; ++s)
             skip = w->skip[s] == ch->entities[r].bits;
         const void *data = w->light ? (const void *)&((const DeLight *)ch->columns[0])[r]
@@ -1936,6 +1955,8 @@ static void coll_chunk(const de_query_chunk *ch, void *user) {
     const DeCollider2D *ks = (const DeCollider2D *)ch->columns[0];
     const DeGlobalTransform *ts = (const DeGlobalTransform *)ch->columns[1];
     for (u32 r = 0; r < ch->count; ++r) {
+        if (!in_scope(ch->entities[r].bits))
+            continue;
         const bool lit = selected(ch->entities[r].bits);
         if (lit || d->all)
             draw_collider(d, &ks[r], &ts[r], lit);
