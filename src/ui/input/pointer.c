@@ -128,18 +128,28 @@ void de_ui__pointer_route(de_ui *ui, de_entity root, de_vec2 position, bool pres
     if (released && pointer->captured.bits) {
         de_entity captured = pointer->captured;
         pointer->captured = (de_entity){0};
-        if (!dragged && hit.bits == captured.bits && de_ui__widget_enabled(ui, captured)) {
-            const DeUiWidgetType *tag = de_entity_get_const(ui->world, captured, ui->style->widget);
-            de_ui_widget_action submit = tag && (u32)tag->type < DE_UI_WIDGET_TYPE_COUNT
-                                             ? ui->widgets->table.entries[tag->type].submit
-                                             : NULL;
-            if (submit)
-                submit(ui, captured);
-            else if (!de_entity_has(ui->world, captured, ui->widgets->slider))
-                de_ui__widget_event(ui, DE_UI_EV_CLICK, captured, (de_name){0}, 0);
-        }
+        if (!dragged && hit.bits == captured.bits)
+            (void)de_ui_activate(ui, captured);
     }
     pointer->down = down;
+}
+/* The release of a click and de_ui_activate() (DENG-1239) share this path. The accept key
+ * (focus.c) calls the same widget submit action, and sends SUBMIT where a widget has none. */
+bool de_ui_activate(de_ui *ui, de_entity e) {
+    if (!ui || !ui->widgets || !de_ui__widget_enabled(ui, e))
+        return false;
+    const DeUiWidgetType *tag = de_entity_get_const(ui->world, e, ui->style->widget);
+    de_ui_widget_action submit = tag && (u32)tag->type < DE_UI_WIDGET_TYPE_COUNT
+                                     ? ui->widgets->table.entries[tag->type].submit
+                                     : NULL;
+    if (submit) {
+        submit(ui, e);
+        return true;
+    }
+    if (de_entity_has(ui->world, e, ui->widgets->slider))
+        return false;
+    de_ui__widget_event(ui, DE_UI_EV_CLICK, e, (de_name){0}, 0);
+    return true;
 }
 bool de_ui_pointer_consumed(const de_ui *ui) {
     return ui && ui->widgets && ui->widgets->pointer.consumed;

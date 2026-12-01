@@ -161,3 +161,48 @@ TEST_F(ui_pointer, slider_drag_snaps_clamps_and_emits_once_per_change, pointer_f
             ++changed;
     EXPECT_EQ(changed, 1u);
 }
+/* DENG-1239: de_ui_activate() runs the path a click's release runs, with the same events. */
+TEST_F(ui_pointer, activate_sends_the_click_event_of_a_real_click, pointer_fx) {
+    ui_fx *b = &f->base;
+    de_entity root = ui_node(b, (de_entity){0}), a = pointer_button(b, root, 80, 40);
+    ui_frame(b);
+    de_event_reader reader = de_event_reader_create(b->world, b->ui->event);
+    EXPECT_FALSE(de_ui_activate(NULL, a));
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 0u);
+
+    /* A real click. */
+    input_test_mouse_move(f->input, 20, 20, 0, 0);
+    pointer_button_at(f, true, 20, 20);
+    pointer_frame(f);
+    pointer_button_at(f, false, 20, 20);
+    pointer_frame(f);
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 1u);
+
+    /* The same event from game code, at the call, with no pointer state change. */
+    EXPECT_TRUE(de_ui_activate(b->ui, a));
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 1u);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, 0u);
+}
+TEST_F(ui_pointer, activate_refuses_disabled_hidden_stale_and_slider, pointer_fx) {
+    ui_fx *b = &f->base;
+    de_entity root = ui_node(b, (de_entity){0}), off = pointer_button(b, root, 80, 40),
+              hidden = pointer_button(b, root, 80, 40), gone = pointer_button(b, root, 80, 40),
+              slide = ui_node(b, root);
+    ((DeUiButton *)de_entity_get(b->world, off, b->ui->widgets->button))->disabled = true;
+    ui_node_edit(b, hidden)->display = DE_UI_NONE;
+    *(DeUiSlider *)de_entity_add(b->world, slide, b->ui->widgets->slider) =
+        (DeUiSlider){.min = 0, .max = 10, .value = 5};
+    ui_frame(b);
+    de_event_reader reader = de_event_reader_create(b->world, b->ui->event);
+    EXPECT_FALSE(de_ui_activate(b->ui, off));
+    EXPECT_FALSE(de_ui_activate(b->ui, hidden));
+    EXPECT_FALSE(de_ui_activate(b->ui, slide));
+    EXPECT_FALSE(de_ui_activate(b->ui, (de_entity){0}));
+    de_entity_despawn(b->world, gone);
+    EXPECT_FALSE(de_ui_activate(b->ui, gone));
+    const de_ui_event *event;
+    u32 count = 0;
+    while ((event = de_event_next(b->world, &reader)))
+        ++count;
+    EXPECT_EQ(count, 0u);
+}

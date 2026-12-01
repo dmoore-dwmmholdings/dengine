@@ -384,6 +384,18 @@ typedef struct DeUiProgress {
     f32 value;
     bool indeterminate;
 } DeUiProgress;
+/**
+ * Presses (activates) node `e` from game code, as a click on it or the accept key does
+ * (DENG-1239). It runs the widget's activate action: a button sends DE_UI_EV_CLICK with its
+ * `on_click` action, a toggle flips and sends DE_UI_EV_CHANGED, tabs select, a dropdown opens,
+ * and so on, with the same events as user input. A node whose widget has no activate action
+ * sends DE_UI_EV_CLICK with a zero action, as a click on it does. Events go to the UI event
+ * stream at the call (read them as for user input). Focus and pointer state do not change.
+ * Main thread, outside parallel schedules.
+ * @return true when activated; false for a NULL or stale `e`, a disabled or hidden node
+ *         (display none, or a disabled node or ancestor), or a slider (it has no activate action).
+ */
+DE_API bool de_ui_activate(de_ui *ui, de_entity e);
 /** True after routing a pointer over UI or while UI owns its capture; reset each PreUpdate. */
 DE_API bool de_ui_pointer_consumed(const de_ui *ui);
 typedef struct DeUiToggle {
