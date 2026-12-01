@@ -23,6 +23,7 @@ static const char k_game[] = "[game]\n"
                              "\n"
                              "[backend.hooks]\n"
                              "timeout_ms = 250\n"
+                             "cpu_ms = 120\n"
                              "memory_bytes = 1048576\n"
                              "publish_default = \"review\"\n"
                              "module = \"cards_hooks\"\n"
@@ -55,6 +56,7 @@ TEST(backend_game_config, parses_every_key) {
     EXPECT_EQ(c.max_body_bytes, 2097152u);
     EXPECT_TRUE(c.has_hooks);
     EXPECT_EQ(c.hook_timeout_ms, 250u);
+    EXPECT_EQ(c.hook_cpu_ms, 120u);
     EXPECT_EQ(c.hook_memory_bytes, 1048576u);
     EXPECT_STREQ(c.publish_default, "review");
     EXPECT_STREQ(c.hook_module, "cards_hooks");
@@ -62,6 +64,37 @@ TEST(backend_game_config, parses_every_key) {
     EXPECT_EQ(c.dev_port, 8787u);
     /* No [backend] table. */
     EXPECT_EQ(parse("[game]\nname = \"x\"\n", &c, NULL, 0), DE_ERR_NOT_FOUND);
+}
+
+/* DENG-1152: [backend.hooks] cpu_ms: range 1..60000, default 0 (timeout_ms), and it round-trips
+ * through the tenant config. */
+TEST(backend_game_config, hook_cpu_ms) {
+    de_backend_game_config c;
+    char msg[512];
+    static const char head[] = "[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n"
+                               "[backend.hooks]\n";
+    char text[256];
+    snprintf(text, sizeof text, "%scpu_ms = 60000\n", head);
+    ASSERT_EQ(parse(text, &c, NULL, 0), DE_OK);
+    EXPECT_EQ(c.hook_cpu_ms, 60000u);
+    de_backend_jw *jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    ASSERT_EQ(de_backend_game_config_write_tenant(&c, jw), DE_OK);
+    de_str json = {NULL, 0};
+    ASSERT_EQ(de_backend_jw_text(jw, &json), DE_OK);
+    de_backend_game_config back;
+    ASSERT_EQ(de_backend_game_config_from_tenant(json, &back), DE_OK);
+    EXPECT_EQ(back.hook_cpu_ms, 60000u);
+    de_backend_jw_destroy(jw);
+    snprintf(text, sizeof text, "%stimeout_ms = 500\n", head);
+    ASSERT_EQ(parse(text, &c, NULL, 0), DE_OK);
+    EXPECT_EQ(c.hook_cpu_ms, 0u); /* omitted: the worker uses timeout_ms */
+    static const char *const bad[] = {"cpu_ms = 0\n", "cpu_ms = 60001\n", "cpu_ms = \"5\"\n"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        snprintf(text, sizeof text, "%s%s", head, bad[i]);
+        EXPECT_EQ(parse(text, &c, msg, sizeof msg), DE_ERR_PARSE);
+        EXPECT_TRUE(strstr(msg, ":5: backend.hooks.cpu_ms:") != NULL);
+    }
 }
 
 /* DENG-1150: [backend.json_limits] (tenant) and max_json_* (server) keys: parsed, defaulted,

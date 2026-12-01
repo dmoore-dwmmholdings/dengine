@@ -59,6 +59,7 @@ struct de__hook_lanes {
     u32 tag;
     de_mutex lock;
     bool stopping;
+    u32 queue_wait_ms; /* DE__HOOK_QUEUE_WAIT_MS; tests lower it (DENG-1158) */
     de__hook_task *orphans; /* released while running: freed once done */
     hook_lane lanes[DE__HOOK_LANES_MAX];
 };
@@ -185,6 +186,7 @@ de_result de__hook_lanes_create(const de_allocator *alloc, u32 tag, de__hook_lan
     memset(l, 0, sizeof *l);
     l->alloc = alloc;
     l->tag = tag;
+    l->queue_wait_ms = DE__HOOK_QUEUE_WAIT_MS;
     de_mutex_init(&l->lock);
     for (u32 i = 0; i < DE__HOOK_LANES_MAX; ++i) {
         de_cond_init(&l->lanes[i].wake);
@@ -298,7 +300,7 @@ bool de__hook_task_poll(de__hook_task *t, de__hook_outcome *out) {
     bool done = false;
     de_mutex_lock(&l->lock);
     if (t->state == TASK_QUEUED &&
-        de_time_now_ns() - t->queued_ns > (u64)DE__HOOK_QUEUE_WAIT_MS * 1000000ull) {
+        de_time_now_ns() - t->queued_ns > (u64)l->queue_wait_ms * 1000000ull) {
         /* The tenant's own earlier calls held the lane too long: give up on this one. */
         unqueue(t);
         busy(&t->out);
@@ -329,6 +331,12 @@ void de__hook_task_release(de__hook_task *t) {
     de_mutex_unlock(&l->lock);
     if (free_now)
         task_free(t);
+}
+
+void de__hook_lanes_set_queue_wait_ms(de__hook_lanes *l, u32 ms) {
+    de_mutex_lock(&l->lock);
+    l->queue_wait_ms = ms;
+    de_mutex_unlock(&l->lock);
 }
 
 u32 de__hook_lanes_live(de__hook_lanes *l) {
