@@ -13,6 +13,8 @@
 
 #include <dengine/de_platform.h>
 
+#include <stdint.h>
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -70,7 +72,7 @@ void de__motion_quat_from_matrix(const f32 m[9], f32 q[4]);
 bool de__reduce_motion_os_query(void);
 
 /** Backend: true when the setting may have changed since the last call (an OS notification
- * arrived, or a poll interval passed). The first call also starts listening. */
+ * arrived). The first call also starts listening. */
 bool de__reduce_motion_os_changed(void);
 
 /**
@@ -80,6 +82,18 @@ bool de__reduce_motion_os_changed(void);
  * is written.
  */
 u32 de__reduce_motion_take_event(de_app_event *out, u32 max, bool drop);
+
+/**
+ * Window-proc logic of the Windows backend (DENG-1120), kept portable so a headless test can feed
+ * it a fake message. Returns true and marks the setting as possibly changed (the next
+ * de__reduce_motion_take_event() re-reads it) for WM_SETTINGCHANGE (0x001A) with `wparam`
+ * SPI_SETCLIENTAREAANIMATION (0x1043); false for any other message.
+ */
+bool de__reduce_motion_win32_message(u32 msg, uintptr_t wparam, intptr_t lparam);
+
+/** Tests: like de__reduce_motion_test_override(), but reports no change by itself: the new
+ * value shows only after a notification (de__reduce_motion_win32_message()). */
+void de__reduce_motion_test_set_silent(int v);
 
 /** Tests: makes the query return `v` (0 or 1) instead of the OS value; -1 restores the OS.
  * A change is reported by the next de__reduce_motion_take_event(). */

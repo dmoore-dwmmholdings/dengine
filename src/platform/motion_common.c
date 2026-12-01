@@ -232,6 +232,18 @@ void de__reduce_motion_test_override(int v) {
     g_reduce.dirty = true;
 }
 
+bool de__reduce_motion_win32_message(u32 msg, uintptr_t wparam, intptr_t lparam) {
+    (void)lparam;
+    if (msg != 0x001Au /* WM_SETTINGCHANGE */ || wparam != 0x1043u /* SPI_SETCLIENTAREAANIMATION */)
+        return false;
+    g_reduce.dirty = true;
+    return true;
+}
+
+void de__reduce_motion_test_set_silent(int v) {
+    g_reduce.override_ = v < 0 ? -1 : (v ? 1 : 0);
+}
+
 void de__reduce_motion_reset(void) {
     g_reduce.seen = false;
     g_reduce.last = false;
