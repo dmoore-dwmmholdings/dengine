@@ -579,6 +579,18 @@ if(NOT DE_IS_SHIPPING AND DE_BUILD_TOOLS AND TARGET de_tp_dide_protocol)
         DE_EDITOR_DEP_TMP="${CMAKE_CURRENT_BINARY_DIR}/dependency-tmp")
 endif()
 
+# DENG-1242: asset.list platform (cookedSize per platform) against a real model cook.
+if(NOT DE_IS_SHIPPING AND DE_BUILD_TOOLS AND TARGET de_tp_dide_protocol)
+    de_add_test(NAME editor_asset_list_platform SOURCES test_editor_asset_list_platform.c
+        LIBS de_host de_cooker de_tp_dide_protocol LABELS unit host CONFIGURATIONS Debug Dev)
+    target_include_directories(test_editor_asset_list_platform PRIVATE
+        "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tools")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/list-platform-tmp")
+    target_compile_definitions(test_editor_asset_list_platform PRIVATE
+        DE_EDITOR_LP_DATA="${DE_ROOT_DIR}/tests/unit/import/data/gltf"
+        DE_EDITOR_LP_TMP="${CMAKE_CURRENT_BINARY_DIR}/list-platform-tmp")
+endif()
+
 # DENG-578: asset.importerSchema keys and bounds match the cook importers (DIDE-R156).
 if(NOT DE_IS_SHIPPING AND DE_BUILD_TOOLS AND TARGET de_tp_dide_protocol)
     de_add_test(NAME editor_asset_importer_schema SOURCES test_editor_asset_importer_schema.c

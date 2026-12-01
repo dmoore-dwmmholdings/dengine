@@ -197,7 +197,7 @@ TEST_F(editor_input, advertises_the_capabilities, in_fx) {
     }
     EXPECT_TRUE(maps);
     EXPECT_TRUE(monitor);
-    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.41"); /* dide e7851034 (DENG-1237) */
+    EXPECT_STREQ(DE_EP_PROTOCOL_VERSION, "1.42"); /* dide f43eb81 (DENG-1242) */
 }
 
 /* The DIDE conformance probes at 1.24. */

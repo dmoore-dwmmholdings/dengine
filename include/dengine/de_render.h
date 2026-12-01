@@ -743,6 +743,9 @@ typedef struct DeCamera {
     f32 exposure_ev100; /* NaN = auto exposure */
     de_tonemapper tonemapper;
     f32 tonemap_params[8];
+    /** DENG-1215: the built-in tonemapper by name (reflected enum de_builtin_tonemapper: agx, aces,
+     * pbr_neutral, reinhard, none). Used while `tonemapper` is zero; default and zero = AgX. */
+    de_builtin_tonemapper tonemap;
 } DeCamera;
 
 typedef struct DeMeshRenderer {
@@ -1685,7 +1688,7 @@ typedef struct DeWater {
  * Defaults: each type has a construct hook, so de_entity_add, de_type_construct and the scene
  * reader start every component (also from zeroed memory) at these values; other fields are 0.
  * - DeCamera: perspective, fov_y 60 degrees (1.0471976 rad), ortho_height 10 m, near_z 0.1 m,
- *   exposure_ev100 NaN (auto exposure).
+ *   exposure_ev100 NaN (auto exposure), tonemap AgX.
  * - DeMeshRenderer: layer_mask ~0u, cast_shadows and visible_in_rt true.
  * - DeLight: DE_LIGHT_POINT, white, de_light_default_intensity(DE_LIGHT_POINT), range 0
  *   (physical cutoff), spot_outer pi/4 (spot_inner 0), area_size 1 x 1 m, source_radius

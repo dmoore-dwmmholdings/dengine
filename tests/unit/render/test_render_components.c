@@ -44,7 +44,7 @@ static const struct {
     u32 fields;
     size_t offset; /* in DeRenderComponents */
 } k_comps[] = {
-    {"DeCamera", 8, offsetof(DeRenderComponents, camera)},
+    {"DeCamera", 9, offsetof(DeRenderComponents, camera)},
     {"DeMeshRenderer", 5, offsetof(DeRenderComponents, mesh_renderer)},
     {"DeLight", 10, offsetof(DeRenderComponents, light)},
     {"DeEnvironment", 3, offsetof(DeRenderComponents, environment)},
@@ -478,6 +478,7 @@ TEST_F(render_components, defaults, cfx) {
         EXPECT_TRUE(isnan(cam.exposure_ev100));
         EXPECT_EQ(cam.view.id, 0u);
         EXPECT_EQ(cam.tonemapper.id, 0u);
+        EXPECT_EQ((int)cam.tonemap, (int)DE_TM_AGX); /* DENG-1215 */
         for (u32 i = 0; i < 8; ++i)
             EXPECT_FLOAT_EQ(cam.tonemap_params[i], 0.0, 0);
 
@@ -708,6 +709,22 @@ TEST_F(render_components, asset_ref_flags, cfx) {
     ASSERT_TRUE(proj != NULL);
     EXPECT_EQ((int)proj->kind, (int)DE_FK_ENUM);
     EXPECT_STREQ(proj->attrs.nested_type, "de_projection");
+    /* DENG-1215: the tonemapper by name, a reflected enum the environment panel shows as a select. */
+    const de_field_info *tm = field_of(f, "DeCamera", "tonemap");
+    ASSERT_TRUE(tm != NULL);
+    EXPECT_EQ((int)tm->kind, (int)DE_FK_ENUM);
+    EXPECT_STREQ(tm->attrs.nested_type, "de_builtin_tonemapper");
+    EXPECT_TRUE((tm->flags & DE_FIELD_DEFAULT) == DE_FIELD_DEFAULT);
+    const de_type_id tm_enum = type_of(f, "de_builtin_tonemapper");
+    const de_enum_info *tmi = de_enum_get(f->types, tm_enum);
+    ASSERT_TRUE(tmi != NULL);
+    EXPECT_EQ(tmi->count, 5u);
+    static const char *const k_tm_names[] = {"agx", "aces", "pbr_neutral", "reinhard", "none"};
+    for (u32 i = 0; i < 5u; ++i) {
+        i64 tv = -1;
+        EXPECT_TRUE(de_enum_value_of(f->types, tm_enum, k_tm_names[i], &tv));
+        EXPECT_EQ(tv, (i64)i); /* the de_builtin_tonemapper values */
+    }
     const de_field_info *kind = field_of(f, "DeLight", "kind");
     ASSERT_TRUE(kind != NULL);
     EXPECT_EQ((int)kind->kind, (int)DE_FK_ENUM);
