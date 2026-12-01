@@ -77,6 +77,13 @@ static de_result sc_u32(const sc_parser *p, const toml_datum_t *v, const char *p
     return DE_OK;
 }
 
+static de_result sc_bool(const sc_parser *p, const toml_datum_t *v, const char *path, bool *out) {
+    if (v->type != TOML_BOOLEAN)
+        return sc_fail(p, v, path, "must be true or false");
+    *out = v->u.boolean;
+    return DE_OK;
+}
+
 static bool sc_chars(const char *s, const char *extra) {
     for (; *s; ++s) {
         const char c = *s;
@@ -150,6 +157,7 @@ static de_result sc_tenant(const sc_parser *p, const toml_datum_t *t, u32 index,
 
 static de_result sc_top(const sc_parser *p, const toml_datum_t *top, de_session_service_config *c) {
     const toml_datum_t *tenants = NULL;
+    const toml_datum_t *pipeline = NULL;
     for (int32_t i = 0; i < top->u.tab.size; ++i) {
         const toml_datum_t *v = &top->u.tab.value[i];
         char kp[64];
@@ -204,6 +212,10 @@ static de_result sc_top(const sc_parser *p, const toml_datum_t *top, de_session_
             r = sc_u32(p, v, kp, 1000, 86400000, &c->join_timeout_ms);
         } else if (sc_key_is(top, i, "worker_timeout_ms")) {
             r = sc_u32(p, v, kp, 100, 600000, &c->worker_timeout_ms);
+        } else if (sc_key_is(top, i, "pipeline")) {
+            r = sc_bool(p, v, kp, &c->pipeline);
+            if (r == DE_OK && c->pipeline)
+                pipeline = v;
         } else if (sc_key_is(top, i, "tick_ms")) {
             r = sc_u32(p, v, kp, 1, 100, &c->tick_ms);
         } else if (sc_key_is(top, i, "tenant")) {
@@ -215,6 +227,8 @@ static de_result sc_top(const sc_parser *p, const toml_datum_t *top, de_session_
         if (r != DE_OK)
             return r;
     }
+    if (pipeline && c->isolation == DE_SESSION_POOL_ISOLATION_IN_PROCESS)
+        return sc_fail(p, pipeline, "pipeline", "needs isolation \"process\" (or \"default\")");
     if (!c->database[0])
         return sc_fail(p, NULL, "database", "is required");
     if (!c->signing_key_file[0] == !c->signing_key_store[0])
@@ -483,6 +497,7 @@ static de_result build(de_session_service *s) {
         pd.join_timeout_ms = c->join_timeout_ms;
         pd.worker_timeout_ms = c->worker_timeout_ms;
         pd.isolation = c->isolation;
+        pd.pipeline = c->pipeline;
         pd.on_result = record_match; /* the match store is made after the server */
         pd.on_result_user = s;
         r = de_session_pool_create(&pd, &s->pool);
