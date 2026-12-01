@@ -7,7 +7,8 @@
  * same_credential_two_tenants_* DBE-R29.AC1 refresh_*             DBE-R40.AC3
  * token_of_another_deployment_* DBE-R40.AC1, DBE-R42.AC1 steam_linked_to_apple_*   DBE-R40.AC4
  * provider_not_accepted_* DBE-R42.AC2, AC4 refused_link_changes_nothing_*     DBE-R42.AC3
- * unlink_keeps_the_last_* (merges with tenant data: test_privacy.c) */
+ * unlink_keeps_the_last_* (merges with tenant data: test_privacy.c)
+ * DENG-1006 (DBE-R2, server-issued Apple nonce): apple_nonce_* */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,15 +122,68 @@ static void set_keys(env *e, const char *kid) {
     ASSERT_EQ(de_backend_auth_set_apple_keys(e->auth, de_str_from_cstr(jwks)), DE_OK);
 }
 
-static void apple_token(const char *kid, const char *alg, const char *aud, i64 exp,
-                        const char *sub, char *out, size_t cap) {
-    char hdr[128], pl[512];
+/* An Apple identity token; `nonce_claim` NULL leaves the nonce claim out. */
+static void apple_token_n(const char *kid, const char *alg, const char *aud, i64 exp,
+                          const char *sub, const char *nonce_claim, char *out, size_t cap) {
+    char hdr[128], pl[640], nc[96] = "";
     snprintf(hdr, sizeof hdr, "{\"alg\":\"%s\",\"kid\":\"%s\"}", alg, kid);
+    if (nonce_claim)
+        snprintf(nc, sizeof nc, ",\"nonce\":\"%s\"", nonce_claim);
     snprintf(pl, sizeof pl,
              "{\"iss\":\"https://appleid.apple.com\",\"aud\":\"%s\",\"exp\":%lld,\"iat\":%lld,"
-             "\"sub\":\"%s\",\"email_verified\":true}",
-             aud, (long long)exp, (long long)(T0 - 10), sub);
+             "\"sub\":\"%s\",\"email_verified\":true%s}",
+             aud, (long long)exp, (long long)(T0 - 10), sub, nc);
     ASSERT_TRUE(at_make_jwt(hdr, pl, out, cap));
+}
+
+static void apple_token(const char *kid, const char *alg, const char *aud, i64 exp,
+                        const char *sub, char *out, size_t cap) {
+    apple_token_n(kid, alg, aud, exp, sub, NULL, out, cap);
+}
+
+/* Asks `tenant` for a server nonce (DENG-1006). */
+static void apple_nonce(env *e, const char *tenant, char out[64]) {
+    char path[64];
+    snprintf(path, sizeof path, "/v1/%s/auth/apple/nonce", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, "{}", &e->r));
+    ASSERT_EQ(e->r.status, 200);
+    at_str(e->r.body, "nonce", out, 64);
+    ASSERT_GT(strlen(out), (size_t)0);
+    EXPECT_EQ(at_int(e->r.body, "expires_in"), (i64)120);
+}
+
+/* The lowercase hex SHA-256 of `nonce`: what the app hands to Apple as the request nonce. */
+static void nonce_hash(const char *nonce, char hex[65]) {
+    u8 h[32];
+    de__sha256(nonce, strlen(nonce), h);
+    for (u32 i = 0; i < 32; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", h[i]);
+}
+
+/* `"identity_token":"...","nonce":"..."` for a fresh nonce of `tenant` (no braces). */
+static void apple_fields(env *e, const char *tenant, const char *kid, const char *aud, i64 exp,
+                         const char *sub, char *out, size_t cap) {
+    char nonce[64], hex[65], tok[2048];
+    apple_nonce(e, tenant, nonce);
+    nonce_hash(nonce, hex);
+    apple_token_n(kid, "RS256", aud, exp, sub, hex, tok, sizeof tok);
+    snprintf(out, cap, "\"identity_token\":\"%s\",\"nonce\":\"%s\"", tok, nonce);
+}
+
+/* A sign-in body for `tenant` with a fresh nonce. */
+static void apple_fresh_body(env *e, const char *tenant, const char *kid, const char *aud,
+                             i64 exp, const char *sub, char *out, size_t cap) {
+    char f[2400];
+    apple_fields(e, tenant, kid, aud, exp, sub, f, sizeof f);
+    snprintf(out, cap, "{%s}", f);
+}
+
+/* A credential-link body for an Apple subject, with a fresh nonce of `tenant`. */
+static void apple_link_body(env *e, const char *tenant, const char *sub, const char *extra,
+                            char *out, size_t cap) {
+    char f[2400];
+    apple_fields(e, tenant, "TESTKID1", "com.example.game", T0 + 600, sub, f, sizeof f);
+    snprintf(out, cap, "{\"provider\":\"apple\",%s%s}", f, extra ? extra : "");
 }
 
 static void apple_body(const char *token, char *out, size_t cap) {
@@ -139,9 +193,15 @@ static void apple_body(const char *token, char *out, size_t cap) {
 /* Signs in with Apple; returns the status, the tokens in `access` / `refresh` (when given). */
 static int apple_sign_in(env *e, const char *tenant, const char *sub, char *access,
                          char *refresh) {
-    char tok[2048], body[2200], path[64];
-    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, sub, tok, sizeof tok);
-    apple_body(tok, body, sizeof body);
+    char body[2600], path[64];
+    if (strcmp(tenant, "quiet") == 0) { /* Apple is off there: no nonce to ask for */
+        char tok[2048];
+        apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, sub, tok, sizeof tok);
+        apple_body(tok, body, sizeof body);
+    } else {
+        apple_fresh_body(e, tenant, "TESTKID1", "com.example.game", T0 + 600, sub, body,
+                         sizeof body);
+    }
     snprintf(path, sizeof path, "/v1/%s/auth/apple", tenant);
     ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, body, &e->r));
     if (access)
@@ -207,9 +267,22 @@ TEST(backend_auth, apple_sign_in_and_session) {
     env e = {0};
     env_open(&e, true);
     set_keys(&e, "TESTKID1");
-    /* The openssl-signed token from auth_test_key.h (an independent signer). */
-    char body[2200];
+    /* The openssl-signed token from auth_test_key.h (an independent signer) verifies, but it
+     * carries no nonce claim, so it cannot answer a server nonce (DENG-1006). */
+    char body[2600], nonce[64];
+    apple_nonce(&e, "cards", nonce);
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"%s\"}",
+             BT_OPENSSL_JWT, nonce);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_TRUE(strstr(e.r.body, "nonce_mismatch") != NULL);
+    /* Without a nonce at all: 400. */
     apple_body(BT_OPENSSL_JWT, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 400);
+
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "001234.abc", body,
+                     sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     ASSERT_EQ(e.r.status, 200);
     const i64 acc = at_int(e.r.body, "account_id");
@@ -224,7 +297,9 @@ TEST(backend_auth, apple_sign_in_and_session) {
     EXPECT_EQ(e.r.status, 200);
     EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
     EXPECT_STREQ(at_str(e.r.body, "tenant", buf, sizeof buf), "cards");
-    /* Same Apple subject again: same account, not created. */
+    /* Same Apple subject again (a new nonce): same account, not created. */
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", T0 + 600, "001234.abc", body,
+                     sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(at_int(e.r.body, "account_id"), acc);
     EXPECT_TRUE(strstr(e.r.body, "\"created\":false") != NULL);
@@ -254,8 +329,9 @@ TEST(backend_auth, apple_rejects_expired_wrong_audience_and_tampered) {
 
     /* A second audience of the tenant is accepted. */
     apple_token("TESTKID1", "RS256", "com.example.game.web", T0 + 600, "sub.1", tok, sizeof tok);
-    char body[2200];
-    apple_body(tok, body, sizeof body);
+    char body[2600];
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game.web", T0 + 600, "sub.1", body,
+                     sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(e.r.status, 200);
     /* ...but not in racer, which lists only the first. */
@@ -294,34 +370,130 @@ TEST(backend_auth, apple_rejects_expired_wrong_audience_and_tampered) {
     ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
     expect_apple_refused(&e, tok, "wrong_issuer");
     /* aud as an array works. */
+    char nonce[64], hex[65];
+    apple_nonce(&e, "cards", nonce);
+    nonce_hash(nonce, hex);
     snprintf(pl, sizeof pl,
              "{\"iss\":\"https://appleid.apple.com\",\"aud\":[\"x\",\"com.example.game\"],"
-             "\"exp\":%lld,\"sub\":\"arr\"}",
-             (long long)(T0 + 600));
+             "\"exp\":%lld,\"sub\":\"arr\",\"nonce\":\"%s\"}",
+             (long long)(T0 + 600), hex);
     ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
-    apple_body(tok, body, sizeof body);
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"%s\"}", tok, nonce);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(e.r.status, 200);
     env_close(&e);
 }
 
-TEST(backend_auth, apple_nonce_must_match) {
+/* ---------- Server-issued Apple nonce (DENG-1006, DBE-R2) ---------- */
+
+/* Posts an Apple sign-in to `tenant` whose token's nonce claim is `claim` and whose body sends
+ * `nonce`; returns the status. */
+static int apple_post(env *e, const char *tenant, const char *sub, const char *claim,
+                      const char *nonce) {
+    char tok[2048], body[2600], path[64];
+    apple_token_n("TESTKID1", "RS256", "com.example.game", T0 + 600, sub, claim, tok, sizeof tok);
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"%s\"}", tok, nonce);
+    snprintf(path, sizeof path, "/v1/%s/auth/apple", tenant);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, NULL, body, &e->r));
+    return e->r.status;
+}
+
+TEST(backend_auth, apple_nonce_happy_path_hashed_or_raw) {
     env e = {0};
     env_open(&e, true);
     set_keys(&e, "TESTKID1");
-    char hdr[] = "{\"alg\":\"RS256\",\"kid\":\"TESTKID1\"}", pl[256], tok[2048], body[2400];
-    snprintf(pl, sizeof pl,
-             "{\"iss\":\"https://appleid.apple.com\",\"aud\":\"com.example.game\",\"exp\":%lld,"
-             "\"sub\":\"n1\",\"nonce\":\"abc\"}",
-             (long long)(T0 + 600));
-    ASSERT_TRUE(at_make_jwt(hdr, pl, tok, sizeof tok));
-    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"abd\"}", tok);
+    char nonce[64], hex[65], other[64];
+    apple_nonce(&e, "cards", nonce);
+    apple_nonce(&e, "cards", other);
+    EXPECT_NE(strcmp(nonce, other), 0); /* random per issue */
+    nonce_hash(nonce, hex);
+    EXPECT_EQ(apple_post(&e, "cards", "n.hash", hex, nonce), 200);
+    EXPECT_TRUE(strstr(e.r.body, "access_token") != NULL);
+    /* The claim may also be the nonce itself. */
+    EXPECT_EQ(apple_post(&e, "cards", "n.raw", other, other), 200);
+    env_close(&e);
+}
+
+TEST(backend_auth, apple_nonce_replay_is_rejected) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char nonce[64], hex[65], buf[64];
+    apple_nonce(&e, "cards", nonce);
+    nonce_hash(nonce, hex);
+    ASSERT_EQ(apple_post(&e, "cards", "n.replay", hex, nonce), 200);
+    /* The same token and nonce again: the nonce was consumed. */
+    EXPECT_EQ(apple_post(&e, "cards", "n.replay", hex, nonce), 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+    EXPECT_TRUE(strstr(e.r.body, "access_token") == NULL);
+    /* A nonce the server never issued. */
+    nonce_hash("made-up", hex);
+    EXPECT_EQ(apple_post(&e, "cards", "n.replay", hex, "made-up"), 401);
+    /* A token that does not answer the nonce does not consume it. */
+    apple_nonce(&e, "cards", nonce);
+    nonce_hash("something else", hex);
+    EXPECT_EQ(apple_post(&e, "cards", "n.replay", hex, nonce), 401);
+    EXPECT_TRUE(strstr(e.r.body, "nonce_mismatch") != NULL);
+    nonce_hash(nonce, hex);
+    EXPECT_EQ(apple_post(&e, "cards", "n.replay", hex, nonce), 200);
+    /* No nonce field: 400; a token without a nonce claim: 401. */
+    char tok[2048], body[2600];
+    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "n.replay", tok, sizeof tok);
+    apple_body(tok, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 400);
+    apple_nonce(&e, "cards", nonce);
+    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"%s\"}", tok, nonce);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(e.r.status, 401);
-    EXPECT_TRUE(strstr(e.r.body, "nonce_mismatch") != NULL);
-    snprintf(body, sizeof body, "{\"identity_token\":\"%s\",\"nonce\":\"abc\"}", tok);
-    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
-    EXPECT_EQ(e.r.status, 200);
+    env_close(&e);
+}
+
+TEST(backend_auth, apple_nonce_of_another_tenant_is_rejected) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char nonce[64], hex[65], buf[64];
+    apple_nonce(&e, "racer", nonce);
+    nonce_hash(nonce, hex);
+    EXPECT_EQ(apple_post(&e, "cards", "n.cross", hex, nonce), 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+    /* Refused in cards, the nonce is still good in racer, where it was issued. */
+    EXPECT_EQ(apple_post(&e, "racer", "n.cross", hex, nonce), 200);
+    /* A tenant without Apple issues no nonce. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/quiet/auth/apple/nonce", NULL, "{}", &e.r));
+    EXPECT_EQ(e.r.status, 403);
+    EXPECT_STREQ(code_of(&e.r, buf), "provider_disabled");
+    /* Linking takes a nonce of the access token's tenant, too. */
+    device d;
+    device_make(&d, 41);
+    char access[512], body[2800];
+    ASSERT_EQ(device_sign_in(&e, "cards", &d, access, NULL), 200);
+    apple_link_body(&e, "racer", "n.link", NULL, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    apple_link_body(&e, "cards", "n.link", NULL, body, sizeof body);
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
+    EXPECT_EQ(e.r.status, 201);
+    env_close(&e);
+}
+
+TEST(backend_auth, apple_nonce_expired_is_rejected) {
+    env e = {0};
+    env_open(&e, true);
+    set_keys(&e, "TESTKID1");
+    char nonce[64], hex[65], buf[64];
+    apple_nonce(&e, "cards", nonce);
+    nonce_hash(nonce, hex);
+    g_net.now += 120; /* the nonce lives 120 s */
+    EXPECT_EQ(apple_post(&e, "cards", "n.old", hex, nonce), 401);
+    EXPECT_STREQ(code_of(&e.r, buf), "invalid_credential");
+    EXPECT_TRUE(strstr(e.r.body, "expired nonce") != NULL);
+    /* One second before expiry it still works. */
+    apple_nonce(&e, "cards", nonce);
+    nonce_hash(nonce, hex);
+    g_net.now += 119;
+    EXPECT_EQ(apple_post(&e, "cards", "n.old", hex, nonce), 200);
     env_close(&e);
 }
 
@@ -330,7 +502,7 @@ TEST(backend_auth, apple_fetches_keys_and_refetches_unknown_kid) {
     env_open(&e, true);
     /* No keys yet and the fetch is down: 503. */
     g_net.fail = true;
-    char tok[2048], body[2200], buf[64];
+    char tok[2048], body[2600], buf[64];
     apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "s", tok, sizeof tok);
     apple_body(tok, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
@@ -342,8 +514,8 @@ TEST(backend_auth, apple_fetches_keys_and_refetches_unknown_kid) {
     g_net.fail = false;
     g_net.now += 61;
     at_jwks("TESTKID1", g_net.body, sizeof g_net.body);
-    apple_token("TESTKID1", "RS256", "com.example.game", g_net.now + 600, "s", tok, sizeof tok);
-    apple_body(tok, body, sizeof body);
+    apple_fresh_body(&e, "cards", "TESTKID1", "com.example.game", g_net.now + 600, "s", body,
+                     sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(e.r.status, 200);
     EXPECT_EQ(g_net.calls, 2u);
@@ -352,8 +524,8 @@ TEST(backend_auth, apple_fetches_keys_and_refetches_unknown_kid) {
     /* Apple rotates: a token with a new kid triggers one refetch, then succeeds. */
     g_net.now += 61;
     at_jwks("ROTATED2", g_net.body, sizeof g_net.body);
-    apple_token("ROTATED2", "RS256", "com.example.game", g_net.now + 600, "s", tok, sizeof tok);
-    apple_body(tok, body, sizeof body);
+    apple_fresh_body(&e, "cards", "ROTATED2", "com.example.game", g_net.now + 600, "s", body,
+                     sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/cards/auth/apple", NULL, body, &e.r));
     EXPECT_EQ(e.r.status, 200);
     EXPECT_EQ(g_net.calls, 3u);
@@ -546,11 +718,11 @@ TEST(backend_auth, device_linked_to_apple_keeps_account_everywhere) {
     const i64 acc = at_int(e.r.body, "account_id");
 
     /* Link Apple to the device account (account scope; cards' Apple config applies). */
-    char tok[2048], body[2400];
-    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.link", tok, sizeof tok);
-    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    char body[2800];
+    apple_link_body(&e, "cards", "apple.link", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
     EXPECT_EQ(e.r.status, 201);
+    apple_link_body(&e, "cards", "apple.link", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
     EXPECT_EQ(e.r.status, 200); /* already linked */
 
@@ -573,6 +745,7 @@ TEST(backend_auth, device_linked_to_apple_keeps_account_everywhere) {
     device_make(&other, 12);
     char access2[512];
     ASSERT_EQ(device_sign_in(&e, "cards", &other, access2, NULL), 200);
+    apple_link_body(&e, "cards", "apple.link", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access2, body, &e.r));
     EXPECT_EQ(e.r.status, 409);
     EXPECT_STREQ(code_of(&e.r, buf), "credential_in_use");
@@ -594,9 +767,8 @@ TEST(backend_auth, unlink_keeps_the_last_credential) {
     EXPECT_EQ(e.r.status, 409);
     EXPECT_STREQ(code_of(&e.r, buf), "last_credential");
 
-    char tok[2048], body[2400];
-    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.u", tok, sizeof tok);
-    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    char body[2800];
+    apple_link_body(&e, "cards", "apple.u", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", access, body, &e.r));
     ASSERT_EQ(e.r.status, 201);
     ASSERT_TRUE(at_request(e.srv, "DELETE", path, access, NULL, &e.r));
@@ -695,16 +867,14 @@ TEST(backend_auth, refused_link_changes_nothing_and_every_change_is_audited) {
     const i64 logs = db_count(&e, "SELECT COUNT(*) FROM audit_log", 0);
 
     /* DBE-R42.AC2: the Apple credential of account 1, linked from account 2 without "merge". */
-    char tok[2048], body[2400];
-    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.owner", tok, sizeof tok);
-    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    char body[2800];
+    apple_link_body(&e, "racer", "apple.owner", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
     EXPECT_EQ(e.r.status, 409);
     EXPECT_STREQ(code_of(&e.r, buf), "credential_in_use");
     EXPECT_TRUE(strstr(e.r.body, "\"merge_possible\":true") != NULL);
     EXPECT_TRUE(strstr(e.r.body, "\"conflicts\":[]") != NULL); /* cards vs racer */
-    snprintf(body, sizeof body,
-             "{\"provider\":\"apple\",\"identity_token\":\"%s\",\"merge\":false}", tok);
+    apple_link_body(&e, "racer", "apple.owner", ",\"merge\":false", body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
     EXPECT_EQ(e.r.status, 409);
     EXPECT_EQ(db_count(&e, "SELECT COUNT(*) FROM account_credential WHERE account_id = ?1", acc1),
@@ -721,8 +891,7 @@ TEST(backend_auth, refused_link_changes_nothing_and_every_change_is_audited) {
     EXPECT_EQ(at_int(e.r.body, "account_id"), acc1);
 
     /* DBE-R42.AC4: a link and an unlink each write an auth record and an audit-log record. */
-    apple_token("TESTKID1", "RS256", "com.example.game", T0 + 600, "apple.two", tok, sizeof tok);
-    snprintf(body, sizeof body, "{\"provider\":\"apple\",\"identity_token\":\"%s\"}", tok);
+    apple_link_body(&e, "racer", "apple.two", NULL, body, sizeof body);
     ASSERT_TRUE(at_request(e.srv, "POST", "/v1/account/credentials", a2, body, &e.r));
     ASSERT_EQ(e.r.status, 201);
     snprintf(path, sizeof path, "/v1/account/credentials/%lld", (long long)at_int(e.r.body, "id"));

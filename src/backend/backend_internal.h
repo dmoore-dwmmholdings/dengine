@@ -330,6 +330,7 @@ typedef struct de__apple_check {
 typedef struct de__apple_claims {
     de_str sub;
     i64 exp;
+    de_str nonce; /* the nonce claim, {NULL,0} when absent */
     bool unknown_kid; /* the signature's key id is not in `keys` (refetch the JWKS) */
 } de__apple_claims;
 
