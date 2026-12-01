@@ -1,6 +1,9 @@
 /*
  * mg_import.c: the `material_graph` importer (mg_import.h; DENG-770).
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS /* getenv, fopen */
 #endif

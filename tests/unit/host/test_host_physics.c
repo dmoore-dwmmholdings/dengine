@@ -6,6 +6,9 @@
  *
  * Every engine is headless. The de_host_run cases mount data/ as game:/ (as test_engine.c).
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* setenv, unsetenv under -std=c11 */
+#endif
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS
 #endif

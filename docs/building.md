@@ -254,8 +254,16 @@ cmake -S . -B build/linux-sysroot-dev -G Ninja \
 cmake --build build/linux-sysroot-dev
 ```
 
-The output is a Linux program. Run the tests on Linux or in CI. Not every module builds under
-`-std=c11` with glibc yet (some files need `_GNU_SOURCE` or `_POSIX_C_SOURCE`); build the targets you need.
+The output is a Linux program. Run the tests on Linux or in CI. The whole tree builds under
+`-std=c11` with glibc (DENG-1135). `-std=c11` hides POSIX names such as `strnlen`, `sigaction`,
+`mkdtemp`, `setenv`, `O_CLOEXEC` and `mode_t`. A file that uses one defines the feature-test
+macro before its first `#include`:
+
+```c
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
+```
 
 ### iOS and iPadOS
 

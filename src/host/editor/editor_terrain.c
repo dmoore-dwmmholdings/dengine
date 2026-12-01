@@ -22,6 +22,9 @@
  * Debug and Dev builds only (tinyexr); terrain.info lists the formats the build has. Paths are
  * file system paths, as the IDE sends them.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS /* fopen, snprintf */
 #endif

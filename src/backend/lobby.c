@@ -15,6 +15,9 @@
  * token for the caller's account and the tenant (de_backend_tenant_token_user) and the session
  * host's public address. Tokens are made per response and never stored or logged; the key is
  * copied at create and wiped at destroy. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #include "play_common.h"
 
 #include <monocypher.h>

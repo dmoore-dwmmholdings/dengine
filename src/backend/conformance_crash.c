@@ -17,6 +17,9 @@
  *     the plug-in to the same state.
  * POSIX only (fork); elsewhere the check is skipped.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* mkdtemp under -std=c11 */
+#endif
 #include "backend_internal.h"
 
 #include <dengine/de_memory.h>

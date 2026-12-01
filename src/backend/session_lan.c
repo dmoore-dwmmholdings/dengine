@@ -11,6 +11,9 @@
  * host shows, seals the reply (the header has the protocol and the threat model).
  *
  * The advert and request codecs work without the net module; the host and the join need it. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #include <dengine/de_memory.h>
 #include <dengine/de_session_lan.h>
 

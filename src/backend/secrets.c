@@ -8,6 +8,9 @@
  * every host. de_backend_secret_store_read() is the store path: Keychain on macOS, Credential
  * Manager on Windows and libsecret on Linux (when built with it). Nothing here ever prompts.
  * Error messages name the path or item and the reason, never the content. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* O_NOFOLLOW, O_CLOEXEC under -std=c11 */
+#endif
 #include "backend/backend_internal.h"
 
 #include <string.h>

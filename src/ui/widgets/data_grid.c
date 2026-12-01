@@ -3,6 +3,9 @@
  * DeUiList, so only the visible rows (plus two) exist; each pooled row owns one cell node per
  * column and reads its text from the app's source only when it is bound to a new row. The grid
  * holds no data and does no sorting. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #include "advanced_internal.h"
 #include "ui/style/stylesheet_internal.h"
 #include <math.h>

@@ -4,6 +4,9 @@
  * runtime reads the same file with de_nav_settings_load and bakes with de_nav_settings_bake.
  * Built into de_nav_build, next to the cook code that reads TOML.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
+#endif
 #include "gameplay/nav/nav_build.h"
 
 #include "core/de_toml_internal.h"

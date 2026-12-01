@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* mode_t under -std=c11 */
+#endif
 #include "de_test.h"
 #if !defined(DE_SHIPPING)
 #include "host/editor/editor_internal.h"

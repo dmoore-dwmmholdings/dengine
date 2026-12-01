@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* setenv under -std=c11 */
+#endif
 #include "de_test.h"
 #if !defined(DE_SHIPPING)
 #include "host/editor/editor_crash.h"
