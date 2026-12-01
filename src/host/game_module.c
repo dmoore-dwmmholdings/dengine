@@ -21,7 +21,8 @@ de_result de__game_api_check(const de_game_api *api) {
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "game API table is NULL");
     if (api->api_version != DE_GAME_API_VERSION)
         return DE_FAIL(DE_ERR_VERSION_MISMATCH,
-                       "game '%s' was built for game API version %u, this engine has version %u",
+                       "game '%s' was built for game API version %u, this engine has version %u: "
+                       "rebuild the game against this engine's headers",
                        api->name != NULL ? api->name : "(unnamed)", (unsigned)api->api_version,
                        (unsigned)DE_GAME_API_VERSION);
     return DE_OK;

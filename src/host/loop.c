@@ -269,6 +269,17 @@ void de__loop_app_event(de__host *h, const de_app_event *ev) {
     if (h->engine->audio != NULL)
         de_audio_app_event(h->engine->audio, ev);
 #endif
+    /* DENG-1127: the game sees every event last, after the host has acted on it (game API v2).
+     * `h->api` follows hot reloads (it points at h->game.table). Systems the game adds here
+     * carry its owner tag, so the next hot reload removes them. */
+    if (h->api != NULL && h->api->on_app_event != NULL) {
+        de_world *w = h->engine->world;
+        if (w != NULL)
+            de__world_set_system_owner(w, DE__HOST_GAME_SYSTEM_OWNER);
+        h->api->on_app_event(h->engine, ev);
+        if (w != NULL)
+            de__world_set_system_owner(w, DE__SYSTEM_OWNER_ENGINE);
+    }
 }
 
 /* DENG-886: the platform calls this from inside the OS callback for the lifecycle events

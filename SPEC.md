@@ -306,7 +306,7 @@ Archetype ECS, similar in design to Bevy and flecs.
 ## 10. Application host and main loop
 
 ### 10.1 Game attachment
-- **Dev builds:** `dengine` host executable loads `game.dll` / `libgame.so` / `libgame.dylib` and calls `de_game_get_api()` to get a `de_game_api` table (`init`, `shutdown`, `register_types`, `register_systems`, `on_reload`, `on_unload`).
+- **Dev builds:** `dengine` host executable loads `game.dll` / `libgame.so` / `libgame.dylib` and calls `de_game_get_api()` to get a `de_game_api` table (`init`, `shutdown`, `register_types`, `register_systems`, `on_reload`, `on_unload`, and the optional `on_app_event`, which gets every app event after the host has handled it; game API version 2, DENG-1127).
 - **Shipping:** the same game code links statically. The host's `main` calls the API directly. No code differences in the game.
 - **Hot reload:** the host watches the game library. On change: finish the frame, call `on_unload`, unregister systems, copy and load the new library, call `register_types` (reflection compares layouts; changed components run migration), `register_systems`, `on_reload`. All game state lives in the ECS world, so no state is lost.
 

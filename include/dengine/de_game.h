@@ -113,7 +113,10 @@ DE_API bool de_engine_quit_requested(const de_engine *e);
 DE_API bool de_engine_editor_session(const de_engine *e);
 
 /* ---------- Game API ---------- */
-#define DE_GAME_API_VERSION 1
+/** Version of the de_game_api layout. The host refuses a game whose `api_version` differs
+ * (DE_ERR_VERSION_MISMATCH), on first load and on hot reload; rebuild the game against these
+ * headers. 2 (DENG-1127): `on_app_event` appended. */
+#define DE_GAME_API_VERSION 2
 
 typedef struct de_game_api {
     u32 api_version; /* DE_GAME_API_VERSION */
@@ -124,6 +127,16 @@ typedef struct de_game_api {
     void (*register_systems)(de_engine *e, de_world *w);           /* every load */
     void (*on_unload)(de_engine *e); /* before a hot reload swaps code */
     void (*on_reload)(de_engine *e); /* after a hot reload */
+    /** Optional (NULL: the game gets no app events from the host). Called once for every app
+     * event (de_app_event, de_platform.h) the host receives from de_platform_pump() or from the
+     * platform's app event callback, after the host's own handling of it (quit request, lifecycle
+     * hooks, input, audio). Includes DE_EV_REDUCE_MOTION, DE_EV_WINDOW_FOCUS,
+     * DE_EV_APP_BACKGROUND and the rest. Main thread, outside any schedule run, only while the
+     * main loop runs (after `init`, before `shutdown`). `ev` and `ev->path` are valid only for
+     * the call. Systems added here carry the game's owner tag, as in `register_systems`.
+     * DE_EV_APP_BACKGROUND / TERMINATING / LOW_MEMORY can arrive from inside the OS callback on
+     * iOS: return quickly. (DENG-1127, game API version 2) */
+    void (*on_app_event)(de_engine *e, const de_app_event *ev);
 } de_game_api;
 
 #if defined(_WIN32)
