@@ -1617,6 +1617,9 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * Moderator routes (moderator or admin role in the tenant; 403 role_required otherwise):
  *   GET   moderation/queue[?status=open|resolved]   entries carry "owner": the reported item's
  *                                       owner account id, null for a deleted owner (DENG-1246)
+ *   GET   moderation/items/{id}         the item in any state (held, private, taken down) as
+ *                                       GET items/{id} answers it; 404 item_not_found in another
+ *                                       tenant or for a bad id (DENG-1247)
  *   POST  moderation/queue/{entry}/approve|reject|dismiss|takedown   {"reason"}
  *   POST  moderation/items/{id}/takedown|restore                     {"reason"}
  *   POST  moderation/items/{id}/unlist  {"reason"}  public -> private, versions kept, open entries
@@ -1627,8 +1630,12 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   POST  moderation/accounts/{account_id}/warn  {"reason"}  200 {"account_id","warning","reason",
  *                                       "at","warnings"}; the player gets a "warning" notice
  *                                       (item null); 409 own_account (DENG-1244)
- *   GET   moderation/audit              actor, action, target, reason and time of every action;
- *                                       "owner" names an item target's owner, else null
+ *   GET   moderation/audit[?item=<id>][&account=<id>][&before=|cursor=&limit=]
+ *                                       actor, action, target, reason and time of every action;
+ *                                       "owner" names an item target's owner, else null. "item":
+ *                                       rows targeting that item. "account": rows where it is the
+ *                                       actor, the account target, or the item target's owner;
+ *                                       both together must match. 400 invalid_filter (DENG-1248)
  * A tenant ban answers 403 account_banned (scope tenant) on that tenant's routes only; the account
  * still works in every other tenant (DBE-R9.AC4, DBE-R45.AC1). It stops at "expires_at" (AC5).
  * "scope":"deployment" answers 403 operator_required: only operators issue deployment bans (AC3).

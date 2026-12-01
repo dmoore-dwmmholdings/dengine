@@ -812,6 +812,136 @@ TEST(backend_content, unlist_needs_moderator_and_keeps_item) {
     env_close(&e);
 }
 
+/* ---------- DENG-1247, DENG-1248: moderator item read, audit filters ---------- */
+
+static u32 count_of(const char *body, const char *needle) {
+    u32 n = 0;
+    for (const char *p = body; (p = strstr(p, needle)) != NULL; p += strlen(needle))
+        ++n;
+    return n;
+}
+
+TEST(backend_content, moderator_reads_held_private_and_taken_down_items) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64];
+    const i64 priv = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, priv, "private"), 200);
+    const i64 held = make_item(&e, k_three, 1);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, held, "public"), 202);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    const i64 down = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, down, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"rule 4\"}", "moderation/items/%lld/takedown",
+                   down, 0),
+              200);
+    /* The ordinary read hides the held and private items from a player. */
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", priv, 0), 404);
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld", held, 0), 404);
+    /* The moderator reads each, with its state. */
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/items/%lld", priv, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "id"), priv);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "private");
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/items/%lld", held, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "pending_review");
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/items/%lld", down, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "taken_down");
+    EXPECT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/items/%lld", 999999, 0), 404);
+    EXPECT_STREQ(code_of(&e.r, code), "item_not_found");
+    EXPECT_EQ(req(&e, "GET", "moderation/items/abc", e.mod, NULL), 404);
+    /* Players, the owner of another item, the item's own owner and anonymous callers are refused.
+     */
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "moderation/items/%lld", priv, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "moderation/items/%lld", priv, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "GET", NULL, NULL, "moderation/items/%lld", priv, 0), 401);
+    /* A moderator of beta only: refused in alpha, and alpha's item id is 404 through beta. */
+    device other;
+    device_make(&other, 46);
+    char alpha_tok[512], beta_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &other, NULL, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "beta", acc, DE_BACKEND_ROLE_MODERATOR), DE_OK);
+    ASSERT_EQ(sign_in(&e, "alpha", &other, alpha_tok, NULL), 200);
+    EXPECT_EQ(reqf(&e, "GET", alpha_tok, NULL, "moderation/items/%lld", priv, 0), 403);
+    ASSERT_EQ(sign_in(&e, "beta", &other, beta_tok, NULL), 200);
+    char path[128];
+    snprintf(path, sizeof path, "/v1/beta/moderation/items/%lld", (long long)priv);
+    ASSERT_TRUE(at_request(e.srv, "GET", path, beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    env_close(&e);
+}
+
+TEST(backend_content, audit_filters_by_item_and_account) {
+    env e;
+    env_open(&e);
+    char code[64];
+    const i64 a = make_item(&e, k_three, 1);
+    const i64 b = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, a, "public"), 200);
+    ASSERT_EQ(publish(&e, b, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/items/%lld/takedown", a, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/items/%lld/unlist", b, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              200);
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 3u);
+    char path[128];
+    /* item: the rows that target the item. */
+    snprintf(path, sizeof path, "moderation/audit?item=%lld", (long long)a);
+    ASSERT_EQ(req(&e, "GET", path, e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 1u);
+    EXPECT_TRUE(strstr(e.r.body, "\"takedown\"") != NULL);
+    /* account: actor, account target, or the owner of an item target. */
+    snprintf(path, sizeof path, "moderation/audit?account=%lld", (long long)e.player_acc);
+    ASSERT_EQ(req(&e, "GET", path, e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 1u);
+    EXPECT_TRUE(strstr(e.r.body, "\"warn\"") != NULL);
+    snprintf(path, sizeof path, "moderation/audit?account=%lld", (long long)e.owner_acc);
+    ASSERT_EQ(req(&e, "GET", path, e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 2u);
+    snprintf(path, sizeof path, "moderation/audit?account=%lld", (long long)e.mod_acc);
+    ASSERT_EQ(req(&e, "GET", path, e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 3u);
+    /* Both filters must match; an unknown id matches nothing. */
+    snprintf(path, sizeof path, "moderation/audit?item=%lld&account=%lld", (long long)a,
+             (long long)e.player_acc);
+    ASSERT_EQ(req(&e, "GET", path, e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 0u);
+    ASSERT_EQ(req(&e, "GET", "moderation/audit?item=999999", e.mod, NULL), 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 0u);
+    /* A bad filter is refused. */
+    EXPECT_EQ(req(&e, "GET", "moderation/audit?item=abc", e.mod, NULL), 400);
+    EXPECT_STREQ(code_of(&e.r, code), "invalid_filter");
+    EXPECT_EQ(req(&e, "GET", "moderation/audit?account=-1", e.mod, NULL), 400);
+    /* Players, the owner and anonymous callers are refused with the filters too. */
+    snprintf(path, sizeof path, "moderation/audit?item=%lld", (long long)a);
+    EXPECT_EQ(req(&e, "GET", path, e.player, NULL), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(req(&e, "GET", path, e.owner, NULL), 403);
+    EXPECT_EQ(req(&e, "GET", path, NULL, NULL), 401);
+    /* A moderator of beta sees none of alpha's rows, and cannot read them in alpha. */
+    device other;
+    device_make(&other, 47);
+    char alpha_tok[512], beta_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &other, NULL, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "beta", acc, DE_BACKEND_ROLE_MODERATOR), DE_OK);
+    ASSERT_EQ(sign_in(&e, "alpha", &other, alpha_tok, NULL), 200);
+    EXPECT_EQ(req(&e, "GET", path, alpha_tok, NULL), 403);
+    ASSERT_EQ(sign_in(&e, "beta", &other, beta_tok, NULL), 200);
+    snprintf(path, sizeof path, "/v1/beta/moderation/audit?item=%lld", (long long)a);
+    ASSERT_TRUE(at_request(e.srv, "GET", path, beta_tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 200);
+    EXPECT_EQ(count_of(e.r.body, "\"action\""), 0u);
+    env_close(&e);
+}
+
 TEST(backend_content, tenant_ban_is_scoped) {
     env e;
     env_open(&e);
