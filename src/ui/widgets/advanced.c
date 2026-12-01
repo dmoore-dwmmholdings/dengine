@@ -120,6 +120,7 @@ static void reflect(de_ui *ui) {
     REG(floating_panel, DeUiFloatingPanel, floating, true);
     RUN(panel_state, de_ui_panel_state);
     RUN(panel_part, de_ui_panel_part);
+    RUN(overlay_state, de_ui_overlay_state);
     RUN(color_state, de_ui_color_state);
     RUN(color_part, de_ui_color_part);
     RUN(editor, de_ui_editor);

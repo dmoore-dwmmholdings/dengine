@@ -2,6 +2,7 @@
  * saved-rect restore. All driven by synthetic input (headless). */
 #include "nav_test_util.h"
 #include "ui/widgets/advanced_internal.h"
+#include "ui/render/draw_list.h"
 
 #define PANEL_W 200.f
 #define PANEL_H 150.f
@@ -507,6 +508,131 @@ TEST_F(ui_floating_panel, popup_and_modal_stay_above_a_raised_panel, nav_fx) {
         settle(f);
         EXPECT_EQ(top_at(f, c.x, c.y).bits, a.panel.bits);
     }
+}
+
+/* DENG-1229: an overlay root draws and takes the pointer above floating panels. */
+static de_entity make_overlay(nav_fx *f) {
+    de_entity o = ui_node(&f->base, DE_ENTITY_NULL);
+    DeUiNode *n = ui_node_edit(&f->base, o);
+    n->width = (de_ui_len){DE_UI_PX, 60};
+    n->height = (de_ui_len){DE_UI_PX, 60};
+    n->shrink = 0;
+    DeUiAnchor *an = de_entity_add(f->base.world, o, f->base.ui->ids.anchor);
+    an->offset_max = (de_vec2){60, 60}; /* fixed 60x60 box at the top-left corner */
+    de_ui__advanced_tag(f->base.ui, o, DE_UI_WIDGET_PANEL);
+    return o;
+}
+/* Position of the first draw node of `e` in the sorted draw order, or UINT32_MAX. */
+static u32 draw_position(nav_fx *f, de_entity e) {
+    const de_ui_draw_node *nodes = NULL;
+    const de_ui_inherited *inherited = NULL;
+    u32 count = de_ui__draw_order(f->base.ui, &nodes, &inherited);
+    for (u32 i = 0; i < count; ++i)
+        if (f->base.ui->records[nodes[i].index].entity.bits == e.bits)
+            return i;
+    return UINT32_MAX;
+}
+
+TEST_F(ui_floating_panel, overlay_root_is_off_by_default, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity o = make_overlay(f);
+    panel_parts a = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    EXPECT_FALSE(de_ui_overlay_root_get(ui, o));
+    EXPECT_EQ(top_at(f, 50, 50).bits, a.panel.bits);
+    EXPECT_LT(draw_position(f, o), draw_position(f, a.panel));
+    EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+    settle(f);
+    EXPECT_EQ(top_at(f, 50, 50).bits, a.panel.bits);
+}
+
+TEST_F(ui_floating_panel, overlay_root_draws_and_hits_above_panels, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity o = make_overlay(f);
+    panel_parts a = make_panel(f), b = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    place(f, b.panel, 0, 0, 0);
+    EXPECT_TRUE(de_ui_overlay_root_set(ui, o, true));
+    EXPECT_TRUE(de_ui_overlay_root_get(ui, o));
+    settle(f);
+    EXPECT_GT(draw_position(f, o), draw_position(f, a.panel));
+    EXPECT_GT(draw_position(f, o), draw_position(f, b.panel));
+    EXPECT_EQ(top_at(f, 50, 50).bits, o.bits);
+    /* Raising a panel does not lift it above the overlay root. */
+    EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+    settle(f);
+    EXPECT_GT(draw_position(f, o), draw_position(f, a.panel));
+    EXPECT_EQ(top_at(f, 50, 50).bits, o.bits);
+    /* Outside the overlay root the panel is still hit. */
+    EXPECT_EQ(top_at(f, 150, 50).bits, a.panel.bits);
+    /* Off again: the original order returns. */
+    EXPECT_TRUE(de_ui_overlay_root_set(ui, o, false));
+    settle(f);
+    EXPECT_FALSE(de_ui_overlay_root_get(ui, o));
+    EXPECT_LT(draw_position(f, o), draw_position(f, a.panel));
+    EXPECT_EQ(top_at(f, 50, 50).bits, a.panel.bits);
+}
+
+TEST_F(ui_floating_panel, overlay_root_captures_the_press_and_leaves_panels, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity o = make_overlay(f);
+    panel_parts a = make_panel(f), b = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    place(f, b.panel, 0, 0, 0);
+    ASSERT_TRUE(de_ui_overlay_root_set(ui, o, true));
+    settle(f);
+    EXPECT_TRUE(de_ui_floating_panel_raise(ui, a.panel));
+    settle(f);
+    input_test_mouse_move(f->input, 50, 50, 0, 0);
+    nav_frame(f);
+    mouse_button(f, (de_vec2){50, 50}, true);
+    EXPECT_EQ(ui->widgets->pointer.captured.bits, o.bits);
+    /* Capture holds while the pointer leaves the overlay root. */
+    input_test_mouse_move(f->input, 250, 50, 0, 0);
+    nav_frame(f);
+    EXPECT_EQ(ui->widgets->pointer.captured.bits, o.bits);
+    mouse_button(f, (de_vec2){250, 50}, false);
+    settle(f);
+    EXPECT_EQ(ui->widgets->pointer.captured.bits, 0u);
+    /* A press on the overlay root did not raise b above a (where they overlap, a is on top
+     * and the overlay root is above both). */
+    place(f, a.panel, 0.5f, 0, 0);
+    place(f, b.panel, 0.5f, 0, 0);
+    EXPECT_EQ(top_at(f, 350, 50).bits, a.panel.bits);
+    /* A press where there is no overlay root still routes to the panel. */
+    click_at(f, 350, 50);
+    EXPECT_EQ(top_at(f, 350, 50).bits, a.panel.bits);
+}
+
+TEST_F(ui_floating_panel, popup_stays_above_an_overlay_root, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity o = make_overlay(f);
+    panel_parts a = make_panel(f);
+    place(f, a.panel, 0, 0, 0);
+    ASSERT_TRUE(de_ui_overlay_root_set(ui, o, true));
+    de_entity pu = ui_node(&f->base, DE_ENTITY_NULL);
+    DeUiNode *n = ui_node_edit(&f->base, pu);
+    n->width = (de_ui_len){DE_UI_PX, 100};
+    n->height = (de_ui_len){DE_UI_PX, 100};
+    de_ui__advanced_tag(ui, pu, DE_UI_WIDGET_PANEL);
+    DeUiPopup *p = de_entity_add(f->base.world, pu, ui->ids.popup);
+    p->placement = DE_UI_POPUP_OVERLAY;
+    settle(f);
+    de_vec4 r = ui_rect(&f->base, pu);
+    de_vec2 c = {r.x + r.z / 2, r.y + r.w / 2};
+    place(f, a.panel, (c.x - 50) / 600.f, (c.y - 50) / 400.f, 0);
+    EXPECT_GT(draw_position(f, pu), draw_position(f, o));
+    EXPECT_EQ(top_at(f, c.x, c.y).bits, pu.bits);
+}
+
+TEST_F(ui_floating_panel, overlay_root_set_rejects_bad_targets, nav_fx) {
+    de_ui *ui = f->base.ui;
+    panel_parts a = make_panel(f);
+    EXPECT_FALSE(de_ui_overlay_root_set(NULL, a.panel, true));
+    EXPECT_FALSE(de_ui_overlay_root_set(ui, DE_ENTITY_NULL, true));
+    EXPECT_FALSE(de_ui_overlay_root_set(ui, a.title, true)); /* not a root */
+    EXPECT_FALSE(de_ui_overlay_root_get(ui, a.title));
+    EXPECT_FALSE(de_ui_overlay_root_get(NULL, a.panel));
 }
 
 /* DENG-1159: resizable panels. The grip is a 20x20 node at the top-left corner of the body, so

@@ -1095,6 +1095,17 @@ DE_API bool de_ui_floating_panel_set(de_ui *ui, de_entity panel, const de_ui_pan
  * panel again does nothing. Not saved: the order starts again at the creation order on a restart.
  * Main thread. False when `panel` has no DeUiFloatingPanel. */
 DE_API bool de_ui_floating_panel_raise(de_ui *ui, de_entity panel);
+/** Put the root `root` (a DeUiNode with no UI parent) in a layer above every floating panel,
+ * raised or not, for drawing and for the pointer: hit testing, hover, press capture and routing
+ * all follow the draw order, so the overlay root takes the pointer above the panels and a press
+ * on it does not raise one. Popups, menus, modals and tooltips (nodes with DeUiPopup) keep their
+ * layer and stay above the overlay root. Several overlay roots keep their root order among
+ * themselves. Off by default: a root that was never set draws and takes the pointer as before.
+ * `above` false puts the root back (DENG-1229). Main thread. False when `root` is not a live
+ * root node or ui is NULL. */
+DE_API bool de_ui_overlay_root_set(de_ui *ui, de_entity root, bool above);
+/** True when `root` was put above floating panels with de_ui_overlay_root_set(). */
+DE_API bool de_ui_overlay_root_get(const de_ui *ui, de_entity root);
 
 #define DE_UI_COMPLETE_MAX 8
 #define DE_UI_COMPLETE_TEXT 64
