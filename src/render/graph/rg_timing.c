@@ -131,7 +131,7 @@ static bool timers_on(de_rg *g, de__rg_exec *x) {
         x->timers_cvar = de_cvar_register(&(de_cvar_desc){
             .name = "r.rg_gpu_timers",
             .help = "Per-pass GPU timers of the render graph (de_render_stats.pass_gpu_ms). On "
-                    "Metal the frame's last command list waits for a CPU resolve of the times",
+                    "Metal the frame's fence is set by the CPU after it resolved the times",
             .type = DE_CVAR_BOOL,
             .default_number = 1,
         });

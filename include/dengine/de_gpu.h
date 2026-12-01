@@ -614,6 +614,10 @@ DE_API void de_gpu_cmd_timestamp(de_gpu_cmd *c, de_gpu_query_heap h, u32 index);
  * ticks, in order. Outside render passes. `dst` needs DE_USAGE_COPY_DST and must be in
  * DE_ACCESS_COPY_DST; typically a DE_MEM_READBACK buffer read after the list's fence. A query that
  * was never written resolves to an undefined value (UINT64_MAX on Metal).
+ * Metal (DENG-1198): the CPU resolves the samples. Into a CPU-visible `dst` (READBACK, UPLOAD) it
+ * writes them without a GPU wait: they are in place once the submit's fence shows, which the CPU
+ * then signals, but later commands of the list do not see them. A GPU-only `dst` costs a GPU wait
+ * for the CPU, and later commands do see them.
  */
 DE_API void de_gpu_cmd_resolve_queries(de_gpu_cmd *c, de_gpu_query_heap h, u32 first, u32 count,
                                        de_gpu_buffer dst, u64 dst_off);
