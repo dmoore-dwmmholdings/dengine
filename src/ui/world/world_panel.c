@@ -18,7 +18,9 @@ static de_result panel_register(de_ui *ui) {
             DE_FIELD_EX(DeUiWorldPanel, lit, DE_FK_BOOL, DE_FIELD_DEFAULT,
                         {0, 1, NULL, "Use clustered forward lighting", NULL, 0}),
             DE_FIELD_EX(DeUiWorldPanel, depth_test, DE_FK_BOOL, DE_FIELD_DEFAULT,
-                        {0, 1, NULL, "Test opaque depth; false overlays transparents", NULL, 0})};
+                        {0, 1, NULL, "Test opaque depth; false overlays transparents", NULL, 0}),
+            DE_FIELD_EX(DeUiWorldPanel, billboard, DE_FK_U8, DE_FIELD_DEFAULT,
+                        {0, 2, NULL, "0 none, 1 spherical, 2 about the panel's +Y axis", NULL, 0})};
         DE_TRY(de_type_register_ex(registry,
                                    &(de_type_desc){.name = "DeUiWorldPanel",
                                                    .size = sizeof(DeUiWorldPanel),
@@ -26,7 +28,7 @@ static de_result panel_register(de_ui *ui) {
                                                    .version = 1,
                                                    .is_pod = true,
                                                    .fields = fields,
-                                                   .field_count = 4,
+                                                   .field_count = 5,
                                                    .hooks = {.construct = panel_construct}},
                                    &id, NULL));
     }
@@ -166,7 +168,11 @@ static bool world_upload(struct de_ui_world_state *s, const de_ui_draw_list *pac
                                       {m.m[1], m.m[4], m.m[7], m.m[10]},
                                       {m.m[2], m.m[5], m.m[8], m.m[11]}},
                              .panel = {root->panel.size_m.x, root->panel.size_m.y,
-                                       root->panel.pixels_per_meter, root->panel.lit ? 1.f : 0.f}};
+                                       root->panel.pixels_per_meter,
+                                       (root->panel.lit ? 1.f : 0.f) +
+                                           2.f * (root->panel.billboard <= DE_UI_BILLBOARD_AXIS_Y
+                                                      ? root->panel.billboard
+                                                      : 0)}};
     }
     s->uploaded[ring] = info->frame_index;
     return true;

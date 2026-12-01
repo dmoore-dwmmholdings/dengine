@@ -385,6 +385,16 @@ the transform positions its centre. `lit` selects the renderer's existing
 clustered direct/indirect lighting and `depth_test` selects reverse-Z scene
 occlusion. With depth disabled, the panel joins the final overlay group.
 
+`billboard` (DENG-1220, off by default) turns the panel to the camera in the vertex
+stage, so a game no longer rotates each plate on the CPU every frame.
+`DE_UI_BILLBOARD_SPHERICAL` makes the panel parallel to the view plane.
+`DE_UI_BILLBOARD_AXIS_Y` turns it only about its own +Y axis (the up of its
+authored rotation), so it stays upright. Position and scale are kept, and
+sorting still uses the panel centre. Pointer hits, `de_ui_pick_ray` and
+`de_ui_node_world_corners` use the same camera-facing pose from the last
+extracted camera. Without a camera yet, or with the camera on the pivot axis,
+the authored rotation applies. Negative scale is not supported with billboards.
+
 World panels emit direct rounded/image/text quads, using the same MSDF and bitmap
 sampling as screen UI. They participate in the renderer's ordinary transparent
 sort, including interleaving with translucent meshes. Sorting is per root, so

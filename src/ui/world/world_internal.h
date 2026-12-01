@@ -13,6 +13,11 @@ bool de_ui__world_set_unbatched(de_ui *ui, bool unbatched);
 bool de_ui__world_root_extent(de_ui *ui, de_entity root, de_vec4 *rect);
 bool de_ui__world_intersect(const DeUiWorldPanel *panel, const DeGlobalTransform *transform,
                             de_dvec3 origin, de_vec3 direction, de_vec2 *pixel, f32 *distance);
+/* DENG-1220: the pose a billboard panel is drawn in: `transform` with its rotation replaced so the
+ * panel faces `camera` (the shader's rule in ui_world.slang). Position and scale are kept. Gives
+ * *out = *transform for a non-billboard panel, a NULL camera, or a degenerate axis case. */
+void de_ui__world_pose(const DeUiWorldPanel *panel, const DeGlobalTransform *transform,
+                       const de_view_frame_info *camera, DeGlobalTransform *out);
 bool de_ui__world_camera_ray(const de_view_frame_info *camera, de_vec2 physical, de_dvec3 *origin,
                              de_vec3 *direction);
 bool de_ui__world_pointer(de_ui *ui, de_vec2 physical, bool pressed, bool released, bool down);

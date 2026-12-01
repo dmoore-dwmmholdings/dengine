@@ -201,6 +201,146 @@ TEST_F(ui_world, extract_pose_snapshot_survives_next_simulation, ui_fx) {
     EXPECT_FLOAT_EQ(r->snapshots[first].roots[0].transform.position.x, 100000, 0);
     EXPECT_FLOAT_EQ(r->snapshots[r->published].roots[0].transform.position.x, 100002, 0);
 }
+/* DENG-1220: billboard panels. The pose helper is what the pointer and the picks use; the shader
+ * applies the same rule (ui_world.slang, world_basis). */
+static de_view_frame_info billboard_camera(de_vec3 eye) {
+    de_view_frame_info camera = {.render_origin = {0, 0, 0},
+                                 .viewport_px = {0, 0, 800, 400},
+                                 .output_width = 800,
+                                 .output_height = 400};
+    camera.view_matrix = de_m4_look_at(eye, (de_vec3){0}, (de_vec3){0, 1, 0});
+    camera.projection = de_m4_perspective_rz(1, 2, .1f);
+    camera.view_projection = de_m4_mul(&camera.projection, &camera.view_matrix);
+    return camera;
+}
+static void expect_vec3(de_vec3 v, f32 x, f32 y, f32 z) {
+    EXPECT_FLOAT_EQ(v.x, x, .0001f);
+    EXPECT_FLOAT_EQ(v.y, y, .0001f);
+    EXPECT_FLOAT_EQ(v.z, z, .0001f);
+}
+TEST(ui_world, billboard_is_off_by_default_and_keeps_the_pose) {
+    DeUiWorldPanel panel = {.size_m = {2, 1}, .pixels_per_meter = 100};
+    DeGlobalTransform t = de_transform_identity();
+    t.rotation = de_quat_axis_angle((de_vec3){0, 1, 0}, DE_PI * .5f);
+    t.scale = (de_vec3){2, 3, 1};
+    const de_view_frame_info camera = billboard_camera((de_vec3){3, 2, 5});
+    EXPECT_EQ((u32)panel.billboard, (u32)DE_UI_BILLBOARD_NONE);
+    DeGlobalTransform pose;
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    EXPECT_TRUE(memcmp(&pose, &t, sizeof t) == 0);
+    panel.billboard = DE_UI_BILLBOARD_SPHERICAL;
+    de_ui__world_pose(&panel, &t, NULL, &pose); /* no camera yet: authored pose */
+    EXPECT_TRUE(memcmp(&pose, &t, sizeof t) == 0);
+    panel.billboard = 9; /* out of range counts as none */
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    EXPECT_TRUE(memcmp(&pose, &t, sizeof t) == 0);
+}
+TEST(ui_world, spherical_billboard_is_parallel_to_the_view_plane) {
+    DeUiWorldPanel panel = {.size_m = {2, 1},
+                            .pixels_per_meter = 100,
+                            .billboard = DE_UI_BILLBOARD_SPHERICAL};
+    DeGlobalTransform t = de_transform_identity();
+    t.position = (de_dvec3){0, 0, 0};
+    t.rotation = de_quat_axis_angle((de_vec3){0, 1, 0}, DE_PI * .5f); /* edge-on to +Z */
+    t.scale = (de_vec3){2, 3, 1};
+    const de_view_frame_info camera = billboard_camera((de_vec3){3, 2, 5});
+    DeGlobalTransform pose;
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    const f32 *m = camera.view_matrix.m;
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){1, 0, 0}), m[0], m[4], m[8]);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){0, 1, 0}), m[1], m[5], m[9]);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){0, 0, 1}), m[2], m[6], m[10]);
+    expect_vec3(pose.scale, 2, 3, 1);
+    EXPECT_FLOAT_EQ((f32)pose.position.x, 0, 0);
+    /* The ray to the centre runs in the plane of the edge-on authored pose, so only the
+     * billboarded pose is hit, in the middle. */
+    const de_view_frame_info side = billboard_camera((de_vec3){0, 2, 5});
+    de_ui__world_pose(&panel, &t, &side, &pose);
+    de_dvec3 origin;
+    de_vec3 direction;
+    ASSERT_TRUE(de_ui__world_camera_ray(&side, (de_vec2){400, 200}, &origin, &direction));
+    de_vec2 point;
+    f32 distance;
+    EXPECT_FALSE(de_ui__world_intersect(&panel, &t, origin, direction, &point, &distance));
+    ASSERT_TRUE(de_ui__world_intersect(&panel, &pose, origin, direction, &point, &distance));
+    EXPECT_FLOAT_EQ(point.x, 100, .01f);
+    EXPECT_FLOAT_EQ(point.y, 50, .01f);
+}
+TEST(ui_world, axis_y_billboard_turns_about_the_panel_up_axis) {
+    DeUiWorldPanel panel = {.size_m = {2, 1},
+                            .pixels_per_meter = 100,
+                            .billboard = DE_UI_BILLBOARD_AXIS_Y};
+    DeGlobalTransform t = de_transform_identity();
+    DeGlobalTransform pose;
+    /* Identity: panel up stays +Y; the normal turns towards the camera in the XZ plane. */
+    de_view_frame_info camera = billboard_camera((de_vec3){4, 2, 3});
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){0, 1, 0}), 0, 1, 0);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){0, 0, 1}), .8f, 0, .6f);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){1, 0, 0}), .6f, 0, -.8f);
+    /* A tilted panel keeps its own up axis and faces the camera about it. */
+    t.rotation = de_quat_axis_angle((de_vec3){1, 0, 0}, DE_PI * .5f); /* up becomes +Z */
+    const de_vec3 up = de_quat_rotate(t.rotation, (de_vec3){0, 1, 0});
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    expect_vec3(de_quat_rotate(pose.rotation, (de_vec3){0, 1, 0}), up.x, up.y, up.z);
+    const de_vec3 normal = de_quat_rotate(pose.rotation, (de_vec3){0, 0, 1});
+    EXPECT_FLOAT_EQ(de_v3_dot(normal, up), 0, .0001f);
+    EXPECT_TRUE(normal.x * 4 + normal.y * 2 > 0); /* faces the camera's side */
+    /* The camera on the pivot axis has no facing direction: the authored pose stays. */
+    camera = billboard_camera((de_vec3){0, 0, 5});
+    t.rotation = de_quat_axis_angle((de_vec3){1, 0, 0}, -DE_PI * .5f); /* up becomes -Z... */
+    de_ui__world_pose(&panel, &t, &camera, &pose);
+    EXPECT_TRUE(memcmp(&pose, &t, sizeof t) == 0);
+}
+TEST_F(ui_world, billboard_pointer_and_pick_use_the_drawn_pose, ui_fx) {
+    de_entity root = panel_root(f), button = ui_node(f, root);
+    de_entity_add(f->world, root, f->ui->hierarchy.transform);
+    DeTransform *transform = de_entity_get(f->world, root, f->ui->hierarchy.transform);
+    *transform = de_transform_identity();
+    transform->rotation = de_quat_axis_angle((de_vec3){0, 1, 0}, DE_PI * .5f); /* edge-on */
+    de_entity_add(f->world, button, f->ui->widgets->button);
+    ui_node_edit(f, button)->width = (de_ui_len){DE_UI_PERCENT, 100};
+    ui_node_edit(f, button)->height = (de_ui_len){DE_UI_PERCENT, 100};
+    ui_frame(f);
+    ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
+    const de_view_frame_info camera = billboard_camera((de_vec3){0, 0, 5});
+    ASSERT_TRUE(de_ui__world_set_camera(f->ui, &camera));
+    struct de_ui_render *r = f->ui->render;
+    ASSERT_TRUE(r && r->build.root_count > 0);
+    de_ui_pointer_state *pointer = &f->ui->widgets->pointer;
+    const de_vec2 centre = {400, 200};
+    de_ui_panel_pick pick;
+    de_ui_pick_hit hits[4];
+    u32 count = 0;
+    /* Off: the edge-on panel cannot be hit. */
+    EXPECT_FALSE(de_ui__world_pointer(f->ui, centre, true, false, true));
+    EXPECT_EQ(pointer->root.bits, 0ull);
+    ASSERT_EQ(de_ui_pick_ray(f->ui, (de_dvec3){0, 0, 5}, (de_vec3){0, 0, -1}, &pick, hits, 4,
+                             &count),
+              DE_OK);
+    EXPECT_EQ(pick.panel.bits, 0ull);
+    /* On: both the pointer and the editor pick find it in the camera-facing pose. */
+    DeUiWorldPanel *panel =
+        de_entity_get(f->world, root, de_component_find(f->world, "DeUiWorldPanel"));
+    panel->billboard = DE_UI_BILLBOARD_SPHERICAL;
+    ui_frame(f);
+    ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
+    ASSERT_TRUE(de_ui__world_set_camera(f->ui, &camera));
+    EXPECT_TRUE(de_ui__world_pointer(f->ui, centre, true, false, true));
+    EXPECT_EQ(pointer->root.bits, root.bits);
+    ASSERT_EQ(de_ui_pick_ray(f->ui, (de_dvec3){0, 0, 5}, (de_vec3){0, 0, -1}, &pick, hits, 4,
+                             &count),
+              DE_OK);
+    EXPECT_EQ(pick.panel.bits, root.bits);
+    EXPECT_FLOAT_EQ(pick.pixel.x, 100, .01f);
+    EXPECT_FLOAT_EQ(pick.pixel.y, 50, .01f);
+    /* The corner mapping agrees: the corners are in the camera-facing plane (z = 0 here). */
+    de_dvec3 corners[4];
+    ASSERT_EQ(de_ui_node_world_corners(f->ui, button, corners, NULL), DE_OK);
+    for (u32 i = 0; i < 4; ++i)
+        EXPECT_FLOAT_EQ((f32)corners[i].z, 0, .0001f);
+    EXPECT_FLOAT_EQ((f32)(corners[1].x - corners[0].x), 2, .0001f);
+}
 #if DE_HAS_GPU_METAL
 #include "render/world/render_world.h"
 #include <stdlib.h>

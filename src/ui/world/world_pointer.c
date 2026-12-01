@@ -36,6 +36,42 @@ bool de_ui__world_intersect(const DeUiWorldPanel *panel, const DeGlobalTransform
     *distance = t;
     return isfinite(pixel->x) && isfinite(pixel->y);
 }
+void de_ui__world_pose(const DeUiWorldPanel *panel, const DeGlobalTransform *transform,
+                       const de_view_frame_info *camera, DeGlobalTransform *out) {
+    *out = *transform;
+    if (!panel || !camera || panel->billboard == DE_UI_BILLBOARD_NONE ||
+        panel->billboard > DE_UI_BILLBOARD_AXIS_Y)
+        return;
+    const f32 *m = camera->view_matrix.m;
+    /* Rows of the view rotation: camera right, up and back (it looks down -Z). */
+    const de_vec3 right = {m[0], m[4], m[8]}, up = {m[1], m[5], m[9]}, back = {m[2], m[6], m[10]};
+    de_vec3 x, y, z;
+    if (panel->billboard == DE_UI_BILLBOARD_SPHERICAL) {
+        x = right;
+        y = up;
+        z = back;
+    } else {
+        /* The camera position in render space is -R^T t; the pose uses the same f32 vector the
+         * shader gets, and the panel offset is subtracted in f64 first. */
+        const de_dvec3 eye = {camera->render_origin.x - (m[0] * m[12] + m[1] * m[13] + m[2] * m[14]),
+                              camera->render_origin.y - (m[4] * m[12] + m[5] * m[13] + m[6] * m[14]),
+                              camera->render_origin.z - (m[8] * m[12] + m[9] * m[13] + m[10] * m[14])};
+        de_vec3 d = de_dv3_relative(eye, transform->position);
+        y = de_v3_normalize_safe(de_quat_rotate(transform->rotation, (de_vec3){0, 1, 0}),
+                                 (de_vec3){0, 1, 0});
+        const f32 along = de_v3_dot(d, y);
+        d = (de_vec3){d.x - y.x * along, d.y - y.y * along, d.z - y.z * along};
+        const f32 length = de_v3_length(d);
+        if (!isfinite(length) || length < 1e-6f)
+            return;
+        z = (de_vec3){d.x / length, d.y / length, d.z / length};
+        x = de_v3_cross(y, z);
+    }
+    if (!isfinite(x.x + x.y + x.z + y.x + y.y + y.z + z.x + z.y + z.z))
+        return;
+    const de_mat3 basis = {{x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z}};
+    out->rotation = de_quat_from_m3(&basis);
+}
 bool de_ui__world_camera_ray(const de_view_frame_info *camera, de_vec2 physical, de_dvec3 *origin,
                              de_vec3 *direction) {
     de_vec4 viewport = camera->viewport_px;
@@ -98,8 +134,11 @@ bool de_ui__world_pointer(de_ui *ui, de_vec2 physical, bool pressed, bool releas
             de_entity_get_const(ui->world, candidate->entity, ui->hierarchy.global_transform);
         de_vec2 point;
         f32 distance;
+        DeGlobalTransform pose;
+        if (panel && transform)
+            de_ui__world_pose(panel, transform, &camera, &pose);
         if (!panel || !transform ||
-            !de_ui__world_intersect(panel, transform, origin, direction, &point, &distance))
+            !de_ui__world_intersect(panel, &pose, origin, direction, &point, &distance))
             continue;
         if (!world_capture &&
             (point.x < 0 || point.y < 0 || point.x >= panel->size_m.x * panel->pixels_per_meter ||
