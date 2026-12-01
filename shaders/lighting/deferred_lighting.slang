@@ -4,6 +4,8 @@
 //
 //   cs_lighting_standard_direct  the same without the local light loop; both are dispatched over
 //                            the same tiles and one of them returns at once (DENG-1209)
+//   cs_lighting_standard[_direct]_only  the two for the Standard model's tiles only, without the
+//                            other models' paths (DENG-1218)
 //   cs_lighting_clear_split  8 x 8 threads per group: the diffuse and specular targets to 0 (only
 //                            when the frame has them)
 //   cs_lighting_standard     de_lighting_tiles<StandardModel>: one 64-thread group per tile
@@ -156,8 +158,11 @@ void pixel_tangent(inout SurfaceData s, uint id, uint2 p, DeSceneConstants sc, L
 /// in the view, so every cluster's list is empty, or ReSTIR DI, which shades them instead). The
 /// loop's registers held every pixel of the kernel to a lower occupancy even where it ran zero
 /// times; without it the pass is 3.4% faster on the table bench (2.93 to 2.83 ms), same output.
-public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int>(uint3 group, uint t,
-                                                                         LightingParams pc)
+/// DENG-1218: STANDARD 1 is the kernel of the Standard model's tiles only (pc.model is
+/// DE_GPU_MATERIAL_MODEL_STANDARD): the sprite's height path, which no Standard pixel takes, is
+/// compiled out. Same output.
+public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STANDARD : int>(
+    uint3 group, uint t, LightingParams pc)
 {
     uint index = de_vis_group_index(group);
     uint count = de_bytes(pc.args).load(pc.model * 16u + 12u);
@@ -215,7 +220,7 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int>(uint3 gr
         if (pixel_material(p, sc, pc, id, m))
         {
             M.layers_from_material(s, m);
-            if (m.model == DE_GPU_MATERIAL_MODEL_SPRITE && m.extra.w != 0.0) {
+            if (STANDARD == 0 && m.model == DE_GPU_MATERIAL_MODEL_SPRITE && m.extra.w != 0.0) {
                 DeResolvePoint rp = de_resolve_point(id,p,float2(pc.width,pc.height),sc,
                                                     pc.visible,pc.visible_count);
                 if (rp.valid) {
@@ -261,7 +266,7 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int>(uint3 gr
 void cs_lighting_standard(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                           uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 1>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 1, 0>(group, thread.x, pc);
 }
 
 /// DENG-1209: cs_lighting_standard without the local light loop (no local lights, or ReSTIR DI).
@@ -270,7 +275,24 @@ void cs_lighting_standard(uint3 group : SV_GroupID, uint3 thread : SV_GroupThrea
 void cs_lighting_standard_direct(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                  uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 0>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 0, 0>(group, thread.x, pc);
+}
+
+// DENG-1218: the two for the Standard model's tiles (lighting_pass.c deferred_execute).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_only(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                               uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModel, 1, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_only(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                      uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModel, 0, 1>(group, thread.x, pc);
 }
 
 [shader("compute")]

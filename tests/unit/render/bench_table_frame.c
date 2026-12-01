@@ -35,6 +35,9 @@
  * DeUiWorldPanel plates (Playfoil's diegetic HUD plates), timed in interleaved pairs with one
  * render pass per panel and with the batched passes. Off by default; the numbers above are
  * unchanged.
+ * DENG-1218: BENCH_CARD_FINISHES=1 gives the face-up card faces Playfoil's four card finishes
+ * (glossy, matte, holo and metallic, round robin; tf_scene), which widen the material mix the
+ * lighting pass covers. Off by default; the scene, the numbers and the hashes above are unchanged.
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -723,6 +726,12 @@ static de_affine tf_box(de_vec3 p, f32 sx, f32 sy) {
  * Each card is two-sided, as the game's: the hidden side is a flipped quad just below. Every
  * mesh casts shadows; one shadow-casting key light (intensity 3, source radius 0.035) and
  * the studio environment (tf_env). The camera looks down at the table from a seat. */
+/* DENG-1218: BENCH_CARD_FINISHES=1 (tf_scene). */
+static bool tf_card_finishes(void) {
+    const char *on = getenv("BENCH_CARD_FINISHES");
+    return on != NULL && strcmp(on, "1") == 0;
+}
+
 static void tf_scene(tfx *f) {
     world_init(&f->scene, 2u * TF_CARDS + 3u);
     f->scene_live = true;
@@ -759,6 +768,31 @@ static void tf_scene(tfx *f) {
         m->clearcoat_roughness = 0.25f;
         g_mat[face[i] - 1].textures[DE_COOKED_TEX_BASE_COLOR].id = TF_TEX_FACE0 + i;
     }
+    /* DENG-1218: BENCH_CARD_FINISHES=1: the three face materials become the glossy, matte and
+     * holo finishes and a fourth (after the back, so the default ids stay) the metallic one;
+     * the face-up faces take them round robin. The Playfoil finish presets as Standard
+     * parameters: glossy a hard clear coat, matte rough with no coat, holo an iridescent film
+     * under a coat, metallic a brushed (anisotropic) metal under a coat. Each keeps a face
+     * texture. The game's exact preset values are not modelled. */
+    const bool finishes = tf_card_finishes();
+    if (finishes) {
+        m = &g_mat[face[0] - 1].standard; /* glossy */
+        m->roughness = 0.15f;
+        m->clearcoat = 1.0f;
+        m->clearcoat_roughness = 0.04f;
+        m = &g_mat[face[1] - 1].standard; /* matte */
+        m->roughness = 0.85f;
+        m->clearcoat = 0.0f;
+        m->clearcoat_roughness = 0.0f;
+        m = &g_mat[face[2] - 1].standard; /* holo */
+        m->roughness = 0.25f;
+        m->clearcoat = 0.6f;
+        m->clearcoat_roughness = 0.05f;
+        m->iridescence = 1.0f;
+        m->iridescence_ior = 1.8f;
+        m->iridescence_thickness_min = 250.0f;
+        m->iridescence_thickness_max = 600.0f;
+    }
     const u32 back = material_add(1.0f, 0.5f, 0.0f, 0.5f);
     {
         de_render_material *rm = &g_mat[back - 1];
@@ -785,6 +819,17 @@ static void tf_scene(tfx *f) {
         rm->model = de_material_model_id(lm);
         rm->model_hash = de_cooked_material_model_hash(DE__LAYERED_MODEL_NAME);
     }
+    u32 finish[4] = {face[0], face[1], face[2], 0u};
+    if (finishes) {
+        finish[3] = material_add(1.0f, 0.3f, 1.0f, 0.5f); /* metallic */
+        m = &g_mat[finish[3] - 1].standard;
+        m->base_color = (de_vec4){0.95f, 0.93f, 0.88f, 1.0f};
+        m->clearcoat = 0.5f;
+        m->clearcoat_roughness = 0.05f;
+        m->anisotropy = 0.6f;
+        m->anisotropy_rotation = 0.0f;
+        g_mat[finish[3] - 1].textures[DE_COOKED_TEX_BASE_COLOR].id = TF_TEX_FACE0;
+    }
     world_set(&f->scene, 0, plane, tf_box((de_vec3){0, 0.4f, -0.75f}, 60.0f, 60.0f), floor_m);
     world_set(&f->scene, 1, plane, tf_box((de_vec3){0, 0.05f, -0.004f}, 2.9f, 1.9f), wood);
     world_set(&f->scene, 2, plane, tf_box((de_vec3){0, 0.05f, 0.0f}, 2.6f, 1.6f), felt);
@@ -807,7 +852,7 @@ static void tf_scene(tfx *f) {
             (de_vec3){1, 1, 1});
         /* Face up: your hand (seat 0) and the community row; the rest show their backs. */
         const bool up = seat == 0u || (seat == TF_SEATS && k < 5u);
-        const u32 fm = face[i % 3u];
+        const u32 fm = finishes ? finish[i % 4u] : face[i % 3u];
         world_set(&f->scene, 3u + 2u * i, card, xf, up ? fm : back);
         world_set(&f->scene, 4u + 2u * i, card, under, up ? back : fm);
     }
@@ -1326,6 +1371,9 @@ TEST_F(table_frame, perf_world_panels_metal, tfx) {
 
 TEST_F(table_frame, perf_1280x768_metal, tfx) {
     tf_open(f, DE_GPU_METAL);
+    if (tf_card_finishes())
+        printf("perf note: BENCH_CARD_FINISHES=1: face-up cards glossy, matte, holo and metallic "
+               "(DENG-1218); the hashes below are not the default ones\n");
     g_th.dev = f->dev;
     ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_TRANSPARENT, -1000000, "bench.hash",
                                       tf_hash_stage, NULL),
