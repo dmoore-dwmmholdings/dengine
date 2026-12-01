@@ -60,6 +60,7 @@ typedef struct tenant {
     bool suspended; /* answers 503 tenant_suspended (DBE-R11) */
     bool removed;   /* kept until destroy: a request in flight may still point at it */
     u32 order;      /* 1-based place in the order tenants were added; never reused */
+    de_backend_json_caps json; /* as given; clamped per request (DENG-1149) */
 } tenant;
 
 typedef enum conn_state { CS_READ_HEAD, CS_READ_BODY, CS_WRITE, CS_DRAIN, CS_DEAD } conn_state;
@@ -317,6 +318,7 @@ de_result de_backend_server_create(const de_backend_server_desc *desc, de_backen
     L.max_json_string_bytes = limit_or(L.max_json_string_bytes, DE_BACKEND_JSON_STRING_DEFAULT);
     L.max_json_array_len = limit_or(L.max_json_array_len, DE_BACKEND_JSON_ARRAY_DEFAULT);
     L.max_json_members = limit_or(L.max_json_members, DE_BACKEND_JSON_MEMBERS_DEFAULT);
+    L.max_json_values = limit_or(L.max_json_values, DE_BACKEND_JSON_VALUES_DEFAULT);
     if (L.max_header_bytes < 64)
         L.max_header_bytes = 64;
     srv->limits = L;
@@ -585,6 +587,7 @@ de_result de_backend_server_add_tenant(de_backend_server *srv, const de_backend_
     memcpy(t->id, desc->id, t->id_len + 1);
     t->max_body_bytes = desc->max_body_bytes;
     t->user = desc->user;
+    t->json = desc->json;
     t->order = srv->tenant_count + 1;
     srv->tenants[srv->tenant_count++] = t;
     return DE_OK;
@@ -600,6 +603,7 @@ de_result de_backend_server_update_tenant(de_backend_server *srv,
                        desc->id);
     t->max_body_bytes = desc->max_body_bytes;
     t->user = desc->user;
+    t->json = desc->json;
     return DE_OK;
 }
 
@@ -653,6 +657,7 @@ de_result de_backend_server_tenant_info(const de_backend_server *srv, u32 index,
             out->max_body_bytes = t->max_body_bytes;
             out->user = t->user;
             out->order = t->order;
+            out->json = t->json;
             return DE_OK;
         }
     }
@@ -1111,6 +1116,11 @@ static bool is_json_content_type(de_str v) {
     return v.len == n || v.ptr[n] == ';' || v.ptr[n] == ' ' || v.ptr[n] == '\t';
 }
 
+/* The server's limit, lowered by a tenant's non-zero cap; a higher tenant cap is ignored. */
+static u32 lower_cap(u32 server, u32 tenant) {
+    return tenant && tenant < server ? tenant : server;
+}
+
 de_result de_backend_request_json(de_backend_request *req, de_backend_response *resp,
                                   const de_backend_json **out) {
     if (!req || !resp || !out)
@@ -1124,10 +1134,15 @@ de_result de_backend_request_json(de_backend_request *req, de_backend_response *
     de_backend_json_error err = {0, NULL};
     de_backend_json *root = NULL;
     const de_backend_limits *L = &req->srv->limits;
-    const de__json_limits caps = {L->max_json_string_bytes, L->max_json_array_len,
-                                  L->max_json_members, true};
-    const de_result r =
-        de__json_parse_capped(&req->arena, req->body, L->max_json_depth, &caps, &root, &err);
+    /* DBE-R30: a tenant may lower the JSON limits, never raise them (DENG-1149). */
+    const de_backend_json_caps *T = req->tn ? &req->tn->json : NULL;
+    const de__json_limits caps = {
+        lower_cap(L->max_json_string_bytes, T ? T->max_string_bytes : 0),
+        lower_cap(L->max_json_array_len, T ? T->max_array_len : 0),
+        lower_cap(L->max_json_members, T ? T->max_members : 0), true,
+        lower_cap(L->max_json_values, T ? T->max_values : 0)};
+    const u32 depth = lower_cap(L->max_json_depth, T ? T->max_depth : 0);
+    const de_result r = de__json_parse_capped(&req->arena, req->body, depth, &caps, &root, &err);
     if (r != DE_OK) {
         if (r == DE_ERR_OUT_OF_MEMORY)
             de_error_clear();

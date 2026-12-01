@@ -4,14 +4,16 @@
  * Byte 0: bits 0-5 give the depth limit (1..64); bits 6-7 the arena cap (none, 64 KiB, 4 KiB,
  * 256 bytes), so the out-of-memory paths run too. Byte 1 (DENG-1025, DBE-R30) gives the per-value
  * caps: bits 0-1 the string cap (none, 1, 4, 256 bytes), bits 2-3 the array cap and bits 4-5 the
- * member cap (none, 1, 2, 8), bit 6 refuses "\u0000". The rest is the JSON text. Besides "no
+ * member cap (none, 1, 2, 8), bit 6 refuses "\u0000", bit 7 (DENG-1149) caps the values in the
+ * whole document at 8. The rest is the JSON text. Besides "no
  * crash, no sanitizer report", each result is checked; a broken check aborts:
  *   - a parse error has a reason and an offset inside the text, and is DE_ERR_PARSE or (with a
  *     cap) DE_ERR_OUT_OF_MEMORY;
  *   - a parsed document nests at most the depth limit, every string and key is valid UTF-8, every
  *     number is finite, and an object has no duplicate keys;
  *   - no string or key is longer than the string cap, no array or object holds more than its
- *     cap, and with bit 6 no string or key holds a NUL byte;
+ *     cap, with bit 6 no string or key holds a NUL byte, and with bit 7 the document holds at
+ *     most 8 values (the root included);
  *   - writing the document back with the response writer and parsing that text gives the same
  *     document (same types, counts, keys, strings and numbers; "-0" may come back as 0).
  */
@@ -32,6 +34,7 @@ static void check(int ok, const char *what) {
 }
 
 static de__json_limits g_lim;
+static u32 g_values; /* values seen by validate(), the root included */
 
 static void check_str(const char *p, size_t n) {
     check(!g_lim.max_string || n <= g_lim.max_string, "string longer than the cap");
@@ -39,6 +42,8 @@ static void check_str(const char *p, size_t n) {
 }
 
 static void validate(const de_json *v, u32 depth, u32 max_depth) {
+    g_values++;
+    check(!g_lim.max_values || g_values <= g_lim.max_values, "more values than the cap");
     switch (v->type) {
     case DE_BACKEND_JSON_NULL:
     case DE_BACKEND_JSON_FALSE:
@@ -164,6 +169,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     g_lim.max_array = k_cnt[(data[1] >> 2) & 3u];
     g_lim.max_members = k_cnt[(data[1] >> 4) & 3u];
     g_lim.reject_nul = (data[1] & 0x40u) != 0;
+    g_lim.max_values = (data[1] & 0x80u) ? 8u : 0u;
+    g_values = 0;
     const size_t len = size - 2;
     char *text = (char *)malloc(len ? len : 1);
     check(text != NULL, "no memory");

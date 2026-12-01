@@ -274,7 +274,7 @@ static void check_output(de_str out) {
             de_backend_json *root = NULL;
             de_backend_json_error err;
             /* A response may echo request bytes, "\u0000" included: parse it without caps. */
-            static const de__json_limits k_none = {0, 0, 0, false};
+            static const de__json_limits k_none = {0, 0, 0, false, 0};
             check(de__json_parse_capped(&a, (de_str){p + head_len, body_len}, 64, &k_none, &root,
                                         &err) == DE_OK,
                   "a response body is not JSON");

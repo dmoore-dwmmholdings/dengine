@@ -387,16 +387,20 @@ TEST(backend_server, json_bodies) {
     de_backend_server_destroy(srv);
 }
 
-/* Sends `body` to POST /v1/cards/inc and returns the status; `r` holds the response. */
-static int post_json(de_backend_server *srv, const char *body, bt_resp *r) {
+/* Sends `body` to POST /v1/<tenant>/inc and returns the status; `r` holds the response. */
+static int post_json_to(de_backend_server *srv, const char *tn, const char *body, bt_resp *r) {
     char req[512];
     snprintf(req, sizeof req,
-             "POST /v1/cards/inc HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+             "POST /v1/%s/inc HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
              "Content-Length: %u\r\n\r\n%s",
-             (unsigned)strlen(body), body);
+             tn, (unsigned)strlen(body), body);
     if (!bt_roundtrip(srv, req, r))
         return -1;
     return r->status;
+}
+
+static int post_json(de_backend_server *srv, const char *body, bt_resp *r) {
+    return post_json_to(srv, "cards", body, r);
 }
 
 /* DBE-R30 (DENG-1025): the JSON caps of de_backend_limits, each at the boundary and one over,
@@ -432,6 +436,132 @@ TEST(backend_server, json_caps) {
     /* The server keeps working after a refused body. */
     EXPECT_EQ(post_json(srv, "{\"n\":41}", r), 201);
     EXPECT_STREQ(r->body, "{\"n\":42}");
+    free(r);
+    de_backend_server_destroy(srv);
+}
+
+/* Sets the JSON caps of tenant "cards" (every other field as added). */
+static de_result cards_caps(de_backend_server *srv, de_backend_json_caps caps) {
+    de_backend_tenant_desc t = {0};
+    t.id = "cards";
+    t.json = caps;
+    return de_backend_server_update_tenant(srv, &t);
+}
+
+/* DBE-R30 (DENG-1149): the cap on the values in one whole body, at the boundary and one over.
+ * Each container stays under its own cap, so only the total refuses the body. */
+TEST(backend_server, json_total_values_cap) {
+    de_backend_limits L = {0};
+    L.max_json_values = 6;
+    de_backend_server *srv = make_server(&L, NULL, NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(tenant(srv, "cards", 0), DE_OK);
+    ASSERT_EQ(add(srv, DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "inc", NULL, json_handler, NULL),
+              DE_OK);
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(r != NULL);
+    /* root, n, a, 1, 2, 3 = 6 values. */
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2,3]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2],\"b\":[3]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"code\":\"invalid_json\""));
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_values\""));
+    /* Nested containers count too: root, n, a, [], [], 1 = 6; one more is 7. */
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[],[1]]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[],[1,2]]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_values\""));
+    /* The count is per body: the next request starts again. */
+    EXPECT_EQ(post_json(srv, "{\"n\":41}", r), 201);
+    EXPECT_STREQ(r->body, "{\"n\":42}");
+    free(r);
+    de_backend_server_destroy(srv);
+}
+
+/* DBE-R30 (DENG-1149): a tenant's caps lower the server's JSON limits for that tenant only. */
+TEST(backend_server, json_tenant_caps_lower) {
+    de_backend_limits L = {0};
+    L.max_json_values = 6;
+    L.max_json_string_bytes = 4;
+    L.max_json_array_len = 3;
+    L.max_json_members = 3;
+    de_backend_server *srv = make_server(&L, NULL, NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(tenant(srv, "cards", 0), DE_OK);
+    ASSERT_EQ(tenant(srv, "racer", 0), DE_OK);
+    ASSERT_EQ(add(srv, DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "inc", NULL, json_handler, NULL),
+              DE_OK);
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(r != NULL);
+
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){.max_values = 4}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1]}", r), 201); /* 4 values */
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_values\""));
+    /* Another tenant keeps the server's limits. */
+    EXPECT_EQ(post_json_to(srv, "racer", "{\"n\":1,\"a\":[1,2,3]}", r), 201);
+
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){.max_string_bytes = 2}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"ab\"}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"abc\"}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"string_too_long\""));
+    EXPECT_EQ(post_json_to(srv, "racer", "{\"n\":1,\"s\":\"abcd\"}", r), 201);
+
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){.max_array_len = 1}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_elements\""));
+
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){.max_members = 1}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"b\":2}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_members\""));
+
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){.max_depth = 2}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[]]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_deep\""));
+    EXPECT_EQ(post_json_to(srv, "racer", "{\"n\":1,\"a\":[[]]}", r), 201);
+
+    /* The caps are reported as given; zero caps restore the server's limits. */
+    de_backend_tenant_info info;
+    ASSERT_EQ(de_backend_server_tenant_info(srv, 0, &info), DE_OK);
+    EXPECT_STREQ(info.id, "cards");
+    EXPECT_EQ(info.json.max_depth, 2u);
+    ASSERT_EQ(cards_caps(srv, (de_backend_json_caps){0}), DE_OK);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[1,2]]}", r), 201);
+    free(r);
+    de_backend_server_destroy(srv);
+}
+
+/* DBE-R30 (DENG-1149): a tenant cap above the server's limit is clamped to it, never raising it. */
+TEST(backend_server, json_tenant_caps_never_raise) {
+    de_backend_limits L = {0};
+    L.max_json_values = 6;
+    L.max_json_string_bytes = 4;
+    L.max_json_array_len = 3;
+    L.max_json_members = 3;
+    L.max_json_depth = 3;
+    de_backend_server *srv = make_server(&L, NULL, NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(tenant(srv, "cards", 0), DE_OK);
+    ASSERT_EQ(add(srv, DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "inc", NULL, json_handler, NULL),
+              DE_OK);
+    const de_backend_json_caps high = {DE_BACKEND_JSON_DEPTH_MAX, 0xffffffffu, 0xffffffffu,
+                                       0xffffffffu, 0xffffffffu};
+    ASSERT_EQ(cards_caps(srv, high), DE_OK);
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(r != NULL);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2,3]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2],\"b\":[3]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_values\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"abcde\"}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"string_too_long\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2,3,4]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_elements\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"b\":2,\"c\":3,\"d\":4}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_members\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[]]}", r), 201); /* depth 3 */
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[[[]]]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_deep\""));
     free(r);
     de_backend_server_destroy(srv);
 }

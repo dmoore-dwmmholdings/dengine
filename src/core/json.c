@@ -103,6 +103,7 @@ typedef struct jparser {
     const char *reason; /* first failure */
     bool oom;
     de__json_limits lim; /* zero fields = no cap */
+    u32 values;          /* values made so far, the root included (lim.max_values) */
 } jparser;
 
 static bool jfail(jparser *jp, const char *reason) {
@@ -366,6 +367,11 @@ static bool parse_container(jparser *jp, de_json *out, u32 depth, bool object) {
         /* The element cap (DBE-R30) is checked before the node for the next element exists. */
         if (cap && count >= cap)
             return jfail(jp, object ? "too_many_members" : "too_many_elements");
+        /* The whole-document cap (DENG-1149) bounds the nodes nested containers can make: each
+         * per-container cap alone still lets a body hold about body/2 values. */
+        if (jp->lim.max_values && jp->values >= jp->lim.max_values)
+            return jfail(jp, "too_many_values");
+        jp->values++;
         jnode *nd = (jnode *)jalloc(jp, sizeof(jnode), DE_ALIGNOF(jnode));
         if (!nd)
             return jfail(jp, "out_of_memory");
@@ -496,7 +502,7 @@ de_result de__json_parse_limited(de__json_push_fn push, void *user, de_str text,
         err = &local;
     memset(err, 0, sizeof *err);
     jparser jp = {text.ptr ? text.ptr : "", text.len, 0, max_depth, push, user, 0, NULL, false,
-                  {0, 0, 0, false}};
+                  {0, 0, 0, false, 0}, 1};
     if (limits)
         jp.lim = *limits;
     de_json *root = (de_json *)jalloc(&jp, sizeof *root, DE_ALIGNOF(de_json));

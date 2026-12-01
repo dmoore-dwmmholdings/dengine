@@ -29,7 +29,7 @@ static void *barena_push(void *user, size_t size, size_t align) {
 
 const de__json_limits de__backend_json_limits_default = {
     DE_BACKEND_JSON_STRING_DEFAULT, DE_BACKEND_JSON_ARRAY_DEFAULT, DE_BACKEND_JSON_MEMBERS_DEFAULT,
-    true};
+    true, DE_BACKEND_JSON_VALUES_DEFAULT};
 
 de_result de__json_parse(de__barena *arena, de_str text, u32 max_depth, de_backend_json **out,
                          de_backend_json_error *err) {
@@ -80,7 +80,7 @@ de_result de_backend_json_parse(const de_allocator *allocator, de_str text, u32 
     doc->alloc = a;
     de__barena_init(&doc->arena, a, 0, tag);
     /* Trusted text (stored rows, configuration): no per-value caps, "\u0000" allowed. */
-    static const de__json_limits k_none = {0, 0, 0, false};
+    static const de__json_limits k_none = {0, 0, 0, false, 0};
     const de_result r =
         de__json_parse_capped(&doc->arena, text, max_depth, &k_none, &doc->root, err);
     if (r != DE_OK) {
