@@ -1,0 +1,27 @@
+# systemd unit example for de-session-host (DENG-1107). Not installed by the build.
+# Copy it to /etc/systemd/system/de-session-host.service and follow README.md.
+[Unit]
+Description=de-session-host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=de_session_host
+Group=de_session_host
+ExecStart=/opt/de_session_host/releases/1.0.0/de-session-host run --config /etc/de_session_host/session-host.toml
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=0
+TimeoutStopSec=15
+# The service writes logs to stderr and stdout. journald keeps them.
+StandardOutput=journal
+StandardError=journal
+# Hardening. The service needs its data folder and the network only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/de_session_host
+
+[Install]
+WantedBy=multi-user.target
