@@ -32,6 +32,7 @@ typedef struct de_ui_record {
     de_vec2 measured_assigned;
     u32 measured_axes;
     u32 font_generation, component_mask, measure_mask;
+    u32 image_width, image_height; /**< last texture size seen for a DeUiImage (DENG-1145) */
     f32 border_width;
     u64 locale_generation;
     bool dirty, measure_dirty, alive;
