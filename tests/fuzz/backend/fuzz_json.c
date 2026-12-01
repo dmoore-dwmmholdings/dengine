@@ -2,12 +2,16 @@
  * fuzz_json: the backend JSON parser and writer (DENG-941, DBE-R34) on untrusted bytes.
  *
  * Byte 0: bits 0-5 give the depth limit (1..64); bits 6-7 the arena cap (none, 64 KiB, 4 KiB,
- * 256 bytes), so the out-of-memory paths run too. The rest is the JSON text. Besides "no crash, no
- * sanitizer report", each result is checked; a broken check aborts:
+ * 256 bytes), so the out-of-memory paths run too. Byte 1 (DENG-1025, DBE-R30) gives the per-value
+ * caps: bits 0-1 the string cap (none, 1, 4, 256 bytes), bits 2-3 the array cap and bits 4-5 the
+ * member cap (none, 1, 2, 8), bit 6 refuses "\u0000". The rest is the JSON text. Besides "no
+ * crash, no sanitizer report", each result is checked; a broken check aborts:
  *   - a parse error has a reason and an offset inside the text, and is DE_ERR_PARSE or (with a
  *     cap) DE_ERR_OUT_OF_MEMORY;
  *   - a parsed document nests at most the depth limit, every string and key is valid UTF-8, every
  *     number is finite, and an object has no duplicate keys;
+ *   - no string or key is longer than the string cap, no array or object holds more than its
+ *     cap, and with bit 6 no string or key holds a NUL byte;
  *   - writing the document back with the response writer and parsing that text gives the same
  *     document (same types, counts, keys, strings and numbers; "-0" may come back as 0).
  */
@@ -27,6 +31,13 @@ static void check(int ok, const char *what) {
     abort();
 }
 
+static de__json_limits g_lim;
+
+static void check_str(const char *p, size_t n) {
+    check(!g_lim.max_string || n <= g_lim.max_string, "string longer than the cap");
+    check(!g_lim.reject_nul || n == 0 || memchr(p, 0, n) == NULL, "NUL in a string");
+}
+
 static void validate(const de_json *v, u32 depth, u32 max_depth) {
     switch (v->type) {
     case DE_BACKEND_JSON_NULL:
@@ -39,15 +50,21 @@ static void validate(const de_json *v, u32 depth, u32 max_depth) {
     case DE_BACKEND_JSON_STRING:
         check(v->slen == 0 || v->s != NULL, "string without bytes");
         check(de__utf8_valid(v->s ? v->s : "", v->slen), "string not UTF-8");
+        check_str(v->s, v->slen);
         break;
     case DE_BACKEND_JSON_ARRAY:
     case DE_BACKEND_JSON_OBJECT:
         check(depth < max_depth, "nested deeper than the limit");
         check(v->count == 0 || v->items != NULL, "container without items");
+        {
+            const u32 cap = v->type == DE_BACKEND_JSON_OBJECT ? g_lim.max_members : g_lim.max_array;
+            check(!cap || v->count <= cap, "container over its cap");
+        }
         for (u32 i = 0; i < v->count; ++i) {
             if (v->type == DE_BACKEND_JSON_OBJECT) {
                 const de_str k = v->keys[i];
                 check(de__utf8_valid(k.ptr ? k.ptr : "", k.len), "key not UTF-8");
+                check_str(k.ptr, k.len);
                 /* Duplicates are refused; checking all pairs is quadratic, so only small objects.
                  */
                 if (v->count <= 64) {
@@ -135,22 +152,30 @@ static void same(const de_json *a, const de_json *b) {
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    if (size < 1)
+    if (size < 2)
         return 0;
     const u32 max_depth = 1u + (data[0] & 63u);
     static const size_t k_caps[4] = {0, 65536, 4096, 256};
     const size_t cap = k_caps[data[0] >> 6];
-    const size_t len = size - 1;
+    /* 0 is "no cap" in de__json_limits, so the smallest real cap is 1. */
+    static const size_t k_str[4] = {0, 1, 4, 256};
+    static const u32 k_cnt[4] = {0, 1, 2, 8};
+    g_lim.max_string = k_str[data[1] & 3u];
+    g_lim.max_array = k_cnt[(data[1] >> 2) & 3u];
+    g_lim.max_members = k_cnt[(data[1] >> 4) & 3u];
+    g_lim.reject_nul = (data[1] & 0x40u) != 0;
+    const size_t len = size - 2;
     char *text = (char *)malloc(len ? len : 1);
     check(text != NULL, "no memory");
     if (len)
-        memcpy(text, data + 1, len);
+        memcpy(text, data + 2, len);
 
     de__barena arena;
     de__barena_init(&arena, de_heap_allocator(), cap, de__backend_tag());
     de_backend_json *root = NULL;
     de_backend_json_error err = {0, NULL};
-    const de_result r = de__json_parse(&arena, (de_str){text, len}, max_depth, &root, &err);
+    const de_result r =
+        de__json_parse_capped(&arena, (de_str){text, len}, max_depth, &g_lim, &root, &err);
     if (r != DE_OK) {
         if (r == DE_ERR_OUT_OF_MEMORY) {
             check(cap != 0, "out of memory without a cap");
@@ -184,7 +209,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     de__barena_init(&arena2, de_heap_allocator(), 0, de__backend_tag());
     de_backend_json *root2 = NULL;
     de_backend_json_error err2 = {0, NULL};
-    check(de__json_parse(&arena2, (de_str){copy, copy_len}, max_depth, &root2, &err2) == DE_OK,
+    check(de__json_parse_capped(&arena2, (de_str){copy, copy_len}, max_depth, &g_lim, &root2,
+                                &err2) == DE_OK,
           "the writer's text does not parse");
     same(de__bjson(root), de__bjson(root2));
 

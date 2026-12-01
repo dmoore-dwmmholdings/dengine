@@ -42,6 +42,11 @@ typedef struct de_backend_json_doc de_backend_json_doc;
 /** Default and hard maximum nesting depth of a parsed document (DBE §8: depth 32). */
 #define DE_BACKEND_JSON_DEPTH_DEFAULT 32u
 #define DE_BACKEND_JSON_DEPTH_MAX     256u
+/** Default caps on one value of a request body (DBE-R30, DENG-1025); see de_backend_limits.
+ * Strings: 8 MiB of decoded bytes, enough for the largest save (4 MiB) as base64url. */
+#define DE_BACKEND_JSON_STRING_DEFAULT  8388608u
+#define DE_BACKEND_JSON_ARRAY_DEFAULT   65536u
+#define DE_BACKEND_JSON_MEMBERS_DEFAULT 8192u
 
 /** Where and why a parse failed. `reason` is a static string such as "invalid_escape". */
 typedef struct de_backend_json_error {
@@ -54,6 +59,8 @@ typedef struct de_backend_json_error {
  * NaN or Infinity, no duplicate object keys, no lone surrogates, valid UTF-8 only, and nothing but
  * whitespace after the value. `max_depth` 0 means DE_BACKEND_JSON_DEPTH_DEFAULT; larger than
  * DE_BACKEND_JSON_DEPTH_MAX is DE_ERR_INVALID_ARGUMENT. `allocator` NULL = de_heap_allocator().
+ * This call has no per-value caps and accepts "\u0000": it is for trusted text (stored rows,
+ * configuration). Request bodies go through de_backend_request_json, which applies the caps.
  *
  * @return DE_OK, DE_ERR_PARSE (with `err` filled when not NULL), DE_ERR_INVALID_ARGUMENT or
  *         DE_ERR_OUT_OF_MEMORY.
@@ -216,6 +223,16 @@ typedef struct de_backend_limits {
     u32 body_timeout_ms;   /**< end of headers to end of body [30000]; over it: 408 */
     u32 idle_timeout_ms;   /**< keep-alive wait and stalled writes [60000]; then closed */
     u32 max_connections;   /**< open connections [256]; more get 503 */
+    /* Caps on one value of a JSON request body (DBE-R30, DENG-1025), checked before the parser
+     * allocates for it. Over a cap, de_backend_request_json answers 400 invalid_json with the
+     * reason in details. A body string or key holding "\u0000" is always refused the same way
+     * (reason "nul_in_string"). */
+    u32 max_json_string_bytes; /**< decoded bytes of one string or key
+                                    [DE_BACKEND_JSON_STRING_DEFAULT]; reason "string_too_long" */
+    u32 max_json_array_len;    /**< elements of one array [DE_BACKEND_JSON_ARRAY_DEFAULT];
+                                    reason "too_many_elements" */
+    u32 max_json_members;      /**< members of one object [DE_BACKEND_JSON_MEMBERS_DEFAULT];
+                                    reason "too_many_members" */
 } de_backend_limits;
 
 /** One structured request log line. Never holds headers, the query string or the body. */

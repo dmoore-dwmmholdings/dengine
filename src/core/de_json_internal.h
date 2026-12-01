@@ -24,12 +24,29 @@ struct de_json {
 /* Returns `size` zeroed bytes aligned to `align`, or NULL when out of memory. */
 typedef void *(*de__json_push_fn)(void *user, size_t size, size_t align);
 
+/* Per-value caps for untrusted input (DENG-1025, DBE-R30). A zero field means no cap. Each cap is
+ * checked before the parser allocates for the value:
+ *   max_string   decoded bytes of one string or key; over it: reason "string_too_long"
+ *   max_array    elements of one array; over it: reason "too_many_elements"
+ *   max_members  members of one object; over it: reason "too_many_members"
+ *   reject_nul   refuse "\u0000" in strings and keys: reason "nul_in_string" */
+typedef struct de__json_limits {
+    size_t max_string;
+    u32 max_array;
+    u32 max_members;
+    bool reject_nul;
+} de__json_limits;
+
 /* Parses `text` (no input-size check: the caller applies it) with every allocation from `push`.
  * `max_depth` must be 1..DE_JSON_DEPTH_MAX. `err` is always filled (cleared on success). On a
  * failed push returns DE_ERR_OUT_OF_MEMORY (error context set) with reason "out_of_memory";
- * otherwise DE_ERR_PARSE without touching the error context. */
+ * otherwise DE_ERR_PARSE without touching the error context. No per-value caps. */
 de_result de__json_parse_with(de__json_push_fn push, void *user, de_str text, u32 max_depth,
                               de_json **out, de_json_error *err);
+/* The same with per-value caps. `limits` NULL = no caps. */
+de_result de__json_parse_limited(de__json_push_fn push, void *user, de_str text, u32 max_depth,
+                                 const de__json_limits *limits, de_json **out,
+                                 de_json_error *err);
 
 /* Appends a JSON string literal (with quotes) for `s`; false when `s` is not valid UTF-8 or
  * growing failed. */

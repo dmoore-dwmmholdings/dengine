@@ -46,9 +46,17 @@ static inline const de_json *de__bjson(const de_backend_json *v) {
 }
 
 /* Parses into `arena`. On DE_ERR_PARSE fills `err`. Never sets the thread error context for a
- * parse error (request input is not an engine error). */
+ * parse error (request input is not an engine error). Untrusted input: applies the default
+ * per-value caps (DE_BACKEND_JSON_*_DEFAULT) and refuses "\u0000" (DENG-1025, DBE-R30). */
 de_result de__json_parse(de__barena *arena, de_str text, u32 max_depth, de_backend_json **out,
                          de_backend_json_error *err);
+/* The same with explicit caps; `limits` NULL = the defaults above. A zero limits struct means
+ * no caps (trusted text). */
+de_result de__json_parse_capped(de__barena *arena, de_str text, u32 max_depth,
+                                const de__json_limits *limits, de_backend_json **out,
+                                de_backend_json_error *err);
+/* The defaults de__json_parse applies. */
+extern const de__json_limits de__backend_json_limits_default;
 
 /* Writer embedded in a response. */
 void de__jw_init(de_backend_jw *jw, const de_allocator *alloc);

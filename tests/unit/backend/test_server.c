@@ -387,6 +387,55 @@ TEST(backend_server, json_bodies) {
     de_backend_server_destroy(srv);
 }
 
+/* Sends `body` to POST /v1/cards/inc and returns the status; `r` holds the response. */
+static int post_json(de_backend_server *srv, const char *body, bt_resp *r) {
+    char req[512];
+    snprintf(req, sizeof req,
+             "POST /v1/cards/inc HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+             "Content-Length: %u\r\n\r\n%s",
+             (unsigned)strlen(body), body);
+    if (!bt_roundtrip(srv, req, r))
+        return -1;
+    return r->status;
+}
+
+/* DBE-R30 (DENG-1025): the JSON caps of de_backend_limits, each at the boundary and one over,
+ * and "\u0000" refused. Over a cap: 400 invalid_json with the reason in details. */
+TEST(backend_server, json_caps) {
+    de_backend_limits L = {0};
+    L.max_json_string_bytes = 4;
+    L.max_json_array_len = 3;
+    L.max_json_members = 2;
+    de_backend_server *srv = make_server(&L, NULL, NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(tenant(srv, "cards", 0), DE_OK);
+    ASSERT_EQ(add(srv, DE_BACKEND_POST, DE_BACKEND_SCOPE_TENANT, "inc", NULL, json_handler, NULL),
+              DE_OK);
+    bt_resp *r = malloc(sizeof *r);
+    ASSERT_TRUE(r != NULL);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"abcd\"}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"abcde\"}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"code\":\"invalid_json\""));
+    EXPECT_TRUE(has(r->body, "\"reason\":\"string_too_long\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"abcde\":0}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"string_too_long\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2,3]}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"a\":[1,2,3,4]}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_elements\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"b\":{}}", r), 201);
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"b\":2,\"c\":3}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"too_many_members\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"s\":\"a\\u0000\"}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"nul_in_string\""));
+    EXPECT_EQ(post_json(srv, "{\"n\":1,\"\\u0000\":0}", r), 400);
+    EXPECT_TRUE(has(r->body, "\"reason\":\"nul_in_string\""));
+    /* The server keeps working after a refused body. */
+    EXPECT_EQ(post_json(srv, "{\"n\":41}", r), 201);
+    EXPECT_STREQ(r->body, "{\"n\":42}");
+    free(r);
+    de_backend_server_destroy(srv);
+}
+
 /* DBE-R1.AC3: a second game with its own routes, added through the public API only. */
 TEST(backend_server, second_tenant_without_source_change) {
     de_backend_server *srv = make_server(NULL, NULL, NULL);
