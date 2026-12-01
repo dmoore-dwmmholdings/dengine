@@ -74,7 +74,9 @@ static u8 *target(const de_ui_style_property *p, DeUiNode *node, DeUiStyle *styl
 }
 static void restore_authored(de_ui_style_cache *cache, DeUiNode *node, DeUiStyle *style,
                              de_text_style *text, u32 mask) {
-    for (u32 pending = cache->applied_mask | mask; pending; pending &= pending - 1u) {
+    /* A pin made after rules applied: the node's current value is the explicit one. */
+    const u32 pinned = cache->pinned_mask;
+    for (u32 pending = cache->applied_mask | mask | pinned; pending; pending &= pending - 1u) {
         const u32 p = de__bitset_ctz64(pending);
         const de_ui_style_property *property = &de_ui__style_properties[p];
         u32 bytes = property_size(property);
@@ -83,7 +85,8 @@ static void restore_authored(de_ui_style_cache *cache, DeUiNode *node, DeUiStyle
                           &cache->authored_text),
            *applied =
                target(property, &cache->applied_node, &cache->applied_style, &cache->applied_text);
-        if (!(cache->applied_mask & (1u << p)) || memcmp(current, applied, bytes))
+        if ((pinned & (1u << p)) || !(cache->applied_mask & (1u << p)) ||
+            memcmp(current, applied, bytes))
             memcpy(base, current, bytes);
         memcpy(current, base, bytes);
     }
@@ -255,15 +258,17 @@ static void resolve(de_ui_style_system *state, de_entity entity) {
         cache->authored_style = style;
         cache->authored_text = text;
     }
-    u32 mask = cascade->mask;
+    const u32 pinned = cache->pinned_mask;
+    const u32 cascade_mask = cascade->mask & ~pinned;
+    u32 mask = cascade_mask;
     /* Bindings can override style fields outside the stylesheet mask. Preserve their
      * authored baseline, including the frame where a binding is removed. */
     if (binding_revision)
-        mask = (1u << de_ui__style_property_count) - 1;
+        mask = ((1u << de_ui__style_property_count) - 1) & ~pinned;
     if (cache->initialized)
         restore_authored(cache, &node, &style, &text, mask);
     cache->applied_mask = mask;
-    for (u32 pending = cascade->mask; pending; pending &= pending - 1u) {
+    for (u32 pending = cascade_mask; pending; pending &= pending - 1u) {
         const u32 p = de__bitset_ctz64(pending);
         apply_value(ui, &de_ui__style_properties[p], &cascade->winning[p], &node, &style, &text);
     }
@@ -334,6 +339,39 @@ bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de
         any = true;
     }
     return any;
+}
+static bool property_index(const char *name, u32 *out) {
+    for (u32 p = 0; name && p < de_ui__style_property_count; ++p)
+        if (!strcmp(de_ui__style_properties[p].name, name)) {
+            *out = p;
+            return true;
+        }
+    return false;
+}
+de_result de_ui_pin_style(de_ui *ui, de_entity e, const char *property, bool pinned) {
+    u32 p;
+    if (!ui || !ui->style || !property_index(property, &p) || !de_entity_alive(ui->world, e))
+        return DE_ERR_INVALID_ARGUMENT;
+    de_ui_style_cache *cache = cached(ui->style, e, pinned);
+    if (!cache)
+        return pinned ? DE_ERR_OUT_OF_MEMORY : DE_OK;
+    const u32 bit = 1u << p;
+    if (!!(cache->pinned_mask & bit) == pinned)
+        return DE_OK;
+    cache->pinned_mask = pinned ? cache->pinned_mask | bit : cache->pinned_mask & ~bit;
+    cache->revision = 0; /* Force a restyle next tick. */
+    return DE_OK;
+}
+de_result de_ui_set_background(de_ui *ui, de_entity e, de_vec4 color) {
+    if (!ui || !ui->style || !de_entity_alive(ui->world, e))
+        return DE_ERR_INVALID_ARGUMENT;
+    DeUiStyle *style = de_entity_get(ui->world, e, ui->ids.style);
+    if (!style)
+        style = de_entity_add(ui->world, e, ui->ids.style);
+    if (!style)
+        return DE_ERR_OUT_OF_MEMORY;
+    style->background = color;
+    return de_ui_pin_style(ui, e, "background", true);
 }
 void de_ui__style_tick(de_system_ctx *ctx) {
     de_ui_style_system *state = ctx->user;

@@ -213,6 +213,82 @@ TEST_F(ui_style_resolve, new_style_component_does_not_relayout_unchanged_next_fr
 #if !defined(_WIN32)
 #include <stdlib.h>
 #include <unistd.h>
+/* DENG-1235: a pinned background beats the widget rule on the first frame, later frames and
+ * every interaction state, while the rule keeps controlling the unpinned fields. */
+#define PIN_RULES                                                                                  \
+    "[style.button]\nbackground='#ff0000'\nradius=4\n"                                          \
+    "[style.\"button:hover\"]\nbackground='#0000ff'\nopacity=0.5\n"                           \
+    "[style.\"button:pressed\"]\nbackground='#00ff00'\nopacity=0.25"
+TEST_F(ui_style_resolve, pinned_background_survives_theme_and_later_frames, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
+    de_entity e = style_button(f, (de_entity){0}, NULL);
+    const de_vec4 own = {0.f, .5f, 0.f, 1.f};
+    ASSERT_EQ(de_ui_set_background(f->ui, e, own), DE_OK);
+    for (u32 i = 0; i < 4; ++i) {
+        style_step(f, 1.f / 60.f);
+        EXPECT_FLOAT_EQ(style_get(f, e).background.x, 0.f, 0);
+        EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+        EXPECT_FLOAT_EQ(style_get(f, e).background.z, 0.f, 0);
+        EXPECT_FLOAT_EQ(style_get(f, e).corner_radius, 4.f, 0); /* unpinned field still themed */
+    }
+    /* A later explicit write is kept, not reverted to the first value or the rule. */
+    const de_vec4 next = {.25f, .25f, .75f, 1.f};
+    ASSERT_EQ(de_ui_set_background(f->ui, e, next), DE_OK);
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.z, .75f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).corner_radius, 4.f, 0);
+}
+TEST_F(ui_style_resolve, pinned_background_before_first_resolve_and_after_theme_applied, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
+    de_entity themed = style_button(f, (de_entity){0}, NULL);
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, themed).background.x, 1.f, 0);
+    /* Pinned after the rule applied, with the value the rule produced overwritten. */
+    ASSERT_EQ(de_ui_set_background(f->ui, themed, (de_vec4){0.f, 1.f, 1.f, 1.f}), DE_OK);
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, themed).background.x, 0.f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, themed).background.y, 1.f, 0);
+    /* Writing the very colour the rule produced still sticks once the rule changes. */
+    ASSERT_EQ(de_ui_pin_style(f->ui, themed, "background", false), DE_OK);
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, themed).background.x, 1.f, 0); /* rule is back */
+    EXPECT_FLOAT_EQ(style_get(f, themed).background.y, 0.f, 0);
+}
+TEST_F(ui_style_resolve, theme_still_applies_when_nothing_is_pinned, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
+    de_entity pinned = style_button(f, (de_entity){0}, NULL);
+    de_entity plain = style_button(f, (de_entity){0}, NULL);
+    ASSERT_EQ(de_ui_set_background(f->ui, pinned, (de_vec4){0.f, .5f, 0.f, 1.f}), DE_OK);
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, plain).background.x, 1.f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, plain).background.z, 0.f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, plain).corner_radius, 4.f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, pinned).background.y, .5f, 0);
+    EXPECT_EQ(de_ui_pin_style(f->ui, plain, "no_such_property", true), DE_ERR_INVALID_ARGUMENT);
+}
+TEST_F(ui_style_resolve, pinned_background_holds_through_hover_and_pressed, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
+    de_entity e = style_button(f, (de_entity){0}, NULL);
+    ASSERT_EQ(de_ui_set_background(f->ui, e, (de_vec4){0.f, .5f, 0.f, 1.f}), DE_OK);
+    DeUiInteractionState *s = de_entity_add(f->world, e, f->ui->ids.state);
+    style_step(f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).opacity, 1.f, 0);
+    s->hovered = true;
+    style_step(f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.z, 0.f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).opacity, .5f, 0); /* state rule still drives unpinned fields */
+    s = de_entity_get(f->world, e, f->ui->ids.state);
+    s->pressed = true;
+    style_step(f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).opacity, .25f, 0);
+    s = de_entity_get(f->world, e, f->ui->ids.state);
+    s->hovered = s->pressed = false;
+    style_step(f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+    EXPECT_FLOAT_EQ(style_get(f, e).opacity, 1.f, 0);
+}
 TEST_F(ui_style_resolve, registered_asset_blob_and_real_hot_reload_keep_old_on_error, ui_fx) {
     char directory[] = "/tmp/deng-ui-style-XXXXXX";
     ASSERT_TRUE(mkdtemp(directory) != NULL);
