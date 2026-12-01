@@ -79,6 +79,15 @@ bool de_ui__world_camera(de_ui *ui, de_view_frame_info *out) {
     *out = r->world->camera;
     return true;
 }
+/* Test hook (DENG-1225): install the camera the next extract would have published. */
+bool de_ui__world_set_camera(de_ui *ui, const de_view_frame_info *camera) {
+    struct de_ui_render *r = ui ? ui->render : NULL;
+    if (!r || !r->world || !camera)
+        return false;
+    r->world->camera = *camera;
+    r->world->camera_valid = true;
+    return true;
+}
 void de_ui__world_extract(struct de_ui_render *r, de_ui_draw_list *packet) {
     de_ui *ui = r->ui;
     de_component panel = de_component_find(ui->world, "DeUiWorldPanel");

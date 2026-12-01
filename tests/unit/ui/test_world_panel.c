@@ -122,6 +122,46 @@ TEST_F(ui_world, analytic_projected_button_center_hits_at_hundred_km, ui_fx) {
         clicked |= event->kind == DE_UI_EV_CLICK && event->target.bits == button.bits;
     EXPECT_TRUE(clicked);
 }
+/* DENG-1225: a screen-root capture (a dragged screen panel) stops the world reroute, even when the
+ * pointer is over a world panel. */
+TEST_F(ui_world, screen_capture_keeps_pointer_events_over_world_panel, ui_fx) {
+    de_entity screen_button = ui_node(f, (de_entity){0});
+    de_entity_add(f->world, screen_button, f->ui->widgets->button);
+    ui_node_edit(f, screen_button)->width = (de_ui_len){DE_UI_PX, 20};
+    ui_node_edit(f, screen_button)->height = (de_ui_len){DE_UI_PX, 20};
+    de_entity root = panel_root(f), button = ui_node(f, root);
+    de_entity_add(f->world, root, f->ui->hierarchy.transform);
+    *(DeTransform *)de_entity_get(f->world, root, f->ui->hierarchy.transform) =
+        de_transform_identity();
+    de_entity_add(f->world, button, f->ui->widgets->button);
+    ui_node_edit(f, button)->width = (de_ui_len){DE_UI_PERCENT, 100};
+    ui_node_edit(f, button)->height = (de_ui_len){DE_UI_PERCENT, 100};
+    ui_frame(f);
+    ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
+    struct de_ui_render *r = f->ui->render;
+    ASSERT_TRUE(r);
+    de_view_frame_info camera = {.render_origin = {0, 0, 0},
+                                 .viewport_px = {0, 0, 800, 400},
+                                 .output_width = 800,
+                                 .output_height = 400};
+    camera.view_matrix = de_m4_look_at((de_vec3){0, 0, 5}, (de_vec3){0}, (de_vec3){0, 1, 0});
+    camera.projection = de_m4_perspective_rz(1, 2, .1f);
+    camera.view_projection = de_m4_mul(&camera.projection, &camera.view_matrix);
+    ASSERT_TRUE(de_ui__world_set_camera(f->ui, &camera));
+    ASSERT_TRUE(r->build.root_count > 0);
+    de_ui_pointer_state *pointer = &f->ui->widgets->pointer;
+    const de_vec2 over_world = {400, 200}; /* the world panel's centre, off the screen root */
+    /* A screen root is captured (a drag in progress): the world panel does not take the event. */
+    pointer->captured = screen_button;
+    pointer->root = (de_entity){0};
+    EXPECT_FALSE(de_ui__world_pointer(f->ui, over_world, false, false, true));
+    EXPECT_EQ(pointer->captured.bits, screen_button.bits);
+    EXPECT_EQ(pointer->root.bits, 0ull);
+    /* Without a capture the same pointer position reaches the world panel. */
+    pointer->captured = (de_entity){0};
+    EXPECT_TRUE(de_ui__world_pointer(f->ui, over_world, true, false, true));
+    EXPECT_EQ(pointer->root.bits, root.bits);
+}
 TEST(ui_world, ray_mapping_rotated_scaled_and_rejection) {
     DeUiWorldPanel panel = {.size_m = {2, 1}, .pixels_per_meter = 100};
     DeGlobalTransform t = de_transform_identity();

@@ -71,6 +71,9 @@ bool de_ui__world_pointer(de_ui *ui, de_vec2 physical, bool pressed, bool releas
         return false;
     de_ui_pointer_state *pointer = &ui->widgets->pointer;
     bool world_capture = pointer->captured.bits && pointer->root.bits;
+    /* DENG-1225: a screen-root capture (a dragged floating panel) keeps its events too. */
+    if (pointer->captured.bits && !pointer->root.bits)
+        return false;
     if (!world_capture &&
         de_ui__hit_test(ui, (de_entity){0}, de_ui__screen_pointer(ui, physical)).bits)
         return false;
