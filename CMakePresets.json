@@ -347,6 +347,33 @@
       ]
     },
     {
+      "name": "os-linux-sysroot-arm64",
+      "hidden": true,
+      "inherits": [
+        "os-linux-sysroot"
+      ],
+      "description": "aarch64 Linux cross build; needs DE_LINUX_SYSROOT to be an arm64 sysroot (tools/sysroot/debian-bookworm-arm64.json).",
+      "cacheVariables": {
+        "DE_LINUX_ARCH": "aarch64"
+      }
+    },
+    {
+      "name": "linux-sysroot-arm64-debug",
+      "displayName": "Linux arm64 cross (clang + lld + sysroot) Debug",
+      "inherits": [
+        "os-linux-sysroot-arm64",
+        "cfg-debug"
+      ]
+    },
+    {
+      "name": "linux-sysroot-arm64-dev",
+      "displayName": "Linux arm64 cross (clang + lld + sysroot) Dev",
+      "inherits": [
+        "os-linux-sysroot-arm64",
+        "cfg-dev"
+      ]
+    },
+    {
       "name": "windows-xwin-debug",
       "displayName": "Windows x64 cross (clang-cl + xwin) Debug",
       "inherits": [
@@ -715,6 +742,20 @@
         "host-not-linux"
       ],
       "configurePreset": "linux-sysroot-dev"
+    },
+    {
+      "name": "linux-sysroot-arm64-debug",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-arm64-debug"
+    },
+    {
+      "name": "linux-sysroot-arm64-dev",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-arm64-dev"
     },
     {
       "name": "windows-xwin-debug",
