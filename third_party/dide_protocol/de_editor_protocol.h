@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-#define DE_EP_PROTOCOL_VERSION "1.29"
-#define DE_EP_SCHEMA_HASH "5541d097dfd5e182"
+#define DE_EP_PROTOCOL_VERSION "1.37"
+#define DE_EP_SCHEMA_HASH "5146aefb905526d7"
 #define DE_EP_MAX_FRAME 67108864u
 #define DE_EP_KIND_REQUEST 1
 #define DE_EP_KIND_RESPONSE 2
@@ -75,6 +75,45 @@ bool de_ep_negotiate(de_ep_str ours, de_ep_str theirs, char out[16]);
 /* Constant-time comparison for the session token. */
 bool de_ep_token_eq(de_ep_str a, de_ep_str b);
 
+typedef enum de_ep_anim_sm_compare {
+    DE_EP_ANIM_SM_COMPARE_GT,
+    DE_EP_ANIM_SM_COMPARE_GE,
+    DE_EP_ANIM_SM_COMPARE_LT,
+    DE_EP_ANIM_SM_COMPARE_LE,
+    DE_EP_ANIM_SM_COMPARE_EQ,
+    DE_EP_ANIM_SM_COMPARE_NE,
+    DE_EP_ANIM_SM_COMPARE_IS_TRUE,
+    DE_EP_ANIM_SM_COMPARE_IS_FALSE,
+    DE_EP_ANIM_SM_COMPARE_TRIGGERED,
+} de_ep_anim_sm_compare;
+const char *de_ep_anim_sm_compare_name(de_ep_anim_sm_compare v);
+bool de_ep_anim_sm_compare_parse(de_ep_str s, de_ep_anim_sm_compare *out);
+
+typedef enum de_ep_anim_sm_interruption {
+    DE_EP_ANIM_SM_INTERRUPTION_NONE,
+    DE_EP_ANIM_SM_INTERRUPTION_SOURCE,
+    DE_EP_ANIM_SM_INTERRUPTION_DESTINATION,
+    DE_EP_ANIM_SM_INTERRUPTION_SOURCE_THEN_DESTINATION,
+    DE_EP_ANIM_SM_INTERRUPTION_DESTINATION_THEN_SOURCE,
+} de_ep_anim_sm_interruption;
+const char *de_ep_anim_sm_interruption_name(de_ep_anim_sm_interruption v);
+bool de_ep_anim_sm_interruption_parse(de_ep_str s, de_ep_anim_sm_interruption *out);
+
+typedef enum de_ep_anim_sm_layer_mode {
+    DE_EP_ANIM_SM_LAYER_MODE_OVERRIDE,
+    DE_EP_ANIM_SM_LAYER_MODE_ADDITIVE,
+} de_ep_anim_sm_layer_mode;
+const char *de_ep_anim_sm_layer_mode_name(de_ep_anim_sm_layer_mode v);
+bool de_ep_anim_sm_layer_mode_parse(de_ep_str s, de_ep_anim_sm_layer_mode *out);
+
+typedef enum de_ep_anim_sm_param_type {
+    DE_EP_ANIM_SM_PARAM_TYPE_FLOAT,
+    DE_EP_ANIM_SM_PARAM_TYPE_BOOL,
+    DE_EP_ANIM_SM_PARAM_TYPE_TRIGGER,
+} de_ep_anim_sm_param_type;
+const char *de_ep_anim_sm_param_type_name(de_ep_anim_sm_param_type v);
+bool de_ep_anim_sm_param_type_parse(de_ep_str s, de_ep_anim_sm_param_type *out);
+
 typedef enum de_ep_asset_event_kind {
     DE_EP_ASSET_EVENT_KIND_LOADED,
     DE_EP_ASSET_EVENT_KIND_FAILED,
@@ -83,6 +122,23 @@ typedef enum de_ep_asset_event_kind {
 } de_ep_asset_event_kind;
 const char *de_ep_asset_event_kind_name(de_ep_asset_event_kind v);
 bool de_ep_asset_event_kind_parse(de_ep_str s, de_ep_asset_event_kind *out);
+
+typedef enum de_ep_ik_chain_kind {
+    DE_EP_IK_CHAIN_KIND_TWO_BONE,
+    DE_EP_IK_CHAIN_KIND_FABRIK,
+    DE_EP_IK_CHAIN_KIND_CCD,
+    DE_EP_IK_CHAIN_KIND_LOOK_AT,
+    DE_EP_IK_CHAIN_KIND_FOOT_PLACEMENT,
+} de_ep_ik_chain_kind;
+const char *de_ep_ik_chain_kind_name(de_ep_ik_chain_kind v);
+bool de_ep_ik_chain_kind_parse(de_ep_str s, de_ep_ik_chain_kind *out);
+
+typedef enum de_ep_ik_handle_kind {
+    DE_EP_IK_HANDLE_KIND_TARGET,
+    DE_EP_IK_HANDLE_KIND_POLE,
+} de_ep_ik_handle_kind;
+const char *de_ep_ik_handle_kind_name(de_ep_ik_handle_kind v);
+bool de_ep_ik_handle_kind_parse(de_ep_str s, de_ep_ik_handle_kind *out);
 
 typedef enum de_ep_input_action_phase {
     DE_EP_INPUT_ACTION_PHASE_IDLE,
@@ -158,6 +214,14 @@ typedef enum de_ep_physics_asset_kind {
 const char *de_ep_physics_asset_kind_name(de_ep_physics_asset_kind v);
 bool de_ep_physics_asset_kind_parse(de_ep_str s, de_ep_physics_asset_kind *out);
 
+typedef enum de_ep_shader_target_status {
+    DE_EP_SHADER_TARGET_STATUS_OK,
+    DE_EP_SHADER_TARGET_STATUS_ERROR,
+    DE_EP_SHADER_TARGET_STATUS_UNSUPPORTED,
+} de_ep_shader_target_status;
+const char *de_ep_shader_target_status_name(de_ep_shader_target_status v);
+bool de_ep_shader_target_status_parse(de_ep_str s, de_ep_shader_target_status *out);
+
 typedef enum de_ep_stream_cell_state {
     DE_EP_STREAM_CELL_STATE_UNLOADED,
     DE_EP_STREAM_CELL_STATE_LOADING,
@@ -210,6 +274,22 @@ typedef enum de_ep_world_mode {
 const char *de_ep_world_mode_name(de_ep_world_mode v);
 bool de_ep_world_mode_parse(de_ep_str s, de_ep_world_mode *out);
 
+typedef struct de_ep_anim_sm_bone_mask de_ep_anim_sm_bone_mask;
+typedef struct de_ep_anim_sm_condition de_ep_anim_sm_condition;
+typedef struct de_ep_anim_sm_debug_open de_ep_anim_sm_debug_open;
+typedef struct de_ep_anim_sm_debug_open_params de_ep_anim_sm_debug_open_params;
+typedef struct de_ep_anim_sm_debug_state de_ep_anim_sm_debug_state;
+typedef struct de_ep_anim_sm_definition de_ep_anim_sm_definition;
+typedef struct de_ep_anim_sm_layer de_ep_anim_sm_layer;
+typedef struct de_ep_anim_sm_layer_state de_ep_anim_sm_layer_state;
+typedef struct de_ep_anim_sm_machine de_ep_anim_sm_machine;
+typedef struct de_ep_anim_sm_param de_ep_anim_sm_param;
+typedef struct de_ep_anim_sm_param_value de_ep_anim_sm_param_value;
+typedef struct de_ep_anim_sm_session_params de_ep_anim_sm_session_params;
+typedef struct de_ep_anim_sm_set_param_params de_ep_anim_sm_set_param_params;
+typedef struct de_ep_anim_sm_state de_ep_anim_sm_state;
+typedef struct de_ep_anim_sm_transition de_ep_anim_sm_transition;
+typedef struct de_ep_anim_sm_transition_state de_ep_anim_sm_transition_state;
 typedef struct de_ep_animation_joint de_ep_animation_joint;
 typedef struct de_ep_animation_joint_frame de_ep_animation_joint_frame;
 typedef struct de_ep_animation_metadata de_ep_animation_metadata;
@@ -231,7 +311,15 @@ typedef struct de_ep_asset_thumbnail_params de_ep_asset_thumbnail_params;
 typedef struct de_ep_asset_type_info de_ep_asset_type_info;
 typedef struct de_ep_asset_type_list de_ep_asset_type_list;
 typedef struct de_ep_asset_type_params de_ep_asset_type_params;
+typedef struct de_ep_blend_preview_clip de_ep_blend_preview_clip;
+typedef struct de_ep_blend_preview_frame de_ep_blend_preview_frame;
+typedef struct de_ep_blend_preview_open de_ep_blend_preview_open;
+typedef struct de_ep_blend_preview_open_params de_ep_blend_preview_open_params;
+typedef struct de_ep_blend_preview_render_params de_ep_blend_preview_render_params;
+typedef struct de_ep_blend_preview_sample de_ep_blend_preview_sample;
+typedef struct de_ep_blend_preview_world_params de_ep_blend_preview_world_params;
 typedef struct de_ep_blob_ref de_ep_blob_ref;
+typedef struct de_ep_bone_map_entry de_ep_bone_map_entry;
 typedef struct de_ep_build_info de_ep_build_info;
 typedef struct de_ep_buoyancy_probes de_ep_buoyancy_probes;
 typedef struct de_ep_c_var de_ep_c_var;
@@ -244,6 +332,16 @@ typedef struct de_ep_capture_changed de_ep_capture_changed;
 typedef struct de_ep_capture_done de_ep_capture_done;
 typedef struct de_ep_capture_params de_ep_capture_params;
 typedef struct de_ep_checksum de_ep_checksum;
+typedef struct de_ep_clip_bone_error de_ep_clip_bone_error;
+typedef struct de_ep_clip_curve de_ep_clip_curve;
+typedef struct de_ep_clip_curves de_ep_clip_curves;
+typedef struct de_ep_clip_errors de_ep_clip_errors;
+typedef struct de_ep_clip_preview_curves_params de_ep_clip_preview_curves_params;
+typedef struct de_ep_clip_preview_frame de_ep_clip_preview_frame;
+typedef struct de_ep_clip_preview_open de_ep_clip_preview_open;
+typedef struct de_ep_clip_preview_open_params de_ep_clip_preview_open_params;
+typedef struct de_ep_clip_preview_render_params de_ep_clip_preview_render_params;
+typedef struct de_ep_clip_preview_world_params de_ep_clip_preview_world_params;
 typedef struct de_ep_completions de_ep_completions;
 typedef struct de_ep_console_complete_params de_ep_console_complete_params;
 typedef struct de_ep_console_exec_params de_ep_console_exec_params;
@@ -288,6 +386,14 @@ typedef struct de_ep_gizmo_tool_params de_ep_gizmo_tool_params;
 typedef struct de_ep_heightmap_export_params de_ep_heightmap_export_params;
 typedef struct de_ep_hello_params de_ep_hello_params;
 typedef struct de_ep_hello_result de_ep_hello_result;
+typedef struct de_ep_ik_chain de_ep_ik_chain;
+typedef struct de_ep_ik_chain_result de_ep_ik_chain_result;
+typedef struct de_ep_ik_handle de_ep_ik_handle;
+typedef struct de_ep_ik_preview_frame de_ep_ik_preview_frame;
+typedef struct de_ep_ik_preview_open de_ep_ik_preview_open;
+typedef struct de_ep_ik_preview_open_params de_ep_ik_preview_open_params;
+typedef struct de_ep_ik_preview_render_params de_ep_ik_preview_render_params;
+typedef struct de_ep_ik_preview_session_params de_ep_ik_preview_session_params;
 typedef struct de_ep_input_action_state de_ep_input_action_state;
 typedef struct de_ep_input_context_state de_ep_input_context_state;
 typedef struct de_ep_input_event de_ep_input_event;
@@ -316,6 +422,12 @@ typedef struct de_ep_material_graph_generated de_ep_material_graph_generated;
 typedef struct de_ep_material_graph_param de_ep_material_graph_param;
 typedef struct de_ep_material_graph_params de_ep_material_graph_params;
 typedef struct de_ep_material_graph_target_result de_ep_material_graph_target_result;
+typedef struct de_ep_material_preview_frame de_ep_material_preview_frame;
+typedef struct de_ep_material_preview_open de_ep_material_preview_open;
+typedef struct de_ep_material_preview_render_params de_ep_material_preview_render_params;
+typedef struct de_ep_material_preview_update de_ep_material_preview_update;
+typedef struct de_ep_material_preview_update_params de_ep_material_preview_update_params;
+typedef struct de_ep_material_preview_world_params de_ep_material_preview_world_params;
 typedef struct de_ep_material_render_params de_ep_material_render_params;
 typedef struct de_ep_model_attribute de_ep_model_attribute;
 typedef struct de_ep_model_info de_ep_model_info;
@@ -355,6 +467,14 @@ typedef struct de_ep_net_sim_params de_ep_net_sim_params;
 typedef struct de_ep_override de_ep_override;
 typedef struct de_ep_override_list de_ep_override_list;
 typedef struct de_ep_override_path_params de_ep_override_path_params;
+typedef struct de_ep_particle_emitter_stats de_ep_particle_emitter_stats;
+typedef struct de_ep_particle_param_value de_ep_particle_param_value;
+typedef struct de_ep_particle_preview_frame de_ep_particle_preview_frame;
+typedef struct de_ep_particle_preview_open de_ep_particle_preview_open;
+typedef struct de_ep_particle_preview_open_params de_ep_particle_preview_open_params;
+typedef struct de_ep_particle_preview_render_params de_ep_particle_preview_render_params;
+typedef struct de_ep_particle_preview_update_params de_ep_particle_preview_update_params;
+typedef struct de_ep_particle_preview_world_params de_ep_particle_preview_world_params;
 typedef struct de_ep_path_result de_ep_path_result;
 typedef struct de_ep_paused_params de_ep_paused_params;
 typedef struct de_ep_peer_checksum de_ep_peer_checksum;
@@ -367,8 +487,13 @@ typedef struct de_ep_physics_load_asset_params de_ep_physics_load_asset_params;
 typedef struct de_ep_pick_params de_ep_pick_params;
 typedef struct de_ep_pick_rect_params de_ep_pick_rect_params;
 typedef struct de_ep_pick_result de_ep_pick_result;
+typedef struct de_ep_prefab_close_params de_ep_prefab_close_params;
 typedef struct de_ep_prefab_error_data de_ep_prefab_error_data;
 typedef struct de_ep_prefab_instantiate_params de_ep_prefab_instantiate_params;
+typedef struct de_ep_prefab_open_params de_ep_prefab_open_params;
+typedef struct de_ep_prefab_save_params de_ep_prefab_save_params;
+typedef struct de_ep_prefab_save_result de_ep_prefab_save_result;
+typedef struct de_ep_prefab_session de_ep_prefab_session;
 typedef struct de_ep_prefab_unpack_params de_ep_prefab_unpack_params;
 typedef struct de_ep_query_params de_ep_query_params;
 typedef struct de_ep_query_result de_ep_query_result;
@@ -391,10 +516,29 @@ typedef struct de_ep_schema de_ep_schema;
 typedef struct de_ep_session_info de_ep_session_info;
 typedef struct de_ep_session_state de_ep_session_state;
 typedef struct de_ep_set_mode_params de_ep_set_mode_params;
+typedef struct de_ep_shader_binding de_ep_shader_binding;
+typedef struct de_ep_shader_inspect_params de_ep_shader_inspect_params;
+typedef struct de_ep_shader_inspection de_ep_shader_inspection;
+typedef struct de_ep_shader_permutation de_ep_shader_permutation;
+typedef struct de_ep_shader_permutations de_ep_shader_permutations;
+typedef struct de_ep_shader_push_constant de_ep_shader_push_constant;
+typedef struct de_ep_shader_stat de_ep_shader_stat;
+typedef struct de_ep_shader_subject_params de_ep_shader_subject_params;
+typedef struct de_ep_shader_target_output de_ep_shader_target_output;
+typedef struct de_ep_skeleton_bone de_ep_skeleton_bone;
+typedef struct de_ep_skeleton_preview_clip de_ep_skeleton_preview_clip;
+typedef struct de_ep_skeleton_preview_clip_params de_ep_skeleton_preview_clip_params;
+typedef struct de_ep_skeleton_preview_frame de_ep_skeleton_preview_frame;
+typedef struct de_ep_skeleton_preview_open de_ep_skeleton_preview_open;
+typedef struct de_ep_skeleton_preview_open_params de_ep_skeleton_preview_open_params;
+typedef struct de_ep_skeleton_preview_render_params de_ep_skeleton_preview_render_params;
+typedef struct de_ep_skeleton_preview_world_params de_ep_skeleton_preview_world_params;
 typedef struct de_ep_snap_diff de_ep_snap_diff;
 typedef struct de_ep_snap_diff_params de_ep_snap_diff_params;
 typedef struct de_ep_snap_params de_ep_snap_params;
 typedef struct de_ep_snap_result de_ep_snap_result;
+typedef struct de_ep_socket_position de_ep_socket_position;
+typedef struct de_ep_socket_preview de_ep_socket_preview;
 typedef struct de_ep_spline_carve de_ep_spline_carve;
 typedef struct de_ep_spline_info de_ep_spline_info;
 typedef struct de_ep_spline_instances de_ep_spline_instances;
@@ -582,6 +726,11 @@ typedef struct de_ep_list_edit_op {
     uint32_t count;
 } de_ep_list_edit_op;
 
+typedef struct de_ep_list_ik_chain {
+    de_ep_ik_chain *items;
+    uint32_t count;
+} de_ep_list_ik_chain;
+
 typedef struct de_ep_list_nav_area {
     de_ep_nav_area *items;
     uint32_t count;
@@ -601,6 +750,11 @@ typedef struct de_ep_list_ui_sheet {
     de_ep_ui_sheet *items;
     uint32_t count;
 } de_ep_list_ui_sheet;
+
+typedef struct de_ep_list_ik_handle {
+    de_ep_ik_handle *items;
+    uint32_t count;
+} de_ep_list_ik_handle;
 
 typedef struct de_ep_list_model_lod {
     de_ep_model_lod *items;
@@ -631,6 +785,11 @@ typedef struct de_ep_list_asset_info {
     de_ep_asset_info *items;
     uint32_t count;
 } de_ep_list_asset_info;
+
+typedef struct de_ep_list_clip_curve {
+    de_ep_clip_curve *items;
+    uint32_t count;
+} de_ep_list_clip_curve;
 
 typedef struct de_ep_list_entity_row {
     de_ep_entity_row *items;
@@ -682,6 +841,11 @@ typedef struct de_ep_list_nav_tile_key {
     uint32_t count;
 } de_ep_list_nav_tile_key;
 
+typedef struct de_ep_list_shader_stat {
+    de_ep_shader_stat *items;
+    uint32_t count;
+} de_ep_list_shader_stat;
+
 typedef struct de_ep_list_stream_cell {
     de_ep_stream_cell *items;
     uint32_t count;
@@ -701,6 +865,21 @@ typedef struct de_ep_list_ui_theme_var {
     de_ep_ui_theme_var *items;
     uint32_t count;
 } de_ep_list_ui_theme_var;
+
+typedef struct de_ep_list_anim_sm_layer {
+    de_ep_anim_sm_layer *items;
+    uint32_t count;
+} de_ep_list_anim_sm_layer;
+
+typedef struct de_ep_list_anim_sm_param {
+    de_ep_anim_sm_param *items;
+    uint32_t count;
+} de_ep_list_anim_sm_param;
+
+typedef struct de_ep_list_anim_sm_state {
+    de_ep_anim_sm_state *items;
+    uint32_t count;
+} de_ep_list_anim_sm_state;
 
 typedef struct de_ep_list_debug_output {
     de_ep_debug_output *items;
@@ -732,6 +911,11 @@ typedef struct de_ep_list_ui_theme_info {
     uint32_t count;
 } de_ep_list_ui_theme_info;
 
+typedef struct de_ep_list_bone_map_entry {
+    de_ep_bone_map_entry *items;
+    uint32_t count;
+} de_ep_list_bone_map_entry;
+
 typedef struct de_ep_list_model_mesh_lod {
     de_ep_model_mesh_lod *items;
     uint32_t count;
@@ -746,6 +930,11 @@ typedef struct de_ep_list_peer_checksum {
     de_ep_peer_checksum *items;
     uint32_t count;
 } de_ep_list_peer_checksum;
+
+typedef struct de_ep_list_skeleton_bone {
+    de_ep_skeleton_bone *items;
+    uint32_t count;
+} de_ep_list_skeleton_bone;
 
 typedef struct de_ep_list_stream_source {
     de_ep_stream_source *items;
@@ -762,20 +951,50 @@ typedef struct de_ep_list_ui_layout_rect {
     uint32_t count;
 } de_ep_list_ui_layout_rect;
 
+typedef struct de_ep_list_anim_sm_machine {
+    de_ep_anim_sm_machine *items;
+    uint32_t count;
+} de_ep_list_anim_sm_machine;
+
 typedef struct de_ep_list_asset_type_info {
     de_ep_asset_type_info *items;
     uint32_t count;
 } de_ep_list_asset_type_info;
+
+typedef struct de_ep_list_clip_bone_error {
+    de_ep_clip_bone_error *items;
+    uint32_t count;
+} de_ep_list_clip_bone_error;
+
+typedef struct de_ep_list_ik_chain_result {
+    de_ep_ik_chain_result *items;
+    uint32_t count;
+} de_ep_list_ik_chain_result;
 
 typedef struct de_ep_list_loc_locale_info {
     de_ep_loc_locale_info *items;
     uint32_t count;
 } de_ep_list_loc_locale_info;
 
+typedef struct de_ep_list_shader_binding {
+    de_ep_shader_binding *items;
+    uint32_t count;
+} de_ep_list_shader_binding;
+
+typedef struct de_ep_list_socket_preview {
+    de_ep_socket_preview *items;
+    uint32_t count;
+} de_ep_list_socket_preview;
+
 typedef struct de_ep_list_stream_cell_key {
     de_ep_stream_cell_key *items;
     uint32_t count;
 } de_ep_list_stream_cell_key;
+
+typedef struct de_ep_list_anim_sm_bone_mask {
+    de_ep_anim_sm_bone_mask *items;
+    uint32_t count;
+} de_ep_list_anim_sm_bone_mask;
 
 typedef struct de_ep_list_animation_joint {
     de_ep_animation_joint *items;
@@ -787,10 +1006,40 @@ typedef struct de_ep_list_model_attribute {
     uint32_t count;
 } de_ep_list_model_attribute;
 
+typedef struct de_ep_list_socket_position {
+    de_ep_socket_position *items;
+    uint32_t count;
+} de_ep_list_socket_position;
+
+typedef struct de_ep_list_anim_sm_condition {
+    de_ep_anim_sm_condition *items;
+    uint32_t count;
+} de_ep_list_anim_sm_condition;
+
 typedef struct de_ep_list_model_submesh_lod {
     de_ep_model_submesh_lod *items;
     uint32_t count;
 } de_ep_list_model_submesh_lod;
+
+typedef struct de_ep_list_anim_sm_layer_state {
+    de_ep_anim_sm_layer_state *items;
+    uint32_t count;
+} de_ep_list_anim_sm_layer_state;
+
+typedef struct de_ep_list_anim_sm_param_value {
+    de_ep_anim_sm_param_value *items;
+    uint32_t count;
+} de_ep_list_anim_sm_param_value;
+
+typedef struct de_ep_list_anim_sm_transition {
+    de_ep_anim_sm_transition *items;
+    uint32_t count;
+} de_ep_list_anim_sm_transition;
+
+typedef struct de_ep_list_blend_preview_clip {
+    de_ep_blend_preview_clip *items;
+    uint32_t count;
+} de_ep_list_blend_preview_clip;
 
 typedef struct de_ep_list_input_action_state {
     de_ep_input_action_state *items;
@@ -822,15 +1071,40 @@ typedef struct de_ep_list_input_gamepad_state {
     uint32_t count;
 } de_ep_list_input_gamepad_state;
 
+typedef struct de_ep_list_shader_permutation {
+    de_ep_shader_permutation *items;
+    uint32_t count;
+} de_ep_list_shader_permutation;
+
 typedef struct de_ep_list_stream_preview_cell {
     de_ep_stream_preview_cell *items;
     uint32_t count;
 } de_ep_list_stream_preview_cell;
 
+typedef struct de_ep_list_blend_preview_sample {
+    de_ep_blend_preview_sample *items;
+    uint32_t count;
+} de_ep_list_blend_preview_sample;
+
 typedef struct de_ep_list_material_graph_param {
     de_ep_material_graph_param *items;
     uint32_t count;
 } de_ep_list_material_graph_param;
+
+typedef struct de_ep_list_particle_param_value {
+    de_ep_particle_param_value *items;
+    uint32_t count;
+} de_ep_list_particle_param_value;
+
+typedef struct de_ep_list_shader_push_constant {
+    de_ep_shader_push_constant *items;
+    uint32_t count;
+} de_ep_list_shader_push_constant;
+
+typedef struct de_ep_list_shader_target_output {
+    de_ep_shader_target_output *items;
+    uint32_t count;
+} de_ep_list_shader_target_output;
 
 typedef struct de_ep_list_animation_joint_frame {
     de_ep_animation_joint_frame *items;
@@ -842,6 +1116,11 @@ typedef struct de_ep_list_ui_text_overflow_entry {
     uint32_t count;
 } de_ep_list_ui_text_overflow_entry;
 
+typedef struct de_ep_list_particle_emitter_stats {
+    de_ep_particle_emitter_stats *items;
+    uint32_t count;
+} de_ep_list_particle_emitter_stats;
+
 typedef struct de_ep_list_material_graph_diagnostic {
     de_ep_material_graph_diagnostic *items;
     uint32_t count;
@@ -851,6 +1130,122 @@ typedef struct de_ep_list_material_graph_target_result {
     de_ep_material_graph_target_result *items;
     uint32_t count;
 } de_ep_list_material_graph_target_result;
+
+struct de_ep_anim_sm_bone_mask {
+    de_ep_str bone;
+    float weight; /* 0..1. */
+    bool children; /* Also applies to the bone's descendants. */
+};
+
+struct de_ep_anim_sm_condition {
+    de_ep_str param;
+    de_ep_anim_sm_compare op;
+    float value; /* Used by gt..ne only. */
+};
+
+struct de_ep_anim_sm_debug_open {
+    uint32_t session; /* Close it with animStateMachine.debugClose. */
+    de_ep_str mode; /* preview (Edit: the engine steps the machine itself) or live (Play: the game drives it). */
+};
+
+struct de_ep_anim_sm_definition {
+    de_ep_list_anim_sm_param params; /* At most 32 (de_anim limit). */
+    de_ep_list_anim_sm_machine machines; /* The root machine (id empty) first. */
+    de_ep_list_anim_sm_layer layers; /* At least one; the first is the base layer. */
+};
+
+struct de_ep_anim_sm_debug_open_params {
+    uint64_t entity; /* The selected entity that runs the machine. */
+    de_ep_str asset; /* The state machine asset path, for logs and the live binding. */
+    de_ep_anim_sm_definition definition;
+};
+
+struct de_ep_anim_sm_debug_state {
+    uint64_t frame; /* Machine update count. */
+    de_ep_str mode; /* preview or live; it follows Play. */
+    de_ep_list_anim_sm_layer_state layers;
+    de_ep_list_anim_sm_param_value params;
+};
+
+struct de_ep_anim_sm_layer {
+    de_ep_str name;
+    de_ep_str machine; /* An AnimSmMachine id. */
+    de_ep_anim_sm_layer_mode mode;
+    float weight; /* 0..1. */
+    bool has_weight_param;
+    de_ep_str weight_param; /* A float parameter that drives the weight. */
+    de_ep_list_anim_sm_bone_mask mask; /* Empty is every bone. */
+};
+
+struct de_ep_anim_sm_transition_state {
+    de_ep_str id;
+    de_ep_str from;
+    de_ep_str to;
+    float progress; /* 0..1 of the blend time. */
+};
+
+struct de_ep_anim_sm_layer_state {
+    de_ep_str layer;
+    de_ep_str state; /* The active leaf state id. */
+    de_ep_list_str path; /* Active state ids from the root machine down to the leaf. */
+    float state_seconds;
+    float normalized_time; /* Loops count up past 1. */
+    float weight; /* The layer weight in effect. */
+    bool has_transition;
+    de_ep_anim_sm_transition_state transition;
+};
+
+struct de_ep_anim_sm_machine {
+    de_ep_str id; /* Empty for the root machine, else the subgraph node path. */
+    de_ep_str entry; /* The default state id. */
+    de_ep_list_anim_sm_state states;
+    de_ep_list_anim_sm_transition transitions;
+};
+
+struct de_ep_anim_sm_param {
+    de_ep_str name;
+    de_ep_anim_sm_param_type type;
+    float default_; /* A bool or trigger is 0 or 1. */
+};
+
+struct de_ep_anim_sm_param_value {
+    de_ep_str name;
+    float value;
+    bool overridden; /* Held by debugSetParam; the game cannot change it. */
+};
+
+struct de_ep_anim_sm_session_params {
+    uint32_t session;
+};
+
+struct de_ep_anim_sm_set_param_params {
+    uint32_t session;
+    de_ep_str name;
+    float value; /* A bool is 0 or 1; a trigger is set by any non-zero value. */
+    bool release; /* Stop overriding and give the parameter back to the game. */
+};
+
+struct de_ep_anim_sm_state {
+    de_ep_str id;
+    de_ep_str name;
+    de_ep_str motion; /* clip, blendSpace, blendTree or machine (a sub-state machine). */
+    de_ep_str asset; /* The motion asset ID, or the sub-machine id for motion = machine. */
+    float speed;
+    bool loop;
+};
+
+struct de_ep_anim_sm_transition {
+    de_ep_str id;
+    de_ep_str from; /* A state id, or empty for the any-state node. */
+    de_ep_str to;
+    de_ep_list_anim_sm_condition conditions; /* All must hold. Triggers used here are consumed when it fires. */
+    float blend_seconds;
+    de_ep_str curve; /* linear, easeIn, easeOut or easeInOut. */
+    bool has_exit_time;
+    float exit_time; /* Normalized source time the transition waits for; absent is none. */
+    de_ep_anim_sm_interruption interruption;
+    int32_t priority; /* Lower is tested first. */
+};
 
 struct de_ep_animation_joint {
     de_ep_str name;
@@ -1001,8 +1396,57 @@ struct de_ep_asset_type_params {
     de_ep_str type;
 };
 
+struct de_ep_blend_preview_clip {
+    de_ep_str clip;
+    float duration_seconds;
+    float sample_rate; /* Frames per second of the cooked clip. */
+};
+
 struct de_ep_blob_ref {
     uint64_t blob_id;
+};
+
+struct de_ep_blend_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    uint64_t frame; /* Increases with each render of this world. */
+};
+
+/* The result of blendPreview.open: a private preview world holding the clips. */
+struct de_ep_blend_preview_open {
+    uint32_t world; /* Preview world handle; close it with blendPreview.close. */
+    de_ep_str skeleton; /* Canonical skeleton ID that every clip shares. */
+    de_ep_list_blend_preview_clip clips; /* One per requested clip, in request order. */
+    de_ep_list_str models; /* Model asset IDs whose skeleton is compatible: the first clip's own model first. */
+};
+
+struct de_ep_blend_preview_open_params {
+    de_ep_list_str clips; /* Canonical anim_clip IDs, 1..64, no repeats. A generated child (`<model>#<name>`) is found through its model. */
+};
+
+struct de_ep_blend_preview_render_params {
+    uint32_t world;
+    bool has_model;
+    de_ep_str model; /* One of the models from open; absent is the first. */
+    de_ep_list_blend_preview_sample samples; /* 1..64 samples with a positive total weight. */
+    float yaw; /* Camera degrees about +Z. */
+    float pitch; /* Camera degrees above the horizon, -89..89. */
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+    bool skeleton; /* Draw the bones over the mesh. */
+};
+
+struct de_ep_blend_preview_sample {
+    uint32_t clip; /* Index into open's clips. */
+    float weight; /* Finite and >= 0; the engine normalizes the sum. */
+    float time_seconds; /* Finite; clamped to the clip duration. */
+};
+
+struct de_ep_blend_preview_world_params {
+    uint32_t world;
+};
+
+struct de_ep_bone_map_entry {
+    de_ep_str source; /* Bone of the clip's skeleton. */
+    de_ep_str target; /* Bone of the previewed skeleton. */
 };
 
 struct de_ep_build_info {
@@ -1087,6 +1531,73 @@ struct de_ep_capture_params {
 struct de_ep_checksum {
     uint64_t frame;
     uint64_t checksum;
+};
+
+struct de_ep_clip_bone_error {
+    uint32_t bone; /* Index into open's bones. */
+    float max_error; /* Largest model-space position error against the source, in metres. */
+    float at_seconds; /* Time of the largest error. */
+};
+
+struct de_ep_clip_curve {
+    de_ep_str channel; /* tx, ty, tz (metres); rx, ry, rz, rw (quaternion); sx, sy, sz. Local to the parent bone. */
+    de_ep_list_f32 source; /* Uncompressed source value per frame. */
+    de_ep_list_f32 cooked; /* Decompressed cooked value per frame. */
+};
+
+struct de_ep_clip_curves {
+    uint32_t bone;
+    de_ep_list_clip_curve channels; /* Animated channels only; a constant channel is left out. */
+};
+
+struct de_ep_clip_errors {
+    float tolerance; /* The import's anim_error, in metres. */
+    de_ep_list_clip_bone_error bones; /* One per bone, largest error first. */
+};
+
+struct de_ep_clip_preview_curves_params {
+    uint32_t world;
+    uint32_t bone; /* Index into open's bones. */
+};
+
+struct de_ep_clip_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    float time_seconds; /* The sampled time after clamping. */
+    uint64_t frame; /* Increases with each render of this world. */
+};
+
+/* The result of clipPreview.open: a private preview world holding the clip, and what it can show. */
+struct de_ep_clip_preview_open {
+    uint32_t world; /* Preview world handle; close it with clipPreview.close. */
+    de_ep_str skeleton; /* Canonical skeleton ID. */
+    float duration_seconds;
+    float sample_rate; /* Frames per second of the cooked clip. */
+    uint32_t frames; /* Sampled frames, including both endpoints (1 for a zero-duration clip). */
+    de_ep_list_str bones; /* Joint names in skeleton order; curves and errors index this list. */
+    de_ep_list_str models; /* Model asset IDs whose skeleton is compatible: the clip's own model first. */
+    de_ep_list_f32 root_path; /* Root position per frame, 3 values each (engine Z-up metres), for the root-motion path and velocity. */
+};
+
+struct de_ep_clip_preview_open_params {
+    de_ep_str clip; /* Canonical anim_clip ID. */
+    bool has_parent;
+    de_ep_str parent; /* Root model ID for an uncooked generated child, as in asset.animationPreview. */
+};
+
+struct de_ep_clip_preview_render_params {
+    uint32_t world;
+    bool has_model;
+    de_ep_str model; /* One of the models from open; absent is the first. */
+    float time_seconds; /* Finite; clamped to the clip duration. */
+    float yaw; /* Camera degrees about +Z. */
+    float pitch; /* Camera degrees above the horizon, -89..89. */
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+    bool skeleton; /* Draw the bones over the mesh. */
+    bool root_path; /* Draw the root-motion path on the ground. */
+};
+
+struct de_ep_clip_preview_world_params {
+    uint32_t world;
 };
 
 struct de_ep_completions {
@@ -1419,6 +1930,64 @@ struct de_ep_hello_result {
     de_ep_str schema; /* the engine native schema hash: compare only when serverProtocol equals the client native version (DIDE-R154 AC1) */
 };
 
+struct de_ep_ik_chain {
+    de_ep_str name;
+    de_ep_ik_chain_kind kind;
+    de_ep_str root; /* First bone of the chain. */
+    de_ep_str tip; /* Last bone; it must descend from root (two-bone: exactly two bones below root). */
+    de_ep_list_f32 target; /* Target position in world space, 3 values. */
+    de_ep_list_f32 pole; /* Pole (bend direction) position in world space, 3 values; two-bone only, ignored by other kinds. */
+    float weight; /* 0..1 blend of the solved pose over the animated pose. */
+    uint32_t iterations; /* 1..64 solver iterations for fabrik and ccd. */
+};
+
+struct de_ep_ik_chain_result {
+    de_ep_str name;
+    bool reached; /* The tip is within 1 mm of the target. */
+    float error; /* Distance from the solved tip to the target, metres. */
+    de_ep_list_f32 tip; /* Solved tip position, 3 values. */
+};
+
+/* Where a gizmo handle is drawn in the image, so the IDE can hit-test drags. */
+struct de_ep_ik_handle {
+    de_ep_str chain;
+    de_ep_ik_handle_kind kind;
+    float x; /* Pixels from the left edge. */
+    float y; /* Pixels from the top edge. */
+};
+
+struct de_ep_ik_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    uint64_t frame;
+    de_ep_list_ik_chain_result chains; /* In request order; empty when enabled is false. */
+    de_ep_list_ik_handle handles;
+    float metres_per_pixel; /* World metres per image pixel in the camera plane, for drags. */
+};
+
+struct de_ep_ik_preview_open {
+    uint32_t session;
+    de_ep_str model;
+    de_ep_str skeleton;
+    de_ep_list_skeleton_bone bones;
+};
+
+struct de_ep_ik_preview_open_params {
+    uint64_t entity; /* The selected entity with an animated model. */
+};
+
+struct de_ep_ik_preview_render_params {
+    uint32_t session;
+    de_ep_list_ik_chain chains; /* At most 8 chains, as DeIK. */
+    bool enabled; /* false renders the pose without IK, for the on/off comparison. */
+    float yaw;
+    float pitch;
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+};
+
+struct de_ep_ik_preview_session_params {
+    uint32_t session;
+};
+
 struct de_ep_input_action_state {
     de_ep_str map;
     de_ep_str name;
@@ -1661,6 +2230,52 @@ struct de_ep_material_graph_target_result {
     de_ep_list_material_graph_diagnostic diagnostics; /* Slang errors and warnings mapped to graph nodes */
     bool has_message;
     de_ep_str message; /* Slang's unmapped diagnostics text, possibly cut */
+};
+
+struct de_ep_material_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    uint32_t samples; /* Samples in the image; 1 for raster. */
+    uint64_t frame; /* Increases with each render of this world. */
+};
+
+/* The result of materialPreview.open: a private preview world and what it can show. */
+struct de_ep_material_preview_open {
+    uint32_t world; /* Preview world handle; close it with materialPreview.close. */
+    de_ep_list_str models; /* Shading models the engine accepts: built-in first (standard, unlit, sprite, terrain, water, hair, layered), then game-defined. */
+    de_ep_list_str environments; /* Lighting presets: studio, hdri:<name>, and scene (the open scene's lighting). */
+    bool path_traced; /* True when render accepts mode pathTraced. */
+};
+
+struct de_ep_material_preview_render_params {
+    uint32_t world;
+    de_ep_str shape; /* sphere, cube, plane, cloth or mesh. */
+    bool has_mesh;
+    de_ep_str mesh; /* Model asset ID; required when shape is mesh. */
+    de_ep_str environment; /* One of the environments from open. */
+    de_ep_str mode; /* raster or pathTraced. */
+    float yaw; /* Camera degrees about +Z. */
+    float pitch; /* Camera degrees above the horizon, -89..89. */
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+    bool has_samples;
+    uint32_t samples; /* pathTraced: samples to accumulate, 1..4096; absent is 64. */
+};
+
+struct de_ep_material_preview_update {
+    bool ok; /* False when the source does not import; the previous material stays. */
+    de_ep_str model; /* The shading model in use. */
+    uint32_t features; /* Feature-flag bits (one per layer the source uses). */
+    bool pipeline_rebuilt; /* True only when the model or features changed; parameter edits update constants only (SPEC 12.6). */
+    de_ep_list_str diagnostics; /* Import errors and warnings. */
+};
+
+/* Replaces the preview material with unsaved .mat.toml source. Nothing is written to disk or cooked into the project. */
+struct de_ep_material_preview_update_params {
+    uint32_t world;
+    de_ep_str source; /* .mat.toml text, at most 1 MiB. */
+};
+
+struct de_ep_material_preview_world_params {
+    uint32_t world;
 };
 
 /* Saved source-mode material rendered in an isolated preview world; no material edits or game-world mutation. */
@@ -2011,6 +2626,57 @@ struct de_ep_override_path_params {
     uint32_t tx; /* join this open edit transaction instead of opening and committing one */
 };
 
+struct de_ep_particle_emitter_stats {
+    de_ep_str name;
+    uint32_t particles; /* Live particles at the sampled time. */
+    uint64_t spawned; /* Particles spawned since time 0. */
+};
+
+struct de_ep_particle_param_value {
+    de_ep_str name; /* An exposed parameter of the effect. */
+    de_ep_list_f32 value; /* 1 to 4 finite values. */
+};
+
+struct de_ep_particle_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    float time_seconds; /* The simulated time since spawn, after clamping (warmup not included). */
+    uint64_t frame; /* Increases with each render of this world. */
+    uint32_t particles; /* Live particles over all emitters. */
+    de_ep_list_particle_emitter_stats emitters; /* In effect order. */
+    float gpu_ms; /* GPU time of the simulation and draw, in milliseconds (an estimate when the engine has no timer queries). */
+    de_ep_list_f32 bounds_min; /* World bounds of the live particles, 3 values; equal to boundsMax when none are live. */
+    de_ep_list_f32 bounds_max;
+};
+
+/* The result of particlePreview.open and particlePreview.update. */
+struct de_ep_particle_preview_open {
+    uint32_t world; /* Preview world handle; close it with particlePreview.close. */
+    de_ep_list_str emitters; /* Emitter names in effect order. */
+    de_ep_list_str params; /* Exposed parameter names the effect declares. */
+};
+
+struct de_ep_particle_preview_open_params {
+    de_ep_str effect; /* Effect asset TOML (kind = "particle_effect", version 1; see protocol/README.md). */
+};
+
+struct de_ep_particle_preview_render_params {
+    uint32_t world;
+    float time_seconds; /* Finite, 0..3600. The simulation is deterministic from spawn, so any time can be shown (scrub). */
+    de_ep_list_particle_param_value params; /* Per-instance overrides of exposed parameters; at most 64. */
+    float yaw; /* Camera degrees about +Z. */
+    float pitch; /* Camera degrees above the horizon, -89..89. */
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+};
+
+struct de_ep_particle_preview_update_params {
+    uint32_t world;
+    de_ep_str effect; /* The edited effect TOML. The world reloads it in place; the preview does not restart. */
+};
+
+struct de_ep_particle_preview_world_params {
+    uint32_t world;
+};
+
 struct de_ep_path_result {
     de_ep_str path;
 };
@@ -2106,6 +2772,11 @@ struct de_ep_pick_result {
     de_ep_list_ui_pick_hit ui_stack; /* ui.editor (protocol 1.15): every UI node under the point, topmost first; absent when there is none */
 };
 
+/* The params of prefab.close. */
+struct de_ep_prefab_close_params {
+    uint64_t scene; /* the isolated scene; unsaved changes are dropped */
+};
+
 /* The error data of prefab.overrides, prefab.applyOverride, prefab.revertOverride and prefab.unpack. reason by code: not_found not_instance, no_field, no_component (1.20: not a component type), no_entity (1.20: local is not an entity of chain[0], or the entity is not under the instance); invalid_params path, target, params, kind (1.20: path or local does not fit kind); conflict stale, not_override; wrong_mode play_mode; unsupported no_definition, outside_prefab (an entity value refers outside the target prefab), kind (1.20: the engine cannot apply or revert this kind at this level), dependent_cycle (applyOverride, DENG-807: the base and nested links of the prefabs that reach target form a cycle); internal dependent_unreadable (applyOverride, DENG-807: a manifest prefab that may be a dependent of target cannot be read or loaded); busy memory, too_large. dependent_cycle and dependent_unreadable are found before anything is written. Edit errors pass through with reason edit. */
 struct de_ep_prefab_error_data {
     de_ep_str reason;
@@ -2117,6 +2788,37 @@ struct de_ep_prefab_instantiate_params {
     uint64_t scene;
     bool has_parent;
     uint64_t parent;
+};
+
+/* The params of prefab.open. */
+struct de_ep_prefab_open_params {
+    de_ep_str asset; /* the prefab asset id or source path */
+};
+
+/* The params of prefab.save. */
+struct de_ep_prefab_save_params {
+    uint64_t scene; /* the isolated scene from prefab.open; any other is NOT_FOUND reason not_open */
+    bool has_revision;
+    uint64_t revision; /* optimistic check against the prefab revision; a mismatch is CONFLICT reason stale */
+};
+
+/* The result of prefab.save. */
+struct de_ep_prefab_save_result {
+    uint64_t revision; /* the prefab revision after the save */
+    de_ep_list_str prefabs; /* the prefab written, then the variants and nesting prefabs that follow it */
+    de_ep_list_str files; /* the manifest source path of each entry in prefabs, in the same order */
+    de_ep_list_u64 entities; /* the instance entities whose base changed */
+};
+
+/* The result of prefab.open: an isolated scene that holds the prefab. */
+struct de_ep_prefab_session {
+    uint64_t scene; /* the isolated scene */
+    uint64_t root; /* the prefab root entity in that scene */
+    de_ep_str asset; /* the prefab (the key prefab.overrides reports as `asset`) */
+    de_ep_str file; /* its manifest source path (e.g. crate.prefab.toml) */
+    de_ep_list_str chain; /* the prefab, then its base, and so on to the root prefab */
+    uint64_t revision; /* the prefab revision when opened; prefab.save checks it */
+    uint32_t instances; /* the live instances of this prefab or a variant of it in loaded scenes */
 };
 
 /* The params of prefab.unpack. */
@@ -2250,6 +2952,149 @@ struct de_ep_set_mode_params {
     de_ep_list_f64 start_at; /* Play from here: on entering Play from Edit, the game starts its player at this position (the editor camera's). Absent: the game's normal entry point. */
 };
 
+struct de_ep_shader_binding {
+    de_ep_str name;
+    de_ep_str kind; /* constantBuffer, texture, rwTexture, sampler, buffer, rwBuffer, accelerationStructure or argumentBuffer. */
+    uint32_t space; /* Register space (D3D12), descriptor set (Vulkan) or argument buffer (Metal). */
+    uint32_t index; /* Register, binding or [[id]] within the space. */
+    uint32_t count; /* Array size; 0 for an unbounded (bindless) array. */
+};
+
+struct de_ep_shader_inspect_params {
+    bool has_path;
+    de_ep_str path;
+    bool has_source;
+    de_ep_str source;
+    bool has_model;
+    de_ep_str model;
+    bool has_material;
+    de_ep_str material;
+    de_ep_str permutation; /* A ShaderPermutation id from shader.permutations. */
+    de_ep_list_str targets; /* 1 to 3 distinct back ends: dxil, spirv, metal. */
+};
+
+struct de_ep_shader_permutation {
+    de_ep_str id; /* Stable within the subject: the entry point name, then #<n> for a define set. */
+    de_ep_str entry; /* The entry point. */
+    de_ep_str stage; /* vertex, fragment, compute, mesh, amplification, raygen, ... */
+    uint32_t features; /* The engine material feature bits the permutation compiles in (DE_MATERIAL_FEATURE_*: clearcoat 0x1, sheen 0x2, anisotropy 0x4, iridescence 0x8, transmission 0x10; clearcoat texture 0x80000000); 4294967295 for all features; 0 for a plain .slang entry. */
+    de_ep_list_str defines; /* NAME=VALUE preprocessor defines, sorted. */
+};
+
+struct de_ep_shader_inspection {
+    de_ep_shader_permutation permutation;
+    de_ep_list_shader_target_output targets; /* One per requested back end, in request order. */
+};
+
+struct de_ep_shader_permutations {
+    de_ep_str path; /* The .slang file that implements the subject, relative to the project root. */
+    bool has_model;
+    de_ep_str model; /* The material model, for model and material subjects. */
+    de_ep_list_shader_permutation permutations; /* In the engine's selection order (smallest first for material models). */
+    bool has_selected;
+    uint32_t selected; /* material subjects: the index of the permutation the material resolves with. */
+    de_ep_list_str targets; /* Back ends this engine build compiles: dxil, spirv, metal. */
+    de_ep_list_str diagnostics; /* Import or parse problems with the subject; permutations is empty on an error. */
+};
+
+struct de_ep_shader_push_constant {
+    de_ep_str name;
+    uint32_t offset; /* Bytes. */
+    uint32_t size; /* Bytes. */
+};
+
+/* One statistic the back end reports. Known names: instructions, registers (temporary or general registers), vgprs, sgprs, ids (SPIR-V id bound), groupshared (bytes). */
+struct de_ep_shader_stat {
+    de_ep_str name;
+    uint64_t value;
+};
+
+/* What to inspect: exactly one of source, model or material. */
+struct de_ep_shader_subject_params {
+    bool has_path;
+    de_ep_str path; /* The .slang file relative to the project root (imports resolve from it); required with source. */
+    bool has_source;
+    de_ep_str source; /* The .slang text, usually the unsaved buffer; at most 4 MiB. */
+    bool has_model;
+    de_ep_str model; /* A material model: standard, unlit, ... or a game-defined model. */
+    bool has_material;
+    de_ep_str material; /* .mat.toml text, at most 1 MiB: its model, and the permutation it uses. */
+};
+
+struct de_ep_shader_target_output {
+    de_ep_str target;
+    de_ep_shader_target_status status; /* UNSUPPORTED: this engine build cannot compile for the back end (for example DXIL without DXC). */
+    double compile_ms; /* Wall time of the compile; 0 unless OK. */
+    uint64_t code_size; /* Bytes of the compiled binary (DXIL, SPIR-V or metallib); 0 unless OK. */
+    de_ep_list_shader_stat stats; /* What the back end reports; may be empty. */
+    de_ep_list_u32 threadgroup; /* Compute, mesh and amplification: 3 values; empty otherwise. */
+    uint32_t push_constant_bytes;
+    de_ep_list_shader_push_constant push_constants;
+    de_ep_list_shader_binding bindings;
+    bool has_code;
+    de_ep_str code; /* DXIL disassembly, SPIR-V text or Metal source; at most 8 MiB. */
+    bool code_truncated; /* True when code was cut at the limit. */
+    bool has_message;
+    de_ep_str message; /* Compiler diagnostics text, possibly cut. */
+};
+
+struct de_ep_skeleton_bone {
+    de_ep_str name;
+    int32_t parent; /* Index of the parent bone in the same list; -1 for a root. */
+    de_ep_list_f32 bind_translation; /* Bind pose translation relative to the parent, 3 values (engine Z-up metres). */
+    de_ep_list_f32 bind_rotation; /* Bind pose rotation relative to the parent, a unit quaternion x y z w. */
+};
+
+/* A clip's source skeleton, so the IDE can map its bones onto the previewed skeleton. */
+struct de_ep_skeleton_preview_clip {
+    de_ep_str skeleton; /* The clip's own skeleton ID. */
+    float duration_seconds;
+    de_ep_list_str bones; /* Joint names of the clip's skeleton, in skeleton order. */
+};
+
+struct de_ep_skeleton_preview_clip_params {
+    uint32_t world;
+    de_ep_str clip; /* Canonical anim_clip ID, on this or another skeleton. */
+};
+
+struct de_ep_skeleton_preview_frame {
+    de_ep_blob_ref image; /* PNG. */
+    float time_seconds; /* The sampled time after clamping. */
+    uint64_t frame; /* Increases with each render of this world. */
+    de_ep_list_socket_position sockets; /* Posed socket positions, in request order. */
+    de_ep_list_str unmapped; /* Bones of the previewed skeleton that the clip does not drive (they keep the bind pose). */
+};
+
+/* The result of skeletonPreview.open: a private preview world holding the model and its skeleton. */
+struct de_ep_skeleton_preview_open {
+    uint32_t world; /* Preview world handle; close it with skeletonPreview.close. */
+    de_ep_str skeleton; /* Canonical skeleton ID. */
+    de_ep_list_skeleton_bone bones; /* Bones in skeleton order; a parent always comes before its children. */
+    de_ep_list_str clips; /* Clip IDs that play on this skeleton without retargeting. */
+};
+
+struct de_ep_skeleton_preview_open_params {
+    de_ep_str model; /* Canonical model ID whose skeleton is set up. */
+};
+
+struct de_ep_skeleton_preview_render_params {
+    uint32_t world;
+    bool has_clip;
+    de_ep_str clip; /* Clip to play; absent shows the bind pose. */
+    de_ep_list_bone_map_entry bone_map; /* Retarget map for a clip on another skeleton; empty when the skeletons match. */
+    float time_seconds; /* Finite; clamped to the clip duration. */
+    de_ep_list_socket_preview sockets; /* At most 64 sockets. */
+    bool has_selected_bone;
+    de_ep_str selected_bone; /* Bone drawn highlighted. */
+    float yaw; /* Camera degrees about +Z. */
+    float pitch; /* Camera degrees above the horizon, -89..89. */
+    uint32_t size; /* Square PNG edge in pixels, 1..1024. */
+};
+
+struct de_ep_skeleton_preview_world_params {
+    uint32_t world;
+};
+
 struct de_ep_snap_diff {
     de_ep_list_u64 spawned;
     de_ep_list_u64 despawned;
@@ -2267,6 +3112,21 @@ struct de_ep_snap_params {
 
 struct de_ep_snap_result {
     uint32_t snap;
+};
+
+struct de_ep_socket_position {
+    de_ep_str name;
+    de_ep_list_f32 position; /* World position of the socket after the pose, 3 values. */
+};
+
+struct de_ep_socket_preview {
+    de_ep_str name;
+    de_ep_str bone; /* The bone the socket is attached to. */
+    de_ep_list_f32 translation; /* Offset in bone space, 3 values (metres). */
+    de_ep_list_f32 rotation; /* Euler degrees x y z in bone space. */
+    float scale; /* Uniform scale, greater than 0. */
+    bool has_mesh;
+    de_ep_str mesh; /* Model ID drawn at the socket (for example a sword); absent draws only the socket axes. */
 };
 
 /* The `spline.carve` edit op's value. Terrain within `width` / 2 of the curve (horizontally, in x and y) moves to the curve's height (its z) minus `depth`; the next `falloff` metres blend back to the terrain. */
@@ -3041,6 +3901,38 @@ struct de_ep_world_delta {
     de_ep_list_field_change changed;
 };
 
+void de_ep_write_anim_sm_bone_mask(mpack_writer_t *w, const de_ep_anim_sm_bone_mask *v);
+void de_ep_read_anim_sm_bone_mask(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_bone_mask *out);
+void de_ep_write_anim_sm_condition(mpack_writer_t *w, const de_ep_anim_sm_condition *v);
+void de_ep_read_anim_sm_condition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_condition *out);
+void de_ep_write_anim_sm_debug_open(mpack_writer_t *w, const de_ep_anim_sm_debug_open *v);
+void de_ep_read_anim_sm_debug_open(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_open *out);
+void de_ep_write_anim_sm_debug_open_params(mpack_writer_t *w, const de_ep_anim_sm_debug_open_params *v);
+void de_ep_read_anim_sm_debug_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_open_params *out);
+void de_ep_write_anim_sm_debug_state(mpack_writer_t *w, const de_ep_anim_sm_debug_state *v);
+void de_ep_read_anim_sm_debug_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_debug_state *out);
+void de_ep_write_anim_sm_definition(mpack_writer_t *w, const de_ep_anim_sm_definition *v);
+void de_ep_read_anim_sm_definition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_definition *out);
+void de_ep_write_anim_sm_layer(mpack_writer_t *w, const de_ep_anim_sm_layer *v);
+void de_ep_read_anim_sm_layer(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_layer *out);
+void de_ep_write_anim_sm_layer_state(mpack_writer_t *w, const de_ep_anim_sm_layer_state *v);
+void de_ep_read_anim_sm_layer_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_layer_state *out);
+void de_ep_write_anim_sm_machine(mpack_writer_t *w, const de_ep_anim_sm_machine *v);
+void de_ep_read_anim_sm_machine(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_machine *out);
+void de_ep_write_anim_sm_param(mpack_writer_t *w, const de_ep_anim_sm_param *v);
+void de_ep_read_anim_sm_param(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_param *out);
+void de_ep_write_anim_sm_param_value(mpack_writer_t *w, const de_ep_anim_sm_param_value *v);
+void de_ep_read_anim_sm_param_value(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_param_value *out);
+void de_ep_write_anim_sm_session_params(mpack_writer_t *w, const de_ep_anim_sm_session_params *v);
+void de_ep_read_anim_sm_session_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_session_params *out);
+void de_ep_write_anim_sm_set_param_params(mpack_writer_t *w, const de_ep_anim_sm_set_param_params *v);
+void de_ep_read_anim_sm_set_param_params(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_set_param_params *out);
+void de_ep_write_anim_sm_state(mpack_writer_t *w, const de_ep_anim_sm_state *v);
+void de_ep_read_anim_sm_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_state *out);
+void de_ep_write_anim_sm_transition(mpack_writer_t *w, const de_ep_anim_sm_transition *v);
+void de_ep_read_anim_sm_transition(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_transition *out);
+void de_ep_write_anim_sm_transition_state(mpack_writer_t *w, const de_ep_anim_sm_transition_state *v);
+void de_ep_read_anim_sm_transition_state(mpack_reader_t *r, de_ep_arena *a, de_ep_anim_sm_transition_state *out);
 void de_ep_write_animation_joint(mpack_writer_t *w, const de_ep_animation_joint *v);
 void de_ep_read_animation_joint(mpack_reader_t *r, de_ep_arena *a, de_ep_animation_joint *out);
 void de_ep_write_animation_joint_frame(mpack_writer_t *w, const de_ep_animation_joint_frame *v);
@@ -3083,8 +3975,24 @@ void de_ep_write_asset_type_list(mpack_writer_t *w, const de_ep_asset_type_list 
 void de_ep_read_asset_type_list(mpack_reader_t *r, de_ep_arena *a, de_ep_asset_type_list *out);
 void de_ep_write_asset_type_params(mpack_writer_t *w, const de_ep_asset_type_params *v);
 void de_ep_read_asset_type_params(mpack_reader_t *r, de_ep_arena *a, de_ep_asset_type_params *out);
+void de_ep_write_blend_preview_clip(mpack_writer_t *w, const de_ep_blend_preview_clip *v);
+void de_ep_read_blend_preview_clip(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_clip *out);
+void de_ep_write_blend_preview_frame(mpack_writer_t *w, const de_ep_blend_preview_frame *v);
+void de_ep_read_blend_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_frame *out);
+void de_ep_write_blend_preview_open(mpack_writer_t *w, const de_ep_blend_preview_open *v);
+void de_ep_read_blend_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_open *out);
+void de_ep_write_blend_preview_open_params(mpack_writer_t *w, const de_ep_blend_preview_open_params *v);
+void de_ep_read_blend_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_open_params *out);
+void de_ep_write_blend_preview_render_params(mpack_writer_t *w, const de_ep_blend_preview_render_params *v);
+void de_ep_read_blend_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_render_params *out);
+void de_ep_write_blend_preview_sample(mpack_writer_t *w, const de_ep_blend_preview_sample *v);
+void de_ep_read_blend_preview_sample(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_sample *out);
+void de_ep_write_blend_preview_world_params(mpack_writer_t *w, const de_ep_blend_preview_world_params *v);
+void de_ep_read_blend_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_blend_preview_world_params *out);
 void de_ep_write_blob_ref(mpack_writer_t *w, const de_ep_blob_ref *v);
 void de_ep_read_blob_ref(mpack_reader_t *r, de_ep_arena *a, de_ep_blob_ref *out);
+void de_ep_write_bone_map_entry(mpack_writer_t *w, const de_ep_bone_map_entry *v);
+void de_ep_read_bone_map_entry(mpack_reader_t *r, de_ep_arena *a, de_ep_bone_map_entry *out);
 void de_ep_write_build_info(mpack_writer_t *w, const de_ep_build_info *v);
 void de_ep_read_build_info(mpack_reader_t *r, de_ep_arena *a, de_ep_build_info *out);
 void de_ep_write_buoyancy_probes(mpack_writer_t *w, const de_ep_buoyancy_probes *v);
@@ -3109,6 +4017,26 @@ void de_ep_write_capture_params(mpack_writer_t *w, const de_ep_capture_params *v
 void de_ep_read_capture_params(mpack_reader_t *r, de_ep_arena *a, de_ep_capture_params *out);
 void de_ep_write_checksum(mpack_writer_t *w, const de_ep_checksum *v);
 void de_ep_read_checksum(mpack_reader_t *r, de_ep_arena *a, de_ep_checksum *out);
+void de_ep_write_clip_bone_error(mpack_writer_t *w, const de_ep_clip_bone_error *v);
+void de_ep_read_clip_bone_error(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_bone_error *out);
+void de_ep_write_clip_curve(mpack_writer_t *w, const de_ep_clip_curve *v);
+void de_ep_read_clip_curve(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_curve *out);
+void de_ep_write_clip_curves(mpack_writer_t *w, const de_ep_clip_curves *v);
+void de_ep_read_clip_curves(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_curves *out);
+void de_ep_write_clip_errors(mpack_writer_t *w, const de_ep_clip_errors *v);
+void de_ep_read_clip_errors(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_errors *out);
+void de_ep_write_clip_preview_curves_params(mpack_writer_t *w, const de_ep_clip_preview_curves_params *v);
+void de_ep_read_clip_preview_curves_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_curves_params *out);
+void de_ep_write_clip_preview_frame(mpack_writer_t *w, const de_ep_clip_preview_frame *v);
+void de_ep_read_clip_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_frame *out);
+void de_ep_write_clip_preview_open(mpack_writer_t *w, const de_ep_clip_preview_open *v);
+void de_ep_read_clip_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_open *out);
+void de_ep_write_clip_preview_open_params(mpack_writer_t *w, const de_ep_clip_preview_open_params *v);
+void de_ep_read_clip_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_open_params *out);
+void de_ep_write_clip_preview_render_params(mpack_writer_t *w, const de_ep_clip_preview_render_params *v);
+void de_ep_read_clip_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_render_params *out);
+void de_ep_write_clip_preview_world_params(mpack_writer_t *w, const de_ep_clip_preview_world_params *v);
+void de_ep_read_clip_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_clip_preview_world_params *out);
 void de_ep_write_completions(mpack_writer_t *w, const de_ep_completions *v);
 void de_ep_read_completions(mpack_reader_t *r, de_ep_arena *a, de_ep_completions *out);
 void de_ep_write_console_complete_params(mpack_writer_t *w, const de_ep_console_complete_params *v);
@@ -3197,6 +4125,22 @@ void de_ep_write_hello_params(mpack_writer_t *w, const de_ep_hello_params *v);
 void de_ep_read_hello_params(mpack_reader_t *r, de_ep_arena *a, de_ep_hello_params *out);
 void de_ep_write_hello_result(mpack_writer_t *w, const de_ep_hello_result *v);
 void de_ep_read_hello_result(mpack_reader_t *r, de_ep_arena *a, de_ep_hello_result *out);
+void de_ep_write_ik_chain(mpack_writer_t *w, const de_ep_ik_chain *v);
+void de_ep_read_ik_chain(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_chain *out);
+void de_ep_write_ik_chain_result(mpack_writer_t *w, const de_ep_ik_chain_result *v);
+void de_ep_read_ik_chain_result(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_chain_result *out);
+void de_ep_write_ik_handle(mpack_writer_t *w, const de_ep_ik_handle *v);
+void de_ep_read_ik_handle(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_handle *out);
+void de_ep_write_ik_preview_frame(mpack_writer_t *w, const de_ep_ik_preview_frame *v);
+void de_ep_read_ik_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_frame *out);
+void de_ep_write_ik_preview_open(mpack_writer_t *w, const de_ep_ik_preview_open *v);
+void de_ep_read_ik_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_open *out);
+void de_ep_write_ik_preview_open_params(mpack_writer_t *w, const de_ep_ik_preview_open_params *v);
+void de_ep_read_ik_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_open_params *out);
+void de_ep_write_ik_preview_render_params(mpack_writer_t *w, const de_ep_ik_preview_render_params *v);
+void de_ep_read_ik_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_render_params *out);
+void de_ep_write_ik_preview_session_params(mpack_writer_t *w, const de_ep_ik_preview_session_params *v);
+void de_ep_read_ik_preview_session_params(mpack_reader_t *r, de_ep_arena *a, de_ep_ik_preview_session_params *out);
 void de_ep_write_input_action_state(mpack_writer_t *w, const de_ep_input_action_state *v);
 void de_ep_read_input_action_state(mpack_reader_t *r, de_ep_arena *a, de_ep_input_action_state *out);
 void de_ep_write_input_context_state(mpack_writer_t *w, const de_ep_input_context_state *v);
@@ -3253,6 +4197,18 @@ void de_ep_write_material_graph_params(mpack_writer_t *w, const de_ep_material_g
 void de_ep_read_material_graph_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_graph_params *out);
 void de_ep_write_material_graph_target_result(mpack_writer_t *w, const de_ep_material_graph_target_result *v);
 void de_ep_read_material_graph_target_result(mpack_reader_t *r, de_ep_arena *a, de_ep_material_graph_target_result *out);
+void de_ep_write_material_preview_frame(mpack_writer_t *w, const de_ep_material_preview_frame *v);
+void de_ep_read_material_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_frame *out);
+void de_ep_write_material_preview_open(mpack_writer_t *w, const de_ep_material_preview_open *v);
+void de_ep_read_material_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_open *out);
+void de_ep_write_material_preview_render_params(mpack_writer_t *w, const de_ep_material_preview_render_params *v);
+void de_ep_read_material_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_render_params *out);
+void de_ep_write_material_preview_update(mpack_writer_t *w, const de_ep_material_preview_update *v);
+void de_ep_read_material_preview_update(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_update *out);
+void de_ep_write_material_preview_update_params(mpack_writer_t *w, const de_ep_material_preview_update_params *v);
+void de_ep_read_material_preview_update_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_update_params *out);
+void de_ep_write_material_preview_world_params(mpack_writer_t *w, const de_ep_material_preview_world_params *v);
+void de_ep_read_material_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_preview_world_params *out);
 void de_ep_write_material_render_params(mpack_writer_t *w, const de_ep_material_render_params *v);
 void de_ep_read_material_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_material_render_params *out);
 void de_ep_write_model_attribute(mpack_writer_t *w, const de_ep_model_attribute *v);
@@ -3331,6 +4287,22 @@ void de_ep_write_override_list(mpack_writer_t *w, const de_ep_override_list *v);
 void de_ep_read_override_list(mpack_reader_t *r, de_ep_arena *a, de_ep_override_list *out);
 void de_ep_write_override_path_params(mpack_writer_t *w, const de_ep_override_path_params *v);
 void de_ep_read_override_path_params(mpack_reader_t *r, de_ep_arena *a, de_ep_override_path_params *out);
+void de_ep_write_particle_emitter_stats(mpack_writer_t *w, const de_ep_particle_emitter_stats *v);
+void de_ep_read_particle_emitter_stats(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_emitter_stats *out);
+void de_ep_write_particle_param_value(mpack_writer_t *w, const de_ep_particle_param_value *v);
+void de_ep_read_particle_param_value(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_param_value *out);
+void de_ep_write_particle_preview_frame(mpack_writer_t *w, const de_ep_particle_preview_frame *v);
+void de_ep_read_particle_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_frame *out);
+void de_ep_write_particle_preview_open(mpack_writer_t *w, const de_ep_particle_preview_open *v);
+void de_ep_read_particle_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_open *out);
+void de_ep_write_particle_preview_open_params(mpack_writer_t *w, const de_ep_particle_preview_open_params *v);
+void de_ep_read_particle_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_open_params *out);
+void de_ep_write_particle_preview_render_params(mpack_writer_t *w, const de_ep_particle_preview_render_params *v);
+void de_ep_read_particle_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_render_params *out);
+void de_ep_write_particle_preview_update_params(mpack_writer_t *w, const de_ep_particle_preview_update_params *v);
+void de_ep_read_particle_preview_update_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_update_params *out);
+void de_ep_write_particle_preview_world_params(mpack_writer_t *w, const de_ep_particle_preview_world_params *v);
+void de_ep_read_particle_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_particle_preview_world_params *out);
 void de_ep_write_path_result(mpack_writer_t *w, const de_ep_path_result *v);
 void de_ep_read_path_result(mpack_reader_t *r, de_ep_arena *a, de_ep_path_result *out);
 void de_ep_write_paused_params(mpack_writer_t *w, const de_ep_paused_params *v);
@@ -3355,10 +4327,20 @@ void de_ep_write_pick_rect_params(mpack_writer_t *w, const de_ep_pick_rect_param
 void de_ep_read_pick_rect_params(mpack_reader_t *r, de_ep_arena *a, de_ep_pick_rect_params *out);
 void de_ep_write_pick_result(mpack_writer_t *w, const de_ep_pick_result *v);
 void de_ep_read_pick_result(mpack_reader_t *r, de_ep_arena *a, de_ep_pick_result *out);
+void de_ep_write_prefab_close_params(mpack_writer_t *w, const de_ep_prefab_close_params *v);
+void de_ep_read_prefab_close_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_close_params *out);
 void de_ep_write_prefab_error_data(mpack_writer_t *w, const de_ep_prefab_error_data *v);
 void de_ep_read_prefab_error_data(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_error_data *out);
 void de_ep_write_prefab_instantiate_params(mpack_writer_t *w, const de_ep_prefab_instantiate_params *v);
 void de_ep_read_prefab_instantiate_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_instantiate_params *out);
+void de_ep_write_prefab_open_params(mpack_writer_t *w, const de_ep_prefab_open_params *v);
+void de_ep_read_prefab_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_open_params *out);
+void de_ep_write_prefab_save_params(mpack_writer_t *w, const de_ep_prefab_save_params *v);
+void de_ep_read_prefab_save_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_save_params *out);
+void de_ep_write_prefab_save_result(mpack_writer_t *w, const de_ep_prefab_save_result *v);
+void de_ep_read_prefab_save_result(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_save_result *out);
+void de_ep_write_prefab_session(mpack_writer_t *w, const de_ep_prefab_session *v);
+void de_ep_read_prefab_session(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_session *out);
 void de_ep_write_prefab_unpack_params(mpack_writer_t *w, const de_ep_prefab_unpack_params *v);
 void de_ep_read_prefab_unpack_params(mpack_reader_t *r, de_ep_arena *a, de_ep_prefab_unpack_params *out);
 void de_ep_write_query_params(mpack_writer_t *w, const de_ep_query_params *v);
@@ -3403,6 +4385,40 @@ void de_ep_write_session_state(mpack_writer_t *w, const de_ep_session_state *v);
 void de_ep_read_session_state(mpack_reader_t *r, de_ep_arena *a, de_ep_session_state *out);
 void de_ep_write_set_mode_params(mpack_writer_t *w, const de_ep_set_mode_params *v);
 void de_ep_read_set_mode_params(mpack_reader_t *r, de_ep_arena *a, de_ep_set_mode_params *out);
+void de_ep_write_shader_binding(mpack_writer_t *w, const de_ep_shader_binding *v);
+void de_ep_read_shader_binding(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_binding *out);
+void de_ep_write_shader_inspect_params(mpack_writer_t *w, const de_ep_shader_inspect_params *v);
+void de_ep_read_shader_inspect_params(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_inspect_params *out);
+void de_ep_write_shader_inspection(mpack_writer_t *w, const de_ep_shader_inspection *v);
+void de_ep_read_shader_inspection(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_inspection *out);
+void de_ep_write_shader_permutation(mpack_writer_t *w, const de_ep_shader_permutation *v);
+void de_ep_read_shader_permutation(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_permutation *out);
+void de_ep_write_shader_permutations(mpack_writer_t *w, const de_ep_shader_permutations *v);
+void de_ep_read_shader_permutations(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_permutations *out);
+void de_ep_write_shader_push_constant(mpack_writer_t *w, const de_ep_shader_push_constant *v);
+void de_ep_read_shader_push_constant(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_push_constant *out);
+void de_ep_write_shader_stat(mpack_writer_t *w, const de_ep_shader_stat *v);
+void de_ep_read_shader_stat(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_stat *out);
+void de_ep_write_shader_subject_params(mpack_writer_t *w, const de_ep_shader_subject_params *v);
+void de_ep_read_shader_subject_params(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_subject_params *out);
+void de_ep_write_shader_target_output(mpack_writer_t *w, const de_ep_shader_target_output *v);
+void de_ep_read_shader_target_output(mpack_reader_t *r, de_ep_arena *a, de_ep_shader_target_output *out);
+void de_ep_write_skeleton_bone(mpack_writer_t *w, const de_ep_skeleton_bone *v);
+void de_ep_read_skeleton_bone(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_bone *out);
+void de_ep_write_skeleton_preview_clip(mpack_writer_t *w, const de_ep_skeleton_preview_clip *v);
+void de_ep_read_skeleton_preview_clip(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_clip *out);
+void de_ep_write_skeleton_preview_clip_params(mpack_writer_t *w, const de_ep_skeleton_preview_clip_params *v);
+void de_ep_read_skeleton_preview_clip_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_clip_params *out);
+void de_ep_write_skeleton_preview_frame(mpack_writer_t *w, const de_ep_skeleton_preview_frame *v);
+void de_ep_read_skeleton_preview_frame(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_frame *out);
+void de_ep_write_skeleton_preview_open(mpack_writer_t *w, const de_ep_skeleton_preview_open *v);
+void de_ep_read_skeleton_preview_open(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_open *out);
+void de_ep_write_skeleton_preview_open_params(mpack_writer_t *w, const de_ep_skeleton_preview_open_params *v);
+void de_ep_read_skeleton_preview_open_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_open_params *out);
+void de_ep_write_skeleton_preview_render_params(mpack_writer_t *w, const de_ep_skeleton_preview_render_params *v);
+void de_ep_read_skeleton_preview_render_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_render_params *out);
+void de_ep_write_skeleton_preview_world_params(mpack_writer_t *w, const de_ep_skeleton_preview_world_params *v);
+void de_ep_read_skeleton_preview_world_params(mpack_reader_t *r, de_ep_arena *a, de_ep_skeleton_preview_world_params *out);
 void de_ep_write_snap_diff(mpack_writer_t *w, const de_ep_snap_diff *v);
 void de_ep_read_snap_diff(mpack_reader_t *r, de_ep_arena *a, de_ep_snap_diff *out);
 void de_ep_write_snap_diff_params(mpack_writer_t *w, const de_ep_snap_diff_params *v);
@@ -3411,6 +4427,10 @@ void de_ep_write_snap_params(mpack_writer_t *w, const de_ep_snap_params *v);
 void de_ep_read_snap_params(mpack_reader_t *r, de_ep_arena *a, de_ep_snap_params *out);
 void de_ep_write_snap_result(mpack_writer_t *w, const de_ep_snap_result *v);
 void de_ep_read_snap_result(mpack_reader_t *r, de_ep_arena *a, de_ep_snap_result *out);
+void de_ep_write_socket_position(mpack_writer_t *w, const de_ep_socket_position *v);
+void de_ep_read_socket_position(mpack_reader_t *r, de_ep_arena *a, de_ep_socket_position *out);
+void de_ep_write_socket_preview(mpack_writer_t *w, const de_ep_socket_preview *v);
+void de_ep_read_socket_preview(mpack_reader_t *r, de_ep_arena *a, de_ep_socket_preview *out);
 void de_ep_write_spline_carve(mpack_writer_t *w, const de_ep_spline_carve *v);
 void de_ep_read_spline_carve(mpack_reader_t *r, de_ep_arena *a, de_ep_spline_carve *out);
 void de_ep_write_spline_info(mpack_writer_t *w, const de_ep_spline_info *v);
@@ -3616,6 +4636,10 @@ void de_ep_read_world_delta(mpack_reader_t *r, de_ep_arena *a, de_ep_world_delta
 
 typedef enum de_ep_method {
     DE_EP_METHOD_UNKNOWN = 0,
+    DE_EP_METHOD_ANIM_STATE_MACHINE_DEBUG_CLOSE,
+    DE_EP_METHOD_ANIM_STATE_MACHINE_DEBUG_OPEN,
+    DE_EP_METHOD_ANIM_STATE_MACHINE_DEBUG_SET_PARAM,
+    DE_EP_METHOD_ANIM_STATE_MACHINE_DEBUG_STATE,
     DE_EP_METHOD_ASSET_ANIMATION_PREVIEW,
     DE_EP_METHOD_ASSET_DEPENDENCIES,
     DE_EP_METHOD_ASSET_FONT_ATLAS,
@@ -3630,9 +4654,17 @@ typedef enum de_ep_method {
     DE_EP_METHOD_ASSET_RENDER_MODEL,
     DE_EP_METHOD_ASSET_STATUS,
     DE_EP_METHOD_ASSET_THUMBNAIL,
+    DE_EP_METHOD_BLEND_PREVIEW_CLOSE,
+    DE_EP_METHOD_BLEND_PREVIEW_OPEN,
+    DE_EP_METHOD_BLEND_PREVIEW_RENDER,
     DE_EP_METHOD_CACHE_CLEAR,
     DE_EP_METHOD_CACHE_STATS,
     DE_EP_METHOD_CAPTURE_REQUEST,
+    DE_EP_METHOD_CLIP_PREVIEW_CLOSE,
+    DE_EP_METHOD_CLIP_PREVIEW_CURVES,
+    DE_EP_METHOD_CLIP_PREVIEW_ERRORS,
+    DE_EP_METHOD_CLIP_PREVIEW_OPEN,
+    DE_EP_METHOD_CLIP_PREVIEW_RENDER,
     DE_EP_METHOD_CONSOLE_COMPLETE,
     DE_EP_METHOD_CONSOLE_EXEC,
     DE_EP_METHOD_DEBUGDRAW_CATEGORIES,
@@ -3652,6 +4684,9 @@ typedef enum de_ep_method {
     DE_EP_METHOD_GIZMO_SET_TOOL,
     DE_EP_METHOD_GOODBYE,
     DE_EP_METHOD_HELLO,
+    DE_EP_METHOD_IK_PREVIEW_CLOSE,
+    DE_EP_METHOD_IK_PREVIEW_OPEN,
+    DE_EP_METHOD_IK_PREVIEW_RENDER,
     DE_EP_METHOD_INPUT_EVENTS,
     DE_EP_METHOD_INPUT_FOCUS,
     DE_EP_METHOD_INPUT_LOAD_ACTION_MAPS,
@@ -3664,6 +4699,10 @@ typedef enum de_ep_method {
     DE_EP_METHOD_MATERIAL_GRAPH_CATALOG,
     DE_EP_METHOD_MATERIAL_GRAPH_COMPILE,
     DE_EP_METHOD_MATERIAL_GRAPH_GENERATE,
+    DE_EP_METHOD_MATERIAL_PREVIEW_CLOSE,
+    DE_EP_METHOD_MATERIAL_PREVIEW_OPEN,
+    DE_EP_METHOD_MATERIAL_PREVIEW_RENDER,
+    DE_EP_METHOD_MATERIAL_PREVIEW_UPDATE,
     DE_EP_METHOD_NAV_BAKE,
     DE_EP_METHOD_NAV_CANCEL_BAKE,
     DE_EP_METHOD_NAV_CONFIGURE,
@@ -3675,6 +4714,10 @@ typedef enum de_ep_method {
     DE_EP_METHOD_NAV_TILES,
     DE_EP_METHOD_NET_CHECKSUMS,
     DE_EP_METHOD_NET_SIM,
+    DE_EP_METHOD_PARTICLE_PREVIEW_CLOSE,
+    DE_EP_METHOD_PARTICLE_PREVIEW_OPEN,
+    DE_EP_METHOD_PARTICLE_PREVIEW_RENDER,
+    DE_EP_METHOD_PARTICLE_PREVIEW_UPDATE,
     DE_EP_METHOD_PHYSICS_DRAG_BEGIN,
     DE_EP_METHOD_PHYSICS_DRAG_END,
     DE_EP_METHOD_PHYSICS_DRAG_UPDATE,
@@ -3683,9 +4726,12 @@ typedef enum de_ep_method {
     DE_EP_METHOD_PICK_RECT,
     DE_EP_METHOD_PING,
     DE_EP_METHOD_PREFAB_APPLY_OVERRIDE,
+    DE_EP_METHOD_PREFAB_CLOSE,
     DE_EP_METHOD_PREFAB_INSTANTIATE,
+    DE_EP_METHOD_PREFAB_OPEN,
     DE_EP_METHOD_PREFAB_OVERRIDES,
     DE_EP_METHOD_PREFAB_REVERT_OVERRIDE,
+    DE_EP_METHOD_PREFAB_SAVE,
     DE_EP_METHOD_PREFAB_UNPACK,
     DE_EP_METHOD_REFLECT_ASSET_TYPES,
     DE_EP_METHOD_REFLECT_CVARS,
@@ -3706,6 +4752,12 @@ typedef enum de_ep_method {
     DE_EP_METHOD_SESSION_RESTART,
     DE_EP_METHOD_SESSION_SET_MODE,
     DE_EP_METHOD_SESSION_STEP,
+    DE_EP_METHOD_SHADER_INSPECT,
+    DE_EP_METHOD_SHADER_PERMUTATIONS,
+    DE_EP_METHOD_SKELETON_PREVIEW_CLIP,
+    DE_EP_METHOD_SKELETON_PREVIEW_CLOSE,
+    DE_EP_METHOD_SKELETON_PREVIEW_OPEN,
+    DE_EP_METHOD_SKELETON_PREVIEW_RENDER,
     DE_EP_METHOD_SNAPSHOT_DIFF,
     DE_EP_METHOD_SNAPSHOT_RELEASE,
     DE_EP_METHOD_SNAPSHOT_RESTORE,
@@ -3815,6 +4867,14 @@ void de_ep_write_notification_end(mpack_writer_t *w);
 void de_ep_write_request_begin(mpack_writer_t *w, uint64_t id, const char *method);
 void de_ep_write_request_end(mpack_writer_t *w);
 
+bool de_ep_read_params_anim_state_machine_debug_close(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_session_params *out);
+void de_ep_write_response_anim_state_machine_debug_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_anim_state_machine_debug_open(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_debug_open_params *out);
+void de_ep_write_response_anim_state_machine_debug_open(mpack_writer_t *w, uint64_t id, const de_ep_anim_sm_debug_open *result);
+bool de_ep_read_params_anim_state_machine_debug_set_param(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_set_param_params *out);
+void de_ep_write_response_anim_state_machine_debug_set_param(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_anim_state_machine_debug_state(const de_ep_request *req, de_ep_arena *a, de_ep_anim_sm_session_params *out);
+void de_ep_write_response_anim_state_machine_debug_state(mpack_writer_t *w, uint64_t id, const de_ep_anim_sm_debug_state *result);
 bool de_ep_read_params_asset_animation_preview(const de_ep_request *req, de_ep_arena *a, de_ep_animation_preview_params *out);
 void de_ep_write_response_asset_animation_preview(mpack_writer_t *w, uint64_t id, const de_ep_animation_preview *result);
 bool de_ep_read_params_asset_dependencies(const de_ep_request *req, de_ep_arena *a, de_ep_asset_id_params *out);
@@ -3843,12 +4903,28 @@ bool de_ep_read_params_asset_status(const de_ep_request *req, de_ep_arena *a, de
 void de_ep_write_response_asset_status(mpack_writer_t *w, uint64_t id, const de_ep_asset_list *result);
 bool de_ep_read_params_asset_thumbnail(const de_ep_request *req, de_ep_arena *a, de_ep_asset_thumbnail_params *out);
 void de_ep_write_response_asset_thumbnail(mpack_writer_t *w, uint64_t id, const de_ep_blob_ref *result);
+bool de_ep_read_params_blend_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_world_params *out);
+void de_ep_write_response_blend_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_blend_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_open_params *out);
+void de_ep_write_response_blend_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_blend_preview_open *result);
+bool de_ep_read_params_blend_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_blend_preview_render_params *out);
+void de_ep_write_response_blend_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_blend_preview_frame *result);
 bool de_ep_read_params_cache_clear(const de_ep_request *req, de_ep_arena *a, de_ep_cache_clear_params *out);
 void de_ep_write_response_cache_clear(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_cache_stats(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
 void de_ep_write_response_cache_stats(mpack_writer_t *w, uint64_t id, const de_ep_cache_stats *result);
 bool de_ep_read_params_capture_request(const de_ep_request *req, de_ep_arena *a, de_ep_capture_params *out);
 void de_ep_write_response_capture_request(mpack_writer_t *w, uint64_t id, const de_ep_path_result *result);
+bool de_ep_read_params_clip_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_world_params *out);
+void de_ep_write_response_clip_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_clip_preview_curves(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_curves_params *out);
+void de_ep_write_response_clip_preview_curves(mpack_writer_t *w, uint64_t id, const de_ep_clip_curves *result);
+bool de_ep_read_params_clip_preview_errors(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_world_params *out);
+void de_ep_write_response_clip_preview_errors(mpack_writer_t *w, uint64_t id, const de_ep_clip_errors *result);
+bool de_ep_read_params_clip_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_open_params *out);
+void de_ep_write_response_clip_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_clip_preview_open *result);
+bool de_ep_read_params_clip_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_clip_preview_render_params *out);
+void de_ep_write_response_clip_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_clip_preview_frame *result);
 bool de_ep_read_params_console_complete(const de_ep_request *req, de_ep_arena *a, de_ep_console_complete_params *out);
 void de_ep_write_response_console_complete(mpack_writer_t *w, uint64_t id, const de_ep_completions *result);
 bool de_ep_read_params_console_exec(const de_ep_request *req, de_ep_arena *a, de_ep_console_exec_params *out);
@@ -3887,6 +4963,12 @@ bool de_ep_read_params_goodbye(const de_ep_request *req, de_ep_arena *a, de_ep_e
 void de_ep_write_response_goodbye(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_hello(const de_ep_request *req, de_ep_arena *a, de_ep_hello_params *out);
 void de_ep_write_response_hello(mpack_writer_t *w, uint64_t id, const de_ep_hello_result *result);
+bool de_ep_read_params_ik_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_session_params *out);
+void de_ep_write_response_ik_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_ik_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_open_params *out);
+void de_ep_write_response_ik_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_ik_preview_open *result);
+bool de_ep_read_params_ik_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_ik_preview_render_params *out);
+void de_ep_write_response_ik_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_ik_preview_frame *result);
 bool de_ep_read_params_input_events(const de_ep_request *req, de_ep_arena *a, de_ep_input_events_params *out);
 void de_ep_write_response_input_events(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_input_focus(const de_ep_request *req, de_ep_arena *a, de_ep_input_focus_params *out);
@@ -3911,6 +4993,14 @@ bool de_ep_read_params_material_graph_compile(const de_ep_request *req, de_ep_ar
 void de_ep_write_response_material_graph_compile(mpack_writer_t *w, uint64_t id, const de_ep_material_graph_compiled *result);
 bool de_ep_read_params_material_graph_generate(const de_ep_request *req, de_ep_arena *a, de_ep_material_graph_params *out);
 void de_ep_write_response_material_graph_generate(mpack_writer_t *w, uint64_t id, const de_ep_material_graph_generated *result);
+bool de_ep_read_params_material_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_world_params *out);
+void de_ep_write_response_material_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_material_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
+void de_ep_write_response_material_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_open *result);
+bool de_ep_read_params_material_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_render_params *out);
+void de_ep_write_response_material_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_frame *result);
+bool de_ep_read_params_material_preview_update(const de_ep_request *req, de_ep_arena *a, de_ep_material_preview_update_params *out);
+void de_ep_write_response_material_preview_update(mpack_writer_t *w, uint64_t id, const de_ep_material_preview_update *result);
 bool de_ep_read_params_nav_bake(const de_ep_request *req, de_ep_arena *a, de_ep_nav_bake_params *out);
 void de_ep_write_response_nav_bake(mpack_writer_t *w, uint64_t id, const de_ep_nav_bake_started *result);
 bool de_ep_read_params_nav_cancel_bake(const de_ep_request *req, de_ep_arena *a, de_ep_nav_cancel_bake_params *out);
@@ -3933,6 +5023,14 @@ bool de_ep_read_params_net_checksums(const de_ep_request *req, de_ep_arena *a, d
 void de_ep_write_response_net_checksums(mpack_writer_t *w, uint64_t id, const de_ep_net_checksums *result);
 bool de_ep_read_params_net_sim(const de_ep_request *req, de_ep_arena *a, de_ep_net_sim_params *out);
 void de_ep_write_response_net_sim(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_particle_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_world_params *out);
+void de_ep_write_response_particle_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_particle_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_open_params *out);
+void de_ep_write_response_particle_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_open *result);
+bool de_ep_read_params_particle_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_render_params *out);
+void de_ep_write_response_particle_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_frame *result);
+bool de_ep_read_params_particle_preview_update(const de_ep_request *req, de_ep_arena *a, de_ep_particle_preview_update_params *out);
+void de_ep_write_response_particle_preview_update(mpack_writer_t *w, uint64_t id, const de_ep_particle_preview_open *result);
 bool de_ep_read_params_physics_drag_begin(const de_ep_request *req, de_ep_arena *a, de_ep_physics_drag_begin_params *out);
 void de_ep_write_response_physics_drag_begin(mpack_writer_t *w, uint64_t id, const de_ep_physics_drag_begin *result);
 bool de_ep_read_params_physics_drag_end(const de_ep_request *req, de_ep_arena *a, de_ep_physics_drag_params *out);
@@ -3949,12 +5047,18 @@ bool de_ep_read_params_ping(const de_ep_request *req, de_ep_arena *a, de_ep_empt
 void de_ep_write_response_ping(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_prefab_apply_override(const de_ep_request *req, de_ep_arena *a, de_ep_override_path_params *out);
 void de_ep_write_response_prefab_apply_override(mpack_writer_t *w, uint64_t id, const de_ep_apply_result *result);
+bool de_ep_read_params_prefab_close(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_close_params *out);
+void de_ep_write_response_prefab_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_prefab_instantiate(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_instantiate_params *out);
 void de_ep_write_response_prefab_instantiate(mpack_writer_t *w, uint64_t id, const de_ep_entity_result_one *result);
+bool de_ep_read_params_prefab_open(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_open_params *out);
+void de_ep_write_response_prefab_open(mpack_writer_t *w, uint64_t id, const de_ep_prefab_session *result);
 bool de_ep_read_params_prefab_overrides(const de_ep_request *req, de_ep_arena *a, de_ep_entity_ref *out);
 void de_ep_write_response_prefab_overrides(mpack_writer_t *w, uint64_t id, const de_ep_override_list *result);
 bool de_ep_read_params_prefab_revert_override(const de_ep_request *req, de_ep_arena *a, de_ep_override_path_params *out);
 void de_ep_write_response_prefab_revert_override(mpack_writer_t *w, uint64_t id, const de_ep_revert_result *result);
+bool de_ep_read_params_prefab_save(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_save_params *out);
+void de_ep_write_response_prefab_save(mpack_writer_t *w, uint64_t id, const de_ep_prefab_save_result *result);
 bool de_ep_read_params_prefab_unpack(const de_ep_request *req, de_ep_arena *a, de_ep_prefab_unpack_params *out);
 void de_ep_write_response_prefab_unpack(mpack_writer_t *w, uint64_t id, const de_ep_unpack_result *result);
 bool de_ep_read_params_reflect_asset_types(const de_ep_request *req, de_ep_arena *a, de_ep_empty *out);
@@ -3995,6 +5099,18 @@ bool de_ep_read_params_session_set_mode(const de_ep_request *req, de_ep_arena *a
 void de_ep_write_response_session_set_mode(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
 bool de_ep_read_params_session_step(const de_ep_request *req, de_ep_arena *a, de_ep_step_params *out);
 void de_ep_write_response_session_step(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_shader_inspect(const de_ep_request *req, de_ep_arena *a, de_ep_shader_inspect_params *out);
+void de_ep_write_response_shader_inspect(mpack_writer_t *w, uint64_t id, const de_ep_shader_inspection *result);
+bool de_ep_read_params_shader_permutations(const de_ep_request *req, de_ep_arena *a, de_ep_shader_subject_params *out);
+void de_ep_write_response_shader_permutations(mpack_writer_t *w, uint64_t id, const de_ep_shader_permutations *result);
+bool de_ep_read_params_skeleton_preview_clip(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_clip_params *out);
+void de_ep_write_response_skeleton_preview_clip(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_clip *result);
+bool de_ep_read_params_skeleton_preview_close(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_world_params *out);
+void de_ep_write_response_skeleton_preview_close(mpack_writer_t *w, uint64_t id, const de_ep_empty *result);
+bool de_ep_read_params_skeleton_preview_open(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_open_params *out);
+void de_ep_write_response_skeleton_preview_open(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_open *result);
+bool de_ep_read_params_skeleton_preview_render(const de_ep_request *req, de_ep_arena *a, de_ep_skeleton_preview_render_params *out);
+void de_ep_write_response_skeleton_preview_render(mpack_writer_t *w, uint64_t id, const de_ep_skeleton_preview_frame *result);
 bool de_ep_read_params_snapshot_diff(const de_ep_request *req, de_ep_arena *a, de_ep_snap_diff_params *out);
 void de_ep_write_response_snapshot_diff(mpack_writer_t *w, uint64_t id, const de_ep_snap_diff *result);
 bool de_ep_read_params_snapshot_release(const de_ep_request *req, de_ep_arena *a, de_ep_snap_params *out);

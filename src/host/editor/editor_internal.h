@@ -249,6 +249,11 @@ bool de__ed_prefab_state(de__editor *ed, de_ep_arena *a, de_ep_raw value, de_ep_
  * `code`/`msg` set on a failure, and then nothing changed. */
 u32 de__ed_edit_run(de__editor *ed, de_ep_arena *a, u32 tx, u64 scene, const de_ep_edit_op *ops,
                     u32 count, de_ep_error *code, char *msg, size_t msg_cap);
+/** Applies `ops` all or nothing outside the undo history (DENG-1206), then marks each of
+ * `dirty[0..nd)` dirty. False with `code` and `msg` set on a failure. */
+bool de__ed_edit_once(de__editor *ed, de_ep_arena *a, u64 scene, const de_ep_edit_op *ops,
+                      u32 count, const u64 *dirty, u32 nd, de_ep_error *code, char *msg,
+                      size_t msg_cap);
 /** The source text of asset `id` (heap memory the caller frees with `*size`); false when the
  * manifest has no source for it or the file can't be read. */
 bool de__ed_asset_source(de__editor *ed, const char *id, void **data, u64 *size);

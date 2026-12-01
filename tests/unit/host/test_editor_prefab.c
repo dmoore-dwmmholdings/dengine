@@ -2699,6 +2699,277 @@ TEST_F(editor_prefab_entities, errors_are_structured_and_write_nothing, safety_f
     EXPECT_TRUE(overrides_of(f, b, n, "").found);
 }
 
+/* ---------- DENG-1206: prefab mode, prefab.open/save/close (protocol 1.37) ---------- */
+
+static char g_pm_params[512];
+
+static mpack_node_t pm_request(safety_fx *f, de_ep_method m, size_t n, mpack_tree_t *tree,
+                               char response[2048]) {
+    return request(f, m, (de_ep_raw){g_pm_params, n}, tree, response);
+}
+
+static mpack_node_t pm_open(safety_fx *f, const char *asset, mpack_tree_t *tree,
+                            char response[2048]) {
+    mpack_writer_t w;
+    mpack_writer_init(&w, g_pm_params, sizeof g_pm_params);
+    const de_ep_prefab_open_params q = {de_ep_cstr(asset)};
+    de_ep_write_prefab_open_params(&w, &q);
+    const size_t n = mpack_writer_buffer_used(&w);
+    ASSERT_EQ(mpack_writer_destroy(&w), mpack_ok);
+    return pm_request(f, DE_EP_METHOD_PREFAB_OPEN, n, tree, response);
+}
+
+static mpack_node_t pm_save(safety_fx *f, u64 scene, bool has_revision, u64 revision,
+                            mpack_tree_t *tree, char response[2048]) {
+    mpack_writer_t w;
+    mpack_writer_init(&w, g_pm_params, sizeof g_pm_params);
+    const de_ep_prefab_save_params q = {scene, has_revision, revision};
+    de_ep_write_prefab_save_params(&w, &q);
+    const size_t n = mpack_writer_buffer_used(&w);
+    ASSERT_EQ(mpack_writer_destroy(&w), mpack_ok);
+    return pm_request(f, DE_EP_METHOD_PREFAB_SAVE, n, tree, response);
+}
+
+static mpack_node_t pm_close(safety_fx *f, u64 scene, mpack_tree_t *tree, char response[2048]) {
+    mpack_writer_t w;
+    mpack_writer_init(&w, g_pm_params, sizeof g_pm_params);
+    const de_ep_prefab_close_params q = {scene};
+    de_ep_write_prefab_close_params(&w, &q);
+    const size_t n = mpack_writer_buffer_used(&w);
+    ASSERT_EQ(mpack_writer_destroy(&w), mpack_ok);
+    return pm_request(f, DE_EP_METHOD_PREFAB_CLOSE, n, tree, response);
+}
+
+/* Expects a PrefabErrorData error; returns data.revision. */
+static u64 pm_error(mpack_node_t root, de_ep_error code, const char *reason) {
+    ASSERT_TRUE(mpack_node_map_contains_cstr(root, "error"));
+    const mpack_node_t err = mpack_node_map_cstr(root, "error");
+    EXPECT_EQ(mpack_node_i32(mpack_node_map_cstr(err, "code")), (i32)code);
+    const mpack_node_t data = mpack_node_map_cstr(err, "data");
+    EXPECT_TRUE(node_streq(mpack_node_map_cstr(data, "reason"), reason));
+    return mpack_node_u64(mpack_node_map_cstr(data, "revision"));
+}
+
+typedef struct pm_session {
+    u64 scene, root, revision;
+} pm_session;
+
+static pm_session pm_open_ok(safety_fx *f, const char *asset) {
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t root = pm_open(f, asset, &tree, response);
+    ASSERT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    const mpack_node_t r = mpack_node_map_cstr(root, "result");
+    const pm_session s = {mpack_node_u64(mpack_node_map_cstr(r, "scene")),
+                          mpack_node_u64(mpack_node_map_cstr(r, "root")),
+                          mpack_node_u64(mpack_node_map_cstr(r, "revision"))};
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    return s;
+}
+
+static void pm_close_ok(safety_fx *f, u64 scene) {
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t root = pm_close(f, scene, &tree, response);
+    EXPECT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+}
+
+static bool u64s_has(mpack_node_t list, u64 v) {
+    for (size_t i = 0; i < mpack_node_array_length(list); ++i)
+        if (mpack_node_u64(mpack_node_array_at(list, i)) == v)
+            return true;
+    return false;
+}
+
+TEST(editor_prefab_mode, pins_protocol_137_schema) {
+    EXPECT_STREQ(DE_EP_SCHEMA_HASH, "5146aefb905526d7");
+}
+
+TEST_F(editor_prefab_mode, advertises_prefab_edit_and_registers_methods, safety_fx) {
+    (void)prefab_world(f);
+    bool found = false;
+    for (u32 i = 0; i < f->ed.cap_count; ++i)
+        found = found || strcmp(f->ed.caps[i], "assets.prefabEdit") == 0;
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(f->ed.handlers[DE_EP_METHOD_PREFAB_OPEN] != NULL);
+    EXPECT_TRUE(f->ed.handlers[DE_EP_METHOD_PREFAB_SAVE] != NULL);
+    EXPECT_TRUE(f->ed.handlers[DE_EP_METHOD_PREFAB_CLOSE] != NULL);
+}
+
+TEST_F(editor_prefab_mode, open_returns_an_isolated_session_and_reopen_reuses_it, safety_fx) {
+    const pf_world p = prefab_world(f);
+    (void)spawn_prefab(f, "props/crate");
+    (void)spawn_prefab(f, "props/crate");
+    (void)spawn_prefab(f, "props/crate_heavy");
+    char response[2048];
+    mpack_tree_t tree;
+    mpack_node_t root = pm_open(f, "props/crate", &tree, response);
+    ASSERT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    mpack_node_t r = mpack_node_map_cstr(root, "result");
+    const u64 scene = mpack_node_u64(mpack_node_map_cstr(r, "scene"));
+    const de_entity e = {mpack_node_u64(mpack_node_map_cstr(r, "root"))};
+    EXPECT_TRUE(node_streq(mpack_node_map_cstr(r, "asset"), "props/crate"));
+    EXPECT_TRUE(node_streq(mpack_node_map_cstr(r, "file"), "crate.prefab.toml"));
+    EXPECT_EQ(mpack_node_array_length(mpack_node_map_cstr(r, "chain")), 1u);
+    EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(r, "instances")), 3u); /* the variant counts */
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    ASSERT_TRUE(scene != 1 && de_entity_alive(f->engine.world, e));
+    EXPECT_FLOAT_EQ(health_current(f, &p, e), 50, 0);
+    EXPECT_TRUE(first_child(f, e).bits != 0);
+    /* The source path opens the same session. */
+    const pm_session again = pm_open_ok(f, "crate.prefab.toml");
+    EXPECT_EQ(again.scene, scene);
+    EXPECT_EQ(again.root, e.bits);
+    /* A variant lists its chain. */
+    root = pm_open(f, "props/crate_heavy", &tree, response);
+    ASSERT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    r = mpack_node_map_cstr(root, "result");
+    const mpack_node_t chain = mpack_node_map_cstr(r, "chain");
+    ASSERT_EQ(mpack_node_array_length(chain), 2u);
+    EXPECT_TRUE(node_streq(mpack_node_array_at(chain, 0), "props/crate_heavy"));
+    EXPECT_TRUE(node_streq(mpack_node_array_at(chain, 1), "props/crate"));
+    EXPECT_EQ(mpack_node_u32(mpack_node_map_cstr(r, "instances")), 1u);
+    const u64 heavy = mpack_node_u64(mpack_node_map_cstr(r, "scene"));
+    EXPECT_NE(heavy, scene);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    /* Not in scene.list; scene.serialize refuses it. */
+    root = request(f, DE_EP_METHOD_SCENE_LIST, (de_ep_raw){"\x80", 1}, &tree, response);
+    const mpack_node_t scenes =
+        mpack_node_map_cstr(mpack_node_map_cstr(root, "result"), "scenes");
+    for (size_t i = 0; i < mpack_node_array_length(scenes); ++i) {
+        const u64 id =
+            mpack_node_u64(mpack_node_map_cstr(mpack_node_array_at(scenes, i), "scene"));
+        EXPECT_TRUE(id != scene && id != heavy);
+    }
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    mpack_writer_t w;
+    mpack_writer_init(&w, g_params799, sizeof g_params799);
+    const de_ep_scene_params sq = {scene};
+    de_ep_write_scene_params(&w, &sq);
+    const size_t n = mpack_writer_buffer_used(&w);
+    ASSERT_EQ(mpack_writer_destroy(&w), mpack_ok);
+    big_call(f, DE_EP_METHOD_SCENE_SERIALIZE, g_params799, n);
+    ASSERT_TRUE(big_failed());
+    EXPECT_EQ(mpack_node_i32(mpack_node_map_cstr(mpack_node_map_cstr(g_big.root, "error"),
+                                                 "code")),
+              (i32)DE_EP_ERR_NOT_FOUND);
+    EXPECT_EQ(mpack_tree_destroy(&g_big.tree), mpack_ok);
+    /* Close unloads the scene. */
+    pm_close_ok(f, scene);
+    pm_close_ok(f, heavy);
+    EXPECT_FALSE(de_entity_alive(f->engine.world, e));
+}
+
+TEST_F(editor_prefab_mode, save_writes_the_prefab_and_keeps_instance_overrides, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const de_entity a = spawn_prefab(f, "props/crate");
+    const de_entity b = spawn_prefab(f, "props/crate");
+    ((THealth *)de_entity_get(f->engine.world, b, p.health))->current = 7; /* an override */
+    const text heavy = read_text(HEAVY);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    ((THealth *)de_entity_get(f->engine.world, (de_entity){s.root}, p.health))->current = 65;
+    char response[2048];
+    mpack_tree_t tree;
+    mpack_node_t root = pm_save(f, s.scene, true, s.revision, &tree, response);
+    ASSERT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    const mpack_node_t r = mpack_node_map_cstr(root, "result");
+    const u64 saved = mpack_node_u64(mpack_node_map_cstr(r, "revision"));
+    EXPECT_NE(saved, s.revision);
+    const mpack_node_t prefabs = mpack_node_map_cstr(r, "prefabs");
+    const mpack_node_t files = mpack_node_map_cstr(r, "files");
+    ASSERT_TRUE(mpack_node_array_length(prefabs) >= 1);
+    EXPECT_TRUE(node_streq(mpack_node_array_at(prefabs, 0), "props/crate"));
+    EXPECT_EQ(mpack_node_array_length(files), mpack_node_array_length(prefabs));
+    EXPECT_TRUE(files_has(files, "crate.prefab.toml"));
+    EXPECT_TRUE(u64s_has(mpack_node_map_cstr(r, "entities"), a.bits));
+    EXPECT_TRUE(strstr(read_text(CRATE).s, "current = 65") != NULL);
+    /* The variant inherits the value (it repeats the base's 50.0), so it follows (DENG-571). */
+    EXPECT_TRUE(text_eq(read_text(HEAVY), replaced(heavy, "current = 50.0", "current = 65.0")));
+    EXPECT_TRUE(files_has(files, "crate_heavy.prefab.toml"));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_FLOAT_EQ(health_current(f, &p, a), 65, 0);
+    EXPECT_FLOAT_EQ(health_current(f, &p, b), 7, 0);
+    /* The old revision is stale now; the error carries the current one. */
+    root = pm_save(f, s.scene, true, s.revision, &tree, response);
+    EXPECT_EQ(pm_error(root, DE_EP_ERR_CONFLICT, "stale"), saved);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    /* Saving with no change and no revision succeeds and writes nothing new. */
+    const text crate = read_text(CRATE);
+    root = pm_save(f, s.scene, false, 0, &tree, response);
+    EXPECT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate));
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, variant_save_writes_only_what_differs_from_the_base, safety_fx) {
+    const pf_world p = prefab_world(f);
+    const de_entity c = spawn_prefab(f, "props/crate");
+    const de_entity h = spawn_prefab(f, "props/crate_heavy");
+    const text crate = read_text(CRATE);
+    const pm_session s = pm_open_ok(f, "props/crate_heavy");
+    ((THealth *)de_entity_get(f->engine.world, (de_entity){s.root}, p.health))->max = 90;
+    char response[2048];
+    mpack_tree_t tree;
+    const mpack_node_t root = pm_save(f, s.scene, true, s.revision, &tree, response);
+    ASSERT_FALSE(mpack_node_map_contains_cstr(root, "error"));
+    const mpack_node_t r = mpack_node_map_cstr(root, "result");
+    EXPECT_TRUE(node_streq(mpack_node_array_at(mpack_node_map_cstr(r, "prefabs"), 0),
+                           "props/crate_heavy"));
+    EXPECT_TRUE(u64s_has(mpack_node_map_cstr(r, "entities"), h.bits));
+    EXPECT_FALSE(u64s_has(mpack_node_map_cstr(r, "entities"), c.bits));
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate));
+    const text heavy = read_text(HEAVY);
+    EXPECT_TRUE(strstr(heavy.s, "max = 90") != NULL);
+    EXPECT_TRUE(strstr(heavy.s, "max = 80.3") == NULL);
+    EXPECT_FLOAT_EQ(((THealth *)de_entity_get(f->engine.world, h, p.health))->max, 90, 0);
+    EXPECT_FLOAT_EQ(((THealth *)de_entity_get(f->engine.world, c, p.health))->max, 50, 0);
+    pm_close_ok(f, s.scene);
+}
+
+TEST_F(editor_prefab_mode, errors_follow_the_check_order, safety_fx) {
+    const pf_world p = prefab_world(f);
+    char response[2048];
+    mpack_tree_t tree;
+    mpack_node_t root = pm_open(f, "dide-conformance/no-such.prefab", &tree, response);
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_prefab");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    root = pm_save(f, 4242, false, 0, &tree, response);
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_open");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    root = pm_close(f, 1, &tree, response); /* a normal scene is not a session */
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_open");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    const pm_session s = pm_open_ok(f, "props/crate");
+    const text crate = read_text(CRATE);
+    ((THealth *)de_entity_get(f->engine.world, (de_entity){s.root}, p.health))->max = 3;
+    f->ed.mode = DE_EP_WORLD_MODE_PLAY;
+    root = pm_open(f, "dide-conformance/no-such.prefab", &tree, response); /* play first */
+    (void)pm_error(root, DE_EP_ERR_WRONG_MODE, "play_mode");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    root = pm_save(f, s.scene, true, s.revision + 99, &tree, response); /* before stale */
+    (void)pm_error(root, DE_EP_ERR_WRONG_MODE, "play_mode");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    root = pm_save(f, 4242, false, 0, &tree, response); /* not_open before play_mode */
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_open");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    f->ed.mode = DE_EP_WORLD_MODE_EDIT;
+    root = pm_save(f, s.scene, true, s.revision + 99, &tree, response);
+    EXPECT_EQ(pm_error(root, DE_EP_ERR_CONFLICT, "stale"), s.revision);
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate));
+    pm_close_ok(f, s.scene);
+    root = pm_save(f, s.scene, false, 0, &tree, response); /* close dropped the change */
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_open");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    root = pm_close(f, s.scene, &tree, response);
+    (void)pm_error(root, DE_EP_ERR_NOT_FOUND, "not_open");
+    EXPECT_EQ(mpack_tree_destroy(&tree), mpack_ok);
+    EXPECT_TRUE(text_eq(read_text(CRATE), crate));
+}
+
 #endif /* DE_HAS_COOKER */
 
 #endif /* !DE_SHIPPING */

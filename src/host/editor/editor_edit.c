@@ -1191,6 +1191,28 @@ u32 de__ed_edit_run(de__editor *ed, de_ep_arena *a, u32 tx, u64 scene, const de_
     return id;
 }
 
+/* DENG-1206: `ops` applied all or nothing and kept out of the undo history (prefab.save). Each
+ * of `dirty[0..nd)` is marked dirty. */
+bool de__ed_edit_once(de__editor *ed, de_ep_arena *a, u64 scene, const de_ep_edit_op *ops,
+                      u32 count, const u64 *dirty, u32 nd, de_ep_error *code, char *msg,
+                      size_t msg_cap) {
+    ed_fail f = {DE_EP_OK, "", NULL};
+    ed_tx *t = tx_open(ed, scene, &f);
+    if (t != NULL && !tx_apply(ed, a, t, ops, count, &f)) {
+        tx_free(t);
+        t = NULL;
+    }
+    if (t == NULL) {
+        *code = f.code;
+        snprintf(msg, msg_cap, "%s", f.msg);
+        return false;
+    }
+    tx_free(t);
+    for (u32 i = 0; i < nd; ++i)
+        send_dirty(ed, dirty[i]);
+    return true;
+}
+
 /* Applies a transaction's inverses (undo) or ops (redo); false with `f` set on a failure. Each
  * replayed op's inverse replaces the other side of its pair: an undone `instantiate` is redone
  * from the snapshot its undo took, so it gets the same ids back. */
