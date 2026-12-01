@@ -181,7 +181,7 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
     const f32 max_scale = s->upscaler == DE_UPSCALE_NONE ? DE_RENDER_SCALE_MAX : 1.0f;
     if (s->render_scale > max_scale)
         s->render_scale = max_scale;
-    if ((u32)s->aa > (u32)DE_AA_FXAA)
+    if ((u32)s->aa > (u32)DE_AA_SMAA)
         s->aa = DE_AA_NONE;
     if (!(s->max_anisotropy >= 1.0f)) /* also NaN */
         s->max_anisotropy = 1.0f;
@@ -286,7 +286,7 @@ static const char *const k_quality_sel_names[] = {"auto", "low",   "medium",
 static const char *const k_quality_names[] = {"off", "low", "medium", "high", "ultra"};
 static const char *const k_gi_mode_names[] = {"static_probes", "screen_space", "rt"};
 static const char *const k_upscaler_names[] = {"none", "taa", "fsr", "metalfx", "auto"};
-static const char *const k_aa_names[] = {"none", "fxaa"};
+static const char *const k_aa_names[] = {"none", "fxaa", "smaa"};
 
 _Static_assert(sizeof k_tier_names / sizeof k_tier_names[0] == DE__RENDER_TIER_SEL_COUNT,
                "r.tier names");
@@ -297,7 +297,7 @@ _Static_assert(sizeof k_quality_names / sizeof k_quality_names[0] == DE_QUALITY_
                "quality names follow de_quality");
 _Static_assert(sizeof k_upscaler_names / sizeof k_upscaler_names[0] == DE_UPSCALE_AUTO + 1,
                "upscaler names follow de_upscaler");
-_Static_assert(sizeof k_aa_names / sizeof k_aa_names[0] == DE_AA_FXAA + 1,
+_Static_assert(sizeof k_aa_names / sizeof k_aa_names[0] == DE_AA_SMAA + 1,
                "aa names follow de_antialias");
 
 /* The renderer that reads and writes the cvars. */
@@ -375,8 +375,8 @@ void de__render_cvars_init(de_renderer *r) {
         reg_enum("r.gi_mode", "Diffuse GI: static_probes, screen_space, rt (reserved)",
                  k_gi_mode_names, 3, "screen_space");
     h[DE__RCV_AA] = reg_enum("r.aa",
-                             "Spatial anti-aliasing when no temporal upscaler runs: none, fxaa",
-                             k_aa_names, DE_AA_FXAA + 1, "none");
+                             "Spatial anti-aliasing when no temporal upscaler runs: none, fxaa, smaa",
+                             k_aa_names, DE_AA_SMAA + 1, "none");
     h[DE__RCV_ANISOTROPY] =
         reg_number("r.anisotropy", "Maximum anisotropy of the material samplers, 1 (off) to 16",
                    DE_CVAR_FLOAT, 1.0, 1.0, 16.0);
@@ -570,7 +570,7 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     char bounces[16];
     snprintf(bounces, sizeof bounces, "%u", s->path_max_bounces);
     put(r, DE__RCV_PATH_BOUNCES, (f64)s->path_max_bounces, bounces);
-    const u32 aa = (u32)s->aa <= (u32)DE_AA_FXAA ? (u32)s->aa : DE_AA_NONE;
+    const u32 aa = (u32)s->aa <= (u32)DE_AA_SMAA ? (u32)s->aa : DE_AA_NONE;
     put(r, DE__RCV_AA, (f64)aa, k_aa_names[aa]);
     put_float(r, DE__RCV_ANISOTROPY, s->max_anisotropy);
     read_snapshot(r, &r->cvars.seen);

@@ -695,3 +695,21 @@ license = "blessing"
 # at the top of sqlite3.h, so that file is also copied to LICENSE.
 license_file = "sqlite3.h"
 files = ["sqlite3.c", "sqlite3.h"]
+
+[[lib]]
+name = "smaa"
+# SMAA 1x lookup tables (DENG-1118): the precomputed area texture (160 x 560, R8G8) and search
+# texture (64 x 16, R8) of the reference SMAA by Jimenez et al., as C arrays. Data only: the
+# renderer's post.smaa stage (src/render/post/smaa.c) uploads them; the Slang passes are an
+# engine-owned port of SMAA.hlsl (shaders/post/smaa.slang), so no shader file is vendored.
+# Not in the SPEC §22 table when added: added by DENG-1118 (third_party/README.md, "SPEC §22
+# additions"). Upstream has no tags; pinned to its last commit (2013-11-06), git archive.
+# Source: https://github.com/iryoku/smaa (Textures/AreaTex.h, Textures/SearchTex.h). The files
+# have CRLF line endings upstream and are kept byte for byte (third_party/.gitattributes: -text).
+version = "2013-11-06-71c806a838bd"
+url = "https://github.com/iryoku/smaa/archive/71c806a838bdd7d517df19192a20f0c61b3ca29d.tar.gz"
+sha256 = "046a435f5713f8bfe8148fe6305c2abf1409fc2122bee6070061c675e1e55f57"
+license = "MIT"
+license_file = "LICENSE.txt"
+files = ["Textures/AreaTex.h", "Textures/SearchTex.h"]
+notes = "Precomputed SMAA area and search lookup tables; data only, no code."

@@ -705,6 +705,36 @@ TEST_F(views, fxaa_opt_in, vfx) {
     stop(f);
 }
 
+/* DENG-1118: SMAA 1x is opt-in like FXAA; frames render with it on, also supersampled, and
+ * switching between FXAA and SMAA works. */
+TEST_F(views, smaa_opt_in, vfx) {
+    start(f, DE_GPU_NULL);
+    de_render_settings s = de_renderer_get_settings(f->r);
+    EXPECT_EQ(s.aa, DE_AA_NONE);
+    const de_view l = view(f, "left", 0, 0, 1, 1, 0, (de_gpu_texture){0});
+    (void)camera(f, l, 0.0);
+    s.upscaler = DE_UPSCALE_NONE;
+    s.aa = DE_AA_SMAA;
+    de_renderer_set_settings(f->r, &s);
+    EXPECT_EQ(de_renderer_get_settings(f->r).aa, DE_AA_SMAA);
+    for (u32 k = 0; k < 3; ++k)
+        ASSERT_EQ(frame(f), DE_OK);
+    s.aa = DE_AA_FXAA;
+    de_renderer_set_settings(f->r, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    s.aa = DE_AA_SMAA;
+    s.render_scale = 2.0f;
+    de_renderer_set_settings(f->r, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, l).width, 2560u);
+    /* A temporal upscaler turns it off without an error. */
+    s.render_scale = 1.0f;
+    s.upscaler = DE_UPSCALE_TAA;
+    de_renderer_set_settings(f->r, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    stop(f);
+}
+
 TEST_F(views, graph_cache_steady_state, vfx) {
     start(f, DE_GPU_NULL);
     de_gpu_texture t = de_gpu_texture_create(

@@ -306,6 +306,18 @@ if(TARGET test_engine_shaders)
     endif()
 endif()
 
+# DENG-1118: a cheap Metal smoke test of SMAA 1x (test_smaa.c): the three passes of
+# src/render/post/smaa.h on a synthetic staircase edge; edges softened, flat areas unchanged. No
+# goldens. SKIPs without a Metal device (D3D12, Vulkan and iPhone unverified).
+de_add_test(NAME render_smaa
+    SOURCES test_smaa.c
+    LIBS ${_de_esh_libs}
+    LABELS unit gpu render
+    TIMEOUT 300)
+if(TARGET test_render_smaa)
+    target_include_directories(test_render_smaa PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-229: GPU instance culling and the visibility-buffer frame skeleton (src/render/passes/vis/),
 # executable test_render_vis; CTest names render_vis.<suite>.<test>. A fake render world and fake
 # mesh records drive a GPU scene; the vis frame is built into the same graph and a test pass reads

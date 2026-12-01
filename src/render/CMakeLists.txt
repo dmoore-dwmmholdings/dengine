@@ -21,6 +21,8 @@ de_add_module(
         post/jitter.c
         post/taa.c
         post/fxaa.c
+        post/smaa.h
+        post/smaa.c
         upscale/upscaler.c
     DEPS gpu asset ecs task
 )
@@ -585,6 +587,13 @@ if(TARGET de_render AND DE_BUILD_TOOLS)
         "$<$<CONFIG:Debug,Dev>:${CMAKE_CURRENT_SOURCE_DIR}/loaders/preview_geometry.c>"
         loaders/preview_geometry.h)
     target_include_directories(de_render PRIVATE "${DE_ROOT_DIR}/tools")
+endif()
+
+# DENG-1118: the SMAA 1x post stage (post/smaa.c) embeds the vendored lookup tables
+# (third_party/smaa, data only). Recorded in DE_MODULE_LIBS too, so the aggregate `dengine` links it.
+if(TARGET de_render)
+    target_link_libraries(de_render PRIVATE de_tp_smaa)
+    set_property(TARGET de_render APPEND PROPERTY DE_MODULE_LIBS de_tp_smaa)
 endif()
 
 # DENG-822: the foliage extract (world/foliage_extract.c) reads the `mesh` and `cullDistance` of

@@ -758,6 +758,7 @@ All vendored and pinned in `third_party/`, each with its license file. ✔ = pla
 |---|---|---|---|---|
 | SDL3 | platform layer | C | zlib | ✔ |
 | Joe-Kuo Sobol direction data (SciPy snapshot) | path-tracer sample matrices; data only | — | BSD-3-Clause | ✔ |
+| SMAA lookup tables (iryoku/smaa) | SMAA 1x area and search textures (DENG-1118); data only | — | MIT | ✔ |
 | Slang | shader compiler (tools, dev hot reload) | C++ (C API) | Apache-2.0 w/ LLVM exception | ✔ |
 | D3D12 Agility SDK, DXC runtime libs | D3D12 | — | Microsoft redistributable | ✔ |
 | Vulkan headers, VMA (optional) | Vulkan | C / C++ | Apache-2.0 / MIT | ✔ |

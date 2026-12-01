@@ -142,6 +142,7 @@ typedef struct de__views {
     de__composite *composite;
     de__pixel *pixel;
     de__fxaa *fxaa; /**< DENG-1113: "post.fxaa" */
+    de__smaa *smaa; /**< DENG-1118: "post.smaa" */
     de_window_insets test_safe; /**< DENG-917 de__views_test_safe_area (lock) */
     bool test_safe_set;
     u32 out_w, out_h;
@@ -1805,6 +1806,10 @@ de_result de__views_create(de_renderer *r) {
     res = de__fxaa_create(r, &vs->fxaa);
     if (res != DE_OK)
         return res;
+    /* DENG-1118: opt-in SMAA 1x registers "post.smaa" (after the tonemapper). */
+    res = de__smaa_create(r, &vs->smaa);
+    if (res != DE_OK)
+        return res;
     return de__upscalers_create(r);
 }
 
@@ -1812,6 +1817,7 @@ void de__views_destroy(de_renderer *r) {
     de__views *vs = r->views;
     if (vs == NULL)
         return;
+    de__smaa_destroy(r, vs->smaa);              /* DENG-1118 */
     de__fxaa_destroy(r, vs->fxaa);              /* DENG-1113 */
     de__output_basic_destroy(vs->output_basic); /* DENG-304 */
     de__forward_destroy(vs->forward);           /* DENG-305 */

@@ -221,6 +221,14 @@ TEST(renderer, settings_render_scale_supersample) {
     EXPECT_EQ(clamped(&caps, a).aa, DE_AA_FXAA);
     EXPECT_FALSE(de__render_settings_equal(&s, &a));
     EXPECT_FALSE(de_render_settings_is_preset(&a));
+    /* DENG-1118: SMAA is in range, differs from FXAA, and the value after it is off. */
+    de_render_settings b = a;
+    b.aa = DE_AA_SMAA;
+    EXPECT_EQ(clamped(&caps, b).aa, DE_AA_SMAA);
+    EXPECT_FALSE(de__render_settings_equal(&a, &b));
+    EXPECT_FALSE(de__render_settings_equal(&s, &b));
+    b.aa = (de_antialias)(DE_AA_SMAA + 1);
+    EXPECT_EQ(clamped(&caps, b).aa, DE_AA_NONE);
     a.aa = (de_antialias)9;
     EXPECT_EQ(clamped(&caps, a).aa, DE_AA_NONE);
     for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
@@ -1268,6 +1276,20 @@ TEST_F(renderer, settings_aa_cvar, rfx) {
     EXPECT_EQ(g.upscaler, DE_UPSCALE_NONE);
     EXPECT_FLOAT_EQ(g.render_scale, 2.0f, 0.0);
     /* Set through the API: written back to the cvar. */
+    g.aa = DE_AA_NONE;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.aa"), "none");
+    /* DENG-1118: smaa by cvar, and written back from the API. */
+    set_cvar("r.aa", "smaa");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    g = de_renderer_get_settings(r);
+    EXPECT_EQ(g.aa, DE_AA_SMAA);
+    g.aa = DE_AA_FXAA;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.aa"), "fxaa");
+    g.aa = DE_AA_SMAA;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.aa"), "smaa");
     g.aa = DE_AA_NONE;
     de_renderer_set_settings(r, &g);
     EXPECT_STREQ(cvar_text("r.aa"), "none");
