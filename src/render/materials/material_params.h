@@ -193,8 +193,9 @@ typedef struct de__material_permutation {
  * The resolve permutations of built-in model `model`, smallest first; each one's feature set
  * contains the one before it (a chain), so a set of materials needs the largest of their
  * permutations. The Standard model (and Sprite, Terrain and Water, which resolve as Standard until
- * their sprints) has base (no layer), CLEARCOAT and all features; Unlit has one. NULL (and 0) for
- * a game model's id: a game model brings one kernel (DE__MATERIAL_MODEL_RESOLVE_ENTRY). Pure.
+ * their sprints) has base (no layer), CLEARCOAT, CLEARCOAT + SHEEN and all features; Unlit has
+ * one. NULL (and 0) for a game model's id: a game model brings one kernel
+ * (DE__MATERIAL_MODEL_RESOLVE_ENTRY). Pure.
  */
 const de__material_permutation *de__material_permutations(u32 model, u32 *count);
 

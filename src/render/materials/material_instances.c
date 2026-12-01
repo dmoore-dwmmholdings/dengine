@@ -101,10 +101,14 @@ u32 de__material_features(const de_standard_material *s, u32 alpha_mode, u32 mod
 }
 
 /* The Standard resolve kernels of shaders/visbuffer/resolve_standard.slang (StandardModelT<F>):
- * a chain, smallest first. Sprite, Terrain and Water resolve as Standard until their sprints. */
+ * a chain, smallest first (sheen + clearcoat: felt and lacquer, DENG-1173, so a table does not
+ * pay for the iridescence, anisotropy and transmission lobes). Sprite, Terrain and Water resolve
+ * as Standard until their sprints. */
 static const de__material_permutation k_standard[] = {
     {0u, "cs_resolve_standard_base"},
     {DE__MATERIAL_FEATURE_CLEARCOAT, "cs_resolve_standard_clearcoat"},
+    {DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN,
+     "cs_resolve_standard_sheen_clearcoat"},
     {UINT32_MAX, "cs_resolve_standard"},
 };
 static const de__material_permutation k_unlit[] = {
