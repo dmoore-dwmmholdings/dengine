@@ -1,6 +1,7 @@
 #include "audio/source/stream_internal.h"
 #include "asset/asset_internal.h"
 #include "asset/slots_internal.h"
+#include "audio/audio_preview.h"
 #include <stdio.h>
 #include <string.h>
 void de__sound_asset_ref(de__sound_asset *s) {
@@ -136,13 +137,16 @@ de_result de_audio_register_sound_type(de_asset_system *assets) {
                ? DE_OK
                : DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sound registration failed");
 }
-de_result de__sound_source_open(de_audio *a, de_sound sound, de__audio_source **out) {
-    if (out)
-        *out = NULL;
-    if (!a || !a->assets || !out)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sound asset system required");
-    if (!de__slot_ref_asset(a->assets, sound.id))
-        return DE_FAIL(DE_ERR_NOT_FOUND, "stale sound handle");
+/* A reference to the ready sound object of `sound`, or NULL (error context set). */
+static de__sound_asset *sound_object(de_audio *a, de_sound sound) {
+    if (!a || !a->assets) {
+        DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sound asset system required");
+        return NULL;
+    }
+    if (!de__slot_ref_asset(a->assets, sound.id)) {
+        DE_FAIL(DE_ERR_NOT_FOUND, "stale sound handle");
+        return NULL;
+    }
     const de__slot *slot = de__slot_get(a->assets, sound.id);
     de__sound_asset *object = NULL;
     if (slot && slot->type_hash == de_hash64_str("sound"))
@@ -151,10 +155,58 @@ de_result de__sound_source_open(de_audio *a, de_sound sound, de__audio_source **
         de__sound_asset_ref(object);
     (void)de__slot_unref_asset(a->assets, sound.id);
     if (!object)
-        return DE_FAIL(DE_ERR_NOT_FOUND, "sound is not ready");
+        DE_FAIL(DE_ERR_NOT_FOUND, "sound is not ready");
+    return object;
+}
+static de_result open_region(de_audio *a, de_sound sound, const de__sound_region *region,
+                             de__audio_source **out) {
+    if (out)
+        *out = NULL;
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sound source output required");
+    de__sound_asset *object = sound_object(a, sound);
+    if (!object)
+        return de_error_last() != NULL ? de_error_last()->result : DE_ERR_NOT_FOUND;
     de_result result = (object->view.codec >= DE__DSND_VORBIS)
-                           ? de__source_stream(a, object, out)
-                           : de__source_resident(a, object, out);
+                           ? de__source_stream_region(a, object, region, out)
+                           : de__source_resident_region(a, object, region, out);
     de__sound_asset_release(object);
     return result;
+}
+de_result de__sound_source_open(de_audio *a, de_sound sound, de__audio_source **out) {
+    return open_region(a, sound, NULL, out);
+}
+
+/* ---- DENG-1222: editor sound preview (audio_preview.h) ---- */
+
+de_result de__audio_sound_info(de_audio *a, de_sound sound, de__sound_preview_info *out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "sound info output required");
+    memset(out, 0, sizeof *out);
+    de__sound_asset *object = sound_object(a, sound);
+    if (!object)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "sound is not ready");
+    const de__sound_view *v = &object->view;
+    out->frames = v->frames;
+    out->sample_rate = v->rate;
+    out->channels = v->channels;
+    out->has_loop = (v->flags & DE__DSND_LOOP) != 0;
+    out->loop_start = out->has_loop ? v->loop_start : 0;
+    out->loop_end = out->has_loop ? v->loop_end : v->frames;
+    de__sound_asset_release(object);
+    return DE_OK;
+}
+
+de_voice de__audio_play_region(de_audio *a, const de_play_desc *desc, u64 start_frame,
+                               u64 loop_start, u64 loop_end) {
+    de_voice none = {0};
+    if (a == NULL || desc == NULL) {
+        DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__audio_play_region: a and desc are required");
+        return none;
+    }
+    const de__sound_region region = {start_frame, loop_start, loop_end};
+    de__audio_source *src = NULL;
+    if (open_region(a, desc->sound, &region, &src) != DE_OK || src == NULL)
+        return none; /* error context set by the opener */
+    return de__voice_play_source(a, src, desc);
 }

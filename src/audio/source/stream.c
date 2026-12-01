@@ -95,6 +95,7 @@ struct stream_source {
     de__sound_decoder *decoder;
     f32 *ring;
     u32 capacity;
+    u64 loop_start, loop_end; /* the looped region, fixed before the first refill (DENG-1222) */
     de_atomic_u64 read_pos, write_pos, seek_target, seek_read_pos;
     u32 read_seek_ack; /* Reader-owned generation of the last cursor flush. */
     de_atomic_u32 need, running, closing, eof, seek_request, seek_ack;
@@ -172,13 +173,13 @@ static void refill(void *user) {
         u32 n = room < 1024 ? room : 1024;
         const de__sound_view *v = &s->decoder->asset->view;
         bool loop = de_atomic_load_u32(&s->base.loop_enabled, DE_ATOMIC_ACQUIRE) != 0;
-        u64 end = loop && (v->flags & DE__DSND_LOOP) ? v->loop_end : v->frames;
+        u64 end = loop ? s->loop_end : v->frames;
         if (s->decoder->frame >= end) {
             if (!loop) {
                 de_atomic_store_u32(&s->eof, 1, DE_ATOMIC_RELEASE);
                 break;
             }
-            if (!de__decoder_seek(s->decoder, (v->flags & DE__DSND_LOOP) ? v->loop_start : 0)) {
+            if (!de__decoder_seek(s->decoder, s->loop_start)) {
                 de_atomic_store_u32(&s->eof, 1, DE_ATOMIC_RELEASE);
                 break;
             }
@@ -282,6 +283,10 @@ static void stream_close(de__audio_source *base) {
 }
 static const de__audio_source_vtbl stream_vt = {stream_read, stream_seek, stream_close};
 de_result de__source_stream(de_audio *a, de__sound_asset *asset, de__audio_source **out) {
+    return de__source_stream_region(a, asset, NULL, out);
+}
+de_result de__source_stream_region(de_audio *a, de__sound_asset *asset,
+                                  const de__sound_region *region, de__audio_source **out) {
     *out = NULL;
     stream_manager *m = NULL;
     DE_TRY(ensure_manager(a, &m));
@@ -316,6 +321,15 @@ de_result de__source_stream(de_audio *a, de__sound_asset *asset, de__audio_sourc
             DE_FREE(&a->alloc, s->ring, (size_t)s->capacity * s->base.channels * 4);
         DE_FREE(&a->alloc, s, sizeof *s);
         return r;
+    }
+    u64 start = 0;
+    de__sound_region_resolve(&asset->view, region, &s->loop_start, &s->loop_end, &start);
+    /* A start frame is a seek before the first refill: no reader exists yet. */
+    if (start != 0 && !de__decoder_seek(s->decoder, start)) {
+        de__decoder_destroy(s->decoder);
+        DE_FREE(&a->alloc, s->ring, (size_t)s->capacity * s->base.channels * 4);
+        DE_FREE(&a->alloc, s, sizeof *s);
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "stream start frame");
     }
     de_atomic_store_u32(&s->running, 1, DE_ATOMIC_RELAXED);
     de_task_submit(m->tasks, DE_TASK_POOL_BACKGROUND, refill, s, &s->jobs);

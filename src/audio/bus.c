@@ -1,4 +1,5 @@
 #include "audio/audio_internal.h"
+#include "audio/audio_preview.h"
 #include <string.h>
 static u32 id(de_bus b) {
     return b.id ? b.id - 1 : 0;
@@ -78,4 +79,17 @@ void de__bus_mix(de_audio *a, f32 *out, u32 frames) {
                 dest[f * a->channels + c] += source[f * a->channels + c] * gain;
         }
     }
+}
+/* DENG-1222: buses are never removed. Call it on the thread that creates buses (the main
+ * thread): a bus another thread is creating may not have its name yet. */
+de_bus de__audio_bus_find(de_audio *a, const char *name) {
+    if (!a || !name)
+        return (de_bus){0};
+    if (!name[0] || strcmp(name, "master") == 0)
+        return de_audio_master(a);
+    u32 count = de_atomic_load_u32(&a->bus_count, DE_ATOMIC_ACQUIRE);
+    for (u32 i = 1; i < count && i < 64; ++i)
+        if (strcmp(a->buses[i].name, name) == 0)
+            return (de_bus){i + 1};
+    return (de_bus){0};
 }

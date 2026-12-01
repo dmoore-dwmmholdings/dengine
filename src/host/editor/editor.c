@@ -630,6 +630,9 @@ de_result de__editor_start(de__host *h) {
     de__ed_nav_register(ed); /* DENG-582: world.nav */
 #endif
     de__ed_stream_register(ed); /* DENG-831: world.streaming */
+#if DE_HAS_AUDIO
+    de__ed_audio_register(ed); /* DENG-1222: audio.preview */
+#endif
 #if DE_ED_MATERIAL_GRAPH
     de__ed_material_graph_register(ed);
 #endif
