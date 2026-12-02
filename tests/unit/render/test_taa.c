@@ -1508,6 +1508,36 @@ TEST_F(taa, rendered_metalfx_quality_against_taa_at_two_thirds_scale, taa_scene)
     EXPECT_TRUE(error[1] <= MFX_FLIP_LIMIT);
     EXPECT_TRUE(error[1] > 0 && error[0] > 0);
 }
+/* DENG-1289: the jitter sign on a moving scene. The object moves a fraction of a pixel per frame;
+ * the 16x reference is of the same final frame. The engine's convention (x negated for MetalFX)
+ * must not lose to the opposite signs, and the measured errors are printed. */
+TEST_F(taa, rendered_metalfx_jitter_sign_on_moving_scene, taa_scene) {
+    open_scene(f, .67f);
+    if (!de_gpu_temporal_scaler_supported(f->device))
+        SKIP("MetalFX is not supported on this device");
+    const de_entity object = scene_object(f, (de_dvec3){-.9, -.8, 0}, (de_vec3){1.7f, 1.3f, 1}, .37f);
+    mfx_settings(f, DE_UPSCALE_METALFX, .67f);
+    static const f32 signs[5][2] = {{1, 1}, {-1, -1}, {-1, 1}, {1, -1}, {0, 0}};
+    f64 error[5];
+    for (u32 i = 0; i < 5; ++i) {
+        de__metalfx_set_jitter_sign(signs[i][0], signs[i][1]);
+        for (u32 frame = 0; frame < 64; ++frame) {
+            DeTransform *t = de_entity_get(f->world, object, f->transform);
+            t->position.x = -.9 + .003 * (f64)frame;
+            t->position.y = -.8 + .002 * (f64)frame;
+            scene_frame(f, frame == 63);
+        }
+        error[i] = scene_flip(f);
+    }
+    de__metalfx_set_jitter_sign(1, 1);
+    printf("moving scene FLIP vs 16xSSAA: default (-x,-y) %.6g, (+x,+y) %.6g, (+x,-y) %.6g, "
+           "(-x,+y) %.6g, zero %.6g\n", error[0], error[1], error[2], error[3], error[4]);
+    for (u32 i = 0; i < 5; ++i)
+        EXPECT_TRUE(error[i] > 0 && error[i] <= MFX_FLIP_LIMIT);
+    /* The default convention (both axes negated) is not worse than any other sign. */
+    for (u32 i = 1; i < 5; ++i)
+        EXPECT_TRUE(error[0] <= error[i] * 1.02);
+}
 #endif
 
 #else
