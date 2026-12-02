@@ -41,9 +41,8 @@ float2 de_shadow_disk(uint i, uint count, float rotation)
 // DENG-1286: constant Vogel taps (radius * (cos, sin) of i * golden angle, rounded to float) for the
 // tap counts in use (4, 8, 16, 32), one table: the taps of count n start at n - 4. Used only when
 // filter_state.y carries a flag below; the folded offsets are NOT bit-identical to the run-time
-// ones (see r.shadow_pcf_folded).
+// ones.
 public static const uint DE_SHADOW_QUALITY_MASK = 255u;
-public static const uint DE_SHADOW_FLAG_FOLDED = 0x100u; // r.shadow_pcf_folded
 public static const uint DE_SHADOW_FLAG_MEDIUM_LITE = 0x200u; // r.shadow_medium_lite
 public static const uint DE_SHADOW_FLAG_LOW_DITHER = 0x400u; // r.shadow_low_dither
 static const float2 DE_VOGEL[60] = {
@@ -106,11 +105,11 @@ public float de_shadow_pcss(ShadowMapRef m, float3 uvz)
     float2 search = de_shadow_search_radius(m, receiver);
     uint count = clamp(m.filter_state.w, 1u, 32u);
     uint taps = clamp(m.taps, 1u, 32u);
-    // DENG-1286: the folded taps (r.shadow_pcf_folded, and Medium with r.shadow_medium_lite) share
-    // the loops below; the default path is the original arithmetic.
+    // DENG-1286: the folded taps (Medium with r.shadow_medium_lite) share the loops below; the
+    // default path is the original arithmetic.
     bool lite = (m.filter_state.y & DE_SHADOW_FLAG_MEDIUM_LITE) != 0u &&
                 (m.filter_state.y & DE_SHADOW_QUALITY_MASK) == 2u;
-    bool folded = lite || (m.filter_state.y & DE_SHADOW_FLAG_FOLDED) != 0u;
+    bool folded = lite;
     if (lite) count = 8u;
     bool fold_search = folded && de_vogel_count_ok(count);
     bool fold_filter = folded && de_vogel_count_ok(taps);

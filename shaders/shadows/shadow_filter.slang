@@ -33,8 +33,7 @@ float shadow_pcf_core(ShadowMapRef map, float3 uvz, float filter_radius_uv, bool
 
 public float shadow_pcf(ShadowMapRef map, float3 uvz, float filter_radius_uv)
 {
-    return shadow_pcf_core(map, uvz, filter_radius_uv,
-                           (map.filter_state.y & DE_SHADOW_FLAG_FOLDED) != 0u, float2(0.0, 1.0));
+    return shadow_pcf_core(map, uvz, filter_radius_uv, false, float2(0.0, 1.0));
 }
 
 // DENG-1286: Low used one fixed 4-tap pattern, which showed as a faint pattern on flat panels.

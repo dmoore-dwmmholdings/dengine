@@ -372,9 +372,6 @@ static bool shadow_flag_cvar(const char *name, const char *help) {
 }
 u32 de__shadow_filter_flags(void) {
     u32 f = 0u;
-    if (shadow_flag_cvar("r.shadow_pcf_folded",
-                         "Shadow PCF/PCSS from constant Vogel taps (faster; not bit-identical)"))
-        f |= 0x100u;
     if (shadow_flag_cvar("r.shadow_medium_lite",
                          "Cheaper Medium shadows: 8 blocker taps and folded taps"))
         f |= 0x200u;
