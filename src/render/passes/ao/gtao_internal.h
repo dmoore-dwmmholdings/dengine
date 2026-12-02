@@ -16,7 +16,7 @@ typedef struct de__gtao_params {
     u32 history, history_surface, packed, pitch_ao;
     u32 pitch_bent, bent_offset, history_valid, bent;
     f32 radius, falloff, thickness, history_weight;
-    u32 lin, lin_mips, pad0, pad1; /* DENG-1282: r.gtao_prefilter view-depth mip chain */
+    u32 lin, lin_mips, fast_up, pad1; /* DENG-1282: r.gtao_prefilter view-depth mip chain */
 } de__gtao_params;
 DE_STATIC_ASSERT(sizeof(de__gtao_params) == 128, "GtaoParams is 128 bytes");
 /** DENG-1282: cs_gtao_prefilter push constants. */
@@ -33,7 +33,8 @@ typedef struct de__gtao_config {
     f32 radius, falloff, thickness;
     bool bent;
     /** DENG-1282 (r.gtao_prefilter): 0 off, 1 prefiltered view-depth mips, 2 also traces High at
-     * half resolution. */
+     * half resolution with the depth-aware upsample (DENG-1298); 3 is 2 with the old 3x3 upsample
+     * (A/B). */
     u32 prefilter;
 } de__gtao_config;
 typedef struct de__gtao_info {

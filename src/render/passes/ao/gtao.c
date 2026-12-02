@@ -193,6 +193,8 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
         tw = (vf->width + 1u) / 2u; /* DENG-1282: High traces at half resolution */
         th = (vf->height + 1u) / 2u;
     }
+    /* DENG-1298: depth-aware bilateral upsample; r.gtao_prefilter 3 keeps the old one for A/B. */
+    const bool fast_up = prefilter && cfg.prefilter == 2 && tw != vf->width;
     de_result result = reserve(s, v, vf, tw, th);
     if (result != DE_OK)
         return result;
@@ -284,6 +286,7 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
                .bent_offset = (u32)bent_offset,
                .bent = cfg.bent,
                .history_valid = history,
+               .fast_up = fast_up,
                .radius = cfg.radius,
                .falloff = cfg.falloff,
                .thickness = cfg.thickness,
@@ -449,7 +452,7 @@ de_result de__gtao_create(de_renderer *r, de__gtao **out) {
     s->bent = de_cvar_register(&(de_cvar_desc){
         .name = "r.ao_bent_normals", .type = DE_CVAR_INT, .default_number = 0, .min = 0, .max = 1});
     s->prefilter_cvar = de_cvar_register(&(de_cvar_desc){
-        .name = "r.gtao_prefilter", .type = DE_CVAR_INT, .default_number = 0, .min = 0, .max = 2});
+        .name = "r.gtao_prefilter", .type = DE_CVAR_INT, .default_number = 0, .min = 0, .max = 3});
     result = de__view_register_stage(r, DE__VIEW_SLOT_LIGHTING, -30, "gtao", stage, s);
     if (result != DE_OK) {
         de__gtao_destroy(s);

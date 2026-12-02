@@ -192,6 +192,77 @@ float surface_weight(GtaoParams pc, DeSceneConstants sc, uint2 pixel, float3 p, 
     de_rwtex2d(pc.history_surface)[id.xy] = float4(current.w, normal);
 }
 
+// DENG-1298: cheap depth-aware bilateral upsample for the r.gtao_prefilter 2 half-res path. It
+// reads only the stored half-res depth/normal (history_surface) for its four bilinear taps, so it
+// needs no gtao_pixel search, no gbuffer reads per tap and no matrix transform per tap.
+float gtao_view_z(DeSceneConstants sc, float d) {
+    // Invert d = (A z + B) / (C z + D) for the projection rows that write depth and w.
+    return (sc.proj[2].w - sc.proj[3].w * d) / (sc.proj[3].z * d - sc.proj[2].z);
+}
+// Source-pixel offsets (x | y << 1) of the half-res texels a pack group needs: 18 x 6 for its
+// 32 x 8 full-res pixels, filled once per group so the closest-depth search is not per pixel.
+groupshared uint g_gtao_source[6][18];
+float3 gtao_upsample_fast(GtaoParams pc, uint2 pixel, int2 tile) {
+    float depth = de_tex2d(pc.depth).Load(int3(pixel, 0)).r;
+    if (!(depth > 0))
+        return float3(1, 0.5, 0.5);
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.slot];
+    float3 normal = gtao_normal(pc, pixel);
+    float zc = abs(gtao_view_z(sc, depth));
+    // Plane distance (as surface_weight) so a tilted continuous surface keeps its neighbours.
+    float2 size = float2(pc.width, pc.height);
+    float3 p = gtao_view_position(sc, (float2(pixel) + 0.5) / size, zc);
+    float3 nv = float3(dot(sc.view[0].xyz, normal), dot(sc.view[1].xyz, normal),
+                       dot(sc.view[2].xyz, normal));
+    // Half-res texel q was traced at gtao_pixel(q), the closest-depth pixel of its 2x2 block, so
+    // the tent kernel is centred on that source pixel, not on the block centre. Only the taps
+    // {(p - 1) / 2, (p - 1) / 2 + 1} per axis can have a source pixel within one half-res texel.
+    int2 base = (int2(pixel) - 1) >> 1;
+    bool bent_on = pc.bent != 0u;
+    float sum = 0, weight = 0, best = 1e30, best_ao = 1;
+    float3 moment = float3(0, 0, 0), best_bent = normal;
+    int2 hi = int2(pc.tw - 1, pc.th - 1);
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int2 q = base + int2(i & 1, i >> 1);
+        if (any(q < 0) || any(q > hi))
+            continue;
+        uint code = g_gtao_source[q.y - tile.y][q.x - tile.x];
+        uint2 source = uint2(q * 2) + uint2(code & 1u, code >> 1u);
+        float2 k2 = saturate(1.0 - abs((float2(source) - float2(pixel)) * 0.5));
+        if (k2.x * k2.y <= 0.0)
+            continue;
+        float4 surface = de_rwtex2d(pc.history_surface)[q];
+        if (!(surface.x > 0))
+            continue;
+        float3 value = de_rwtex2d(pc.history)[q].xyz;
+        float zs = abs(gtao_view_z(sc, surface.x));
+        float3 qv = gtao_view_position(sc, (float2(source) + 0.5) / size, zs);
+        float dz = abs(dot(nv, qv - p)) / max(pc.radius * 0.02, length(qv - p) * 0.02);
+        float nd = dot(normal, surface.yzw);
+        float score = dz + (1.0 - nd) * 8.0;
+        if (score < best) {
+            best = score;
+            best_ao = value.x;
+            if (bent_on)
+                best_bent = gb_oct_decode(value.yz * 2 - 1);
+        }
+        if (nd < 0.85)
+            continue;
+        float n2 = nd * nd, n4 = n2 * n2, n8 = n4 * n4;
+        float w = k2.x * k2.y * n8 * n8 * exp2(-1.4427 * dz);
+        sum += value.x * w;
+        if (bent_on)
+            moment += gb_oct_decode(value.yz * 2 - 1) * w;
+        weight += w;
+    }
+    if (weight <= 1e-4)
+        return float3(best_ao, bent_on ? gb_oct_encode(best_bent) * 0.5 + 0.5 : float2(0.5, 0.5));
+    if (!bent_on)
+        return float3(sum / weight, 0.5, 0.5);
+    float3 bent = dot(moment, moment) > 1e-10 ? normalize(moment) : normal;
+    return float3(sum / weight, gb_oct_encode(bent) * 0.5 + 0.5);
+}
+
 float3 gtao_upsample(GtaoParams pc, uint2 pixel) {
     float depth = de_tex2d(pc.depth).Load(int3(pixel, 0)).r;
     if (!(depth > 0))
@@ -225,13 +296,32 @@ float3 gtao_upsample(GtaoParams pc, uint2 pixel) {
 
 // Copy-only narrow-format publication: storage writes stay in GENERAL buffers/textures.
 [shader("compute")][numthreads(8, 8, 1)] void cs_gtao_pack(uint3 id : SV_DispatchThreadID,
+                                                           uint3 gid : SV_GroupID,
+                                                           uint gi : SV_GroupIndex,
                                                            uniform GtaoParams pc) {
+    int2 tile = int2(gid.x * 16u, gid.y * 4u) - 1;
+    if (pc.fast_up != 0u) { // DENG-1298: uniform branch, so the barrier is reached by every thread
+        for (uint i = gi; i < 108u; i += 64u) {
+            int2 q = tile + int2(i % 18u, i / 18u);
+            uint code = 0;
+            if (all(q >= 0) && all(q < int2(pc.tw, pc.th))) {
+                uint2 source = gtao_pixel(pc, uint2(q));
+                uint2 d = source - uint2(q * 2);
+                code = d.x | (d.y << 1u);
+            }
+            g_gtao_source[i / 18u][i % 18u] = code;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (id.x >= pc.pitch_ao / 4 || id.y >= pc.height)
         return;
     uint ao = 0, b0 = 0, b1 = 0;
     for (uint lane = 0; lane < 4; ++lane) {
         uint x = id.x * 4 + lane;
-        float3 value = x < pc.width ? gtao_upsample(pc, uint2(x, id.y)) : float3(1, 0.5, 0.5);
+        float3 value = float3(1, 0.5, 0.5);
+        if (x < pc.width)
+            value = pc.fast_up != 0u ? gtao_upsample_fast(pc, uint2(x, id.y), tile)
+                                     : gtao_upsample(pc, uint2(x, id.y));
         uint a = uint(round(saturate(value.x) * 255));
         uint2 b = uint2(round(saturate(value.yz) * 255));
         ao |= a << (lane * 8);
