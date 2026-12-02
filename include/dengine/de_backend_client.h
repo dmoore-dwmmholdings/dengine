@@ -273,8 +273,27 @@ DE_API bool de_backend_client_signed_in(const de_backend_client *c);
 DE_API de_result de_backend_client_sign_in(de_backend_client *c, const char *provider,
                                            de_str body, de_backend_call **out);
 /**
+ * Fetches a single-use device sign-in challenge: POST /v1/{tenant}/auth/device/challenge, with
+ * no Authorization header, so it works signed out (DENG-1264). The reply is {"challenge",
+ * "expires_in"}; sign the challenge and pass it to de_backend_client_sign_in(c, "device", ...).
+ * DE_BACKEND_E_PROVIDER_DISABLED when the tenant does not enable "device". Does not change the
+ * client's tokens. Never blocks.
+ */
+DE_API de_result de_backend_auth_challenge_get(de_backend_client *c, de_backend_call **out);
+/**
+ * Fetches a single-use Sign in with Apple nonce: POST /v1/{tenant}/auth/apple/nonce, with no
+ * Authorization header, so it works signed out (DENG-1264). The reply is {"nonce",
+ * "expires_in"}; give the nonce to the Apple request and then to de_backend_client_sign_in(c,
+ * "apple", ...). DE_BACKEND_E_PROVIDER_DISABLED when the tenant does not enable "apple". Does not
+ * change the client's tokens. Never blocks.
+ */
+DE_API de_result de_backend_auth_apple_nonce_get(de_backend_client *c, de_backend_call **out);
+/**
  * Starts an API call on `path` under the tenant ("items", "items/42/versions"; may hold a
- * query). `body` is JSON or {NULL, 0}. Never blocks (DBE-R22.AC1).
+ * query). `body` is JSON or {NULL, 0}. Always needs a token: signed out, it fails with
+ * DE_BACKEND_CLIENT_SIGNED_OUT and sends nothing, whatever the path. The only calls that run
+ * without a token are de_backend_client_sign_in, de_backend_auth_challenge_get and
+ * de_backend_auth_apple_nonce_get. Never blocks (DBE-R22.AC1).
  */
 DE_API de_result de_backend_client_call(de_backend_client *c, const char *method,
                                         const char *path, de_str body, de_backend_call **out);

@@ -628,6 +628,7 @@ static bool path_ok(const char *p) {
 typedef struct call_opts {
     bool account_scope;
     bool forget_tokens;
+    bool no_auth; /* sends no Authorization header; only the fixed auth-challenge paths */
 } call_opts;
 
 static de_result start_opts(de_backend_client *c, const char *method, const char *path,
@@ -635,7 +636,7 @@ static de_result start_opts(de_backend_client *c, const char *method, const char
 
 static de_result start(de_backend_client *c, const char *method, const char *path, de_str body,
                        bool sign_in, de_backend_call **out) {
-    return start_opts(c, method, path, body, sign_in, (call_opts){false, false}, out);
+    return start_opts(c, method, path, body, sign_in, (call_opts){false, false, false}, out);
 }
 
 static de_result start_opts(de_backend_client *c, const char *method, const char *path,
@@ -650,7 +651,7 @@ static de_result start_opts(de_backend_client *c, const char *method, const char
     call->tag = c->tag;
     call->refs = 2;
     call->sign_in = sign_in;
-    call->needs_auth = !sign_in;
+    call->needs_auth = !sign_in && !opts.no_auth;
     call->account_scope = opts.account_scope;
     call->forget_tokens = opts.forget_tokens;
     snprintf(call->method, sizeof call->method, "%s", method);
@@ -712,6 +713,28 @@ de_result de_backend_client_sign_in(de_backend_client *c, const char *provider, 
     return start(c, "POST", path, body, true, out);
 }
 
+/* DENG-1264: the only routes a signed-out client may call besides sign-in. The paths are fixed
+ * here; de_backend_client_call never reaches them without a token. */
+static de_result start_unauthenticated(de_backend_client *c, const char *path, const char *fn,
+                                       de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "%s: NULL out", fn);
+    *out = NULL;
+    if (!c)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "%s: NULL client", fn);
+    return start_opts(c, "POST", path, (de_str){NULL, 0}, false, (call_opts){false, false, true},
+                      out);
+}
+
+de_result de_backend_auth_challenge_get(de_backend_client *c, de_backend_call **out) {
+    return start_unauthenticated(c, "auth/device/challenge", "de_backend_auth_challenge_get",
+                                 out);
+}
+
+de_result de_backend_auth_apple_nonce_get(de_backend_client *c, de_backend_call **out) {
+    return start_unauthenticated(c, "auth/apple/nonce", "de_backend_auth_apple_nonce_get", out);
+}
+
 de_result de_backend_client_call(de_backend_client *c, const char *method, const char *path,
                                  de_str body, de_backend_call **out) {
     if (!out)
@@ -734,7 +757,7 @@ de_result de_backend_account_export(de_backend_client *c, de_backend_data_scope 
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_export: bad arguments");
     const bool account = scope == DE_BACKEND_DATA_ACCOUNT;
     return start_opts(c, "GET", account ? "export" : "me/export", (de_str){NULL, 0}, false,
-                      (call_opts){account, false}, out);
+                      (call_opts){account, false, false}, out);
 }
 
 de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope scope,
@@ -746,7 +769,7 @@ de_result de_backend_account_delete(de_backend_client *c, de_backend_data_scope 
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_account_delete: bad arguments");
     const bool account = scope == DE_BACKEND_DATA_ACCOUNT;
     return start_opts(c, "DELETE", account ? "" : "me", (de_str){NULL, 0}, false,
-                      (call_opts){account, true}, out);
+                      (call_opts){account, true, false}, out);
 }
 
 de_result de_backend_auth_link(de_backend_client *c, de_str body, de_backend_call **out) {
@@ -755,7 +778,7 @@ de_result de_backend_auth_link(de_backend_client *c, de_str body, de_backend_cal
     *out = NULL;
     if (!c || !body.ptr || body.len == 0)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_link: bad arguments");
-    return start_opts(c, "POST", "credentials", body, false, (call_opts){true, false}, out);
+    return start_opts(c, "POST", "credentials", body, false, (call_opts){true, false, false}, out);
 }
 
 de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call **out) {
@@ -766,7 +789,8 @@ de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call *
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_auth_unlink: bad arguments");
     char path[48];
     (void)snprintf(path, sizeof path, "credentials/%lld", (long long)id);
-    return start_opts(c, "DELETE", path, (de_str){NULL, 0}, false, (call_opts){true, false}, out);
+    return start_opts(c, "DELETE", path, (de_str){NULL, 0}, false,
+                      (call_opts){true, false, false}, out);
 }
 
 de_result de_backend_moderation_account_get(de_backend_client *c, i64 account_id,
