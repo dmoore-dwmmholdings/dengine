@@ -32,6 +32,7 @@
 #include <dengine/de_task.h>
 
 #include "gpu/gpu_backend.h" /* de__gpu_pipeline_stats (DENG-919) */
+#include "render/dynres.h"
 #include "render/loaders/render_assets.h"
 #include "render/loaders/upload_ring.h"
 #include "render/renderer_internal.h"
@@ -1557,4 +1558,173 @@ TEST_F(renderer, frame_loop_no_heap_null, rfx) {
 
 TEST_F(renderer, frame_loop_no_heap_metal, rfx) {
     run_frame_loop(f, DE_GPU_METAL);
+}
+
+/* ---------- DENG-1280: the dynamic-resolution controller ---------- */
+
+/* A synthetic GPU: frame time = fixed + var * scale^2 (ms), as the controller models it. */
+static f32 dr_time(f32 fixed, f32 var, f32 scale) {
+    return fixed + var * scale * scale;
+}
+
+/* Runs `frames` frames of the trace; returns the scale after them. `scales` (optional) gets every
+ * frame's scale. */
+static f32 dr_run(de__dynres *d, f32 target, f32 mn, f32 mx, f32 fixed, f32 var, u32 frames,
+                  f32 *scales) {
+    f32 sc = de__dynres_scale(d, mn, mx);
+    for (u32 i = 0; i < frames; ++i) {
+        de__dynres_update(d, target, mn, mx, dr_time(fixed, var, sc));
+        sc = de__dynres_scale(d, mn, mx);
+        if (scales)
+            scales[i] = sc;
+    }
+    return sc;
+}
+
+TEST(renderer, dynres_converges) {
+    /* 28 ms at scale 1 (fixed 4 + var 24); a 16.6 ms target settles near sqrt((16.6-4)/24). */
+    de__dynres d = {0};
+    f32 scales[120];
+    const f32 sc = dr_run(&d, 16.6f, 0.5f, 1.0f, 4.0f, 24.0f, 120, scales);
+    const f32 t = dr_time(4.0f, 24.0f, sc);
+    EXPECT_TRUE(t <= 16.6f);
+    EXPECT_TRUE(t >= 16.6f * 0.85f);
+    EXPECT_TRUE(sc >= 0.5f && sc < 1.0f);
+    /* Within 30 frames it is already within a step or two of where it ends. */
+    EXPECT_TRUE(fabsf(scales[29] - sc) <= 2.0f / 32.0f + 1e-5f);
+    /* The scale is on the 1/32 grid. */
+    EXPECT_FLOAT_EQ(sc * 32.0f, floorf(sc * 32.0f + 0.5f), 1e-3);
+}
+
+TEST(renderer, dynres_steady_load_no_oscillation) {
+    for (u32 k = 0; k < 6; ++k) {
+        const f32 fixed = 1.0f + (f32)k, var = 10.0f + 6.0f * (f32)k;
+        de__dynres d = {0};
+        f32 scales[300];
+        dr_run(&d, 16.6f, 0.4f, 1.0f, fixed, var, 300, scales);
+        /* After warm-up the scale changes by at most one step between frames, never reverses, and
+         * is constant for the last 100 frames. */
+        u32 reversals = 0;
+        for (u32 i = 100; i < 300; ++i) {
+            const f32 dl = scales[i] - scales[i - 1];
+            EXPECT_TRUE(fabsf(dl) <= 1.0f / 32.0f + 1e-5f);
+            if (i > 100 && dl * (scales[i - 1] - scales[i - 2]) < 0.0f)
+                ++reversals;
+        }
+        EXPECT_EQ(reversals, 0u);
+        EXPECT_FLOAT_EQ(scales[299], scales[200], 0.0);
+    }
+}
+
+TEST(renderer, dynres_hysteresis) {
+    /* A frame time a little under the target does not raise the scale; a frame well under does,
+     * one step at a time and only after the hold. */
+    de__dynres d = {0};
+    de__dynres_update(&d, 16.0f, 0.5f, 1.0f, 20.0f);
+    const f32 low = de__dynres_scale(&d, 0.5f, 1.0f);
+    EXPECT_TRUE(low < 1.0f);
+    /* 0.95 of the target (in the dead band): the scale does not move for 200 frames. Feed times
+     * that already include the model so the filters stay at 0.95 of the target. */
+    f32 sc = low;
+    for (u32 i = 0; i < 200; ++i) {
+        de__dynres_update(&d, 16.0f, 0.5f, 1.0f, 15.2f);
+        sc = de__dynres_scale(&d, 0.5f, 1.0f);
+    }
+    EXPECT_TRUE(sc <= low + 1e-5f);
+    /* Far under the target: it rises, one step per change. */
+    f32 prev = sc;
+    for (u32 i = 0; i < 100; ++i) {
+        de__dynres_update(&d, 16.0f, 0.5f, 1.0f, 6.0f);
+        sc = de__dynres_scale(&d, 0.5f, 1.0f);
+        EXPECT_TRUE(sc - prev <= 1.0f / 32.0f + 1e-5f);
+        EXPECT_TRUE(sc >= prev - 1e-5f);
+        prev = sc;
+    }
+    EXPECT_TRUE(sc > low);
+}
+
+TEST(renderer, dynres_clamps) {
+    /* Never below the minimum, however slow the GPU. */
+    de__dynres d = {0};
+    const f32 floor_scale = dr_run(&d, 16.6f, 0.6f, 1.0f, 40.0f, 200.0f, 200, NULL);
+    EXPECT_TRUE(floor_scale >= 0.6f && floor_scale < 0.6f + 1.0f / 32.0f); /* the next step up */
+    /* Never above the configured scale, however fast. */
+    de__dynres_reset(&d);
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.5f, 0.8f, 0.5f, 1.0f, 200, NULL), 0.8f, 0.0);
+    /* A minimum above the maximum collapses to the maximum. */
+    de__dynres_reset(&d);
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.9f, 0.7f, 40.0f, 200.0f, 50, NULL), 0.7f, 0.0);
+    /* Supersampling range (render_scale above 1) is allowed as the maximum. */
+    de__dynres_reset(&d);
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.5f, 2.0f, 0.5f, 1.0f, 10, NULL), 2.0f, 0.0);
+    /* Bad samples are ignored. */
+    de__dynres_reset(&d);
+    const f32 s0 = de__dynres_scale(&d, 0.5f, 1.0f);
+    de__dynres_update(&d, 16.6f, 0.5f, 1.0f, 0.0f);
+    de__dynres_update(&d, 16.6f, 0.5f, 1.0f, -3.0f);
+    de__dynres_update(&d, 16.6f, 0.5f, 1.0f, NAN);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), s0, 0.0);
+}
+
+TEST(renderer, dynres_off_at_zero) {
+    /* Target 0 feeds nothing: the controller never leaves the configured scale. */
+    de__dynres d = {0};
+    for (u32 i = 0; i < 50; ++i)
+        de__dynres_update(&d, 0.0f, 0.5f, 1.0f, 90.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 1.0f, 0.0);
+    /* The default settings are off, with the minimum at 0.5, and clamp keeps both. */
+    const de_gpu_caps caps = base_caps(0x10DEu, 0x1C03u, "NVIDIA GeForce GTX 1060");
+    for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
+        for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q) {
+            const de_render_settings p = de_render_settings_preset((de_tier)t, (de_quality)q);
+            EXPECT_FLOAT_EQ(p.dynamic_res_target_ms, 0.0f, 0.0);
+            EXPECT_FLOAT_EQ(p.dynamic_res_min_scale, 0.5f, 0.0);
+        }
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    s.dynamic_res_min_scale = 0.1f;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).dynamic_res_min_scale, 0.33f, 0.0);
+    s.dynamic_res_min_scale = 7.0f;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).dynamic_res_min_scale, 1.0f, 0.0);
+    s.dynamic_res_min_scale = NAN;
+    EXPECT_FLOAT_EQ(clamped(&caps, s).dynamic_res_min_scale, 0.5f, 0.0);
+    de_render_settings a = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    de_render_settings b = a;
+    b.dynamic_res_min_scale = 0.6f;
+    EXPECT_FALSE(de__render_settings_equal(&a, &b));
+    EXPECT_FALSE(de_render_settings_is_preset(&b));
+}
+
+/* The per-view target survives (Games, PFL-213), the cvar sets the renderer-wide one and the
+ * frame's stats show the scale only while a view runs the controller. */
+TEST_F(renderer, dynres_per_view_value_kept, rfx) {
+    start(f, DE_GPU_NULL, false);
+    de_renderer *r = f->r;
+    const de_view v = de_renderer_main_view(r);
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    s.dynamic_res_target_ms = 16.6f;
+    s.dynamic_res_min_scale = 0.6f;
+    de_view_set_settings(r, v, &s);
+    de_render_settings g = de_view_get_settings(r, v);
+    EXPECT_FLOAT_EQ(g.dynamic_res_target_ms, 16.6f, 0.0);
+    EXPECT_FLOAT_EQ(g.dynamic_res_min_scale, 0.6f, 0.0);
+    /* The renderer's own target stays off. */
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(r).dynamic_res_target_ms, 0.0f, 0.0);
+    /* After frames it is still there (nothing zeroes it). */
+    for (u32 i = 0; i < 4; ++i)
+        ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    g = de_view_get_settings(r, v);
+    EXPECT_FLOAT_EQ(g.dynamic_res_target_ms, 16.6f, 0.0);
+    /* A view that follows the renderer takes the renderer's target. */
+    de_view_set_settings(r, v, NULL);
+    EXPECT_FLOAT_EQ(de_view_get_settings(r, v).dynamic_res_target_ms, 0.0f, 0.0);
+    de_render_settings rs = de_renderer_get_settings(r);
+    rs.dynamic_res_target_ms = 8.3f;
+    de_renderer_set_settings(r, &rs);
+    EXPECT_FLOAT_EQ(de_view_get_settings(r, v).dynamic_res_target_ms, 8.3f, 1e-6);
+    /* The cvars. */
+    set_cvar("r.dynamic_res_min_scale", "0.4");
+    set_cvar("r.dynamic_res_target_ms", "12");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(r).dynamic_res_target_ms, 12.0f, 1e-6);
+    EXPECT_FLOAT_EQ(de_renderer_get_settings(r).dynamic_res_min_scale, 0.4f, 1e-6);
 }

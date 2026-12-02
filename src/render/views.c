@@ -38,6 +38,7 @@
 #include "render/world/render_world.h"
 #include "render/pixel/pixel_internal.h"
 
+#include "render/dynres.h"
 #include "gpu/gpu_backend.h" /* de__gpu_get_texture: size, format and usage of a target */
 
 #include <math.h>
@@ -64,6 +65,12 @@ typedef struct view_main {
     de_render_settings settings; /**< clamped to the device when set */
     de_post_settings post;
     f32 render_scale;        /**< 0: the settings' render_scale */
+    /* DENG-1280: the dynamic-resolution controller. Written at the extract and by the render
+     * thread's feed, both under the views lock. */
+    de__dynres dr;
+    bool dr_on;                    /**< the last extract took its scale from the controller */
+    f32 dr_target, dr_min, dr_max; /**< the effective settings it ran with */
+    f32 dr_scale;                  /**< the scale it chose */
     u32 seq;                 /**< creation sequence: ties of `order` */
     u32 layer_mask;          /**< DENG-239: de_view_set_layer_mask (0: every layer) */
     u32 excluded_light_mask; /**< Complement: zero-initialized views select every light bit. */
@@ -222,6 +229,23 @@ static de_render_settings effective_settings(const de_renderer *r, const view_ma
         s.tier = DE_TIER_BASE;
     de__render_settings_clamp(&r->caps, &r->report, &s);
     return s;
+}
+
+/* DENG-1280: the scale the view `m` renders at: the controller's when the effective settings ask
+ * for dynamic resolution (target above 0, not pixel art), else `eff->render_scale` untouched (and
+ * the controller forgotten, so turning it off restores today's output exactly). Under the lock. */
+static f32 dynres_scale_of(view_main *m, const de_render_settings *eff) {
+    if (eff->dynamic_res_target_ms > 0.0f && !m->pixel_art) {
+        m->dr_on = true;
+        m->dr_target = eff->dynamic_res_target_ms;
+        m->dr_max = eff->render_scale;
+        m->dr_min = eff->dynamic_res_min_scale < m->dr_max ? eff->dynamic_res_min_scale : m->dr_max;
+        m->dr_scale = de__dynres_scale(&m->dr, m->dr_min, m->dr_max);
+        return m->dr_scale;
+    }
+    m->dr_on = false;
+    de__dynres_reset(&m->dr);
+    return eff->render_scale;
 }
 
 /* ---------- The debug-clear stage (until S13) ---------- */
@@ -1076,7 +1100,7 @@ void de__views_freeze(de_renderer *r, de__render_world_frame *world) {
         }
         if (!tw || !th)
             continue;
-        const de_render_settings eff = effective_settings(r, m, &settings);
+        de_render_settings eff = effective_settings(r, m, &settings);
         de__view_frame vf = {.renderer = r,
                              .world = world,
                              .view = v,
@@ -1084,6 +1108,8 @@ void de__views_freeze(de_renderer *r, de__render_world_frame *world) {
                              .excluded_light_mask = m->excluded_light_mask,
                              .display = m->display};
         viewport_px(m->viewport, tw, th, vf.viewport_px);
+        view_main *mw = &vs->main[i];
+        eff.render_scale = dynres_scale_of(mw, &eff);
         internal_px(r, vf.viewport_px[2], vf.viewport_px[3], eff.render_scale, &vf.width,
                     &vf.height);
         /* DENG-1140: the output is the viewport, whatever the internal size. */
@@ -1149,6 +1175,8 @@ bool de_view_layout_info(de_renderer *r, de_view view, de_view_frame_info *out) 
                          .display = m->display};
     viewport_px(m->viewport, width, height, vf.viewport_px);
     settings = effective_settings(r, m, &settings);
+    if (m->dr_on && settings.dynamic_res_target_ms > 0.0f && !m->pixel_art)
+        settings.render_scale = m->dr_scale; /* what the last extract chose (DENG-1280) */
     internal_px(r, vf.viewport_px[2], vf.viewport_px[3], settings.render_scale, &vf.width,
                 &vf.height);
     /* DENG-1140: the output is the viewport, whatever the internal size. */
@@ -1367,6 +1395,11 @@ static void render_view(de_renderer *r, de__views *vs, de_arena *arena,
     if (tw == 0 || th == 0)
         return;
     s->eff = effective_settings(r, &s->copy, &r->frame);
+    if (!frozen) { /* no extract chose the scale (DENG-1280): the controller does it here */
+        de_mutex_lock(&vs->lock);
+        s->eff.render_scale = dynres_scale_of(&vs->main[slot], &s->eff);
+        de_mutex_unlock(&vs->lock);
+    }
     viewport_px(s->copy.viewport, tw, th, s->vp);
     internal_px(r, s->vp[2], s->vp[3], s->eff.render_scale, &s->w, &s->h);
     if (s->copy.pixel_art) {
@@ -1622,6 +1655,24 @@ static void sort_views(de__views *vs) {
     vs->order_count = n;
 }
 
+/* DENG-1280: feeds the controller of the view of `s` with the newest published GPU time of its
+ * graph (each frame's timing once; they arrive a frame or two late) and records its scale in the
+ * stats. */
+static void dynres_feed(de_renderer *r, de__views *vs, const view_rs *s, u32 slot) {
+    const de__rg_timings *t = de__rg_timings_get(s->graph);
+    de_mutex_lock(&vs->lock);
+    view_main *m = &vs->main[slot];
+    if (m->alive && m->gen == s->gen && m->dr_on) {
+        if (r->stats.dynamic_res_scale == 0.0f || m->dr_scale < r->stats.dynamic_res_scale)
+            r->stats.dynamic_res_scale = m->dr_scale;
+        if (t != NULL && t->valid && t->frame_index != m->dr.last_frame) {
+            m->dr.last_frame = t->frame_index;
+            de__dynres_update(&m->dr, m->dr_target, m->dr_min, m->dr_max, t->gpu_ms);
+        }
+    }
+    de_mutex_unlock(&vs->lock);
+}
+
 /* DENG-1167: the GPU spans of the graphs in the frame's stats, to find the idle between them. */
 typedef struct stat_spans {
     u32 n;
@@ -1798,6 +1849,7 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
     r->stats.gpu_ms = 0.0f;
     r->stats.gpu_gap_ms = r->stats.gpu_idle_ms = r->stats.gpu_frame_ms = 0.0f;
     r->stats.cpu_record_ms = 0.0f;
+    r->stats.dynamic_res_scale = 0.0f;
     u32 stat_count = 0;
     stat_spans spans = {0};
     /* DENG-1167: the GPU scene's graph, when the timings it published are of this frame's
@@ -1816,6 +1868,7 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
                                     ? now + (1000000000ull + s->copy.max_fps - 1u) / s->copy.max_fps
                                     : 0;
             add_stats(r, vs, s->graph, &stat_count, &spans);
+            dynres_feed(r, vs, s, vs->order[k]);
         }
     }
     vs->last_order_count = vs->order_count;

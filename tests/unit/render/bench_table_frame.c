@@ -1464,6 +1464,62 @@ static void tfb_apply_cvars(const char *list) {
     }
 }
 
+/* DENG-1280: BENCH_DYNRES_MS=16.6 runs the table scene with the dynamic-resolution controller on
+ * (BENCH_W, BENCH_H, BENCH_SCALE (1) and BENCH_DYNRES_MIN (0.5) as above) for BENCH_DYNRES_FRAMES
+ * frames (240) and prints "DYNRES frame= scale= gpu_ms=" every 10th frame and a "DYNRES summary"
+ * line over the last 60: the scale range, and the GPU frame time p50 and p95 (ms). */
+TEST_F(table_frame, perf_dynres_metal, tfx) {
+    const char *tg = getenv("BENCH_DYNRES_MS");
+    if (!tg || !*tg)
+        SKIP("BENCH_DYNRES_MS not set");
+    g_tfb.width = tfb_u32("BENCH_W", TF_WIDTH);
+    g_tfb.height = tfb_u32("BENCH_H", TF_HEIGHT);
+    g_tfb.cards = tfb_u32("BENCH_CARDS", TF_CARDS);
+    g_tfb.msaa = 0u;
+    g_tfb.fif = 2u;
+    g_tfb.extra_lights = 0u;
+    g_tfb.pipelined = false;
+    const char *sc = getenv("BENCH_SCALE");
+    g_tfb.scale = sc && *sc ? (f32)atof(sc) : 1.0f;
+    tf_open(f, DE_GPU_METAL);
+    de_render_settings st = de_renderer_get_settings(f->r);
+    st.dynamic_res_target_ms = (f32)atof(tg);
+    const char *mn = getenv("BENCH_DYNRES_MIN");
+    if (mn && *mn)
+        st.dynamic_res_min_scale = (f32)atof(mn);
+    de_renderer_set_settings(f->r, &st);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    const u32 frames = tfb_u32("BENCH_DYNRES_FRAMES", 240u);
+    static f64 gpu[4096];
+    static f32 scl[4096];
+    const u32 n = frames < 4096u ? frames : 4096u;
+    for (u32 i = 0; i < n; ++i) {
+        tf_frame(f);
+        const de_render_stats *rs = de_renderer_stats(f->r);
+        gpu[i] = rs->gpu_ms;
+        scl[i] = rs->dynamic_res_scale;
+        if (i % 10u == 0u)
+            printf("DYNRES frame=%u scale=%.4f gpu_ms=%.2f\n", i, (double)scl[i], gpu[i]);
+    }
+    const u32 tail = n < 60u ? n : 60u;
+    f64 v[60];
+    f32 lo = scl[n - 1], hi = scl[n - 1];
+    for (u32 i = 0; i < tail; ++i) {
+        v[i] = gpu[n - tail + i];
+        if (scl[n - tail + i] < lo)
+            lo = scl[n - tail + i];
+        if (scl[n - tail + i] > hi)
+            hi = scl[n - tail + i];
+    }
+    qsort(v, tail, sizeof v[0], cmp_f64);
+    printf("DYNRES summary out=%ux%u target=%.1f scale_last60=[%.4f,%.4f] gpu_p50=%.2f gpu_p95=%.2f\n",
+           g_tfb.width, g_tfb.height, atof(tg), (double)lo, (double)hi, v[tail / 2],
+           v[(tail * 95u) / 100u]);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+}
+
 #define TFB_PASSES_MAX 256u
 TEST_F(table_frame, perf_baseline_metal, tfx) {
     if (!tfb_on())

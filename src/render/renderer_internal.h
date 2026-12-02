@@ -91,6 +91,7 @@ typedef enum de__render_cvar_id {
     DE__RCV_UPSCALER,
     DE__RCV_RENDER_SCALE,
     DE__RCV_DYN_RES_MS,
+    DE__RCV_DYN_RES_MIN, /**< r.dynamic_res_min_scale (DENG-1280) */
     DE__RCV_PATH_TRACER,
     DE__RCV_PATH_BOUNCES,
     DE__RCV_GI_MODE,
