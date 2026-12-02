@@ -90,8 +90,9 @@ typedef struct de__lighting_inputs_gpu {
     u32 rt_shadow_config;
     u32 cloud_shadow;       /**< DENG-208: the CloudShadow header ring (de_bytes), 0 = none */
     u32 cloud_shadow_entry; /**< DENG-208: this frame's entry in it */
-    u32 rt_reserved2;
-    u32 restir_diffuse, restir_specular, restir_distance, restir_reserved;
+    u32 material_slots; /**< DENG-1279: the resolve's material slot + 1 per pixel (raw u32); 0 = none */
+    u32 restir_diffuse, restir_specular, restir_distance;
+    u32 material_records; /**< DENG-1279: DeLightingMaterial per material slot (80 bytes each) */
 } de__lighting_inputs_gpu;
 DE_STATIC_ASSERT(sizeof(de__lighting_inputs_gpu) == 112, "LightingInputs is 112 bytes");
 

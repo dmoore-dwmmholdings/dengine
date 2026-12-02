@@ -13,6 +13,9 @@
 //                            dispatch per model), one thread per pixel of the tile whose G-buffer
 //                            model is the dispatch's model. Unlit (model 1) is never dispatched,
 //                            and an Unlit pixel is never touched.
+//   cs_lighting_material_records  64 threads per group: the compact per-slot lighting record
+//                            (DeLightingMaterial) of each material of the table (DENG-1279; only
+//                            when the resolve wrote the frame's material slots)
 //   cs_cluster_heatmap       8 x 8 threads per group: the debug view of the cluster light counts
 //                            (r.cluster_debug; the lightComplexity view mode, DENG-1211)
 //   cs_cascade_debug         8 x 8 threads per group: the shadowCascades view mode (DENG-1211): the
@@ -138,6 +141,69 @@ bool pixel_material(uint2 p, DeSceneConstants sc, LightingParams pc, out uint id
     return (m.flags & DE_GPU_MATERIAL_READY) != 0u;
 }
 
+/// DENG-1279: the fields of a material that layers_from_material reads, copied bit for bit from
+/// the Standard view of its DeGpuMaterial (cs_lighting_material_records), so a pixel's lighting
+/// takes them with one load from its material slot instead of walking the vis ID to the 256-byte
+/// block. 80 bytes (the 20 words below; a Standard view of the layer rows is 18 floats and the
+/// diffuse transmission colour word, plus the flags).
+public struct DeLightingMaterial
+{
+    public float4 sheen;     // sheen colour, roughness
+    public float4 volume;    // attenuation colour, distance
+    public float4 coat;      // clearcoat.x, clearcoat.y, clearcoat.w (transmission), extra.w
+    public float4 misc;      // extra.x (thickness), extra.y (diffuse transmission), subsurface.w
+                             // (anisotropy angle), iridescence.x
+    public uint4 words;      // asuint(iridescence.y), asuint(iridescence.w), textures[4].w, flags
+};
+/// DeLightingMaterial.words.w: DeGpuMaterial.flags (READY, DOUBLE_SIDED) and, in the top bit, a
+/// sprite with a height texture (model sprite, extra.w != 0), which still takes pixel_material.
+public static const uint DE_LIGHTING_MATERIAL_SPRITE_HEIGHT = 0x80000000u;
+/// The slot of a pixel no resolve kernel wrote (resolve_model.slang DE_RESOLVE_SLOT_UNWRITTEN).
+public static const uint DE_LIGHTING_SLOT_UNWRITTEN = 0xFFFFFFFFu;
+
+DeLightingMaterial de_lighting_material_pack(DeGpuMaterial m)
+{
+    DeLightingMaterial r;
+    r.sheen = m.sheen;
+    r.volume = m.volume;
+    r.coat = float4(m.clearcoat.x, m.clearcoat.y, m.clearcoat.w, m.extra.w);
+    r.misc = float4(m.extra.x, m.extra.y, m.subsurface.w, m.iridescence.x);
+    uint flags = m.flags;
+    if (m.model == DE_GPU_MATERIAL_MODEL_SPRITE && m.extra.w != 0.0)
+        flags |= DE_LIGHTING_MATERIAL_SPRITE_HEIGHT;
+    r.words = uint4(asuint(m.iridescence.y), asuint(m.iridescence.w), m.textures[4].w, flags);
+    return r;
+}
+
+/// The material layers_from_material and pixel_tangent read: every other field is 0.
+DeGpuMaterial de_lighting_material_expand(DeLightingMaterial r)
+{
+    DeGpuMaterial m = (DeGpuMaterial)0;
+    m.sheen = r.sheen;
+    m.volume = r.volume;
+    m.clearcoat = float4(r.coat.x, r.coat.y, 0.0, r.coat.z);
+    m.extra = float4(r.misc.x, r.misc.y, 0.0, r.coat.w);
+    m.subsurface = float4(0.0, 0.0, 0.0, r.misc.z);
+    m.iridescence = float4(r.misc.w, asfloat(r.words.x), 0.0, asfloat(r.words.y));
+    m.textures[4].w = r.words.z;
+    m.flags = r.words.w & ~DE_LIGHTING_MATERIAL_SPRITE_HEIGHT;
+    return m;
+}
+
+/// cs_lighting_material_records: one DeLightingMaterial per slot of the material table, in the
+/// buffer at pc.lists (pc.tile_count entries; the scene constants at pc.scene / pc.view_slot).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_material_records(uint3 id : SV_DispatchThreadID, uniform LightingParams pc)
+{
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
+    if (id.x >= pc.tile_count || id.x >= sc.material_count || sc.materials == DE_BINDLESS_INVALID)
+        return;
+    de_buffer<DeLightingMaterial>(pc.lists)[id.x] =
+        de_lighting_material_pack(de_material_standard_view(
+            de_robuffer<DeGpuMaterial>(sc.materials)[id.x]));
+}
+
 /// The tangent frame of an anisotropic pixel, which the G-buffer does not keep: the triangle's
 /// interpolated tangent, as the resolve computes it (resolve_common.slang), with the
 /// double-sided flip. Without a tangent stream the surface keeps none (the frame is then built
@@ -196,6 +262,8 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
     bool ortho = (lv.flags & DE_LIGHTING_ORTHO) != 0u;
     float3 forward_eye = normalize(sc.view[2].xyz); // towards the eye (view space +z)
     float2 inv_size = float2(1.0 / float(pc.width), 1.0 / float(pc.height));
+    bool slots_on = lv.inputs.material_slots != DE_BINDLESS_INVALID &&
+                    lv.inputs.material_records != DE_BINDLESS_INVALID;
     for (uint i = t; i < pc.tile * pc.tile; i += DE_LIGHTING_GROUP)
     {
         uint2 p = uint2(tx * pc.tile + i % pc.tile, ty * pc.tile + i / pc.tile);
@@ -221,9 +289,28 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
         s.brdf_lut = lv.brdf_lut; // the Standard model's energy LUT (DENG-299)
         // DENG-429: the layers and transmission parameters from the pixel's material, and the
         // tangent frame for anisotropy.
-        uint id;
+        // DENG-1279: with the resolve's material slot, the layers come from the slot's compact
+        // record (one dependent load) instead of the walk through the vis ID; the vis ID is read
+        // only for the tangent. A sprite with a height texture, and every pixel of a frame
+        // without the slots, take pixel_material as before. Same values, same output.
+        uint id = DE_VIS_ID_EMPTY;
         DeGpuMaterial m;
-        if (pixel_material(p, sc, pc, id, m))
+        bool have;
+        uint slot = DE_LIGHTING_SLOT_UNWRITTEN;
+        if (slots_on)
+            slot = de_bytes(lv.inputs.material_slots).load(p.y * pc.ids_pitch + p.x * 4u);
+        if (slot != DE_LIGHTING_SLOT_UNWRITTEN)
+        {
+            DeLightingMaterial rec =
+                de_robuffer<DeLightingMaterial>(lv.inputs.material_records)[max(slot, 1u) - 1u];
+            m = de_lighting_material_expand(rec);
+            have = slot != 0u && (m.flags & DE_GPU_MATERIAL_READY) != 0u;
+            if (have && STANDARD == 0 && (rec.words.w & DE_LIGHTING_MATERIAL_SPRITE_HEIGHT) != 0u)
+                have = pixel_material(p, sc, pc, id, m);
+        }
+        else
+            have = pixel_material(p, sc, pc, id, m);
+        if (have)
         {
             M.layers_from_material(s, m);
             if (STANDARD == 0 && m.model == DE_GPU_MATERIAL_MODEL_SPRITE && m.extra.w != 0.0) {
@@ -238,7 +325,11 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
                 }
             }
             if ((s.features & DE_MATERIAL_FEATURE_ANISOTROPY) != 0u)
+            {
+                if (slots_on && id == DE_VIS_ID_EMPTY && pc.ids != DE_BINDLESS_INVALID)
+                    id = de_bytes(pc.ids).load(p.y * pc.ids_pitch + p.x * 4u);
                 pixel_tangent(s, id, p, sc, pc, m, v);
+            }
         }
         // DENG-306: a subsurface pixel's diffuse goes to the diffuse target only, where the SSS
         // pass blurs it; without the SSS pass it is lit like any other pixel.
