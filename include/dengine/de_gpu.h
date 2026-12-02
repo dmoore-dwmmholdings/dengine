@@ -106,6 +106,11 @@ typedef struct de_gpu_caps {
     bool base_tier_ok;                 /**< meets the SPEC §3.3 Base tier for its backend */
     char base_tier_reason[128];        /**< why not, when !base_tier_ok; "" otherwise */
     u32 max_rt_recursion, max_rt_payload_bytes, max_rt_attribute_bytes;
+    /**
+     * Sample counts supported for render targets (color and depth) and pipelines, as a bit mask:
+     * bit n set = 2^n samples (1 = 1 sample only, 0x7 = 1, 2 and 4). DENG-1265.
+     */
+    u32 render_sample_counts;
 } de_gpu_caps;
 
 /** de_gpu_device_create() parameters. `(de_gpu_device_desc){0}` is valid. */
@@ -333,7 +338,8 @@ typedef enum de_gpu_blend {
  *     (src*dst + dst*(1-sa), a + da*(1-sa)); SCREEN (src + dst*(1-src), a + da*(1-sa)). Colors
  *     are premultiplied for MULTIPLY and SCREEN. All channels are written.
  *   - Viewport and scissor are command state (de_gpu_cmd_viewport, de_gpu_cmd_scissor), set to
- *     the whole render area by de_gpu_cmd_begin_render. One sample per pixel.
+ *     the whole render area by de_gpu_cmd_begin_render. One sample per pixel unless
+ *     `sample_count` asks for more.
  */
 typedef struct de_gpu_rt_desc de_gpu_rt_desc;
 
@@ -362,6 +368,12 @@ typedef struct de_gpu_pipeline_desc {
     u32 object_threadgroup_size[3];
     /** Multi-miss/material RT description. NULL uses the original single-stage shorthand. */
     const de_gpu_rt_desc *rt;
+    /**
+     * Raster samples per pixel for GRAPHICS and MESH pipelines (DENG-1265). 0 or 1 = one sample.
+     * Otherwise 2 or 4, a count set in caps.render_sample_counts; every attachment of the render
+     * pass the pipeline is bound in must have this sample count.
+     */
+    u32 sample_count;
 } de_gpu_pipeline_desc;
 
 DE_API de_gpu_pipeline de_gpu_pipeline_create(de_gpu_device *d, const de_gpu_pipeline_desc *desc);
@@ -488,6 +500,13 @@ typedef struct de_gpu_attachment {
     f32 clear_color[4];
     f32 clear_depth;
     bool store;
+    /**
+     * Color attachments only (DENG-1265): when set, the multisampled `texture` is averaged into
+     * this single-sample texture (same format and size, RENDER_TARGET usage, mip 0 layer 0) at
+     * the end of the render pass. 0 = no resolve. The render graph declares it as a
+     * render-target write.
+     */
+    de_gpu_texture resolve;
 } de_gpu_attachment;
 
 /**

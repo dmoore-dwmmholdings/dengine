@@ -249,10 +249,19 @@ void de__d3d12_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, 
         color_count = DE_GPU_MAX_COLOR_ATTACHMENTS;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv[DE_GPU_MAX_COLOR_ATTACHMENTS];
     u32 w = 0, h = 0, n = 0;
+    dc->resolve_count = 0;
     for (u32 i = 0; i < color_count; ++i) {
         de__gpu_texture *t = de__gpu_get_texture(d, colors[i].texture);
         if (!t)
             continue; /* validated in Debug/Dev; a stale handle records nothing */
+        de__gpu_texture *rt = colors[i].resolve.id ? de__gpu_get_texture(d, colors[i].resolve) : NULL;
+        if (rt) { /* DENG-1265: resolved by end_render */
+            const u32 k = dc->resolve_count++;
+            dc->resolves[k].src = DE__GPU_PAYLOAD(d3d12_texture, t)->res;
+            dc->resolves[k].dst = DE__GPU_PAYLOAD(d3d12_texture, rt)->res;
+            dc->resolves[k].src_sub = colors[i].layer; /* multisampled textures have one mip */
+            dc->resolves[k].format = de__d3d12_format_resource(t->format, t->usage);
+        }
         D3D12_RENDER_TARGET_VIEW_DESC vd;
         rtv_desc(t, colors[i].mip, colors[i].layer, &vd);
         rtv[n] = dc->rtv_start;
@@ -300,9 +309,65 @@ void de__d3d12_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, 
     }
 }
 
+/* DENG-1265: moves the resolve pair between RENDER_TARGET and the resolve states, both ways. */
+static void resolve_barriers(d3d12_cmd *dc, bool to_resolve) {
+    const u32 n = dc->resolve_count;
+    if (dc->enhanced) {
+        D3D12_TEXTURE_BARRIER tb[2 * DE_GPU_MAX_COLOR_ATTACHMENTS];
+        memset(tb, 0, sizeof tb);
+        for (u32 i = 0; i < 2 * n; ++i) {
+            const bool src = (i & 1u) == 0;
+            const D3D12_BARRIER_LAYOUT rl =
+                src ? D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE : D3D12_BARRIER_LAYOUT_RESOLVE_DEST;
+            const D3D12_BARRIER_ACCESS ra =
+                src ? D3D12_BARRIER_ACCESS_RESOLVE_SOURCE : D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+            D3D12_TEXTURE_BARRIER *b = &tb[i];
+            b->SyncBefore = to_resolve ? D3D12_BARRIER_SYNC_RENDER_TARGET : D3D12_BARRIER_SYNC_RESOLVE;
+            b->SyncAfter = to_resolve ? D3D12_BARRIER_SYNC_RESOLVE : D3D12_BARRIER_SYNC_RENDER_TARGET;
+            b->AccessBefore = to_resolve ? D3D12_BARRIER_ACCESS_RENDER_TARGET : ra;
+            b->AccessAfter = to_resolve ? ra : D3D12_BARRIER_ACCESS_RENDER_TARGET;
+            b->LayoutBefore = to_resolve ? D3D12_BARRIER_LAYOUT_RENDER_TARGET : rl;
+            b->LayoutAfter = to_resolve ? rl : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+            b->pResource = src ? dc->resolves[i / 2].src : dc->resolves[i / 2].dst;
+            b->Subresources.IndexOrFirstMipLevel = 0xffffffffu; /* all subresources */
+        }
+        D3D12_BARRIER_GROUP g;
+        memset(&g, 0, sizeof g);
+        g.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        g.NumBarriers = 2 * n;
+        g.pTextureBarriers = tb;
+        ID3D12GraphicsCommandList7_Barrier(dc->list7, 1, &g);
+    } else {
+        D3D12_RESOURCE_BARRIER rb[2 * DE_GPU_MAX_COLOR_ATTACHMENTS];
+        memset(rb, 0, sizeof rb);
+        for (u32 i = 0; i < 2 * n; ++i) {
+            const bool src = (i & 1u) == 0;
+            const D3D12_RESOURCE_STATES rs =
+                src ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_RESOLVE_DEST;
+            rb[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            rb[i].Transition.pResource = src ? dc->resolves[i / 2].src : dc->resolves[i / 2].dst;
+            rb[i].Transition.Subresource = src ? dc->resolves[i / 2].src_sub : 0;
+            rb[i].Transition.StateBefore = to_resolve ? D3D12_RESOURCE_STATE_RENDER_TARGET : rs;
+            rb[i].Transition.StateAfter = to_resolve ? rs : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        ID3D12GraphicsCommandList_ResourceBarrier(dc->list, 2 * n, rb);
+    }
+}
+
 void de__d3d12_cmd_end_render(de_gpu_cmd *c) {
-    /* Nothing to end: D3D12 has no render-pass object (the list's targets stay bound). */
-    (void)c;
+    /* D3D12 has no render-pass object (the list's targets stay bound). DENG-1265: MSAA color
+     * attachments with a resolve target are averaged here; both textures end in RENDER_TARGET,
+     * the state the render graph tracks for them. Runtime UNVERIFIED (Metal first). */
+    d3d12_cmd *dc = de__d3d12_cmd(c);
+    if (!dc->open || dc->resolve_count == 0)
+        return;
+    resolve_barriers(dc, true);
+    for (u32 i = 0; i < dc->resolve_count; ++i)
+        ID3D12GraphicsCommandList_ResolveSubresource(dc->list, dc->resolves[i].dst, 0,
+                                                     dc->resolves[i].src, dc->resolves[i].src_sub,
+                                                     dc->resolves[i].format);
+    resolve_barriers(dc, false);
+    dc->resolve_count = 0;
 }
 
 void de__d3d12_cmd_viewport(de_gpu_cmd *c, f32 x, f32 y, f32 w, f32 h) {

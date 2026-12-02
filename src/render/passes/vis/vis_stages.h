@@ -381,6 +381,11 @@ typedef struct de__vis_shared {
     const de_rg *frame_context_graph[DE__VIEW_MAX];
     u64 frame_context_frame[DE__VIEW_MAX];
     de_view frame_context_view[DE__VIEW_MAX];
+    /* ---- DENG-1265: MSAA edge coverage (msaa.c) ---- */
+    /** Samples of the coverage pass: 1 = off (no pass, no pipelines), 2 or 4. Set by
+     * de__vis_msaa_set_samples. */
+    u32 msaa_samples;
+    void *msaa; /**< msaa.c's state: the coverage pipelines (NULL when msaa_samples is 1) */
 } de__vis_shared;
 
 /** What the CPU last read back for one view (one to a few frames late). */
@@ -556,6 +561,16 @@ typedef struct de__vis_context {
     de_mat4 unjittered_proj;
     bool temporal_enabled;
     de_vec2 raster_history_uv_offset;
+    /* ---- DENG-1265: MSAA edge coverage (msaa.c) ---- */
+    /** The mesh raster's split dispatch arguments of each phase (raster_mesh.c), valid when a
+     * phase needs more than one mesh dispatch; the coverage pass draws with the same ones. */
+    de_rg_resource raster_split_args[DE__VIS_PHASES];
+    /** The coverage pass's resolved outputs at width x height (invalid when it did not run):
+     * R8_UNORM, the fraction of each pixel's samples that show the pixel's own vis ID, and
+     * RGBA8_UNORM, the fractions that show the vis ID of the left, right, upper and lower
+     * neighbour (vis_msaa.slang). Left in DE_ACCESS_RENDER_TARGET; SAMPLED | COPY_SRC. */
+    de_rg_resource msaa_self, msaa_neighbour;
+    u32 msaa_samples; /**< samples behind msaa_self (0 when it did not run) */
 } de__vis_context;
 
 /** de__vis_frame_build inputs. */
@@ -596,6 +611,9 @@ typedef struct de__vis_shared_desc {
     /** DENG-298: the material model registry whose game models the resolve dispatches (their
      * resolve pipelines); NULL = the built-in models only. Must outlive the vis frame. */
     const struct de__material_models *material_models;
+    /** DENG-1265: MSAA samples of the vis buffer (0 or 1 = off, 2 or 4; already clamped to the
+     * device by the renderer). Ignored for depth_only. */
+    u32 msaa_samples;
 } de__vis_shared_desc;
 
 /**
@@ -886,6 +904,34 @@ void de__vis_pick_shutdown(de__vis_shared *s);
  * Also collects completed frames' results.
  */
 void de__vis_pick(de_rg *g, de__vis_context *vc);
+
+/* ---- DENG-1265: MSAA edge coverage (msaa.c) -------------------------------------------------
+ * With msaa_samples > 1, "vis.msaa.coverage" draws the frame's visible meshlets again (mesh path
+ * only: the same visible lists and raster arguments, opaque and alpha-tested, both phases) into
+ * multisampled targets and resolves them into vc->msaa_self / msaa_neighbour. The post stage
+ * "vis.msaa_resolve" (DE__VIS_MSAA_RESOLVE_ORDER in DE__VIEW_SLOT_POST) then blends each edge
+ * pixel's shaded colour with its neighbours' by those fractions (msaa_resolve.slang). The vis
+ * buffer, classification and the resolve stay at one sample per pixel. */
+
+/** Order of "vis.msaa_resolve" in DE__VIEW_SLOT_POST: before "screen.history" (-10) and the
+ * temporal upscaler (10). */
+#define DE__VIS_MSAA_RESOLVE_ORDER (-20)
+
+/**
+ * Sets the coverage pass's sample count: 0 or 1 turn it off (its pipelines are destroyed), 2 or 4
+ * make the pipelines on first use of that count. The device must support the count
+ * (de_gpu_caps.render_sample_counts) and have mesh shaders. Main thread, not while a frame is
+ * built.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (another count); DE_ERR_UNSUPPORTED (the device); the
+ *         pipeline errors.
+ */
+de_result de__vis_msaa_set_samples(de__vis_shared *s, u32 samples);
+void de__vis_msaa_shutdown(de__vis_shared *s);
+/** Records the coverage pass after classification (vis_frame.c); nothing when it is off, on the
+ * compute raster path, for depth-only views or without the classify copy of the vis IDs. */
+void de__vis_msaa(de_rg *g, de__vis_context *vc);
+/** Registers the post stage "vis.msaa_resolve" (a no-op for views without coverage). */
+de_result de__vis_msaa_register(de_renderer *r, de__vis_shared *s);
 /** de_view_request_pick on the vis frame (main thread). False when the request was dropped. */
 bool de__vis_pick_request(de__vis_shared *s, de_view v, u32 x, u32 y, u64 id);
 /** de_view_pick_result on the vis frame (main thread). */

@@ -27,6 +27,7 @@ import push_constants;
 import "../scene/scene_types";
 import vis_types;
 import vis_decode;
+import vis_msaa;
 
 /// Mesh-shader groups of one dispatch at most (every API's total-group limit: 2^22).
 public static const uint DE_VIS_MESH_GROUPS_MAX = 4194304;
@@ -143,6 +144,24 @@ struct VisPixel
 uint ps_vis(VisVertex v, VisPixel p) : SV_Target
 {
     return p.id;
+}
+
+/// DENG-1265: the push constants of ps_vis_cov, the MSAA coverage pass (src/render/passes/vis/
+/// msaa.c): RasterMeshParams (ms_vis reads those first 32 bytes) plus the single-sample vis IDs.
+struct RasterMeshCovParams
+{
+    RasterMeshParams mesh;
+    uint ids;   // the raw vis-ID buffer (de_bytes; vis.classify.copy)
+    uint pitch; // its row pitch in bytes
+    uint size;  // width | height << 16
+    uint pad;
+};
+
+/// DENG-1265: the MSAA coverage outputs of a fragment (vis_msaa.slang).
+[shader("fragment")]
+VisMsaaCoverage ps_vis_cov(VisVertex v, VisPixel p, uniform RasterMeshCovParams pc)
+{
+    return vis_msaa_coverage(p.id, v.pos.xy, pc.ids, pc.pitch, pc.size);
 }
 
 [shader("compute")]

@@ -838,6 +838,8 @@ u64 de__d3d12_pipeline_key(const de_gpu_pipeline_desc *desc) {
         k.cull = (u32)desc->cull;
         k.depth_test = desc->depth_test;
         k.depth_write = desc->depth_write;
+        /* DENG-1265: in the old padding, 0 for one sample so existing keys do not change. */
+        k.pad = desc->sample_count > 1 ? desc->sample_count : 0u;
     }
     const de_gpu_shader_blob *b[5] = {&desc->vs, &desc->ps, &desc->as, &desc->ms, &desc->cs};
     for (u32 i = 0; i < 5; ++i)
@@ -1184,7 +1186,7 @@ de_result de__d3d12_pipeline_create(de_gpu_device *d, de__gpu_pipeline *p,
     mesh_stream ms;
     compute_stream cs;
     raster_state rs;
-    const DXGI_SAMPLE_DESC one = {1, 0};
+    const DXGI_SAMPLE_DESC samples = {p->sample_count ? p->sample_count : 1u, 0}; /* DENG-1265 */
     if (desc->kind == DE_PIPE_COMPUTE) {
         memset(&cs, 0, sizeof cs);
         cs.root.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
@@ -1217,7 +1219,7 @@ de_result de__d3d12_pipeline_create(de_gpu_device *d, de__gpu_pipeline *p,
         gs.dsv.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
         gs.dsv.v = rs.dsv;
         gs.samples.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
-        gs.samples.v = one;
+        gs.samples.v = samples;
         sd.SizeInBytes = sizeof gs;
         sd.pPipelineStateSubobjectStream = &gs;
     } else {
@@ -1246,7 +1248,7 @@ de_result de__d3d12_pipeline_create(de_gpu_device *d, de__gpu_pipeline *p,
         ms.dsv.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
         ms.dsv.v = rs.dsv;
         ms.samples.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
-        ms.samples.v = one;
+        ms.samples.v = samples;
         sd.SizeInBytes = sizeof ms;
         sd.pPipelineStateSubobjectStream = &ms;
     }

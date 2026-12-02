@@ -256,6 +256,23 @@ de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared 
         DE_FREE(a, s, sizeof *s);
         return DE_FAIL_WRAP(pr, "vis: picking");
     }
+    /* DENG-1265: MSAA edge coverage. A failure leaves it off (one sample, as before). */
+    s->msaa_samples = 1;
+    if (s->enabled && !s->depth_only && desc->msaa_samples > 1u) {
+        const de_result mr = de__vis_msaa_set_samples(s, desc->msaa_samples);
+        if (mr == DE_ERR_OUT_OF_MEMORY) {
+            de__vis_pick_shutdown(s);
+            de__vis_occlusion_shutdown(s);
+            shutdown_stages(s, DE__VIS_STAGE_COUNT);
+            DE_FREE(a, s, sizeof *s);
+            return DE_FAIL_WRAP(mr, "vis: MSAA");
+        }
+        if (mr != DE_OK) {
+            const de_error *e = de_error_last();
+            DE_WARN(s->log, "vis: MSAA is off: %s", e != NULL ? e->message : "no pipelines");
+            de_error_clear();
+        }
+    }
     *out = s;
     return DE_OK;
 }
@@ -263,6 +280,7 @@ de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared 
 void de__vis_shared_destroy(de__vis_shared *s) {
     if (s == NULL)
         return;
+    de__vis_msaa_shutdown(s);      /* DENG-1265 */
     de__vis_pick_shutdown(s);      /* DENG-239 */
     de__vis_occlusion_shutdown(s); /* DENG-233 */
     if (s->enabled)
@@ -432,6 +450,7 @@ de_result de__vis_frame_build(de__vis_shared *s, de_rg *g, const de__vis_frame_d
     de__vis_pick(g, vc); /* DENG-239: reads this frame's vis IDs and visible list */
     de__vis_classify(g, vc);
     de__vis_resolve(g, vc);
+    de__vis_msaa(g, vc); /* DENG-1265: MSAA edge coverage (off at one sample) */
     if (participants && !vc->gbuffer[DE__GB_LIGHTING].id && vc->depth.id && vc->scene_views.id) {
         vc->forward_only = true;
         vc->gbuffer[DE__GB_LIGHTING] = de_rg_create_texture(
@@ -540,12 +559,15 @@ de_result de__vis_frame_create(de_renderer *r, struct de__vis_shared **out) {
         de__vis_shared_create(&(de__vis_shared_desc){.device = r->dev,
                                                      .allocator = r->alloc,
                                                      .renderer = r,
-                                                     .material_models = r->material_models},
+                                                     .material_models = r->material_models,
+                                                     .msaa_samples = r->msaa_samples},
                               &s);
     if (res != DE_OK)
         return res;
     res = de__view_register_stage(r, DE__VIEW_SLOT_VISIBILITY, DE__VIS_FRAME_ORDER, "vis.frame",
                                   vis_frame_stage, s);
+    if (res == DE_OK) /* DENG-1265: a no-op unless the coverage pass ran */
+        res = de__vis_msaa_register(r, s);
     if (res != DE_OK) {
         de__vis_shared_destroy(s);
         return res;

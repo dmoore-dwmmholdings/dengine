@@ -397,6 +397,7 @@ void de__vis_raster_mesh(de_rg *g, de__vis_context *vc, de__vis_phase phase) {
         sp->pc = pc;
         sp->args = vc->raster_args[pi];
         sp->split_args = mp->split_args;
+        vc->raster_split_args[pi] = mp->split_args; /* the MSAA coverage pass (DENG-1265) */
         de_rg_pass *p =
             de_rg_add_pass(g, p1 ? "vis.raster.mesh_split" : "vis.raster.mesh_split.phase2",
                            DE_QUEUE_GRAPHICS, split_execute, sp);

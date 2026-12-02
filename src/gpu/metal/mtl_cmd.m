@@ -237,8 +237,16 @@ void de__mtl_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u3
                 continue; /* stale handle: reported by the front-end in Debug/Dev */
             MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[i];
             set_attachment(a, tex, &colors[i]);
-            if (!colors[i].store)
+            id<MTLTexture> rtex =
+                colors[i].resolve.id ? texture_of(c->device, colors[i].resolve) : nil;
+            if (rtex != nil) {
+                /* DENG-1265: average the samples into `resolve`. The samples are kept too, so a
+                 * pass that is split and re-begun (mtl_icb.m) still loads them. */
+                a.resolveTexture = rtex;
+                a.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            } else if (!colors[i].store) {
                 deferred |= 1u << i;
+            }
             const f32 *cc = colors[i].clear_color;
             a.clearColor = MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
         }

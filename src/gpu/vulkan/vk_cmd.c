@@ -209,6 +209,15 @@ void de__vk_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
             colors[i].store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         for (u32 k = 0; k < 4; ++k)
             ca[i].clearValue.color.float32[k] = colors[i].clear_color[k];
+        if (colors[i].resolve.id) { /* DENG-1265: average into the single-sample target */
+            de__gpu_texture *r = de__gpu_get_texture(d, colors[i].resolve);
+            VkImageView rv = r ? attachment_view(c, r, 0, 0) : 0;
+            if (rv != VK_NULL_HANDLE) {
+                ca[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                ca[i].resolveImageView = rv;
+                ca[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            }
+        }
     }
     bool stencil = false;
     if (ok && depth) {

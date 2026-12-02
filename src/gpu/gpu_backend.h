@@ -107,6 +107,7 @@ typedef struct de__gpu_pipeline {
     de_gpu_buffer rt_sbt;
     de__gpu_sbt_layout rt_layout;
     u32 rt_miss_count, rt_hit_count;
+    u32 sample_count; /**< raster samples, defaults applied (1 for COMPUTE / RAYTRACING); DENG-1265 */
 } de__gpu_pipeline;
 
 typedef struct de__gpu_accel {

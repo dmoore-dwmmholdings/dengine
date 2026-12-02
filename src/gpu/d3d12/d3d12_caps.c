@@ -53,6 +53,9 @@ void de__d3d12_caps_evaluate(const de__d3d12_features *f, de_gpu_caps *caps) {
         caps->mesh_max_output_vertices = 256; /* D3D12 mesh shader limits */
         caps->mesh_max_output_primitives = 256;
     }
+    /* DENG-1265: feature level 11+ guarantees 2x and 4x for the render-target formats the engine
+     * uses (R32_UINT, RGBA8, R8, D32). */
+    caps->render_sample_counts = 1u | 2u | 4u;
     caps->hdr_output = f->hdr_output;
     caps->vrr = f->tearing;
     caps->enhanced_barriers = f->enhanced_barriers;
