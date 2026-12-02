@@ -1591,7 +1591,12 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * request's tenant, so another tenant's id is 404):
  *   POST  items                         {"type","title","description"?,"tags"?:[...],
  *                                       "metadata"?:{...}}  201 item
- *   GET   items[?type=&sort=new|top&limit=&before=&meta.<field>=]  public items only (browse)
+ *   GET   items[?type=&sort=new|top&limit=&before=&meta.<field>=&title=&q=]  public items only
+ *                                       (browse). title: case-folded substring of the item's own
+ *                                       title. q: up to 4 words, each must occur (case folded) in
+ *                                       the title, description or tags (DENG-1255). Both are
+ *                                       optional, need no type, and are bound parameters; over 256
+ *                                       bytes or over 4 words is 400 invalid_filter.
  *   GET   content-types/{type}          {"type","version","schema":<JSON Schema>,"filters":[...],
  *                                       "limits":{...}}
  *   GET   items/mine                    the caller's items in every state

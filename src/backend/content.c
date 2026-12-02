@@ -2670,6 +2670,50 @@ typedef struct browse_filter {
                 " OR (?17 = 2 AND instr(lower(CAST(json_extract(i.metadata, ?15) AS TEXT)),"\
                 " lower(?16)) > 0) OR (?17 = 3 AND json_extract(i.metadata, ?15) = CAST(?16 AS REAL)))"
 
+/* Text search of browse (DENG-1255): ?21 is a title substring (case folded), ?22..?25 are up to
+ * four tokens of `q`; each token must occur in the title, description or tags. An empty value
+ * disables its clause. Every value is a bound parameter. */
+#define SEARCH_HAY "lower(i.title || ' ' || i.description || ' ' || replace(i.tags, ',', ' '))"
+#define BROWSE_SEARCH                                                                              \
+    " AND (?21 = '' OR instr(lower(i.title), lower(?21)) > 0)"                                     \
+    " AND (?22 = '' OR instr(" SEARCH_HAY ", lower(?22)) > 0)"                                     \
+    " AND (?23 = '' OR instr(" SEARCH_HAY ", lower(?23)) > 0)"                                     \
+    " AND (?24 = '' OR instr(" SEARCH_HAY ", lower(?24)) > 0)"                                     \
+    " AND (?25 = '' OR instr(" SEARCH_HAY ", lower(?25)) > 0)"
+
+#define SEARCH_TOKENS 4u
+
+/* Reads `title` and `q`. Answers 400 invalid_filter for a value over 256 bytes or a q with more
+ * than four words. */
+static bool read_search(de_backend_request *req, de_backend_response *resp, de_str *title,
+                        de_str *tok) {
+    *title = de_backend_request_query(req, "title");
+    const de_str q = de_backend_request_query(req, "q");
+    for (u32 k = 0; k < SEARCH_TOKENS; ++k)
+        tok[k] = DE_STR("");
+    if (title->len > FILTER_VALUE_MAX || q.len > FILTER_VALUE_MAX) {
+        fail(resp, 400, "invalid_filter", "title and q are at most 256 bytes");
+        return false;
+    }
+    u32 n = 0;
+    size_t i = 0;
+    while (i < q.len) {
+        while (i < q.len && (q.ptr[i] == ' ' || q.ptr[i] == '\t'))
+            ++i;
+        const size_t b = i;
+        while (i < q.len && q.ptr[i] != ' ' && q.ptr[i] != '\t')
+            ++i;
+        if (i > b) {
+            if (n >= SEARCH_TOKENS) {
+                fail(resp, 400, "invalid_filter", "q has at most 4 words");
+                return false;
+            }
+            tok[n++] = (de_str){q.ptr + b, i - b};
+        }
+    }
+    return true;
+}
+
 static bool read_filters(reqctx *rc, de_backend_request *req, de_backend_response *resp,
                          de_str type, browse_filter *flt) {
     memset(flt, 0, sizeof *flt * FILTERS_MAX);
@@ -2750,6 +2794,9 @@ static void h_browse(de_backend_request *req, de_backend_response *resp, void *u
     browse_filter flt[FILTERS_MAX];
     if (!read_filters(&rc, req, resp, type, flt))
         return;
+    de_str title, tok[SEARCH_TOKENS];
+    if (!read_search(req, resp, &title, tok))
+        return;
     de_backend_page pg;
     if (!list_page(req, resp, top ? 3 : 1, &pg))
         return;
@@ -2772,21 +2819,26 @@ static void h_browse(de_backend_request *req, de_backend_response *resp, void *u
                         AI(flt[3].mode),
                         AI(pg.has_cursor ? 1 : 0),
                         AI(pg.keys[0]),
-                        AI(pg.keys[1])};
+                        AI(pg.keys[1]),
+                        AS(title),
+                        AS(tok[0]),
+                        AS(tok[1]),
+                        AS(tok[2]),
+                        AS(tok[3])};
     de_backend_stmt *st = NULL;
     const de_result r =
         top ? tstmt(rc.c->db,
                     ITEM_COLUMNS ", " RATING_SCORE " FROM content_item i"
                     " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2) AND i.state = ?3"
-                    " AND i.listed_version > 0" BROWSE_FILTERS
+                    " AND i.listed_version > 0" BROWSE_FILTERS BROWSE_SEARCH
                     " AND (?18 = 0 OR (" RATING_SCORE ", " RATING_COUNT ", i.id) < (?19, ?20, ?4))"
                     " ORDER BY 16 DESC, 14 DESC, i.id DESC LIMIT ?5",
-                    rc.tenant, args, 19, &st)
+                    rc.tenant, args, 24, &st)
             : tstmt(rc.c->db,
                     ITEM_SELECT " WHERE i.tenant = ?1 AND (?2 = '' OR i.type = ?2)"
                                 " AND i.state = ?3 AND i.listed_version > 0 AND i.id < ?4"
-                                BROWSE_FILTERS " ORDER BY i.id DESC LIMIT ?5",
-                    rc.tenant, args, 16, &st); /* ?18.. are for top only */
+                                BROWSE_FILTERS BROWSE_SEARCH " ORDER BY i.id DESC LIMIT ?5",
+                    rc.tenant, args, 24, &st); /* ?18..?20 are for top only */
     if (r != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
