@@ -116,10 +116,6 @@ typedef struct contact_key {
     de__contact_metadata lights; /* header[0..1] (texture ids) cleared */
 } contact_key;
 #define CONTACT_RETIRED 8u
-/* DENG-1284: identical frames traced (each with its own noise phase, so TAA accumulates them)
- * before the result is frozen and reused (2 s at 60 fps; the 96-frame golden scenes stay
- * unchanged). */
-#define CONTACT_SETTLE 120u
 typedef struct contact_view {
     de_view view;
     de_gpu_buffer buffer[DE__VIS_FRAME_RING];
@@ -145,7 +141,7 @@ struct de__contact {
     de__vis_shared *vis;
     de_renderer *renderer;
     de__vis_kernel kernel;
-    de_cvar length, steps, locals, thickness;
+    de_cvar length, steps, locals, thickness, settle;
     contact_view views[DE__VIEW_MAX];
 };
 typedef struct contact_pass {
@@ -257,7 +253,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
                                                            .thickness = .025f,
                                                            .normal_bias = .001f,
                                                            .steps = 16u,
-                                                           .max_locals = 4u};
+                                                           .max_locals = 4u,
+                                                           .settle_frames = 100u};
     if (vf->settings->shadows == DE_QUALITY_OFF || vf->probe_capture ||
         (vf->settings->disabled_passes & DE_RENDER_PASS_OFF_CONTACT_SHADOWS))
         return DE_OK;
@@ -340,8 +337,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
                        v->key_frame + 1u == vf->frame_index &&
                        v->key_world_frame + 1u == wf->frame &&
                        memcmp(&key, &v->key, sizeof key) == 0;
-    const bool reuse = same && v->stable >= CONTACT_SETTLE;
-    v->pending_stable = same ? (v->stable < CONTACT_SETTLE ? v->stable + 1u : v->stable) : 0u;
+    const bool reuse = same && v->stable >= cfg.settle_frames;
+    v->pending_stable = same ? (v->stable < cfg.settle_frames ? v->stable + 1u : v->stable) : 0u;
     v->pending_key = key;
     v->pending_world_frame = wf->frame;
     v->pending_reuse = reuse;
@@ -443,7 +440,8 @@ static void stage(de__view_frame *vf, void *user) {
                               .thickness = (f32)de_cvar_float(s->thickness),
                               .normal_bias = .001f,
                               .steps = (u32)de_cvar_int(s->steps),
-                              .max_locals = (u32)de_cvar_int(s->locals)};
+                              .max_locals = (u32)de_cvar_int(s->locals),
+                              .settle_frames = (u32)de_cvar_int(s->settle)};
     const de__vis_context *vc = de__vis_frame_context(s->vis, vf->view, vf->graph, vf->frame_index);
     if (de__contact_build(s, vf, vc, &cfg, directional, inputs) != DE_OK)
         ++vf->graph->error_count;
@@ -502,6 +500,13 @@ de_result de__contact_create(de_renderer *r, de__contact **out) {
                                                     .default_number = .025,
                                                     .min = .0001,
                                                     .max = 1});
+    /* DENG-1284: the 96-frame golden scenes stay under it; Playfoil's static table passes it
+     * after under two seconds. */
+    s->settle = de_cvar_register(&(de_cvar_desc){.name = "r.contact_shadow_settle_frames",
+                                                 .type = DE_CVAR_INT,
+                                                 .default_number = 100,
+                                                 .min = 0,
+                                                 .max = 100000});
     de_result result = de__view_register_stage(r, DE__VIEW_SLOT_LIGHTING, -31, "contact", stage, s);
     if (result != DE_OK) {
         de__contact_destroy(s);

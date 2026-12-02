@@ -498,7 +498,7 @@ static bool cache_frame(lx *f, bool *reused, f32 *light, u32 pixels) {
 }
 static void settle(lx *f, f32 *light, u32 pixels) {
     bool reused = false;
-    for (u32 i = 0; i < 130u && !reused; ++i)
+    for (u32 i = 0; i < 12u && !reused; ++i)
         ASSERT_TRUE(cache_frame(f, &reused, light, pixels));
     EXPECT_TRUE(reused);
 }
@@ -529,7 +529,8 @@ static void contact_cache(lx *f, de_gpu_backend backend) {
     transform.m[8] = .6f;
     world_light(&f->w, 0u, &sun, transform);
     de__contact_config cfg = {
-        .length = .3f, .thickness = .025f, .normal_bias = .001f, .steps = 16u, .max_locals = 4u};
+        .length = .3f, .thickness = .025f, .normal_bias = .001f, .steps = 16u, .max_locals = 4u,
+        .settle_frames = 3u};
     f->contact_config = &cfg;
     const u32 pixels = f->width * f->height;
     f32 *a = zalloc((size_t)pixels * 16u), *b = zalloc((size_t)pixels * 16u);

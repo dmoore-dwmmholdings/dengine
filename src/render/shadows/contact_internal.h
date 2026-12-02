@@ -21,6 +21,9 @@ DE_STATIC_ASSERT(offsetof(de__contact_metadata, light) == 16, "Contact header is
 typedef struct de__contact_config {
     f32 length, thickness, normal_bias;
     u32 steps, max_locals;
+    /** DENG-1284: identical frames traced (each with its own noise phase) before the result is
+     * frozen and reused; 0 reuses from the second identical frame. */
+    u32 settle_frames;
 } de__contact_config;
 typedef struct de__contact_params {
     u32 scene, slot, depth, normal;
