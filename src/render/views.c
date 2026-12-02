@@ -208,6 +208,12 @@ static view_main *main_ro(de__views *vs, de_view v) {
     return &vs->main[s];
 }
 
+/* Read-only: the slot of `v` for a query. It never touches dirty_seq, so a query cannot wake a
+ * renderer that renders on demand (DENG-1297). */
+static const view_main *main_peek(const de__views *vs, de_view v) {
+    return main_ro((de__views *)vs, v);
+}
+
 /* As main_ro, for a caller that changes the slot: it also wakes a renderer that renders on demand
  * (DENG-1291). */
 static view_main *main_of(de__views *vs, de_view v) {
@@ -1285,7 +1291,7 @@ bool de_view_layout_info(de_renderer *r, de_view view, de_view_frame_info *out) 
     de_mutex_lock(&vs->lock);
     if (!view.id)
         view = vs->main_view;
-    view_main *m = main_of(vs, view);
+    const view_main *m = main_peek(vs, view); /* a query: it does not mark the view dirty */
     if (!m) {
         de_mutex_unlock(&vs->lock);
         return false;
