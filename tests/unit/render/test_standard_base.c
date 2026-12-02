@@ -22,6 +22,8 @@
  *   ior_specular_f0_*           F0 and F90 against hand-computed KHR values
  *   emissive_strength_*         resolve_gbuffer's emission is factor x strength (and the KHR
  *                               inputs reach SurfaceData)
+ *   normal_bc5_matches_rgb_*    DENG-1267: a BC5 normal texel (z reads 0) decodes to the same
+ *                               unit tangent-space normal as the uncompressed RGB texel
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -89,9 +91,10 @@ TEST(standard, lut_reference_sane) {
 
 /* ---------- GPU fixture ---------- */
 
-enum { K_SAMPLE, K_QUAD, K_F0, K_RESOLVE, K_COUNT };
+enum { K_SAMPLE, K_QUAD, K_F0, K_RESOLVE, K_NORMAL, K_COUNT };
 #if defined(DE_STD_TEST_COOK) && DE_STD_TEST_COOK /* only the cooked-shader fixture uses it (not the iOS build) */
-static const char *const k_entries[K_COUNT] = {"cs_sample", "cs_quad", "cs_f0", "cs_resolve"};
+static const char *const k_entries[K_COUNT] = {"cs_sample", "cs_quad", "cs_f0", "cs_resolve",
+                                                 "cs_normal"};
 #endif
 
 /** One case of standard_kernels.slang (three float4: see case_surface there). */
@@ -726,6 +729,47 @@ static void emissive_strength(sb_fx *f, de_gpu_backend b) {
     free(res);
 }
 
+/* DENG-1267: BC5 stores x and y only (the sampled z is 0). The shader rebuilds z, so the BC5 texel
+ * and the uncompressed texel of the same normal (8-bit quantised) give the same normal. */
+static void normal_bc5_matches_rgb(sb_fx *f, de_gpu_backend b) {
+    sb_open(f, b, true);
+    enum { N = 6 };
+    const float dirs[N][3] = {{0, 0, 1},           {0.3f, -0.2f, 0},   {0.6f, 0.5f, 0},
+                              {-0.7f, 0.1f, 0},    {0.05f, 0.95f, 0},  {-0.4f, -0.4f, 0}};
+    sk_case cases[2 * N];
+    float want[N][3];
+    memset(cases, 0, sizeof cases);
+    for (u32 i = 0; i < N; ++i) {
+        const float x = dirs[i][0], y = dirs[i][1];
+        const float z = sqrtf(1.0f - x * x - y * y);
+        const float inv = 1.0f / sqrtf(x * x + y * y + z * z);
+        want[i][0] = x * inv;
+        want[i][1] = y * inv;
+        want[i][2] = z * inv;
+        const float q[3] = {roundf((x * 0.5f + 0.5f) * 255.0f) / 255.0f,
+                            roundf((y * 0.5f + 0.5f) * 255.0f) / 255.0f,
+                            roundf((z * 0.5f + 0.5f) * 255.0f) / 255.0f};
+        cases[i].p2[0] = q[0]; /* uncompressed: x, y, z */
+        cases[i].p2[1] = q[1];
+        cases[i].p2[2] = q[2];
+        cases[i].p2[3] = 1.0f;
+        cases[N + i].p2[0] = q[0]; /* BC5: x, y, and z reads 0 */
+        cases[N + i].p2[1] = q[1];
+        cases[N + i].p2[3] = 1.0f;
+    }
+    float *res = sb_run(f, K_NORMAL, cases, 2 * N, 1, 0, 2u * N * SK_OUT);
+    ASSERT_TRUE(res != NULL);
+    for (u32 i = 0; i < N; ++i) {
+        const float *rgb = res + i * SK_OUT, *bc5 = res + (N + i) * SK_OUT;
+        for (u32 c = 0; c < 3u; ++c) {
+            EXPECT_FLOAT_EQ(bc5[c], want[i][c], 1e-2f); /* 8-bit texel precision */
+            EXPECT_FLOAT_EQ(bc5[c], rgb[c], 1e-2f);
+        }
+        EXPECT_TRUE(bc5[2] > 0.0f); /* never the inverted z = -1 of a z = 0 texel */
+    }
+    free(res);
+}
+
 #define STD_GPU_TESTS(sfx, backend)                                                                \
     TEST_F(standard, luts_match_cpu_##sfx, sb_fx) {                                                \
         luts_match_cpu(f, backend);                                                                \
@@ -744,6 +788,9 @@ static void emissive_strength(sb_fx *f, de_gpu_backend b) {
     }                                                                                              \
     TEST_F(standard, emissive_strength_##sfx, sb_fx) {                                             \
         emissive_strength(f, backend);                                                             \
+    }                                                                                              \
+    TEST_F(standard, normal_bc5_matches_rgb_##sfx, sb_fx) {                                        \
+        normal_bc5_matches_rgb(f, backend);                                                        \
     }
 
 STD_GPU_TESTS(metal, DE_GPU_METAL)

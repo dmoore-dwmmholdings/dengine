@@ -19,6 +19,7 @@ import "../../brdf/energy";
 import "../material_interface";
 import "../../scene/scene_types";
 import "../../visbuffer/resolve_model";
+import "../../visbuffer/gbuffer";
 
 /// de_cooked_tex_slot values of the clearcoat inputs.
 public static const uint DE_STD_TEX_CLEARCOAT = 5;           // R
@@ -69,7 +70,7 @@ public void de_clearcoat_resolve(inout SurfaceData s, DeGpuMaterial m, VertexAtt
     {
         float4 nm = de_resolve_sample(m, DE_STD_TEX_CLEARCOAT_NORMAL, v, lod,
                                       float4(0.5, 0.5, 1.0, 1.0));
-        float3 tn = nm.xyz * 2.0 - 1.0;
+        float3 tn = de_tangent_normal_from_texel(nm);
         float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
         float3 b = cross(n, t) * tangent.w;
         n = normalize(t * tn.x + b * tn.y + n * tn.z);
