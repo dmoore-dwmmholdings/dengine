@@ -363,6 +363,63 @@ TEST(backend_content_meta, searchable_field_is_a_filter) {
     de_error_clear();
 }
 
+/* DENG-1255: `title=` and `q=` browse filters. Public items only; case folded; every word of q
+ * must occur in the title, description or tags; values are bound parameters. */
+TEST(backend_content_meta, text_search_filters) {
+    stack s;
+    ASSERT_EQ(stack_open(&s, NULL, 1, false), DE_OK);
+    ASSERT_EQ(apply(&s, NULL), DE_OK);
+    sign_in(&s, "alice");
+    make_public(&s, "cards.deck", "Starfire Deck", NULL);
+    make_public(&s, "cards.deck", "Frost Deck", NULL);
+    EXPECT_EQ(req(&s, "POST", "items",
+                  "{\"type\":\"cards.deck\",\"title\":\"Plain\",\"description\":\"A glacier "
+                  "build\",\"tags\":[\"ice-age\",\"fast\"]}"),
+              201);
+    const i64 id = at_int(s.r.body, "id");
+    char path[96];
+    snprintf(path, sizeof path, "items/%lld/versions", (long long)id);
+    EXPECT_EQ(req(&s, "POST", path, "{\"data\":\"YWFh\"}"), 201);
+    snprintf(path, sizeof path, "items/%lld/publish", (long long)id);
+    EXPECT_EQ(req(&s, "POST", path, "{\"state\":\"public\"}"), 200);
+    /* A private item never matches. */
+    EXPECT_EQ(req(&s, "POST", "items",
+                  "{\"type\":\"cards.deck\",\"title\":\"Secret Starfire\"}"),
+              201);
+    EXPECT_EQ(req(&s, "GET", "items?title=starfire", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 1u);
+    EXPECT_TRUE(strstr(s.r.body, "\"Starfire Deck\"") != NULL);
+    EXPECT_EQ(req(&s, "GET", "items?type=cards.deck&title=DECK", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 2u);
+    /* The title filter does not look at the description or tags. */
+    EXPECT_EQ(req(&s, "GET", "items?title=glacier", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 0u);
+    /* q looks at all three text fields. */
+    EXPECT_EQ(req(&s, "GET", "items?q=glacier", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 1u);
+    EXPECT_EQ(req(&s, "GET", "items?q=ICE-AGE", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 1u);
+    EXPECT_EQ(req(&s, "GET", "items?q=plain%20fast", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 1u);
+    EXPECT_EQ(req(&s, "GET", "items?q=plain%20frost", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 0u);
+    /* Combined with the type, the sort and paging. */
+    EXPECT_EQ(req(&s, "GET", "items?type=cards.deck&q=deck&sort=top&limit=1", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 1u);
+    EXPECT_TRUE(strstr(s.r.body, "next_cursor") != NULL);
+    /* SQL metacharacters are data. */
+    EXPECT_EQ(req(&s, "GET", "items?q=%27%20OR%201%3D1%20--", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 0u);
+    EXPECT_EQ(req(&s, "GET", "items?title=%25", NULL), 200);
+    EXPECT_EQ(count_of(s.r.body, "\"title\":"), 0u);
+    /* Limits. */
+    char code[64];
+    EXPECT_EQ(req(&s, "GET", "items?q=a%20b%20c%20d%20e", NULL), 400);
+    EXPECT_STREQ(code_of(&s, code), "invalid_filter");
+    stack_close(&s);
+    de_error_clear();
+}
+
 /* DBE-R24: adding an optional field is compatible; another change needs migrate_metadata and a
  * higher version, and the migration rewrites the stored metadata. */
 TEST(backend_content_meta, schema_changes) {
