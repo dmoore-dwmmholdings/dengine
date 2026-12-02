@@ -150,6 +150,8 @@ static void write_operation(de_backend_jw *w, const de_backend_route_info *ri) {
         de_backend_jw_key(w, DE_STR("x-tenant"));
         de_backend_jw_cstr(w, ri->tenant); /* null = every tenant */
     }
+    if (ri->service)
+        kv_str(w, "x-service-token", ri->service); /* takes only this service's token */
     kv_str(w, "x-rate-class", de_backend_route_class_name(ri->route_class));
     de_backend_jw_key(w, DE_STR("x-max-body-bytes"));
     de_backend_jw_i64(w, ri->max_body_bytes);

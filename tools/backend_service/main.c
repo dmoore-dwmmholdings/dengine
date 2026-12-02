@@ -51,6 +51,7 @@ typedef struct host {
     de_backend_profiles *profiles;
     de_backend_lobbies *lobbies;
     de_backend_leaderboards *boards;
+    de_backend_session_host_api *shapi;
     de_backend_saves *saves;
     de_backend_admin *admin;
 } host;
@@ -79,6 +80,7 @@ static int fail(const char *what) {
 static void host_stop(void *user) {
     host *h = (host *)user;
     de_backend_saves_destroy(h->saves);
+    de_backend_session_host_api_destroy(h->shapi);
     de_backend_leaderboards_destroy(h->boards);
     de_backend_lobbies_destroy(h->lobbies);
     de_backend_profiles_destroy(h->profiles);
@@ -153,6 +155,9 @@ static de_result host_start(void *user) {
     bd.tenancy = h->tc;
     if (r == DE_OK)
         r = de_backend_leaderboards_create(h->srv, &bd, &h->boards);
+    const de_backend_session_host_api_desc shd = {h->auth, h->lobbies, h->boards};
+    if (r == DE_OK)
+        r = de_backend_session_host_api_create(h->srv, &shd, &h->shapi);
     de_backend_saves_desc vd = {0};
     vd.tenancy = h->tc;
     if (r == DE_OK)

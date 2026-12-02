@@ -39,6 +39,14 @@ static de_result no_fetch(const char *url, char *body, size_t cap, size_t *len, 
 static const u8 k_secret[32] = {2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5,
                                 2, 3, 5, 3, 6, 0, 2, 8, 7, 4, 7, 1, 3, 5, 2, 6};
 
+static i64 g_op; /* the account that is a deployment operator */
+
+static de_result is_operator(i64 account, bool *op, void *user) {
+    (void)user;
+    *op = account == g_op;
+    return DE_OK;
+}
+
 static i64 g_pick; /* the session host the hook picks; 0 = none */
 
 static i64 pick_host(const char *tenant, i64 lobby_id, const i64 *accounts, u32 count,
@@ -60,6 +68,7 @@ typedef struct env {
     de_backend_lobbies *lob;
     de_backend_leaderboards *lb;
     de_backend_saves *sv;
+    de_backend_session_host_api *shapi;
     bt_resp r;
     device dev[PLAYERS];
     char tok[PLAYERS][512];
@@ -171,6 +180,10 @@ static void env_open(env *e) {
     sd.tenancy = e->tc;
     sd.clock = fake_clock;
     ASSERT_EQ(de_backend_saves_create(e->srv, &sd, &e->sv), DE_OK);
+    const de_backend_session_host_api_desc shd = {e->auth, e->lob, e->lb};
+    ASSERT_EQ(de_backend_session_host_api_create(e->srv, &shd, &e->shapi), DE_OK);
+    g_op = 0;
+    de__auth_set_operator_check(e->auth, is_operator, NULL);
     ASSERT_EQ(de_backend_tenancy_load(e->tc), DE_OK);
     ASSERT_EQ(de_backend_server_listen(e->srv), DE_OK);
     ASSERT_EQ(apply_config(e, "alpha", k_alpha_cfg, NULL, 0), DE_OK);
@@ -179,9 +192,11 @@ static void env_open(env *e) {
         device_make(&e->dev[i], (u8)(40 + i));
         ASSERT_EQ(sign_in(e, "alpha", &e->dev[i], e->tok[i], &e->acc[i]), 200);
     }
+    g_op = e->acc[0]; /* player 0 is the deployment operator */
 }
 
 static void env_close(env *e) {
+    de_backend_session_host_api_destroy(e->shapi);
     de_backend_saves_destroy(e->sv);
     de_backend_leaderboards_destroy(e->lb);
     de_backend_lobbies_destroy(e->lob);
@@ -708,5 +723,208 @@ TEST(backend_play, export_and_purge) {
         EXPECT_EQ(de_backend_stmt_column_i64(st, 0), 0);
         de_backend_stmt_finalize(st);
     }
+    env_close(&e);
+}
+
+/* ---------- session-host service routes (DENG-1035) ---------- */
+
+static int sreq(env *e, const char *tenant, const char *path, const char *tok, const char *json) {
+    char full[160];
+    snprintf(full, sizeof full, "/v1/%s/session-host/%s", tenant, path);
+    ASSERT_TRUE(at_request(e->srv, "POST", full, tok, json, &e->r));
+    return e->r.status;
+}
+
+/* Operator mints a token over the admin route; returns the status. */
+static int mint(env *e, int who, const char *body, char tok[600]) {
+    ASSERT_TRUE(at_request(e->srv, "POST", "/v1/_admin/service-tokens", e->tok[who], body, &e->r));
+    if (tok)
+        at_str(e->r.body, "service_token", tok, 600);
+    return e->r.status;
+}
+
+static const char *ecode(env *e, char buf[64]) {
+    return code_of(&e->r, buf);
+}
+
+TEST(backend_play, service_token_mint_is_operator_only) {
+    env e;
+    env_open(&e);
+    char tok[600], code[64];
+    const char *body = "{\"service\":\"session-host\",\"tenant\":\"alpha\"}";
+    EXPECT_EQ(mint(&e, 1, body, tok), 403); /* a player is not an operator */
+    EXPECT_STREQ(ecode(&e, code), "operator_required");
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/_admin/service-tokens", NULL, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    ASSERT_EQ(mint(&e, 0, body, tok), 201);
+    EXPECT_EQ(strncmp(tok, "des1.k1.", 8), 0);
+    EXPECT_EQ(at_int(e.r.body, "expires_in"), 30 * 86400);
+    /* A service token is not an operator credential. */
+    ASSERT_TRUE(at_request(e.srv, "POST", "/v1/_admin/service-tokens", tok, body, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    EXPECT_EQ(mint(&e, 0, "{\"service\":\"session-host\",\"tenant\":\"nope\"}", NULL), 404);
+    EXPECT_EQ(mint(&e, 0, "{\"service\":\"Bad Id\",\"tenant\":\"alpha\"}", NULL), 422);
+    EXPECT_EQ(mint(&e, 0, "{\"service\":\"session-host\",\"tenant\":\"alpha\",\"ttl_s\":-1}",
+                   NULL),
+              422);
+    EXPECT_EQ(mint(&e, 0,
+                   "{\"service\":\"session-host\",\"tenant\":\"alpha\",\"ttl_s\":99999999999}",
+                   NULL),
+              422);
+    EXPECT_EQ(mint(&e, 0, "{\"service\":\"session-host\",\"tenant\":\"alpha\",\"ttl_s\":60}", tok),
+              201);
+    EXPECT_EQ(at_int(e.r.body, "expires_in"), 60);
+    env_close(&e);
+}
+
+TEST(backend_play, service_routes_submit_and_redeem) {
+    env e;
+    env_open(&e);
+    char tok[600], code[64], jc[16], ticket[128];
+    ASSERT_EQ(mint(&e, 0, "{\"service\":\"session-host\",\"tenant\":\"alpha\"}", tok), 201);
+    char body[160];
+    snprintf(body, sizeof body, "{\"board\":\"weekly\",\"account_id\":%lld,\"score\":250}",
+             (long long)e.acc[1]);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, body), 204);
+    EXPECT_EQ(req(&e, 0, "GET", "leaderboards/weekly", NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), e.acc[1]);
+    EXPECT_EQ(at_int(e.r.body, "score"), 250);
+    /* A per-content board needs a content item; a plain board refuses one. */
+    snprintf(body, sizeof body,
+             "{\"board\":\"speed\",\"content_item\":7,\"account_id\":%lld,\"score\":9}",
+             (long long)e.acc[1]);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, body), 204);
+    snprintf(body, sizeof body, "{\"board\":\"speed\",\"account_id\":%lld,\"score\":9}",
+             (long long)e.acc[1]);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, body), 422);
+    snprintf(body, sizeof body, "{\"board\":\"nope\",\"account_id\":%lld,\"score\":9}",
+             (long long)e.acc[1]);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, body), 404);
+    EXPECT_STREQ(ecode(&e, code), "board_not_found");
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, "{\"board\":\"weekly\",\"account_id\":999999,\"score\":1}"),
+              422);
+    EXPECT_STREQ(ecode(&e, code), "unknown_account");
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, "{\"board\":\"weekly\",\"score\":1}"), 422);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", tok, "{\"board\":\"weekly\",\"account_id\":1,\"score\":1,\"x\":1}"),
+              422);
+    /* Redeem: a started lobby's ticket, once only. */
+    const i64 id = make_lobby(&e, "{}", jc);
+    EXPECT_EQ(join_code(&e, 1, jc), 200);
+    EXPECT_EQ(reqf(&e, 0, "POST", "{}", "lobbies/%lld/start", id), 200);
+    EXPECT_EQ(reqf(&e, 1, "POST", "{}", "lobbies/%lld/ticket", id), 201);
+    at_str(e.r.body, "ticket", ticket, sizeof ticket);
+    snprintf(body, sizeof body, "{\"ticket\":\"%s\"}", ticket);
+    EXPECT_EQ(sreq(&e, "alpha", "tickets/redeem", tok, body), 200);
+    EXPECT_EQ(at_int(e.r.body, "lobby_id"), id);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), e.acc[1]);
+    EXPECT_EQ(at_int(e.r.body, "seat"), 2);
+    EXPECT_EQ(sreq(&e, "alpha", "tickets/redeem", tok, body), 404);
+    EXPECT_STREQ(ecode(&e, code), "ticket_not_found");
+    EXPECT_EQ(sreq(&e, "alpha", "tickets/redeem", tok, "{\"ticket\":\"nope\"}"), 404);
+    EXPECT_EQ(sreq(&e, "alpha", "tickets/redeem", tok, "{}"), 422);
+    /* The in-process C calls still work next to the routes. */
+    ASSERT_EQ(de_backend_leaderboards_submit(e.lb, "alpha", "weekly", 0, e.acc[2], 300), DE_OK);
+    EXPECT_EQ(de_backend_server_audit_routes(e.srv, NULL, NULL), 0u);
+    env_close(&e);
+}
+
+TEST(backend_play, service_routes_deny_other_credentials) {
+    env e;
+    env_open(&e);
+    char tok[600], other[600], beta[600], code[64];
+    ASSERT_EQ(mint(&e, 0, "{\"service\":\"session-host\",\"tenant\":\"alpha\"}", tok), 201);
+    char body[160];
+    snprintf(body, sizeof body, "{\"board\":\"weekly\",\"account_id\":%lld,\"score\":1}",
+             (long long)e.acc[1]);
+    const char *paths[2] = {"scores", "tickets/redeem"};
+    const char *bodies[2] = {body, "{\"ticket\":\"x\"}"};
+    for (int i = 0; i < 2; ++i) {
+        /* No credential. */
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], NULL, bodies[i]), 401);
+        EXPECT_STREQ(ecode(&e, code), "unauthenticated");
+        /* A player token and an operator token. */
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], e.tok[1], bodies[i]), 401);
+        EXPECT_STREQ(ecode(&e, code), "invalid_service_token");
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], e.tok[0], bodies[i]), 401);
+        EXPECT_STREQ(ecode(&e, code), "invalid_service_token");
+        /* A refresh-like or random string. */
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], "der1_abc", bodies[i]), 401);
+    }
+    /* A service token for another service. */
+    ASSERT_EQ(de_backend_auth_mint_service_token(e.auth, "other-host", "alpha", 0, other,
+                                                 sizeof other),
+              DE_OK);
+    /* A service token for another tenant, used on alpha and on its own tenant. */
+    ASSERT_EQ(de_backend_auth_mint_service_token(e.auth, "session-host", "beta", 0, beta,
+                                                 sizeof beta),
+              DE_OK);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], other, bodies[i]), 403);
+        EXPECT_STREQ(ecode(&e, code), "service_mismatch");
+        EXPECT_EQ(sreq(&e, "alpha", paths[i], beta, bodies[i]), 403);
+        EXPECT_STREQ(ecode(&e, code), "tenant_mismatch");
+        EXPECT_EQ(sreq(&e, "beta", paths[i], tok, bodies[i]), 403);
+        EXPECT_STREQ(ecode(&e, code), "tenant_mismatch");
+    }
+    /* A tampered signature (last character) and a tampered payload. */
+    char bad[600];
+    snprintf(bad, sizeof bad, "%s", tok);
+    bad[strlen(bad) - 1] = bad[strlen(bad) - 1] == 'A' ? 'B' : 'A';
+    EXPECT_EQ(sreq(&e, "alpha", "scores", bad, body), 401);
+    EXPECT_STREQ(ecode(&e, code), "invalid_service_token");
+    snprintf(bad, sizeof bad, "%s", tok);
+    bad[12] = bad[12] == 'A' ? 'B' : 'A';
+    EXPECT_EQ(sreq(&e, "alpha", "scores", bad, body), 401);
+    /* A dea1 prefix on a service token body, and an unknown key id. */
+    snprintf(bad, sizeof bad, "dea1.%s", tok + 5);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", bad, body), 401);
+    snprintf(bad, sizeof bad, "des1.zz.%s", strchr(tok + 5, '.') + 1);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", bad, body), 401);
+    /* An oversized token: a long forged tail never reaches the parser. */
+    char big[1200];
+    memcpy(big, "des1.k1.", 8);
+    memset(big + 8, 'A', sizeof big - 9);
+    big[sizeof big - 1] = '\0';
+    EXPECT_EQ(sreq(&e, "alpha", "scores", big, body), 401);
+    EXPECT_STREQ(ecode(&e, code), "invalid_service_token");
+    /* A service token is not a player token anywhere else. */
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/alpha/lobbies/mine", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    ASSERT_TRUE(at_request(e.srv, "GET", "/v1/alpha/auth/session", tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 401);
+    /* Nothing was scored by any denied call. */
+    EXPECT_EQ(req(&e, 0, "GET", "leaderboards/weekly", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"entries\":[]") != NULL);
+    /* Expired: a short-lived token stops at its expiry. */
+    ASSERT_EQ(de_backend_auth_mint_service_token(e.auth, "session-host", "alpha", 60, other,
+                                                 sizeof other),
+              DE_OK);
+    EXPECT_EQ(sreq(&e, "alpha", "scores", other, body), 204);
+    g_now += 61;
+    EXPECT_EQ(sreq(&e, "alpha", "scores", other, body), 401);
+    EXPECT_STREQ(ecode(&e, code), "token_expired");
+    env_close(&e);
+}
+
+TEST(backend_play, service_routes_are_in_the_api_spec) {
+    env e;
+    env_open(&e);
+    de_backend_jw *jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    ASSERT_EQ(de_backend_server_api_spec(e.srv, jw), DE_OK);
+    de_str t = {NULL, 0};
+    ASSERT_EQ(de_backend_jw_text(jw, &t), DE_OK);
+    char *spec = (char *)malloc(t.len + 1);
+    ASSERT_TRUE(spec != NULL);
+    memcpy(spec, t.ptr, t.len);
+    spec[t.len] = '\0';
+    EXPECT_TRUE(strstr(spec, "/v1/{tenant}/session-host/scores") != NULL);
+    EXPECT_TRUE(strstr(spec, "/v1/{tenant}/session-host/tickets/redeem") != NULL);
+    EXPECT_TRUE(strstr(spec, "\"x-route-name\":\"session_host_submit_score\"") != NULL);
+    EXPECT_TRUE(strstr(spec, "\"x-route-name\":\"session_host_redeem_ticket\"") != NULL);
+    EXPECT_TRUE(strstr(spec, "\"x-service-token\":\"session-host\"") != NULL);
+    EXPECT_TRUE(strstr(spec, "/v1/_admin/service-tokens") != NULL);
+    free(spec);
+    de_backend_jw_destroy(jw);
     env_close(&e);
 }

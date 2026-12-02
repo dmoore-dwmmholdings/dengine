@@ -156,6 +156,7 @@ struct de_task_system; /* de_task.h */
     X(TENANT_MISMATCH, "tenant_mismatch") \
     X(TENANT_NOT_FOUND, "tenant_not_found") \
     X(TENANT_SUSPENDED, "tenant_suspended") \
+    X(TICKET_NOT_FOUND, "ticket_not_found") \
     X(TOKEN_EXPIRED, "token_expired") \
     X(TOKEN_REVOKED, "token_revoked") \
     X(TOO_MANY_INVITES, "too_many_invites") \
@@ -165,6 +166,7 @@ struct de_task_system; /* de_task.h */
     X(TRANSFER_ENCODING_NOT_SUPPORTED, "transfer_encoding_not_supported") \
     X(UNAUTHENTICATED, "unauthenticated") \
     X(UNAVAILABLE, "unavailable") \
+    X(UNKNOWN_ACCOUNT, "unknown_account") \
     X(UNKNOWN_ACTION, "unknown_action") \
     X(UNKNOWN_TYPE, "unknown_type") \
     X(UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type") \

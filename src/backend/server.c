@@ -52,6 +52,7 @@ typedef struct route {
     void *user;
     bool skip_auth;
     bool allow_banned; /* the account's own export and deletion (DBE-R45.AC4) */
+    char service[33];  /* "" or the service id whose token this route takes (DENG-1035) */
     de_backend_route_class route_class;
     char *text; /* owned copy of pattern, name and tenant: "pattern\0name\0tenant\0" */
     size_t text_size;
@@ -453,6 +454,10 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: admin routes always need auth");
     if ((unsigned)d->route_class >= DE_BACKEND_CLASS_COUNT_)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad route_class");
+    if (d->service && (d->scope != DE_BACKEND_SCOPE_TENANT || d->skip_auth || !d->service[0] ||
+                       strlen(d->service) > 32))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "add_route: 'service' is for authenticated tenant routes, 1 to 32 chars");
     if (d->tenant && !valid_tenant_id(d->tenant))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "add_route: bad tenant id '%s'", d->tenant);
     if (d->sunset && !valid_http_date(d->sunset))
@@ -475,6 +480,8 @@ static de_result add_route_internal(de_backend_server *srv, const de_backend_rou
     rt.user = d->user;
     rt.skip_auth = d->skip_auth;
     rt.allow_banned = d->allow_banned;
+    if (d->service)
+        memcpy(rt.service, d->service, strlen(d->service) + 1);
     rt.route_class = d->route_class;
     if (d->sunset)
         memcpy(rt.sunset, d->sunset, strlen(d->sunset) + 1);
@@ -1035,6 +1042,10 @@ de_backend_route_class de__backend_request_class(const de_backend_request *req) 
 
 bool de__backend_request_allow_banned(const de_backend_request *req) {
     return req->rt && req->rt->allow_banned;
+}
+
+const char *de__backend_request_service(const de_backend_request *req) {
+    return req->rt && req->rt->service[0] ? req->rt->service : NULL;
 }
 
 bool de__backend_request_needs_auth(const de_backend_request *req) {
@@ -2196,6 +2207,7 @@ de_result de_backend_server_route_info(const de_backend_server *srv, u32 index,
     out->tenant = rt->tenant;
     out->max_body_bytes = rt->max_body_bytes;
     out->skip_auth = rt->skip_auth;
+    out->service = rt->service[0] ? rt->service : NULL;
     out->route_class = rt->route_class;
     out->sunset = rt->sunset[0] ? rt->sunset : NULL;
     /* As dispatch decides: public and skip_auth routes never call the hook. */

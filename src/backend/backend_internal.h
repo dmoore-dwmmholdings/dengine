@@ -272,6 +272,8 @@ const u8 *de__backend_request_peer(const de_backend_request *req);
 de_backend_route_class de__backend_request_class(const de_backend_request *req);
 /* True when the matched route lets a banned account in (its own export and deletion). */
 bool de__backend_request_allow_banned(const de_backend_request *req);
+/* The service id of a route that takes a service token (DENG-1035), or NULL. */
+const char *de__backend_request_service(const de_backend_request *req);
 /* True when the matched route runs the auth hook (not public, not skip_auth). */
 bool de__backend_request_needs_auth(const de_backend_request *req);
 /* The value of the last header field `name` (case-insensitive), or {NULL, 0}. A proxy that adds a
