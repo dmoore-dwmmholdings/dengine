@@ -218,6 +218,7 @@ struct de__gpu_scene {
     /* This frame. */
     const de__render_world_frame *frame;
     u64 frame_no; /* update() calls */
+    u32 unchanged_carry; /* DENG-1293: slots de__gpu_scene_pending dropped, for the next frame's stat */
     u64 rw_frame; /* the render-world frame of the last update(), 0 = none */
     de_dvec3 origin;
     bool staged;
@@ -1110,7 +1111,9 @@ de_result de__gpu_scene_create(const de__gpu_scene_desc *d, de__gpu_scene **out)
     for (u32 t = 0; t < DE__GS_TABLE_COUNT && r == DE_OK; ++t) {
         const u32 cap =
             d->initial_capacity[t] != 0 ? d->initial_capacity[t] : k_default_capacity[t];
-        const bool shadow = t == DE__GS_MESHES || t == DE__GS_MATERIALS || t == DE__GS_VIEWS;
+        /* DENG-1293: instances and lights keep a copy of what the GPU holds (the entries last sent), so
+         * a slot marked dirty whose packed entry did not change uploads nothing. */
+        const bool shadow = true;
         r = de__gpu_table_init(&gs->tables[t], gs->dev, a, k_table_names[t], k_strides[t], cap,
                                shadow);
     }
@@ -1257,7 +1260,8 @@ de_result de__gpu_scene_update(de__gpu_scene *gs, const de__render_world_frame *
     /* The lists of a frame are complete only after the frame before: a first frame, or a skipped
      * one, resolves every slot. The same frame again (Extract did not run) changes nothing. */
     const bool repeat = gs->rw_frame != 0 && f->frame == gs->rw_frame;
-    const bool all = gs->rw_frame == 0 || f->frame != gs->rw_frame + 1u;
+    const bool rw_first = gs->rw_frame == 0;
+    const bool all = rw_first || f->frame != gs->rw_frame + 1u;
     gs->rw_frame = f->frame;
 
     de__gpu_table *it = &gs->tables[DE__GS_INSTANCES];
@@ -1282,9 +1286,16 @@ de_result de__gpu_scene_update(de__gpu_scene *gs, const de__render_world_frame *
             for (u32 i = 0; i < f->dirty_instance_count; ++i)
                 inst_resolve(gs, f->dirty_instances[i]);
         }
-        if (all || f->origin_changed) {
+        if (rw_first || f->origin_changed) {
             de__gpu_table_mark_all(it);
             de__gpu_table_mark_all(lt);
+        } else if (all) {
+            /* DENG-1293: a gap in the frames: every slot is re-checked against the copy of what
+             * the GPU holds, and only the ones that differ upload. */
+            for (u32 s = 0; s < f->instances.count; ++s)
+                de__gpu_table_mark(it, s);
+            for (u32 s = 0; s < f->lights.count; ++s)
+                de__gpu_table_mark(lt, s);
         } else {
             for (u32 i = 0; i < f->removed_instance_count; ++i)
                 de__gpu_table_mark(it, f->removed_instances[i]);
@@ -1376,12 +1387,46 @@ static bool scatter_table(const de__gpu_scene *gs, u32 t) {
     return gs->has_scatter && (t == DE__GS_INSTANCES || t == DE__GS_LIGHTS);
 }
 
+/* DENG-1293: drops from the dirty list of the instance and light tables the slots whose packed
+ * entry is what the GPU holds already (the table's shadow keeps the entries last sent). A slot
+ * whose shadow is all zero (never sent) always uploads. Skipped slots count in
+ * stats.frame_unchanged. A table marked all dirty uploads every slot, and so renews its shadow. */
+static void drop_unchanged(de__gpu_scene *gs, u32 t) {
+    de__gpu_table *tb = &gs->tables[t];
+    if (tb->shadow == NULL || tb->all_dirty || tb->dirty_count == 0)
+        return;
+    _Alignas(16) u8 packed[256];
+    DE_ASSERT(tb->stride <= sizeof packed);
+    u32 keep = 0;
+    for (u32 i = 0; i < tb->dirty_count; ++i) {
+        const u32 slot = tb->dirty[i];
+        const u8 *sh = tb->shadow + (size_t)slot * tb->stride;
+        pack_entry(gs, (de__gs_table_id)t, slot, packed);
+        bool same = memcmp(sh, packed, tb->stride) == 0;
+        if (same) {
+            bool zero = true;
+            for (u32 b = 0; b < tb->stride && zero; ++b)
+                zero = sh[b] == 0;
+            same = !zero;
+        }
+        if (same) {
+            tb->dirty_bits[slot / 64u] &= ~((u64)1 << (slot % 64u));
+            gs->stats.frame_unchanged++;
+        } else {
+            tb->dirty[keep++] = slot;
+        }
+    }
+    tb->dirty_count = keep;
+}
+
 /* Collects the runs of every table (views, meshes, materials, lights, instances: small tables
  * first, so a frame over budget still updates them) and decides what this frame takes. */
 static bool plan_runs(de__gpu_scene *gs, u64 budget, u64 *bytes_out, u32 scattered[2]) {
     static const u32 order[DE__GS_TABLE_COUNT] = {DE__GS_VIEWS, DE__GS_MESHES, DE__GS_MATERIALS,
                                                   DE__GS_LIGHTS, DE__GS_INSTANCES};
     gs->run_count = 0;
+    drop_unchanged(gs, DE__GS_LIGHTS);
+    drop_unchanged(gs, DE__GS_INSTANCES);
     u64 bytes = 0;
     bool full = false;
     scattered[0] = scattered[1] = 0;
@@ -1500,6 +1545,15 @@ static void add_copy(de__gpu_scene *gs, u32 target, de_gpu_buffer dst, u64 src, 
         (gs_copy){.target = target, .dst = dst, .src = src, .dst_off = dst_off, .size = size};
 }
 
+/* pack_entry into the stage, and, for the instance and light tables, into the shadow (the entry
+ * the GPU holds from now on; DENG-1293). */
+static void pack_sent(de__gpu_scene *gs, de__gs_table_id t, u32 slot, void *out) {
+    pack_entry(gs, t, slot, out);
+    de__gpu_table *tb = &gs->tables[t];
+    if (tb->shadow != NULL && (t == DE__GS_INSTANCES || t == DE__GS_LIGHTS))
+        memcpy(tb->shadow + (size_t)slot * tb->stride, out, tb->stride);
+}
+
 /* Writes the accepted runs into the stage and builds the copies and scatters. */
 static void plan_write(de__gpu_scene *gs, u32 scattered[2]) {
     u8 *base = gs->stage.ptr;
@@ -1533,15 +1587,15 @@ static void plan_write(de__gpu_scene *gs, u32 scattered[2]) {
             for (u32 e = 0; e < rn->take; ++e) {
                 const u32 slot = rn->first + e;
                 slots[(k == 0 ? 0u : scattered[0]) + sn[k]] = slot;
-                pack_entry(gs, (de__gs_table_id)rn->table, slot,
-                           base + pay_off[k] + (u64)sn[k] * stride);
+                pack_sent(gs, (de__gs_table_id)rn->table, slot,
+                          base + pay_off[k] + (u64)sn[k] * stride);
                 sn[k]++;
             }
             gs->wrote_table[rn->table] = true;
             continue;
         }
         for (u32 e = 0; e < rn->take; ++e)
-            pack_entry(gs, (de__gs_table_id)rn->table, rn->first + e, base + at + (u64)e * stride);
+            pack_sent(gs, (de__gs_table_id)rn->table, rn->first + e, base + at + (u64)e * stride);
         add_copy(gs, rn->table, tb->buffer, ring_off + at, (u64)rn->first * stride,
                  (u64)rn->take * stride);
         gs->wrote_table[rn->table] = true;
@@ -1628,6 +1682,8 @@ de_result de__gpu_scene_add_passes(de__gpu_scene *gs, de_rg *g) {
     gs->scatter_count = 0;
     gs->run_count = 0;
     gs->stats.frame_bytes = 0;
+    gs->stats.frame_unchanged = gs->unchanged_carry;
+    gs->unchanged_carry = 0;
     gs->stats.frame_copies = 0;
     gs->stats.frame_scattered = 0;
     gs->stats.frame_dispatches = 0;
@@ -1868,6 +1924,20 @@ de_result de__gpu_scene_frame(de__gpu_scene *gs, de_arena *arena, u64 frame_inde
     de__rg_reset(g);
     return r == DE_OK ? DE_OK
                       : DE_FAIL_WRAP(r, "gpu scene: frame %llu", (unsigned long long)frame_index);
+}
+
+bool de__gpu_scene_pending(de__gpu_scene *gs) {
+    if (gs == NULL || gs->frame == NULL)
+        return false;
+    const u32 before = gs->stats.frame_unchanged;
+    drop_unchanged(gs, DE__GS_LIGHTS);
+    drop_unchanged(gs, DE__GS_INSTANCES);
+    bool pending = false;
+    for (u32 t = 0; t < DE__GS_TABLE_COUNT && !pending; ++t) /* an empty table marked all has nothing */
+        pending = gs->tables[t].dirty_count != 0 || (gs->tables[t].all_dirty && gs->tables[t].count != 0);
+    /* The frame that renders reports what was dropped here too. */
+    gs->unchanged_carry = pending ? gs->unchanged_carry + (gs->stats.frame_unchanged - before) : 0;
+    return pending;
 }
 
 de_rg *de__gpu_scene_graph(const de__gpu_scene *gs) {

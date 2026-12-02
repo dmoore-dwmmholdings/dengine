@@ -13,6 +13,9 @@
  *     causes the next drop: no oscillation at steady load).
  * After a change the filters are rescaled to the new size and the controller waits
  * DE__DYNRES_SETTLE frames, since the next timings still belong to the old size.
+ * DENG-1292: de__dynres_seed starts (or moves) the controller at a given scale, and
+ * de__dynres_hold freezes the scale where it is: the timings still feed the filters, but nothing
+ * changes until the hold is released. Neither is a reset: the filters and the scale are kept.
  */
 #ifndef DE_RENDER_DYNRES_H
 #define DE_RENDER_DYNRES_H
@@ -35,6 +38,7 @@ typedef struct de__dynres {
     u32 wait;             /**< frames before the next change */
     u32 calm;             /**< consecutive frames under the rise band */
     u64 last_frame;       /**< the frame index of the last timing fed (de__dynres_feed) */
+    bool hold;            /**< DENG-1292: the scale is frozen (de__dynres_hold); a reset clears it */
 } de__dynres;
 
 /** Forgets everything: the view renders at its own scale (the controller is off). */
@@ -43,6 +47,16 @@ void de__dynres_reset(de__dynres *d);
 /** The scale to render at now, in [min_scale, max_scale], a multiple of 1/DE__DYNRES_STEPS (the
  * ends are the exact limits when they are not on a step). Starts at max_scale. */
 f32 de__dynres_scale(de__dynres *d, f32 min_scale, f32 max_scale);
+
+/** DENG-1292: puts the scale at `scale` (clamped to [min_scale, max_scale], rounded to a step; a
+ * scale that is not above 0 or not finite is ignored). A controller that has not started starts
+ * there instead of at max_scale. A running one moves there at once: its filters are rescaled to
+ * the new size and it waits DE__DYNRES_SETTLE frames, as after any change. A hold stays on. */
+void de__dynres_seed(de__dynres *d, f32 scale, f32 min_scale, f32 max_scale);
+
+/** DENG-1292: freezes (true) or releases (false) the scale. While held, de__dynres_update feeds
+ * the filters and changes nothing else. A controller that has not started starts at max_scale. */
+void de__dynres_hold(de__dynres *d, bool on, f32 min_scale, f32 max_scale);
 
 /** Feeds one measured GPU frame time (ms) taken at the scale de__dynres_scale returned. Ignores
  * non-positive and non-finite values. */

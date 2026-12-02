@@ -71,6 +71,8 @@ typedef struct view_main {
     bool dr_on;                    /**< the last extract took its scale from the controller */
     f32 dr_target, dr_min, dr_max; /**< the effective settings it ran with */
     f32 dr_scale;                  /**< the scale it chose */
+    f32 dr_seed;                   /**< DENG-1292: a scale to move the controller to (0: none) */
+    bool dr_hold;                  /**< DENG-1292: the scale is frozen (de_view_dynres_hold) */
     u32 seq;                 /**< creation sequence: ties of `order` */
     u32 layer_mask;          /**< DENG-239: de_view_set_layer_mask (0: every layer) */
     u32 excluded_light_mask; /**< Complement: zero-initialized views select every light bit. */
@@ -175,6 +177,13 @@ typedef struct de__views {
      * lighting, before the transparent slot). */
     struct de__sss *sss;
     u64 resource_drains; /**< Metal global storage-residency retirement transitions. */
+    /* DENG-1291: render on demand (lock). */
+    bool on_demand;     /**< de_renderer_set_render_on_demand */
+    u64 dirty_seq;      /**< bumped by every change a view's setters make and by mark_dirty */
+    bool od_has_last;   /**< a frame was rendered with the state below */
+    u64 od_seq;         /**< dirty_seq when the last rendered frame began */
+    u32 od_w, od_h;     /**< the target size it had */
+    de_render_settings od_settings;
 } de__views;
 
 /* ---------- Handles ---------- */
@@ -192,11 +201,20 @@ static u32 handle_gen(de_view v) {
 }
 
 /* The main-side slot of `v`, or NULL when stale. Lock held. */
-static view_main *main_of(de__views *vs, de_view v) {
+static view_main *main_ro(de__views *vs, de_view v) {
     const u32 s = handle_slot(v);
     if (s >= DE__VIEW_MAX || !vs->main[s].alive || vs->main[s].gen != handle_gen(v))
         return NULL;
     return &vs->main[s];
+}
+
+/* As main_ro, for a caller that changes the slot: it also wakes a renderer that renders on demand
+ * (DENG-1291). */
+static view_main *main_of(de__views *vs, de_view v) {
+    view_main *m = main_ro(vs, v);
+    if (m != NULL)
+        ++vs->dirty_seq;
+    return m;
 }
 
 /* The render-side slot of `v` this frame, or NULL. */
@@ -236,16 +254,24 @@ static de_render_settings effective_settings(const de_renderer *r, const view_ma
  * for dynamic resolution (target above 0, not pixel art), else `eff->render_scale` untouched (and
  * the controller forgotten, so turning it off restores today's output exactly). Under the lock. */
 static f32 dynres_scale_of(view_main *m, const de_render_settings *eff) {
-    if (eff->dynamic_res_target_ms > 0.0f && !m->pixel_art) {
-        m->dr_on = true;
-        m->dr_target = eff->dynamic_res_target_ms;
+    const bool ctl = eff->dynamic_res_target_ms > 0.0f;
+    if ((ctl || m->dr_hold) && !m->pixel_art) {
+        /* DENG-1292: a hold keeps the scale also with a target of 0 (the controller then only
+         * holds: it is not fed, and the GPU timers are not forced on). */
+        m->dr_on = ctl;
+        m->dr_target = ctl ? eff->dynamic_res_target_ms : 0.0f;
         m->dr_max = eff->render_scale;
         m->dr_min = eff->dynamic_res_min_scale < m->dr_max ? eff->dynamic_res_min_scale : m->dr_max;
+        if (m->dr_seed > 0.0f) {
+            de__dynres_seed(&m->dr, m->dr_seed, m->dr_min, m->dr_max);
+            m->dr_seed = 0.0f;
+        }
+        de__dynres_hold(&m->dr, m->dr_hold, m->dr_min, m->dr_max);
         m->dr_scale = de__dynres_scale(&m->dr, m->dr_min, m->dr_max);
         return m->dr_scale;
     }
     m->dr_on = false;
-    de__dynres_reset(&m->dr);
+    de__dynres_reset(&m->dr); /* the seed and the hold stay in `m`: they come back with the controller */
     return eff->render_scale;
 }
 
@@ -435,6 +461,7 @@ de_view de_view_create(de_renderer *r, const de_view_desc *desc) {
     }
     de_mutex_lock(&vs->lock);
     const de_view v = create_locked(vs, desc, vp);
+    ++vs->dirty_seq; /* DENG-1291 */
     de_mutex_unlock(&vs->lock);
     if (!DE_HANDLE_VALID(v))
         (void)DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_view_create: more than %u views", DE__VIEW_MAX);
@@ -561,6 +588,113 @@ void de_view_set_paused(de_renderer *r, de_view v, bool paused) {
     de_mutex_unlock(&vs->lock);
 }
 
+void de_view_dynres_seed(de_renderer *r, de_view v, f32 scale) {
+    de__views *vs = views_of(r);
+    if (vs == NULL || !(scale > 0.0f) || !isfinite(scale))
+        return;
+    de_mutex_lock(&vs->lock);
+    view_main *m = main_of(vs, v);
+    if (m != NULL)
+        m->dr_seed = scale;
+    de_mutex_unlock(&vs->lock);
+}
+
+void de_view_dynres_hold(de_renderer *r, de_view v, f32 scale) {
+    de__views *vs = views_of(r);
+    if (vs == NULL || !isfinite(scale))
+        return;
+    de_mutex_lock(&vs->lock);
+    view_main *m = main_of(vs, v);
+    if (m != NULL) {
+        m->dr_hold = true;
+        if (scale > 0.0f)
+            m->dr_seed = scale;
+    }
+    de_mutex_unlock(&vs->lock);
+}
+
+void de_view_dynres_release(de_renderer *r, de_view v) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    view_main *m = main_of(vs, v);
+    if (m != NULL)
+        m->dr_hold = false;
+    de_mutex_unlock(&vs->lock);
+}
+
+/* ---------- Render on demand (DENG-1291) ---------- */
+
+void de_renderer_set_render_on_demand(de_renderer *r, bool on) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    vs->on_demand = on;
+    ++vs->dirty_seq; /* the next frame renders: the target is current, whatever came before */
+    de_mutex_unlock(&vs->lock);
+}
+
+bool de_renderer_render_on_demand(const de_renderer *r) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return false;
+    de_mutex_lock(&vs->lock);
+    const bool on = vs->on_demand;
+    de_mutex_unlock(&vs->lock);
+    return on;
+}
+
+void de_renderer_mark_dirty(de_renderer *r) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    ++vs->dirty_seq;
+    de_mutex_unlock(&vs->lock);
+}
+
+void de_view_mark_dirty(de_renderer *r, de_view v) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    (void)main_of(vs, v); /* a live handle bumps the sequence */
+    de_mutex_unlock(&vs->lock);
+}
+
+bool de__views_skip_frame(de_renderer *r, u32 width, u32 height, bool scene_pending) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return false;
+    de_mutex_lock(&vs->lock);
+    bool skip = false;
+    if (vs->on_demand) {
+        skip = vs->od_has_last && vs->od_seq == vs->dirty_seq && vs->od_w == width &&
+               vs->od_h == height && !scene_pending &&
+               memcmp(&vs->od_settings, &r->frame, sizeof vs->od_settings) == 0;
+        if (!skip) { /* this frame renders: what it renders with is the state from now on */
+            vs->od_has_last = true;
+            vs->od_seq = vs->dirty_seq;
+            vs->od_w = width;
+            vs->od_h = height;
+            vs->od_settings = r->frame;
+        }
+    }
+    de_mutex_unlock(&vs->lock);
+    return skip;
+}
+
+void de__views_frame_failed(de_renderer *r) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return;
+    de_mutex_lock(&vs->lock);
+    vs->od_has_last = false; /* the target is not known to be current: render the next frame */
+    de_mutex_unlock(&vs->lock);
+}
+
 void de_view_set_layer_mask(de_renderer *r, de_view v, u32 mask) {
     de__views *vs = views_of(r);
     if (vs == NULL)
@@ -589,7 +723,7 @@ u32 de__view_light_mask(de_renderer *r, de_view v) {
     if (!vs)
         return ~0u;
     de_mutex_lock(&vs->lock);
-    const view_main *m = main_of(vs, v);
+    const view_main *m = main_ro(vs, v);
     const u32 mask = m ? ~m->excluded_light_mask : ~0u;
     de_mutex_unlock(&vs->lock);
     return mask;
@@ -641,7 +775,7 @@ bool de__view_valid(const de_renderer *r, de_view v) {
     if (vs == NULL)
         return false;
     de_mutex_lock(&vs->lock);
-    const bool ok = main_of(vs, v) != NULL;
+    const bool ok = main_ro(vs, v) != NULL;
     de_mutex_unlock(&vs->lock);
     return ok;
 }
@@ -652,7 +786,7 @@ de_render_settings de_view_get_settings(de_renderer *r, de_view v) {
     if (vs == NULL)
         return rs;
     de_mutex_lock(&vs->lock);
-    const view_main *m = main_of(vs, v);
+    const view_main *m = main_ro(vs, v);
     const view_main copy = m != NULL ? *m : (view_main){0};
     de_mutex_unlock(&vs->lock);
     return effective_settings(r, &copy, &rs);
@@ -675,7 +809,7 @@ de_post_settings de_view_get_post(de_renderer *r, de_view v) {
     de_post_settings copy = {0};
     if (vs) {
         de_mutex_lock(&vs->lock);
-        const view_main *m = main_of(vs, v);
+        const view_main *m = main_ro(vs, v);
         if (m)
             copy = m->post;
         de_mutex_unlock(&vs->lock);
@@ -740,7 +874,7 @@ void de_render_add_hook(de_renderer *r, de_rg_hook at, de_rg_hook_fn fn, void *u
         e->hook_fn = fn;
         e->user = user;
         snprintf(e->name, sizeof e->name, "hook%u", (unsigned)at);
-        ++vs->version;
+        ++vs->version, ++vs->dirty_seq;
     }
     de_mutex_unlock(&vs->lock);
     if (full) {
@@ -771,7 +905,7 @@ de_result de__view_register_stage(de_renderer *r, de__view_slot slot, i32 order,
         e->stage = fn;
         e->user = user;
         snprintf(e->name, sizeof e->name, "%s", name != NULL ? name : "");
-        ++vs->version;
+        ++vs->version, ++vs->dirty_seq;
     }
     de_mutex_unlock(&vs->lock);
     return full ? DE_FAIL(DE_ERR_OUT_OF_MEMORY,
@@ -792,7 +926,7 @@ void de__view_unregister_stage(de_renderer *r, de__view_stage_fn fn, void *user)
             vs->stages[w++] = vs->stages[i];
     if (w != vs->stage_count) {
         vs->stage_count = w;
-        ++vs->version;
+        ++vs->version, ++vs->dirty_seq;
     }
     de_mutex_unlock(&vs->lock);
 }
@@ -2147,7 +2281,7 @@ de_result de_render_remove_hook(de_renderer *r, de_rg_hook at, de_rg_hook_fn fn,
             ++i;
     }
     if (removed)
-        ++vs->version;
+        ++vs->version, ++vs->dirty_seq;
     de_mutex_unlock(&vs->lock);
     if (!removed)
         return DE_FAIL(DE_ERR_NOT_FOUND, "de_render_remove_hook: callback not found");

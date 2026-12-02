@@ -486,6 +486,7 @@ typedef struct de__gpu_scene_stats {
     u64 frames;                            /**< update() calls */
     u64 frame_bytes;                       /**< bytes staged and copied by the last frame */
     u64 total_bytes;                       /**< all frames */
+    u32 frame_unchanged;                   /**< dirty instance and light slots the last frame skipped: the entry is what the GPU holds (DENG-1293) */
     u32 frame_entries[DE__GS_TABLE_COUNT]; /**< entries the last frame uploaded, per table */
     u32 frame_copies;                      /**< copy_buffer commands of the last frame */
     u32 frame_scattered;                   /**< entries the last frame scattered */
@@ -584,6 +585,11 @@ de_result de__gpu_scene_prepare(de__gpu_scene *gs, const struct de__render_world
  * makes the uploads visible to every view graph after it. Reads no asset record.
  */
 de_result de__gpu_scene_frame(de__gpu_scene *gs, de_arena *arena, u64 frame_index);
+
+/** DENG-1291: true when a frame would have something to send: after the last update() a table has
+ * changes left (the instance and light slots whose entry did not change are dropped first). False
+ * without an update(). Used to skip a frame when render on demand is on. */
+bool de__gpu_scene_pending(de__gpu_scene *gs);
 /** DENG-1167: the GPU scene's own graph (its timings go into de_render_stats); NULL for NULL. */
 de_rg *de__gpu_scene_graph(const de__gpu_scene *gs);
 /**
