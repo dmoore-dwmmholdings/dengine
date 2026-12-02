@@ -1769,6 +1769,39 @@ TEST(backend_content, takedown_and_unlist_drop_pending_version) {
     env_close(&e);
 }
 
+/* DENG-1260: a notice carries the item's state and version, and reads stale once they change. */
+TEST(backend_content, unlisted_notice_goes_stale_when_owner_changes_state) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    const i64 id = make_item(&e, k_three, 2);
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"misleading\"}",
+                   "moderation/items/%lld/unlist", id, 0),
+              200);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "unlisted");
+    EXPECT_EQ(at_int(e.r.body, "item"), id);
+    EXPECT_STREQ(at_str(e.r.body, "item_state", buf, sizeof buf), "private");
+    EXPECT_STREQ(at_str(e.r.body, "current_state", buf, sizeof buf), "private");
+    EXPECT_TRUE(strstr(e.r.body, "\"stale\":false") != NULL);
+    /* The owner sets it to link_shared by hand: the notice is stale, the state shows both. */
+    ASSERT_EQ(publish(&e, id, "link_shared"), 200);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "item_state", buf, sizeof buf), "private");
+    EXPECT_STREQ(at_str(e.r.body, "current_state", buf, sizeof buf), "link_shared");
+    EXPECT_TRUE(strstr(e.r.body, "\"stale\":true") != NULL);
+    /* Back to private: the state matches again, and it is not stale. */
+    ASSERT_EQ(publish(&e, id, "private"), 200);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "current_state", buf, sizeof buf), "private");
+    EXPECT_TRUE(strstr(e.r.body, "\"stale\":false") != NULL);
+    /* Another account never sees the notice or the item's state. */
+    ASSERT_EQ(req(&e, "GET", "notices", e.player, NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "unlisted") == NULL);
+    env_close(&e);
+}
+
 /* A first publish, and a move from public to link_shared, still hold the whole item. */
 TEST(backend_content, first_publish_still_holds_item) {
     env e;

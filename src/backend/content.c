@@ -211,6 +211,10 @@ static const de_backend_migration k_content_migrations[] = {
      * listed (0 = none pending); an audit row names the version it acted on (NULL = none). */
     {8, "ALTER TABLE content_item ADD COLUMN pending_version INTEGER NOT NULL DEFAULT 0;"
         "ALTER TABLE moderation_audit ADD COLUMN version INTEGER;"},
+    /* DENG-1260: a notice records the item's state and version when it was written (NULL = no
+     * item, or the notice predates the columns). */
+    {9, "ALTER TABLE content_notice ADD COLUMN item_state INTEGER;"
+        "ALTER TABLE content_notice ADD COLUMN item_version INTEGER;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -497,9 +501,17 @@ static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, cons
 static de_result notice(de_backend_content *c, de_str tenant, i64 account, i64 item,
                         const char *kind, de_str reason) {
     const arg args[] = {AI(account), AI(item), AC(kind), AS(reason), AI(now_s(c))};
+    /* The item's state and shown version now (call after the state change); a deleted or absent
+     * item leaves both NULL (DENG-1260). */
     return tq(c->db,
-              "INSERT INTO content_notice(tenant, account_id, item_id, kind, reason, at)"
-              " VALUES(?1,?2,?3,?4,?5,?6)",
+              "INSERT INTO content_notice(tenant, account_id, item_id, kind, reason, at,"
+              " item_state, item_version)"
+              " SELECT ?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL WHERE NOT EXISTS"
+              " (SELECT 1 FROM content_item WHERE tenant = ?1 AND id = ?3)"
+              " UNION ALL"
+              " SELECT ?1, ?2, ?3, ?4, ?5, ?6, state,"
+              " CASE WHEN listed_version > 0 THEN listed_version ELSE latest END"
+              " FROM content_item WHERE tenant = ?1 AND id = ?3",
               tenant, args, 5, NULL, NULL);
 }
 
@@ -4281,8 +4293,12 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
     const arg args[] = {AI(rc.caller), AI(pg.keys[0]), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
-              "SELECT id, item_id, kind, reason, at FROM content_notice"
-              " WHERE tenant = ?1 AND account_id = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4",
+              "SELECT n.id, n.item_id, n.kind, n.reason, n.at, n.item_state, n.item_version,"
+              " i.state, CASE WHEN i.listed_version > 0 THEN i.listed_version ELSE i.latest END"
+              " FROM content_notice n LEFT JOIN content_item i"
+              " ON i.tenant = n.tenant AND i.id = n.item_id AND i.owner = n.account_id"
+              " WHERE n.tenant = ?1 AND n.account_id = ?2 AND n.id < ?3"
+              " ORDER BY n.id DESC LIMIT ?4",
               rc.tenant, args, 3, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
         return;
@@ -4323,6 +4339,44 @@ static void h_notices(de_backend_request *req, de_backend_response *resp, void *
         de_backend_jw_string(jw, de_backend_stmt_column_text(st, 3));
         de_backend_jw_key(jw, DE_STR("at"));
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 4));
+        /* DENG-1260: the item at notice time and now; "stale" says it has since changed state
+         * or version, or is gone or no longer the caller's, so the client hides the notice. */
+        const bool has_item = de_backend_stmt_column_i64(st, 1) > 0;
+        const bool had = has_item && !de_backend_stmt_column_is_null(st, 5);
+        const bool exists = !de_backend_stmt_column_is_null(st, 7);
+        bool stale = false;
+        if (has_item) {
+            stale = !exists || (had && (de_backend_stmt_column_i64(st, 5) !=
+                                            de_backend_stmt_column_i64(st, 7) ||
+                                        de_backend_stmt_column_i64(st, 6) !=
+                                            de_backend_stmt_column_i64(st, 8)));
+        }
+        de_backend_jw_key(jw, DE_STR("item_state"));
+        if (had)
+            de_backend_jw_string(jw, de_str_from_cstr(
+                                         de_backend_listing_name((de_backend_listing)
+                                                                     de_backend_stmt_column_i64(st, 5))));
+        else
+            de_backend_jw_null(jw);
+        de_backend_jw_key(jw, DE_STR("item_version"));
+        if (had)
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 6));
+        else
+            de_backend_jw_null(jw);
+        de_backend_jw_key(jw, DE_STR("current_state"));
+        if (exists)
+            de_backend_jw_string(jw, de_str_from_cstr(
+                                         de_backend_listing_name((de_backend_listing)
+                                                                     de_backend_stmt_column_i64(st, 7))));
+        else
+            de_backend_jw_null(jw);
+        de_backend_jw_key(jw, DE_STR("current_version"));
+        if (exists)
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 8));
+        else
+            de_backend_jw_null(jw);
+        de_backend_jw_key(jw, DE_STR("stale"));
+        de_backend_jw_bool(jw, stale);
         de_backend_jw_object_end(jw);
     }
     de_backend_stmt_finalize(st);

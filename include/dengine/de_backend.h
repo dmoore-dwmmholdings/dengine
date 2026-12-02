@@ -1639,7 +1639,17 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   DELETE items/{id}/rating            204
  *   GET   items/{id}/ratings            {"average","count","ratings":[...]}
  *   POST  items/{id}/reports            {"reason":<code>,"note"?}  201 {"id"} (class reports)
- *   GET   notices                       the caller's moderation notices (takedowns, rejections)
+ *   GET   notices                       the caller's moderation notices (takedowns, rejections).
+ *                                       Item notices carry "item" (id), "item_state" and
+ *                                       "item_version" (the state and shown version, listed else
+ *                                       latest, when the notice was written) plus "current_state",
+ *                                       "current_version" and "stale" computed at read time:
+ *                                       stale is true once the item's state or version differs
+ *                                       or it is gone, so a client hides a stale notice (the
+ *                                       backend never resolves notices). Account warnings and
+ *                                       notices from before DENG-1260 have null item_state and
+ *                                       item_version and are stale only when the item is gone
+ *                                       (DENG-1260)
  * Moderator routes (moderator or admin role in the tenant; 403 role_required otherwise):
  *   GET   moderation/queue[?status=open|resolved]   entries carry "owner": the reported item's
  *                                       owner account id, null for a deleted owner (DENG-1246);
