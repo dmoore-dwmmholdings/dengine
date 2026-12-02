@@ -177,7 +177,15 @@ void de__audio_cmd_apply(de_audio *a, const de__audio_cmd *cmd, u64 sample) {
     case DE__ACMD_FX_REMOVE:
     case DE__ACMD_FX_BYPASS:
     case DE__ACMD_FX_PARAM:
+    case DE__ACMD_FX_SIDECHAIN: /* DENG-109 */
         de__fx_on_command(a, cmd);
+        break;
+    case DE__ACMD_BUS_ORDER:
+    case DE__ACMD_SNAP_BUS:
+        de__bus_on_control(a, cmd);
+        break;
+    case DE__ACMD_SNAP_FX:
+        de__snap_on_command(a, cmd);
         break;
     default:
         break;

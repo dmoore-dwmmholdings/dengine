@@ -27,6 +27,7 @@ typedef struct de__fx_slot {
     u32 bus;  /* bus index (audio thread) */
     u32 next; /* next slot + 1 in the chain, 0 = end (audio thread) */
     bool linked, bypass, processed;
+    u32 key; /* DENG-109: sidechain key bus index + 1 of a ducker, 0 = none (audio thread) */
     de_atomic_u32 latency;
 } de__fx_slot;
 
@@ -169,6 +170,7 @@ de_effect de_audio_effect_add(de_audio *a, de_bus b, de_effect_kind kind) {
                         DE_ATOMIC_RELAXED);
     const u32 gen = de_atomic_load_u32(&a->fx_gen[slot], DE_ATOMIC_ACQUIRE) & FX_GEN_MASK;
     const de_effect e = {(gen << FX_SLOT_BITS) | (slot + 1u)};
+    de__ctl_fx_added(a, slot, b.id - 1u, vt); /* DENG-109: shadow state and the sidechain graph */
     de__audio_cmd c;
     memset(&c, 0, sizeof c);
     c.op = DE__ACMD_FX_INSERT;
@@ -199,6 +201,9 @@ void de_audio_effect_param(de_audio *a, de_effect e, de_name param, f32 value) {
                 s->vt->params[index].name);
         return;
     }
+    const de__fx_param *def = &s->vt->params[index];
+    value = value < def->min ? def->min : value > def->max ? def->max : value;
+    de__ctl_fx_param(a, (u32)((e.id & FX_SLOT_MASK) - 1u), (u32)index, value); /* DENG-109 */
     de__audio_cmd c;
     memset(&c, 0, sizeof c);
     c.op = DE__ACMD_FX_PARAM;
@@ -229,6 +234,7 @@ void de_audio_effect_remove(de_audio *a, de_effect e) {
     const u32 next = ((cur + 1u) & FX_GEN_MASK) ? cur + 1u : cur + 2u; /* skip generation 0 */
     if (!de_atomic_cas_u32(&a->fx_gen[slot], &cur, next, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE))
         return; /* another thread removed it */
+    de__ctl_fx_removed(a, slot); /* DENG-109: drops its sidechain and name */
     de__audio_cmd c;
     memset(&c, 0, sizeof c);
     c.op = DE__ACMD_FX_REMOVE;
@@ -239,6 +245,45 @@ void de_audio_effect_remove(de_audio *a, de_effect e) {
                                 DE_ATOMIC_ACQUIRE);
         DE_WARN(a->log, "audio: de_audio_effect_remove: the command queue is full; not removed");
     }
+}
+
+const de__fx_vtable *de__fx_resolve(const de_audio *a, de_effect e, u32 *slot_out) {
+    u32 slot;
+    const de__fx_slot *s = slot_of(a, e, &slot);
+    if (s == NULL)
+        return NULL;
+    if (slot_out != NULL)
+        *slot_out = slot;
+    return s->vt;
+}
+
+/* DENG-109: pushes the sidechain, then the mix order. A refused (cyclic) key changes nothing. */
+void de_audio_ducker_sidechain(de_audio *a, de_effect ducker, de_bus key) {
+    u32 slot;
+    const de__fx_vtable *vt = de__fx_resolve(a, ducker, &slot);
+    if (vt == NULL || vt->kind != DE_FX_DUCKER) {
+        DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                "de_audio_ducker_sidechain: effect %u is stale or not a DE_FX_DUCKER", ducker.id);
+        return;
+    }
+    const u32 buses = de_atomic_load_u32(&a->bus_count, DE_ATOMIC_ACQUIRE);
+    if (key.id > buses || key.id > 64) {
+        DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_audio_ducker_sidechain: invalid key bus %u", key.id);
+        return;
+    }
+    if (!de__ctl_sidechain(a, slot, key.id, ducker.id))
+        return;
+}
+
+void de_audio_effect_set_name(de_audio *a, de_effect e, const char *name) {
+    u32 slot;
+    if (de__fx_resolve(a, e, &slot) == NULL || name == NULL || name[0] == '\0' ||
+        strlen(name) >= DE__CTL_NAME_MAX) {
+        DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                "de_audio_effect_set_name: stale effect, or a name that is empty or too long");
+        return;
+    }
+    de__ctl_fx_name(a, slot, e.id, name);
 }
 
 u32 de_audio_effect_latency(const de_audio *a, de_effect e) {
@@ -261,6 +306,30 @@ static void unlink_slot(de_audio *a, u32 slot) {
     s->linked = false;
 }
 
+static void apply_param(de__fx_slot *s, u32 param, f32 value) {
+    s->vt->set_param(s->state, param, value);
+    if (!s->processed) /* not heard yet: start at the value, no glide from the default */
+        de__fx_params_snap((de__fx_params *)s->state);
+    if (s->vt->latency != NULL)
+        de_atomic_store_u32(&s->latency, s->vt->latency(s->state), DE_ATOMIC_RELAXED);
+}
+
+bool de__fx_param_rt(de_audio *a, u32 id, u32 param, const f32 *set, f32 *get) {
+    const u32 slot = (id & FX_SLOT_MASK) - 1u;
+    if ((id & FX_SLOT_MASK) == 0 || slot >= a->fx_count)
+        return false;
+    de__fx_slot *s = &a->fx_slots[slot];
+    if (!s->linked || (de_atomic_load_u32(&a->fx_gen[slot], DE_ATOMIC_ACQUIRE) & FX_GEN_MASK) !=
+                          id >> FX_SLOT_BITS ||
+        param >= s->vt->param_count)
+        return false;
+    if (get != NULL)
+        *get = ((de__fx_params *)s->state)->target[param];
+    if (set != NULL)
+        apply_param(s, param, *set);
+    return true;
+}
+
 void de__fx_on_command(de_audio *a, const de__audio_cmd *cmd) {
     const u32 slot = (cmd->voice & FX_SLOT_MASK) - 1u;
     if ((cmd->voice & FX_SLOT_MASK) == 0 || slot >= a->fx_count)
@@ -274,6 +343,7 @@ void de__fx_on_command(de_audio *a, const de__audio_cmd *cmd) {
         s->next = 0;
         s->bypass = false;
         s->processed = false;
+        s->key = 0;
         u32 *link = &a->buses[s->bus].fx_head;
         while (*link != 0)
             link = &a->fx_slots[*link - 1u].next;
@@ -298,11 +368,13 @@ void de__fx_on_command(de_audio *a, const de__audio_cmd *cmd) {
             s->bypass = cmd->u.fx.param != 0;
             break;
         }
-        s->vt->set_param(s->state, cmd->u.fx.param, cmd->u.fx.value);
-        if (!s->processed) /* not heard yet: start at the value, no glide from the default */
-            de__fx_params_snap((de__fx_params *)s->state);
-        if (s->vt->latency != NULL)
-            de_atomic_store_u32(&s->latency, s->vt->latency(s->state), DE_ATOMIC_RELAXED);
+        apply_param(s, cmd->u.fx.param, cmd->u.fx.value);
+        de__snap_cancel(a, cmd->voice, cmd->u.fx.param); /* DENG-109 */
+        break;
+    case DE__ACMD_FX_SIDECHAIN:
+        if (s->linked && (de_atomic_load_u32(&a->fx_gen[slot], DE_ATOMIC_ACQUIRE) &
+                          FX_GEN_MASK) == cmd->voice >> FX_SLOT_BITS)
+            s->key = cmd->u.fx.bus <= 64 ? cmd->u.fx.bus : 0;
         break;
     default:
         break;
@@ -314,6 +386,12 @@ void de__fx_chain_run(de_audio *a, u32 bus, f32 *buf, u32 frames) {
         de__fx_slot *s = &a->fx_slots[i - 1u];
         if (s->bypass)
             continue;
+        if (s->vt->kind == DE_FX_DUCKER) { /* DENG-109: the key bus's block, post-effects */
+            const f32 *key = NULL;
+            if (s->key != 0 && a->buses[s->key - 1u].active)
+                key = a->bus_buf + (size_t)(s->key - 1u) * a->block_frames * a->channels;
+            de__fx_ducker_bind(s->state, key);
+        }
         s->vt->process(s->state, buf, frames, a->channels);
         s->processed = true;
     }

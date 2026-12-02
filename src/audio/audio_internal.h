@@ -29,6 +29,10 @@
 #include "core/de_mpmc.h"
 #include "platform/de_atomic.h"
 
+struct de__fx_vtable; /* dsp/dsp_internal.h */
+struct de__audio_ctl; /* snapshots_internal.h */
+struct de__snap_ramp;
+
 /* ---- Limits and defaults --------------------------------------------------------------------- */
 
 #define DE__AUDIO_CHANNELS            2u /* mixer output: stereo in S25 (channel maps: DENG-312) */
@@ -85,6 +89,11 @@ typedef enum de__audio_cmd_op {
     DE__ACMD_FX_REMOVE, /* unlink and free the slot */
     DE__ACMD_FX_BYPASS, /* u.fx.param = 0 or 1 */
     DE__ACMD_FX_PARAM,  /* u.fx.param (index), u.fx.value (clamped) */
+    /* DENG-109: sidechain ducking, bus order and mix snapshots. */
+    DE__ACMD_FX_SIDECHAIN, /* `voice` = ducker; u.fx.bus = key bus index + 1, 0 = none */
+    DE__ACMD_BUS_ORDER,    /* `voice` = count; u.order.order = bus indices in mix order */
+    DE__ACMD_SNAP_BUS,     /* `voice` = bus; u.param.value/fade, u.param.parent = field flags */
+    DE__ACMD_SNAP_FX,      /* `voice` = effect; u.fx.param/value/fade (seconds) */
     DE__ACMD_OP_COUNT_
 } de__audio_cmd_op;
 
@@ -124,7 +133,11 @@ typedef struct de__audio_cmd {
         struct {
             u32 bus, param;
             f32 value;
+            f32 fade; /* DENG-109: DE__ACMD_SNAP_FX, seconds */
         } fx; /* DENG-107 */
+        struct {
+            u8 order[64];
+        } order; /* DENG-109 */
     } u;
 } de__audio_cmd;
 
@@ -152,6 +165,11 @@ typedef struct de__audio_bus {
      * channel samples in the sum. */
     de_atomic_u32 meter_peak, meter_sumsq, meter_samples;
     u32 fx_head; /* DENG-107: first effect slot + 1 of the chain, 0 = none (audio thread) */
+    /* DENG-109 (audio thread): a snapshot's volume fade is geometric (linear in dB) from the
+     * current gain to `snap_target`; `snap_remaining` frames are left (0 = no snapshot fade). A
+     * snapshot mute waits `snap_mute_frames` frames (the end of the fade) and then mutes. */
+    f32 snap_ratio, snap_target;
+    u32 snap_remaining, snap_mute_frames;
 } de__audio_bus;
 typedef struct de__voice_reservation {
     de_atomic_u32 priority, busy;
@@ -307,6 +325,12 @@ struct de_audio {
     void *fx_state_mem;
     u32 fx_count, fx_small, fx_small_size, fx_large_size;
     de_mpmc fx_free_small, fx_free_large; /* u32 slot */
+
+    /* DENG-109: game-thread control state (sidechain graph, snapshots; snapshots.c) and the
+     * audio thread's snapshot parameter ramps (a fixed table, allocated at create). */
+    struct de__audio_ctl *ctl;
+    struct de__snap_ramp *snap_ramps;
+    u32 snap_ramp_count;
 };
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -482,4 +506,40 @@ de_result de__fx_pool_init(de_audio *a, u32 max_effects, u32 max_large_effects);
 void de__fx_pool_free(de_audio *a);
 void de__fx_on_command(de_audio *a, const de__audio_cmd *cmd); /* audio thread */
 void de__fx_chain_run(de_audio *a, u32 bus, f32 *buf, u32 frames); /* audio thread */
+
+/* DENG-109. bus_order.c: the mix order. `parent[id]` is the parent of bus `id` (< count). Every
+ * child comes before its parent and every sidechain key bus before the buses it ducks
+ * (`key[i]` before `host[i]`, i < edges). Ties break like the S25 order (deepest first, then
+ * higher id first), so without sidechains the result is the S25 order. False on a cycle (`out`
+ * is then not written). Pure; game thread. */
+bool de__bus_order_compute(u32 count, const u8 parent[64], const u8 *key, const u8 *host,
+                           u32 edges, u8 out[64]);
+/* bus_effects.c: the vtable of a live effect handle and its slot, or NULL. Any thread. */
+const struct de__fx_vtable *de__fx_resolve(const de_audio *a, de_effect e, u32 *slot);
+/* bus_effects.c, audio thread, effect handle `id` if it is still linked: `*get` gets the current
+ * target of parameter `param` (index) when not NULL; then `*set` is applied when not NULL. False
+ * for a stale or unlinked effect or a parameter out of range. */
+bool de__fx_param_rt(de_audio *a, u32 id, u32 param, const f32 *set, f32 *get);
+/* snapshots.c. */
+de_result de__ctl_init(de_audio *a);
+void de__ctl_free(de_audio *a);
+void de__ctl_bus_created(de_audio *a, u32 bus, u32 parent);
+bool de__ctl_bus_reparent(de_audio *a, u32 bus, u32 parent); /* false: would make a cycle */
+void de__ctl_bus_volume(de_audio *a, u32 bus, f32 volume);
+void de__ctl_bus_mute(de_audio *a, u32 bus, bool mute);
+void de__ctl_fx_added(de_audio *a, u32 slot, u32 bus, const struct de__fx_vtable *vt);
+void de__ctl_fx_param(de_audio *a, u32 slot, u32 param, f32 value);
+void de__ctl_fx_removed(de_audio *a, u32 slot);
+#define DE__CTL_NAME_MAX 32u
+void de__ctl_fx_name(de_audio *a, u32 slot, u32 effect_id, const char *name);
+/* Sets the key of a ducker (key_bus: bus id, 0 = none). False when it would make a cycle (error
+ * context and a warning are set). Pushes the sidechain and the new mix order. */
+bool de__ctl_sidechain(de_audio *a, u32 slot, u32 key_bus, u32 ducker_id);
+/* Audio thread: advances the snapshot ramps of effect parameters by `frames`. */
+void de__snap_step(de_audio *a, u32 frames);
+void de__snap_on_command(de_audio *a, const de__audio_cmd *cmd);
+/* A direct parameter change cancels the snapshot ramp of that (effect, parameter). */
+void de__snap_cancel(de_audio *a, u32 effect_id, u32 param);
+/* Test and tool entry: de_audio_snapshots_load on text. */
+de_result de__audio_snapshots_load_text(de_audio *a, const char *text, u64 length);
 #endif /* DE_AUDIO_INTERNAL_H */

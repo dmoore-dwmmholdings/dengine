@@ -227,7 +227,14 @@ typedef enum de_effect_kind {
  * - DE_FX_DELAY: `time_ms` (1..2000, 250), `feedback` (0..0.99, 0.3), `damping_hz` (low-pass in
  *   the feedback loop, 0 = off, else 20..20000; 0), `wet` (0..1, 0.5), `dry` (0..1, 1),
  *   `ping_pong` (0 or 1, 0).
- * - DE_FX_REVERB, DE_FX_CONVOLUTION, DE_FX_DUCKER: not implemented yet (DENG-108, DENG-109).
+ * - DE_FX_DUCKER (DENG-109): sidechain ducking. It lowers the host bus by up to `depth_db` while
+ *   the key bus (de_audio_ducker_sidechain) is louder than `threshold_db`. `threshold_db`
+ *   (-80..0, -30; peak of the key signal), `depth_db` (-60..0, -12; the largest reduction),
+ *   `attack_ms` (0.1..1000, 10; time constant to reach the depth), `hold_ms` (0..2000, 50; the
+ *   duck is held this long after the key falls below the threshold) and `release_ms`
+ *   (1..5000, 250; time constant back to 0 dB). Parameters apply at once. Without a key bus it
+ *   does nothing.
+ * - DE_FX_REVERB, DE_FX_CONVOLUTION: not implemented yet (DENG-108).
  *
  * @return the effect, or an invalid handle with the error context set: DE_ERR_INVALID_ARGUMENT
  *         (`a` NULL, an invalid bus or kind), DE_ERR_UNSUPPORTED (a kind not implemented yet),
@@ -250,7 +257,25 @@ DE_API void de_audio_effect_bypass(de_audio *a, de_effect e, bool bypass);
 /** DENG-107: the delay the effect adds to the signal, in mixer frames (DE_FX_LIMITER: its
  * lookahead; every other kind so far: 0). 0 for a stale handle. Any thread. */
 DE_API u32 de_audio_effect_latency(const de_audio *a, de_effect e);
+/**
+ * DENG-109: sets the key bus of ducker `ducker` (a DE_FX_DUCKER effect). The key signal is the key
+ * bus of the same block, after its effects and before its volume and mute. The mixer processes
+ * every key bus before the buses it ducks (a key bus created later too); without sidechains the
+ * order is the S25 one: children before parents, deepest first, then higher bus id first. An
+ * invalid `key` (id 0) removes the key. A sidechain that would make a cycle (the key bus ducks,
+ * directly or through the bus tree, the bus that hosts the ducker) is refused: the call does
+ * nothing, the previous sidechain and mix order stay, and the error context is
+ * DE_ERR_INVALID_ARGUMENT (also for a stale handle, an effect that is not a ducker, or an invalid
+ * bus). Any thread except the audio thread.
+ */
 DE_API void de_audio_ducker_sidechain(de_audio *a, de_effect ducker, de_bus key);
+/**
+ * DENG-109: names effect `e` for mix snapshots loaded from TOML (de_audio_snapshots_load). Names
+ * are at most 31 bytes; a name already used by another effect moves to `e`. The name is dropped
+ * with the effect. Stale handles and too long names are ignored (error context
+ * DE_ERR_INVALID_ARGUMENT). Any thread except the audio thread.
+ */
+DE_API void de_audio_effect_set_name(de_audio *a, de_effect e, const char *name);
 
 /* ---------- Voices ---------- */
 typedef struct de_play_desc {
@@ -348,8 +373,73 @@ typedef struct DeReverbZone {
  */
 DE_API de_result de_audio_register_components(de_world *w);
 
-/* ---------- Mix snapshots ---------- */
+/* ---------- Mix snapshots (DENG-109) ---------- */
+/* Which values of a de_audio_snapshot_bus entry the snapshot sets. */
+enum {
+    DE_SNAPSHOT_VOLUME = 1u << 0, /* `volume` */
+    DE_SNAPSHOT_MUTE = 1u << 1    /* `mute` */
+};
+typedef struct de_audio_snapshot_bus {
+    de_bus bus;
+    u32 fields; /* DE_SNAPSHOT_VOLUME | DE_SNAPSHOT_MUTE; 0 = the entry sets nothing */
+    f32 volume; /* linear gain, 0 to 1000 */
+    bool mute;
+} de_audio_snapshot_bus;
+typedef struct de_audio_snapshot_param {
+    de_effect effect;
+    de_name param; /* a parameter name of the effect's kind (see de_audio_effect_add) */
+    f32 value;     /* clamped to the parameter's range */
+} de_audio_snapshot_param;
+typedef struct de_audio_snapshot_desc {
+    const de_audio_snapshot_bus *buses;
+    u32 bus_count; /* at most 64 */
+    const de_audio_snapshot_param *params;
+    u32 param_count; /* at most 256 */
+} de_audio_snapshot_desc;
+/**
+ * Defines (or replaces) the mix snapshot `name`: values for buses and effect parameters. Values
+ * the snapshot does not list are not touched when it is applied. The effect handles are checked
+ * here and again when the snapshot is applied (an effect removed since is skipped). The name
+ * `default` is reserved for the base mix (de_audio_snapshot_apply). The desc is copied. At most
+ * 32 snapshots. Game thread; takes a lock that the audio thread never takes.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL, the name `default`, too many entries, an invalid
+ *         bus or effect, an unknown parameter, a volume that is NaN, negative or above 1000);
+ *         DE_ERR_BUSY (32 snapshots exist); DE_ERR_OUT_OF_MEMORY.
+ */
+DE_API de_result de_audio_snapshot_define(de_audio *a, de_name name, const de_audio_snapshot_desc *desc);
+/**
+ * Moves every value of snapshot `snapshot` from its current value to the snapshot's over
+ * `fade_seconds` (0 = at once; at most 3600). Bus volumes move linearly in dB (from the gain the
+ * bus has now, even in the middle of an earlier fade, so there is no jump; a gain of 0 is treated
+ * as -80 dB for the interpolation and the fade ends exactly on the target); effect parameters
+ * move linearly in their own unit; a mute turns off at the start of the fade and on at its end.
+ * Applying a snapshot while another fades starts from the current values. Values the snapshot
+ * does not list keep running to wherever they were going. One snapshot is active at a time: there
+ * is no stacking.
+ *
+ * `default` (de_name_from("default")) is the base mix: at the first apply of any snapshot the
+ * system captures the volume and mute of every bus and every effect parameter named by a defined
+ * snapshot, as last set through the API (de_audio_bus_volume, de_audio_bus_mute,
+ * de_audio_effect_param), and `default` returns to them. An unknown name logs a warning and does
+ * nothing. The fade is counted in mixer samples from the block that applies the commands, so
+ * fade_seconds * sample_rate samples later (give or take one block) every value is at its target.
+ * Any thread except the audio thread; the commands are dropped and counted when the queue is full.
+ */
 DE_API void de_audio_snapshot_apply(de_audio *a, de_name snapshot, f32 fade_seconds);
+/**
+ * Defines the snapshots of a TOML blob asset (de_asset_blob; needs de_audio_desc.assets):
+ *
+ *     [snapshot.pause]
+ *     buses.music = { volume = 0.3 }          # volume (linear) and/or mute (bool)
+ *     effects.music_lp.cutoff_hz = 800        # effect name (de_audio_effect_set_name).param
+ *
+ * Entries that name an unknown bus or effect or parameter, or have the wrong type, are skipped
+ * with a warning; the rest of the snapshot is kept. A name in `default` is refused.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL, an invalid blob); DE_ERR_UNSUPPORTED (no asset
+ *         system); DE_ERR_PARSE (not valid TOML or no `snapshot` table of tables); and the errors
+ *         of de_audio_snapshot_define.
+ */
+DE_API de_result de_audio_snapshots_load(de_audio *a, de_blob blob);
 
 typedef struct de_audio_stats {
     u32 voices_real, voices_virtual; /**< voices mixed in the last block; virtualized ones (S26) */

@@ -420,6 +420,8 @@ de_result de__voice_storage_init(de_audio *a) {
     de_atomic_init_u32(&a->bus_count, 1);
     a->buses[0].active = true;
     a->buses[0].gain.value = a->buses[0].gain.target = 1;
+    a->bus_order[0] = 0; /* DENG-109: the game thread sends every later order */
+    a->bus_order_count = 1;
     return DE_OK;
 }
 void de__voice_storage_free(de_audio *a) {

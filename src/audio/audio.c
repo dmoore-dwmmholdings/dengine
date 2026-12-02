@@ -40,6 +40,7 @@ static void free_storage(de_audio *a) {
     de__audio_ring_free(a);
     de__stream_shutdown(a);
     de__voice_storage_free(a);
+    de__ctl_free(a); /* DENG-109: before the pool; it holds per-slot arrays */
     de__fx_pool_free(a); /* DENG-107 */
     if (a->voices != NULL)
         DE_FREE(al, a->voices, sizeof(de__voice) * a->voice_count);
@@ -200,6 +201,8 @@ de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_
     if (r == DE_OK) /* DENG-107 */
         r = de__fx_pool_init(a, desc->max_effects ? desc->max_effects : 64u,
                              desc->max_large_effects ? desc->max_large_effects : 8u);
+    if (r == DE_OK) /* DENG-109 */
+        r = de__ctl_init(a);
     if (r == DE_OK)
         r = de__audio_ring_init(a, (u32)blocks);
     if (r == DE_OK) {

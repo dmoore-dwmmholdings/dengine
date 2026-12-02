@@ -111,6 +111,11 @@ extern const de__fx_vtable de__fx_highpass;
 extern const de__fx_vtable de__fx_compressor;
 extern const de__fx_vtable de__fx_limiter;
 extern const de__fx_vtable de__fx_delay;
+extern const de__fx_vtable de__fx_ducker; /* DENG-109 */
+
+/** DENG-109: gives a ducker the key bus's block for its next process call (NULL: no key). The
+ * mixer calls it on the audio thread before every process call of a DE_FX_DUCKER. */
+void de__fx_ducker_bind(void *state, const f32 *key);
 
 /* ---- Biquad (RBJ Audio EQ Cookbook, transposed direct form II) ------------------------------- */
 
