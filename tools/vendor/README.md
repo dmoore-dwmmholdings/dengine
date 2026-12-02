@@ -188,7 +188,7 @@ CI step and not a ctest.
 ## Tracy client/server lockstep (DENG-587)
 
 DEngine's client and DIDE's embedded `TracyWorker` server use the exact same Tracy
-release, not merely the same major/minor version. The current pin is `0.14.1`.
+release, not merely the same major/minor version. The current pin is `0.15.0`.
 `third_party/vendor.toml` pins the engine's source archive and SHA-256. DIDE's
 `resources/profiler/tracy.toml` pins the server to the same version, URL and SHA-256;
 `crates/dide-profiler/src/lib.rs` exposes that version as `TRACY_PIN`.

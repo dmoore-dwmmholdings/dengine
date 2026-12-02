@@ -130,7 +130,8 @@ void lock_after_try(void *ctx, bool acquired) {
 }
 
 void lock_after_unlock(void *ctx) {
-    ___tracy_after_unlock_lockable_ctx(lock_ctx(ctx));
+    /* Tracy 0.15.0 renamed ___tracy_after_unlock_lockable_ctx to _before_unlock_; same body. */
+    ___tracy_before_unlock_lockable_ctx(lock_ctx(ctx));
 }
 
 /* GPU zones (DENG-326): the serial GPU C API, the one for timestamps collected after the fact.
