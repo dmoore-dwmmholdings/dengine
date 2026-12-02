@@ -341,6 +341,28 @@ TEST_F(ui_world, billboard_pointer_and_pick_use_the_drawn_pose, ui_fx) {
         EXPECT_FLOAT_EQ((f32)corners[i].z, 0, .0001f);
     EXPECT_FLOAT_EQ((f32)(corners[1].x - corners[0].x), 2, .0001f);
 }
+/* DENG-1272: when max_nodes is full a new node gets no record. It is not laid out and a world
+ * panel among them is not drawn (Playfoil's 7-seat table filled 1200 nodes before its plates).
+ * The layout stats count the dropped nodes, so the loss is visible. */
+TEST_F(ui_world, nodes_past_max_nodes_are_counted_as_dropped, ui_fx) {
+    const u32 capacity = f->ui->capacity;
+    for (u32 i = 0; i < capacity - 4; ++i)
+        (void)ui_node(f, (de_entity){0});
+    ui_frame(f);
+    EXPECT_EQ(de_ui_get_layout_stats(f->ui).dropped_nodes, 0u);
+    de_entity plates[8];
+    for (u32 i = 0; i < 8; ++i)
+        plates[i] = panel_root(f);
+    ui_frame(f);
+    EXPECT_EQ(de_ui_get_layout_stats(f->ui).dropped_nodes, 4u);
+    EXPECT_EQ(de_ui_get_layout_stats(f->ui).total_nodes, capacity);
+    /* Freeing room lets the dropped panels in on the next pass. */
+    for (u32 i = 0; i < 4; ++i)
+        de_entity_despawn(f->world, plates[i]);
+    ui_frame(f);
+    ui_frame(f);
+    EXPECT_EQ(de_ui_get_layout_stats(f->ui).dropped_nodes, 0u);
+}
 #if DE_HAS_GPU_METAL
 #include "render/world/render_world.h"
 #include <stdlib.h>
@@ -604,5 +626,137 @@ TEST_F(ui_world, native_many_panels_record_one_pass_each, ui_fx) {
     de_gpu_buffer_destroy(f->device, buffer);
     de_gpu_texture_destroy(f->device, target);
     ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
+}
+/* DENG-1272: the Playfoil table's plates. HUD_MAX roots built once, hidden, each a clipped ROW
+ * with padding, a border, a text child and a world panel with a transform; every frame the
+ * active ones get a new size, density, billboard and depth mode, and the rest stay hidden.
+ * Screen-space roots share the UI. Every active plate must record a draw. */
+static void plate_apply(ui_fx *f, de_entity root, u32 i, u32 frame) {
+    de_component panel_type = de_component_find(f->world, "DeUiWorldPanel");
+    const bool hangs = (i & 1) != 0;
+    const f32 ppm = 48.f + (f32)((i + frame) % 3) * 16.f;
+    const f32 pw = 90.f + (f32)((i * 7 + frame) % 5) * 12.f, ph = 28.f + (f32)(i % 2) * 14.f;
+    DeUiWorldPanel *wp = de_entity_get(f->world, root, panel_type);
+    wp->billboard = hangs ? DE_UI_BILLBOARD_SPHERICAL : DE_UI_BILLBOARD_NONE;
+    wp->pixels_per_meter = ppm;
+    wp->size_m = (de_vec2){pw / ppm, ph / ppm};
+    wp->depth_test = !hangs;
+    DeUiNode *n = ui_node_edit(f, root);
+    n->width = (de_ui_len){DE_UI_PX, pw};
+    n->height = (de_ui_len){DE_UI_PX, ph};
+    n->display = DE_UI_FLEX;
+    DeTransform *tr = de_entity_get(f->world, root, f->ui->hierarchy.transform);
+    tr->position = (de_dvec3){-1.2 + 0.15 * (f64)i, -0.9 + 0.1 * (f64)i, -3.0};
+    tr->scale = (de_vec3){1, 1, 1};
+}
+TEST_F(ui_world, native_plate_panels_all_draw, ui_fx) {
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    if (de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_METAL,
+                                                   .debug_layer = true,
+                                                   .pipeline_cache_dir = ""},
+                             &f->device) != DE_OK)
+        SKIP("Metal device unavailable");
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device, .types = f->types},
+                                 &f->renderer),
+              DE_OK);
+    de_renderer_attach(f->renderer, f->world);
+    de_render_settings settings = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_LOW);
+    settings.ao = settings.gi = settings.reflections = settings.shadows = DE_QUALITY_OFF;
+    de_renderer_set_settings(f->renderer, &settings);
+    de_gpu_texture target = de_gpu_texture_create(
+        f->device, &(de_gpu_texture_desc){.width = 512,
+                                          .height = 512,
+                                          .format = DE_FMT_RGBA8_UNORM,
+                                          .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
+                                                   DE_USAGE_COPY_SRC});
+    de_view view =
+        de_view_create(f->renderer, &(de_view_desc){.target = target, .name = "world-ui-plates"});
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.renderer = f->renderer,
+                                         .view = view,
+                                         .reference_height = 512,
+                                         .max_nodes = 1200},
+                           &f->ui),
+              DE_OK);
+    de_ui_attach(f->ui, f->world);
+    de_component panel_type = de_component_find(f->world, "DeUiWorldPanel");
+    /* Screen-space roots: a title bar and a floating panel. */
+    for (u32 i = 0; i < 4; ++i) {
+        de_entity screen = ui_node(f, (de_entity){0});
+        DeUiNode *n = ui_node_edit(f, screen);
+        n->width = (de_ui_len){DE_UI_PX, 120};
+        n->height = (de_ui_len){DE_UI_PX, 24};
+        *(DeUiStyle *)de_entity_add(f->world, screen, f->ui->ids.style) =
+            (DeUiStyle){.background = {.1f, .1f, .1f, .8f}, .opacity = 1};
+    }
+    enum { PLATES = 17 };
+    de_entity plates[PLATES];
+    for (u32 i = 0; i < PLATES; ++i) {
+        de_entity root = plates[i] = ui_node(f, (de_entity){0});
+        DeUiNode *n = ui_node_edit(f, root);
+        n->direction = DE_UI_ROW;
+        n->width = (de_ui_len){DE_UI_PX, 64};
+        n->height = (de_ui_len){DE_UI_PX, 28};
+        n->shrink = 0;
+        n->clip = true;
+        n->padding[0] = n->padding[2] = (de_ui_len){DE_UI_PX, 5};
+        n->padding[1] = n->padding[3] = (de_ui_len){DE_UI_PX, 10};
+        *(DeUiStyle *)de_entity_add(f->world, root, f->ui->ids.style) =
+            (DeUiStyle){.background = {.9f, .85f, .7f, 1},
+                        .border_color = {.7f, .5f, .2f, 1},
+                        .border_width = 1,
+                        .corner_radius = 4,
+                        .opacity = 1};
+        de_entity text = ui_node(f, root);
+        DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
+        *label = (DeUiText){.literal = {"Seat", 4}};
+        label->style.size_px = 15;
+        *(DeUiWorldPanel *)de_entity_add(f->world, root, panel_type) = (DeUiWorldPanel){
+            .size_m = {1.f, .2f},
+            .pixels_per_meter = 64.f,
+            .depth_test = true,
+            .billboard = DE_UI_BILLBOARD_SPHERICAL};
+        *(DeTransform *)de_entity_add(f->world, root, f->ui->hierarchy.transform) =
+            de_transform_identity();
+        ui_node_edit(f, root)->display = DE_UI_NONE;
+    }
+    de_entity camera = de_entity_spawn(f->world);
+    *(DeTransform *)de_entity_add(f->world, camera, f->ui->hierarchy.transform) =
+        de_transform_identity();
+    *(DeCamera *)de_entity_add(f->world, camera, de_component_find(f->world, "DeCamera")) =
+        (DeCamera){.view = view, .projection = DE_PROJ_PERSPECTIVE, .fov_y = 1.0f, .near_z = .1f};
+    de_gpu_buffer buffer =
+        de_gpu_buffer_create(f->device, &(de_gpu_buffer_desc){.size = 512 * 512 * 4,
+                                                              .usage = DE_USAGE_COPY_DST,
+                                                              .memory = DE_MEM_READBACK});
+    static const u32 counts[] = {4, 6, 7, 8, 12, 17};
+    for (u32 mode = 0; mode < 2; ++mode) {
+        ASSERT_TRUE(de_ui__world_set_unbatched(f->ui, mode == 1));
+        for (u32 c = 0; c < sizeof counts / sizeof *counts; ++c) {
+            const u32 active = counts[c];
+            u32 passes = 0, draws = 0;
+            for (u32 frame = 0; frame < 4; ++frame) {
+                for (u32 i = 0; i < PLATES; ++i) {
+                    if (i < active)
+                        plate_apply(f, plates[i], i, frame);
+                    else
+                        ui_node_edit(f, plates[i])->display = DE_UI_NONE;
+                }
+                (void)world_native_capture(f, target, buffer);
+                passes = world_panel_passes(f);
+                draws = de_ui_get_render_stats(f->ui).draw_calls;
+            }
+            printf("World UI plates: %s, %u active, %u passes, %u draws\n",
+                   mode ? "unbatched" : "batched", active, passes, draws);
+            EXPECT_TRUE(passes > 0);
+            EXPECT_EQ(de_ui_get_layout_stats(f->ui).dropped_nodes, 0u);
+            EXPECT_EQ(draws, active + 1); /* and the screen-space UI pass */
+            if (mode)
+                EXPECT_EQ(passes, active);
+        }
+    }
+    ASSERT_TRUE(de_ui__world_set_unbatched(f->ui, false));
+    de_gpu_buffer_destroy(f->device, buffer);
+    de_gpu_texture_destroy(f->device, target);
 }
 #endif

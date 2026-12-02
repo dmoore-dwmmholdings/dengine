@@ -57,7 +57,7 @@ struct de_ui {
     de_cvar scale_cvar;
     u32 width, height;
     de_window_insets safe;
-    bool viewport_override, viewport_dirty;
+    bool viewport_override, viewport_dirty, capacity_logged;
     bool previewing;      /**< de_ui_layout_preview's pass is running (DENG-768) */
     f32 preview_ui_scale; /**< its ui.scale; zero or less: the cvar */
     f32 scale;

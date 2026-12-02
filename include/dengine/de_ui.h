@@ -253,6 +253,9 @@ DE_API void de_ui_set_viewport(de_ui *ui, u32 width, u32 height, de_window_inset
 typedef struct de_ui_layout_stats {
     u32 nodes_laid_out, nodes_measured, dirty_nodes, total_nodes;
     f32 scale;
+    /** Nodes this pass that got no record because de_ui_desc.max_nodes was full (DENG-1272).
+     * Such a node is neither laid out nor drawn; a world panel among them is not drawn. */
+    u32 dropped_nodes;
 } de_ui_layout_stats;
 DE_API de_ui_layout_stats de_ui_get_layout_stats(const de_ui *ui);
 /** A viewport for de_ui_layout_preview: what an editor previews the UI at. */
