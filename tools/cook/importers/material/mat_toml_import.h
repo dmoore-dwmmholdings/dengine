@@ -22,12 +22,18 @@
  *     base_color_tex = "env/stone_albedo"   # a texture by asset ID (a cook dependency)
  *     normal_tex = "env/stone_normal"
  *     normal_texcoord = 1                # the UV set of a texture slot (0 or 1)
+ *     occlusion_channel = "g"            # DENG-1251: the channels a slot reads (below)
  *
  * Texture keys are `<slot>_tex` for the de_cooked_tex_slot slots (base_color, metal_rough, normal,
  * occlusion, emissive, clearcoat, clearcoat_roughness, clearcoat_normal, sheen_color,
  * sheen_roughness, specular, specular_color, transmission, thickness, diffuse_transmission,
  * diffuse_transmission_color, anisotropy, iridescence, iridescence_thickness), with
- * `<slot>_texcoord`. The cooked parameters without a de_standard_material field are accepted too:
+ * `<slot>_texcoord` and `<slot>_channel` (DENG-1251): one of "r", "g", "b", "a" (the slot reads
+ * that channel wherever it read any, e.g. `occlusion_channel = "g"` for an ORM texture's
+ * occlusion in green), or a swizzle of four ("bgra": output channel i takes the i-th letter's
+ * channel). Without the key a slot reads the glTF packing of de_cooked_tex_slot, and the material
+ * cooks byte-identical to before; the layer slots (`mask`, `layer<i>`, `pattern<i>`) take it too.
+ * The cooked parameters without a de_standard_material field are accepted too:
  * occlusion_strength, clearcoat_normal_scale. Missing keys take the glTF defaults
  * (de_cooked_material_params_default). Any other key, a table, or a value of the wrong type fails
  * the import, and the message lists every unknown key with its line.
@@ -37,8 +43,9 @@
  *
  * Output: DMAT version 2: the flags (double-sided, unlit, one bit per KHR extension whose keys the
  * file uses), the alpha mode, the model name's hash (0 for "standard" and "unlit"), the parameters
- * and the textures sorted by slot. It depends only on the values, never on the key order or the
- * formatting, so the bytes are the same on every run and host. Every texture is a dependency.
+ * and the textures sorted by slot (each with its texcoord set and channel code). It depends only
+ * on the values, never on the key order or the formatting, so the bytes are the same on every run
+ * and host. Every texture is a dependency.
  */
 #ifndef DE_COOK_MAT_TOML_IMPORT_H
 #define DE_COOK_MAT_TOML_IMPORT_H

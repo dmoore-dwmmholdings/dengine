@@ -42,6 +42,8 @@ does not use.
 | 10 to 13 | `pattern0_tex` to `pattern3_tex` | linear; R film scale, G thickness shift; UV times `pattern_scale` |
 
 Each texture key also takes `<key-without-_tex>_texcoord` (for example `layer1_texcoord = 1`).
+It also takes `<key-without-_tex>_channel` (DENG-1251): `"r"`, `"g"`, `"b"`, `"a"` or a
+four-letter swizzle such as `"bgra"`. Without the key, the slot reads the channels in the table.
 
 ## Authoring (`.mat.toml`)
 

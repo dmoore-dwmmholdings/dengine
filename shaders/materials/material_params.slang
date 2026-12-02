@@ -36,12 +36,18 @@ public static const uint DE_GPU_MATERIAL_ALPHA_MASK = 1;
 public static const uint DE_GPU_MATERIAL_ALPHA_BLEND = 2;
 
 /// Texture slots per material (de_cooked_tex_slot): 19 words in textures[0..4], each the slot's
-/// sampled bindless index (0 = none) with DE_GPU_MATERIAL_TEXTURE_UV1 set when it samples UV1.
+/// sampled bindless index (0 = none) with DE_GPU_MATERIAL_TEXTURE_UV1 set when it samples UV1
+/// and the channel code in bits 22-29 (DENG-1251).
 /// The 20th word (textures[4].w) holds the diffuse transmission colour as 1 - colour in unorm
 /// 10:10:10 (r in bits 0-9), so a zeroed block has the KHR default, white.
 public static const uint DE_GPU_MATERIAL_TEXTURES = 19;
 public static const uint DE_GPU_MATERIAL_TEXTURE_UV1 = 0x80000000;
 public static const uint DE_GPU_MATERIAL_TEXTURE_POINT = 0x40000000;
+/// DENG-1251: bits 22-29 of a texture word hold the slot's channel code (0 = the slot's own
+/// channels; render/formats/de_cooked_material.h), bits 0-21 the bindless index.
+public static const uint DE_GPU_MATERIAL_TEXTURE_CHANNEL_SHIFT = 22;
+public static const uint DE_GPU_MATERIAL_TEXTURE_CHANNEL_MASK = 0x3FC00000;
+public static const uint DE_GPU_MATERIAL_TEXTURE_INDEX_MASK = 0x003FFFFF;
 
 /// One material instance (256 bytes).
 public struct DeGpuMaterial
@@ -69,7 +75,29 @@ public struct DeGpuMaterial
 #endif
 public uint de_material_texture(DeGpuMaterial m, uint s)
 {
-    return m.textures[s >> 2][s & 3u] & ~(DE_GPU_MATERIAL_TEXTURE_UV1|DE_GPU_MATERIAL_TEXTURE_POINT);
+    return m.textures[s >> 2][s & 3u] & DE_GPU_MATERIAL_TEXTURE_INDEX_MASK;
+}
+
+float de_material__channel(float4 v, uint c)
+{
+    return c == 0u ? v.x : (c == 1u ? v.y : (c == 2u ? v.z : v.w)); // no runtime vector index
+}
+
+/// DENG-1251: the texel `v` of texture slot `s` of `m` with the slot's channel key applied:
+/// output channel i is source channel (swizzle >> 2i) & 3, swizzle = code ^ 0xE4. Code 0 (no key)
+/// returns `v` unchanged.
+#if defined(DE_SHADER_TARGET_METAL) && defined(DE_VIS_RESOLVE_INLINE)
+[ForceInline]
+#endif
+public float4 de_material_channels(DeGpuMaterial m, uint s, float4 v)
+{
+    uint code = (m.textures[s >> 2][s & 3u] & DE_GPU_MATERIAL_TEXTURE_CHANNEL_MASK) >>
+                DE_GPU_MATERIAL_TEXTURE_CHANNEL_SHIFT;
+    if (code == 0u)
+        return v;
+    uint swz = code ^ 0xE4u;
+    return float4(de_material__channel(v, swz & 3u), de_material__channel(v, (swz >> 2) & 3u),
+                  de_material__channel(v, (swz >> 4) & 3u), de_material__channel(v, swz >> 6));
 }
 
 /// The UV set (0 or 1) texture slot `s` of `m` samples.

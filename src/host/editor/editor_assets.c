@@ -1108,6 +1108,9 @@ void de__ed_assets_register(de__editor *ed) {
     ed->assets = (struct de__ed_assets *)&g_assets;
     de__ed_on(ed, DE_EP_METHOD_ASSET_LIST, on_list);
     de__ed_add_capability(ed, "assets.cookedSizePlatform"); /* DENG-1242 */
+    /* DENG-1251: `.mat.toml` texture slots take `<slot>_channel` ("r".."a" or a 4-letter swizzle);
+     * DIDE enables its per-slot channel picker when the engine offers this. */
+    de__ed_add_capability(ed, "assets.materialTextureChannels");
     de__ed_on(ed, DE_EP_METHOD_ASSET_STATUS, on_status);
     de__ed_on(ed, DE_EP_METHOD_ASSET_REIMPORT, on_reimport);
     de__ed_on(ed, DE_EP_METHOD_ASSET_DEPENDENCIES, on_dependencies);

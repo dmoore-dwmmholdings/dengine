@@ -105,6 +105,7 @@ de_result de__material_load(de_asset_load_ctx *ctx) {
         const de_cooked_material_tex *t = &v.textures[i];
         m->texture_ids[t->slot].hash = t->asset_id;
         m->texcoord[t->slot] = (u8)t->texcoord;
+        m->channels[t->slot] = (u8)t->channels; /* DENG-1251 */
     }
     de_asset_load_ctx_set_object(ctx, m, sizeof *m);
     return DE_OK;

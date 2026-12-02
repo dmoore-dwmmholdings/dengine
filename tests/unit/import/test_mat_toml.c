@@ -30,6 +30,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct mt_fx {
@@ -317,4 +318,83 @@ TEST_F(import, mat_toml_deterministic, mt_fx) {
     de_cook_result_free(&ra);
     de_cook_result_free(&rb);
     de_cook_result_free(&rc);
+}
+
+/* ---- mat_toml_texture_channels (DENG-1251) --------------------------------------------------- */
+
+TEST_F(import, mat_toml_texture_channels, mt_fx) {
+    /* The key spelling: one letter broadcasts, four are a swizzle; "rgba" is code 0. */
+    u32 code = 99;
+    EXPECT_TRUE(de_cooked_material_channels_parse("rgba", &code));
+    EXPECT_EQ(code, 0u);
+    EXPECT_TRUE(de_cooked_material_channels_parse("g", &code));
+    EXPECT_EQ(code, 0x55u ^ DE_COOKED_CHANNELS_IDENTITY); /* gggg */
+    char name[5];
+    de_cooked_material_channels_name(code, name);
+    EXPECT_STREQ(name, "g");
+    EXPECT_TRUE(de_cooked_material_channels_parse("bgra", &code));
+    de_cooked_material_channels_name(code, name);
+    EXPECT_STREQ(name, "bgra");
+    de_cooked_material_channels_name(0u, name);
+    EXPECT_STREQ(name, "rgba");
+    EXPECT_FALSE(de_cooked_material_channels_parse("", &code));
+    EXPECT_FALSE(de_cooked_material_channels_parse("rg", &code));
+    EXPECT_FALSE(de_cooked_material_channels_parse("x", &code));
+    EXPECT_FALSE(de_cooked_material_channels_parse("rgbx", &code));
+    EXPECT_FALSE(de_cooked_material_channels_parse("R", &code));
+
+    static const char keyed[] = "occlusion_tex = \"env/orm\"\n"
+                                "occlusion_channel = \"g\"\n"
+                                "base_color_tex = \"env/c\"\n"
+                                "base_color_texcoord = 1\n"
+                                "base_color_channel = \"bgra\"\n";
+    de_cook_result r;
+    ASSERT_EQ(cook_text(f, "chan.mat.toml", keyed, &r), DE_OK);
+    de_cooked_material_view v;
+    const char *why = NULL;
+    ASSERT_TRUE(de_cooked_material_parse(r.data, r.size, &v, &why));
+    EXPECT_EQ(v.version, DE_COOKED_MATERIAL_VERSION); /* no version change */
+    ASSERT_EQ(v.texture_count, 2u);
+    u32 g = 0, bgra = 0;
+    ASSERT_TRUE(de_cooked_material_channels_parse("g", &g));
+    ASSERT_TRUE(de_cooked_material_channels_parse("bgra", &bgra));
+    EXPECT_EQ(v.textures[0].slot, (u32)DE_COOKED_TEX_BASE_COLOR);
+    EXPECT_EQ(v.textures[0].texcoord, 1u);
+    EXPECT_EQ(v.textures[0].channels, bgra);
+    EXPECT_EQ(v.textures[1].slot, (u32)DE_COOKED_TEX_OCCLUSION);
+    EXPECT_EQ(v.textures[1].texcoord, 0u);
+    EXPECT_EQ(v.textures[1].channels, g);
+    /* The texcoord word of the first record: set in bits 0-7, code in bits 8-15. */
+    const u8 *t0 =
+        (const u8 *)r.data + DE_COOKED_MATERIAL_HEADER_SIZE + DE_COOKED_MATERIAL_PARAMS_SIZE;
+    EXPECT_EQ(de_cooked_get_u32(t0 + 4), 1u | bgra << DE_COOKED_CHANNELS_SHIFT);
+
+    /* Bits 16-31 of the texcoord word must be zero. */
+    u8 *copy = (u8 *)malloc((size_t)r.size);
+    ASSERT_TRUE(copy != NULL);
+    memcpy(copy, r.data, (size_t)r.size);
+    u8 *w0 = copy + DE_COOKED_MATERIAL_HEADER_SIZE + DE_COOKED_MATERIAL_PARAMS_SIZE + 4;
+    de_cooked_put_u32(w0, 1u | 1u << 16);
+    EXPECT_FALSE(de_cooked_material_parse(copy, r.size, &v, &why));
+    free(copy);
+    de_cook_result_free(&r);
+
+    /* No key and "rgba" cook to the same bytes (old materials keep theirs). */
+    de_cook_result a, b;
+    ASSERT_EQ(cook_text(f, "plain.mat.toml", "occlusion_tex = \"env/orm\"\n", &a), DE_OK);
+    ASSERT_EQ(cook_text(f, "ident.mat.toml",
+                        "occlusion_tex = \"env/orm\"\nocclusion_channel = \"rgba\"\n", &b),
+              DE_OK);
+    ASSERT_EQ(a.size, b.size);
+    EXPECT_EQ(memcmp(a.data, b.data, (size_t)a.size), 0);
+    ASSERT_TRUE(de_cooked_material_parse(a.data, a.size, &v, &why));
+    EXPECT_EQ(v.textures[0].channels, 0u);
+    de_cook_result_free(&a);
+    de_cook_result_free(&b);
+
+    /* Bad values fail the import with the key's line. */
+    EXPECT_EQ(cook_text(f, "bad1.mat.toml", "occlusion_channel = \"x\"\n", &r), DE_ERR_PARSE);
+    EXPECT_TRUE(error_says("occlusion_channel"));
+    EXPECT_EQ(cook_text(f, "bad2.mat.toml", "occlusion_channel = 1\n", &r), DE_ERR_PARSE);
+    EXPECT_EQ(cook_text(f, "bad3.mat.toml", "normal_channel = \"rg\"\n", &r), DE_ERR_PARSE);
 }
