@@ -260,6 +260,31 @@ TEST(renderer, settings_max_anisotropy_clamp) {
     EXPECT_FLOAT_EQ(de__render_material_aniso(NULL), 1.0f, 0.0);
 }
 
+/* DENG-1276: disabled_passes is 0 in every preset, clamped to the known bits, part of equality, and
+ * the simple preset is the low-cost one. */
+TEST(renderer, settings_disabled_passes_clamp) {
+    const de_gpu_caps caps = base_caps(0x10DEu, 0x1C03u, "NVIDIA GeForce GTX 1060");
+    for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
+        for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q)
+            EXPECT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).disabled_passes, 0u);
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    de_render_settings a = s;
+    a.disabled_passes = DE_RENDER_PASS_OFF_CONTACT_SHADOWS;
+    EXPECT_EQ(clamped(&caps, a).disabled_passes, (u32)DE_RENDER_PASS_OFF_CONTACT_SHADOWS);
+    EXPECT_FALSE(de__render_settings_equal(&s, &a));
+    EXPECT_FALSE(de_render_settings_is_preset(&a));
+    a.disabled_passes = 0xFFFFFFFFu;
+    EXPECT_EQ(clamped(&caps, a).disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+    const de_render_settings simple = de_render_settings_preset_simple();
+    EXPECT_EQ(simple.tier, DE_TIER_BASE);
+    EXPECT_EQ(simple.ao, DE_QUALITY_OFF);
+    EXPECT_EQ(simple.upscaler, DE_UPSCALE_NONE);
+    EXPECT_FLOAT_EQ(simple.render_scale, 1.0f, 0.0);
+    EXPECT_EQ(simple.disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+    EXPECT_FALSE(de_render_settings_is_preset(&simple));
+    EXPECT_EQ(clamped(&caps, simple).disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+}
+
 TEST(renderer, settings_render_scale_budget) {
     /* At or below 1: unchanged, bit for bit. */
     EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 0.67f), 0.67f, 0.0);
@@ -1298,6 +1323,23 @@ TEST_F(renderer, settings_aa_cvar, rfx) {
     ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
     EXPECT_FLOAT_EQ(de_renderer_get_settings(r).render_scale, 1.0f, 0.0);
     EXPECT_FLOAT_EQ(de_cvar_float(de_cvar_find("r.render_scale")), 1.0, 0.0);
+}
+
+/* DENG-1276: r.disabled_passes by cvar and by the API. */
+TEST_F(renderer, settings_disabled_passes_cvar, rfx) {
+    start(f, DE_GPU_NULL, false);
+    de_renderer *r = f->r;
+    ASSERT_TRUE(r->cvars.owner);
+    EXPECT_EQ(de_cvar_int(de_cvar_find("r.disabled_passes")), 0);
+    EXPECT_EQ(de_renderer_get_settings(r).disabled_passes, 0u);
+    set_cvar("r.disabled_passes", "1");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_EQ(de_renderer_get_settings(r).disabled_passes, 1u);
+    de_render_settings g = de_render_settings_preset_simple();
+    de_renderer_set_settings(r, &g);
+    EXPECT_EQ(de_cvar_int(de_cvar_find("r.disabled_passes")), (i64)DE_RENDER_PASS_OFF_ALL);
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_EQ(de_renderer_get_settings(r).disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
 }
 
 /* DENG-1114: r.anisotropy by cvar and by the API, and the material sampler rebuild. */

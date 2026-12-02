@@ -100,6 +100,18 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.path_max_bounces = PRESET_PATH_BOUNCES;
     s.aa = DE_AA_NONE;
     s.max_anisotropy = 1.0f;
+    s.disabled_passes = 0u;
+    return s;
+}
+
+de_render_settings de_render_settings_preset_simple(void) {
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_LOW);
+    s.shadows = DE_QUALITY_LOW;
+    s.ao = s.reflections = s.gi = s.volumetrics = s.sss = DE_QUALITY_OFF;
+    s.upscaler = DE_UPSCALE_NONE;
+    s.render_scale = 1.0f;
+    s.max_anisotropy = 4.0f;
+    s.disabled_passes = DE_RENDER_PASS_OFF_CONTACT_SHADOWS | DE_RENDER_PASS_OFF_RESTIR_DI;
     return s;
 }
 
@@ -114,7 +126,8 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->dynamic_res_target_ms == b->dynamic_res_target_ms &&
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
            a->gi_mode == b->gi_mode && a->aa == b->aa &&
-           a->max_anisotropy == b->max_anisotropy && a->ui_output.hdr == b->ui_output.hdr &&
+           a->max_anisotropy == b->max_anisotropy &&
+           a->disabled_passes == b->disabled_passes && a->ui_output.hdr == b->ui_output.hdr &&
            a->ui_output.ui_white_nits == b->ui_output.ui_white_nits &&
            a->ui_output.paper_white_nits == b->ui_output.paper_white_nits;
 }
@@ -187,6 +200,7 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
         s->max_anisotropy = 1.0f;
     if (s->max_anisotropy > 16.0f)
         s->max_anisotropy = 16.0f;
+    s->disabled_passes &= (u32)DE_RENDER_PASS_OFF_ALL;
     if (isnan(s->dynamic_res_target_ms) || s->dynamic_res_target_ms < 0.0f)
         s->dynamic_res_target_ms = 0.0f;
     if (s->path_max_bounces < 1u)
@@ -380,6 +394,10 @@ void de__render_cvars_init(de_renderer *r) {
     h[DE__RCV_ANISOTROPY] =
         reg_number("r.anisotropy", "Maximum anisotropy of the material samplers, 1 (off) to 16",
                    DE_CVAR_FLOAT, 1.0, 1.0, 16.0);
+    h[DE__RCV_DISABLED_PASSES] = reg_number(
+        "r.disabled_passes",
+        "Passes switched off for a simple scene: bit 0 contact shadows, bit 1 ReSTIR DI",
+        DE_CVAR_INT, 0.0, 0.0, (f64)DE_RENDER_PASS_OFF_ALL);
     void *expected = NULL;
     r->cvars.owner =
         de_atomic_cas_ptr(&g_cvar_owner, &expected, r, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE);
@@ -463,6 +481,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.path_max_bounces = (u32)s->v[DE__RCV_PATH_BOUNCES];
     o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
     o.max_anisotropy = (f32)s->v[DE__RCV_ANISOTROPY];
+    o.disabled_passes = (u32)s->v[DE__RCV_DISABLED_PASSES];
     return o;
 }
 
@@ -573,5 +592,8 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     const u32 aa = (u32)s->aa <= (u32)DE_AA_SMAA ? (u32)s->aa : DE_AA_NONE;
     put(r, DE__RCV_AA, (f64)aa, k_aa_names[aa]);
     put_float(r, DE__RCV_ANISOTROPY, s->max_anisotropy);
+    char passes[16];
+    snprintf(passes, sizeof passes, "%u", s->disabled_passes);
+    put(r, DE__RCV_DISABLED_PASSES, (f64)s->disabled_passes, passes);
     read_snapshot(r, &r->cvars.seen);
 }
