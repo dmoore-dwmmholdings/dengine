@@ -63,6 +63,10 @@ void de__r2d_sort_calls(de__r2d_call *calls, u32 n, de__r2d_call *scratch);
  * material; neither a post). Pure. */
 bool de__r2d_can_merge(const de__r2d_call *a, const de__r2d_call *b);
 
+/* The desc of the 2D linear (nearest = false: trilinear, clamp, `max_aniso` clamped to 1..16) or
+ * nearest (pixel art: nearest filters and mips, no anisotropy) sampler. Pure. */
+void de__r2d_sampler_desc(bool nearest, f32 max_aniso, de_gpu_sampler_desc *out);
+
 struct de__r2d;
 de_result de__r2d_create(de_renderer *r);
 void de__r2d_destroy(de_renderer *r);

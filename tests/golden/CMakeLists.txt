@@ -159,6 +159,12 @@ foreach(_golden_backend IN ITEMS metal vulkan d3d12)
             # without shader validation, so this is a validation fault, not an engine one. One
             # Metal golden at a time; other tests still run in parallel with it.
             set_tests_properties(${_golden_test} PROPERTIES RESOURCE_LOCK de_golden_metal_gpu)
+            # DENG-1295: with a cold Metal cache and MTL_SHADER_VALIDATION=1 the first golden
+            # compiles the lighting kernel in 300-335 s (the validation layer most likely instruments every
+            # buffer and bindless access of the large, fully inlined kernel, once per pipeline
+            # permutation), at or over the 300 s above. Validation stays on: it caught DENG-430
+            # and DENG-434. Warm-cache runs take far less; only the timeout is raised.
+            set_tests_properties(${_golden_test} PROPERTIES TIMEOUT 900)
         endif()
     endforeach()
 endforeach()

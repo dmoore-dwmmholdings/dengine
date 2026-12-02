@@ -195,6 +195,19 @@ static void *alloc_array(de_renderer *r, u64 bytes) {
 
 static de_result setup(de__r2d *s);
 
+/* DENG-1294: the 2D linear sampler picks its mip level trilinearly. It had a nearest mip filter,
+ * so a card or sprite drawn smaller than its texture jumped between mip levels and showed moire
+ * and shimmer on fine detail. The nearest sampler (pixel art) keeps a nearest mip filter. */
+void de__r2d_sampler_desc(bool nearest, f32 max_aniso, de_gpu_sampler_desc *out) {
+    memset(out, 0, sizeof *out);
+    const de_gpu_filter f = nearest ? DE_FILTER_NEAREST : DE_FILTER_LINEAR;
+    out->min = out->mag = f;
+    out->mip = nearest ? DE_FILTER_NEAREST : DE_FILTER_LINEAR;
+    out->u = out->v = out->w = DE_ADDR_CLAMP;
+    out->max_aniso = nearest ? 1.0f : (max_aniso >= 1.0f ? (max_aniso < 16.0f ? max_aniso : 16.0f) : 1.0f);
+}
+
+
 static de_result ensure_ready(de__r2d *s) {
     if (s->ready)
         return DE_OK;
@@ -212,14 +225,9 @@ static de_result setup(de__r2d *s) {
     s->slots = r->frames_in_flight < DE__R2D_SLOTS ? r->frames_in_flight : DE__R2D_SLOTS;
     if (s->slots == 0)
         s->slots = 1;
-    const de_gpu_sampler_desc lin = {.min = DE_FILTER_LINEAR,
-                                     .mag = DE_FILTER_LINEAR,
-                                     .mip = DE_FILTER_NEAREST,
-                                     .u = DE_ADDR_CLAMP,
-                                     .v = DE_ADDR_CLAMP,
-                                     .w = DE_ADDR_CLAMP};
-    de_gpu_sampler_desc pt = lin;
-    pt.min = pt.mag = DE_FILTER_NEAREST;
+    de_gpu_sampler_desc lin, pt;
+    de__r2d_sampler_desc(false, de__render_material_aniso(r), &lin);
+    de__r2d_sampler_desc(true, 1.0f, &pt);
     s->linear = de_gpu_sampler_create(s->dev, &lin);
     s->nearest = de_gpu_sampler_create(s->dev, &pt);
     if (!s->linear.id || !s->nearest.id)
