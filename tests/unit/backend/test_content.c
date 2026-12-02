@@ -1612,3 +1612,167 @@ TEST(backend_content, rotated_share_codes_are_random_and_unique) {
         EXPECT_TRUE(strcmp(other_code, codes[j]) != 0);
     env_close(&e);
 }
+
+/* ---------- DENG-1256, DENG-1257: idempotent ban and moderator account state ---------- */
+
+static i64 mod_audit_rows(env *e, const char *action, i64 account) {
+    char sql[256];
+    snprintf(sql, sizeof sql,
+             "SELECT count(*) FROM moderation_audit WHERE tenant = 'alpha' AND action = '%s'"
+             " AND target_kind = 'account' AND target = %lld",
+             action, (long long)account);
+    return count_rows(e, sql);
+}
+
+/* Rows of the hash-chained audit log (DBE-R37) with this action. */
+static i64 chain_rows(env *e, const char *action) {
+    char sql[160];
+    snprintf(sql, sizeof sql, "SELECT count(*) FROM audit_log WHERE action = '%s'", action);
+    return count_rows(e, sql);
+}
+
+TEST(backend_content, repeat_ban_is_idempotent) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    /* The first ban is unchanged: banned, a ban row and one audit row. */
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"cheating\"}", "moderation/accounts/%lld/ban",
+                   e.player_acc, 0),
+              200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":true") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"expires_at\":null") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"already_banned\":false") != NULL);
+    EXPECT_EQ(mod_audit_rows(&e, "ban", e.player_acc), 1);
+    EXPECT_EQ(chain_rows(&e, "moderation:ban"), 1);
+    /* A repeat ban, even with another reason and an expiry: 200 already_banned, the ban in force
+     * unchanged, and no new audit row in either log. */
+    char body[128];
+    snprintf(body, sizeof body, "{\"reason\":\"again\",\"expires_at\":%lld}",
+             (long long)(g_now + 50));
+    ASSERT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":true") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"expires_at\":null") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"already_banned\":true") != NULL);
+    EXPECT_EQ(mod_audit_rows(&e, "ban", e.player_acc), 1);
+    EXPECT_EQ(chain_rows(&e, "moderation:ban"), 1);
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "ban_reason", buf, sizeof buf), "cheating");
+    EXPECT_TRUE(strstr(e.r.body, "\"ban_expires_at\":null") != NULL);
+    /* Unban, then ban: a new ban and a new audit row. */
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"appeal\"}", "moderation/accounts/%lld/unban",
+                   e.player_acc, 0),
+              200);
+    EXPECT_EQ(mod_audit_rows(&e, "unban", e.player_acc), 1);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"already_banned\":false") != NULL);
+    EXPECT_EQ(at_int(e.r.body, "expires_at"), g_now + 50);
+    EXPECT_EQ(mod_audit_rows(&e, "ban", e.player_acc), 2);
+    EXPECT_EQ(chain_rows(&e, "moderation:ban"), 2);
+    /* An expired ban is no ban: banning again writes a new ban and audit row. */
+    g_now += 60;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"third\"}", "moderation/accounts/%lld/ban",
+                   e.player_acc, 0),
+              200);
+    EXPECT_TRUE(strstr(e.r.body, "\"already_banned\":false") != NULL);
+    EXPECT_EQ(mod_audit_rows(&e, "ban", e.player_acc), 3);
+    bool banned = false;
+    ASSERT_EQ(de_backend_content_is_banned(e.ct, "alpha", e.player_acc, &banned), DE_OK);
+    EXPECT_TRUE(banned);
+    env_close(&e);
+}
+
+TEST(backend_content, account_state_needs_moderator) {
+    env e;
+    env_open(&e);
+    char code[64];
+    /* A plain player, the owner of another account's item, and anonymous callers cannot read. */
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "moderation/accounts/%lld", e.owner_acc, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "GET", e.owner, NULL, "moderation/accounts/%lld", e.player_acc, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "moderation/accounts/%lld", e.player_acc, 0), 403);
+    EXPECT_EQ(reqf(&e, "GET", NULL, NULL, "moderation/accounts/%lld", e.player_acc, 0), 401);
+    EXPECT_TRUE(strstr(e.r.body, "\"warnings\"") == NULL);
+    /* A moderator of another tenant only is not a moderator here. */
+    device other;
+    device_make(&other, 46);
+    char alpha_tok[512];
+    i64 acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &other, NULL, &acc), 200);
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "beta", acc, DE_BACKEND_ROLE_MODERATOR), DE_OK);
+    ASSERT_EQ(sign_in(&e, "alpha", &other, alpha_tok, NULL), 200);
+    EXPECT_EQ(reqf(&e, "GET", alpha_tok, NULL, "moderation/accounts/%lld", e.player_acc, 0), 403);
+    /* A tenant admin holds the moderator role. */
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", acc, DE_BACKEND_ROLE_ADMIN), DE_OK);
+    EXPECT_EQ(reqf(&e, "GET", alpha_tok, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "account_id"), e.player_acc);
+    /* Unknown, malformed, and another tenant's only account: 404 account_not_found. */
+    EXPECT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", 999999, 0), 404);
+    EXPECT_STREQ(code_of(&e.r, code), "account_not_found");
+    EXPECT_EQ(req(&e, "GET", "moderation/accounts/abc", e.mod, NULL), 404);
+    EXPECT_STREQ(code_of(&e.r, code), "account_not_found");
+    device beta_only;
+    device_make(&beta_only, 47);
+    i64 beta_acc = 0;
+    ASSERT_EQ(sign_in(&e, "beta", &beta_only, NULL, &beta_acc), 200);
+    EXPECT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", beta_acc, 0), 404);
+    env_close(&e);
+}
+
+TEST(backend_content, account_state_counts_warn_ban_unban) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body,
+                       "\"banned\":false,\"banned_since\":null,\"ban_expires_at\":null,"
+                       "\"ban_reason\":null,\"warnings\":0,\"last_warning_at\":null") != NULL);
+    /* Two warnings: counted, with the last one's time. */
+    const i64 t_warn = g_now;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"spam\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              200);
+    g_now += 10;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"spam\"}", "moderation/accounts/%lld/warn",
+                   e.player_acc, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "warnings"), 2);
+    EXPECT_EQ(at_int(e.r.body, "last_warning_at"), t_warn + 10);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":false") != NULL);
+    /* A ban: banned since now, with its reason and expiry. */
+    g_now += 10;
+    const i64 t_ban = g_now;
+    char body[128];
+    snprintf(body, sizeof body, "{\"reason\":\"cheating\",\"expires_at\":%lld}",
+             (long long)(t_ban + 500));
+    ASSERT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 200);
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":true") != NULL);
+    EXPECT_EQ(at_int(e.r.body, "banned_since"), t_ban);
+    EXPECT_EQ(at_int(e.r.body, "ban_expires_at"), t_ban + 500);
+    EXPECT_STREQ(at_str(e.r.body, "ban_reason", buf, sizeof buf), "cheating");
+    EXPECT_EQ(at_int(e.r.body, "warnings"), 2);
+    /* A repeat ban later keeps the original "since". */
+    g_now += 10;
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"x\"}", "moderation/accounts/%lld/ban",
+                   e.player_acc, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "banned_since"), t_ban);
+    /* Unban: not banned, the warnings stay. */
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"appeal\"}", "moderation/accounts/%lld/unban",
+                   e.player_acc, 0),
+              200);
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":false,\"banned_since\":null") != NULL);
+    EXPECT_EQ(at_int(e.r.body, "warnings"), 2);
+    /* An expired ban reads as not banned. */
+    snprintf(body, sizeof body, "{\"reason\":\"short\",\"expires_at\":%lld}",
+             (long long)(g_now + 5));
+    ASSERT_EQ(reqf(&e, "POST", e.mod, body, "moderation/accounts/%lld/ban", e.player_acc, 0), 200);
+    g_now += 6;
+    ASSERT_EQ(reqf(&e, "GET", e.mod, NULL, "moderation/accounts/%lld", e.player_acc, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"banned\":false") != NULL);
+    env_close(&e);
+}

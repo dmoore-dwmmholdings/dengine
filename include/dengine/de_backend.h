@@ -1637,6 +1637,15 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *                                       409 not_public, 409 taken_down (DENG-1245)
  *   POST  moderation/accounts/{account_id}/ban|unban                 {"reason","scope"?:"tenant",
  *                                                                     "expires_at"?: unix s|null}
+ *                                       ban: 200 {"account_id","banned","scope","expires_at",
+ *                                       "already_banned"}. A ban on an account banned now is a
+ *                                       no-op: "already_banned": true, the ban in force, no audit
+ *                                       row (DENG-1256). An expired ban counts as not banned.
+ *   GET   moderation/accounts/{account_id}   200 {"account_id","banned","banned_since",
+ *                                       "ban_expires_at","ban_reason","warnings",
+ *                                       "last_warning_at"}: the account's state in this tenant;
+ *                                       ban fields null when not banned now, last_warning_at null
+ *                                       with no warnings; 404 account_not_found (DENG-1257)
  *   POST  moderation/accounts/{account_id}/warn  {"reason"}  200 {"account_id","warning","reason",
  *                                       "at","warnings"}; the player gets a "warning" notice
  *                                       (item null); 409 own_account (DENG-1244)

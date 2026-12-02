@@ -499,6 +499,40 @@ TEST(backend_client, link_and_unlink_credentials) {
     cenv_close(&e);
 }
 
+/* DENG-1257: the moderator account-state read is a GET under the tenant. */
+TEST(backend_client, moderation_account_get) {
+    cenv e;
+    cenv_open(&e, false);
+    sign_in(&e);
+    const ft_reply r[] = {
+        {DE_BACKEND_TRANSPORT_OK, 200,
+         "{\"account_id\":7,\"banned\":false,\"banned_since\":null,\"ban_expires_at\":null,"
+         "\"ban_reason\":null,\"warnings\":0,\"last_warning_at\":null}"},
+        {DE_BACKEND_TRANSPORT_OK, 403, "{\"error\":{\"code\":\"role_required\"}}"},
+        {DE_BACKEND_TRANSPORT_OK, 404, "{\"error\":{\"code\":\"account_not_found\"}}"}};
+    script(&e, r, 1);
+    de_backend_call *call = NULL;
+    ASSERT_EQ(de_backend_moderation_account_get(e.c, 7, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_OK);
+    de_backend_call_release(call);
+    EXPECT_STREQ(e.f.seen[0].method, "GET");
+    EXPECT_STREQ(e.f.seen[0].url, "https://api.example.test/v1/cards/moderation/accounts/7");
+    EXPECT_STREQ(e.f.seen[0].auth, "Bearer A1");
+    script(&e, r + 1, 1);
+    ASSERT_EQ(de_backend_moderation_account_get(e.c, 7, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_E_ROLE_REQUIRED);
+    de_backend_call_release(call);
+    script(&e, r + 2, 1);
+    ASSERT_EQ(de_backend_moderation_account_get(e.c, 8, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_E_ACCOUNT_NOT_FOUND);
+    de_backend_call_release(call);
+    EXPECT_NE(de_backend_moderation_account_get(e.c, 0, &call), DE_OK);
+    de_error_clear();
+    EXPECT_NE(de_backend_moderation_account_get(e.c, 7, NULL), DE_OK);
+    de_error_clear();
+    cenv_close(&e);
+}
+
 /* Offline detection: connection failures are retried, then reported, and online() follows. */
 TEST(backend_client, offline_detected) {
     cenv e;
