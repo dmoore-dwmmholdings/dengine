@@ -131,6 +131,8 @@ struct de__restir_di {
 static bool enabled(de__restir_di *s, const de_render_settings *settings) {
     if (!s || settings->tier != DE_TIER_RT || !s->r->caps.ray_query)
         return false;
+    if (settings->disabled_passes & DE_RENDER_PASS_OFF_RESTIR_DI)
+        return false; /* DENG-1276: the settings win over the cvar */
     i64 override = de_cvar_int(s->enable);
     return override >= 0 ? override != 0
                          : settings->rt_shadows && settings->shadows >= DE_QUALITY_HIGH;

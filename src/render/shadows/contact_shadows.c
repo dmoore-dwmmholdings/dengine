@@ -182,7 +182,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
                                                            .normal_bias = .001f,
                                                            .steps = 16u,
                                                            .max_locals = 4u};
-    if (vf->settings->shadows == DE_QUALITY_OFF || vf->probe_capture)
+    if (vf->settings->shadows == DE_QUALITY_OFF || vf->probe_capture ||
+        (vf->settings->disabled_passes & DE_RENDER_PASS_OFF_CONTACT_SHADOWS))
         return DE_OK;
     /* DENG-1270: lights that opt in (DeLight.contact_shadows) get contact shadows even while the
      * global length is 0; then only they are selected, with the default 0.3 m global length. */

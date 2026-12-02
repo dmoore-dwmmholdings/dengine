@@ -86,7 +86,23 @@ typedef struct de_render_settings {
      * backend clamps it to the device limit. It is renderer-wide (a view's own settings do not
      * override it). */
     f32 max_anisotropy;
+    /** (DENG-1276) Passes a simple scene can switch off: a mask of DE_RENDER_PASS_OFF_* bits. Zero
+     * (every quality preset) leaves every pass as the other settings choose it, so existing output
+     * is unchanged. Unknown bits are cleared. */
+    u32 disabled_passes;
 } de_render_settings;
+
+/** (DENG-1276) de_render_settings.disabled_passes bits. */
+enum {
+    /** No screen-space contact shadows (the contact.trace and contact.publish passes), also for
+     * lights that opt in with DeLight.contact_shadows. The shadow maps stay. */
+    DE_RENDER_PASS_OFF_CONTACT_SHADOWS = 1u << 0,
+    /** No ReSTIR direct lighting (the DI.* and its denoise passes) on the RT tier, whatever the
+     * `r.rt.restir_di` cvar says; local lights use the clustered lighting instead. Has no effect
+     * on the Base tier. */
+    DE_RENDER_PASS_OFF_RESTIR_DI = 1u << 1,
+    DE_RENDER_PASS_OFF_ALL = (1u << 2) - 1u
+};
 
 /**
  * The preset `quality` (DE_QUALITY_LOW .. DE_QUALITY_ULTRA; other values are clamped into that
@@ -94,6 +110,15 @@ typedef struct de_render_settings {
  * de_renderer_set_settings does that. Pure; any thread.
  */
 DE_API de_render_settings de_render_settings_preset(de_tier tier, de_quality quality);
+/**
+ * (DENG-1276) The low-cost settings for a simple scene (a card table, a 2.5D board, a few lights
+ * and one shadow caster), Base tier on every device: shadows Low, no AO, reflections, GI,
+ * volumetrics or SSS, no upscaler (so no TAA), render_scale 1, no contact shadows, no ReSTIR,
+ * anisotropy 4. Pair it with `de_renderer_desc.msaa_samples` 4 for edge anti-aliasing instead
+ * of supersampling. It is not one of the quality presets (de_render_settings_is_preset is
+ * false); de_renderer_set_settings still clamps it to the device. Pure; any thread.
+ */
+DE_API de_render_settings de_render_settings_preset_simple(void);
 /**
  * True when `s` equals one of the presets field for field ("Custom" otherwise). NULL is not a
  * preset. Pure; any thread.
@@ -117,7 +142,7 @@ DE_API de_render_settings de_render_settings_auto(de_renderer *r);
  * (auto, base, rt), `r.quality` (auto, low, medium, high, ultra, custom), `r.shadow_quality`,
  * `r.ao_quality`, `r.reflection_quality`, `r.gi_quality`, `r.volumetric_quality`,
  * `r.sss_quality` (off .. ultra), `r.rt_shadows`, `r.rt_ao`, `r.rt_reflections`, `r.rt_gi`,
- * `r.rt_refraction`, `r.upscaler`, `r.render_scale`, `r.dynamic_res_target_ms`, `r.path_tracer`,
+ * `r.rt_refraction`, `r.upscaler`, `r.render_scale`, `r.dynamic_res_target_ms`, `r.path_tracer`, `r.disabled_passes`,
  * `r.path_max_bounces`, `r.aa` (none, fxaa, smaa), `r.anisotropy` (1 to 16). Choosing a preset in `r.quality` sets every
  * per-effect value; changing a per-effect cvar makes `r.quality` name the preset the settings now
  * equal, or "custom". The renderer writes the settings it applies (clamped) back to the

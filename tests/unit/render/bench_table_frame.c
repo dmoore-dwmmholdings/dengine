@@ -104,6 +104,13 @@
 #define TF_TEX_BACK      6u
 #define TF_TEX_BACK_MASK 7u
 
+/* DENG-1276: BENCH_BASELINE knobs (tf_baseline_env); the defaults are the table above. */
+static struct {
+    u32 width, height, cards, msaa, fif, extra_lights;
+    f32 scale;
+    bool pipelined;
+} g_tfb = {TF_WIDTH, TF_HEIGHT, TF_CARDS, 0u, 2u, 0u, 2.0f, false};
+
 typedef struct tfx {
     de_tracking_allocator tracking;
     de_allocator alloc;
@@ -224,22 +231,23 @@ static void tf_open(tfx *f, de_gpu_backend backend) {
     ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->dev,
                                                      .allocator = &f->alloc,
                                                      .types = f->types,
-                                                     .frames_in_flight = 2},
+                                                     .frames_in_flight = g_tfb.fif,
+                                                     .msaa_samples = g_tfb.msaa},
                                  &f->r),
               DE_OK);
     de_renderer_attach(f->r, f->ecs);
-    (void)de_cvar_set(de_cvar_find("r.pipelined"), "0");
+    (void)de_cvar_set(de_cvar_find("r.pipelined"), g_tfb.pipelined ? "1" : "0");
     (void)de_cvar_set(de_cvar_find("r.rg_gpu_timers"), "1");
     /* Playfoil's output size (its window), not the renderer's default offscreen size. */
     de_gpu_texture_destroy(f->dev, f->r->offscreen);
     f->r->offscreen = de_gpu_texture_create(
         f->dev, &(de_gpu_texture_desc){.format = DE__RENDER_OFFSCREEN_FORMAT,
-                                       .width = TF_WIDTH,
-                                       .height = TF_HEIGHT,
+                                       .width = g_tfb.width,
+                                       .height = g_tfb.height,
                                        .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_COPY_SRC,
                                        .name = "bench offscreen target"});
     ASSERT_TRUE(DE_HANDLE_VALID(f->r->offscreen));
-    tf_settings(f, 2.0f);
+    tf_settings(f, g_tfb.scale);
     de__gpu_scene_destroy(f->r->gpu_scene);
     ASSERT_EQ(
         de__gpu_scene_create(&(de__gpu_scene_desc){.device = f->dev,
@@ -733,7 +741,8 @@ static bool tf_card_finishes(void) {
 }
 
 static void tf_scene(tfx *f) {
-    world_init(&f->scene, 2u * TF_CARDS + 3u);
+    const u32 cards_n = g_tfb.cards;
+    world_init(&f->scene, 2u * cards_n + 3u);
     f->scene_live = true;
     const u32 plane = tf_mesh_plane(f, 4, 4, 0.25f); /* 1 m x 1 m, scaled per instance */
     const u32 card = tf_mesh_plane(f, 1, 1, 0.09f);
@@ -833,7 +842,7 @@ static void tf_scene(tfx *f) {
     world_set(&f->scene, 0, plane, tf_box((de_vec3){0, 0.4f, -0.75f}, 60.0f, 60.0f), floor_m);
     world_set(&f->scene, 1, plane, tf_box((de_vec3){0, 0.05f, -0.004f}, 2.9f, 1.9f), wood);
     world_set(&f->scene, 2, plane, tf_box((de_vec3){0, 0.05f, 0.0f}, 2.6f, 1.6f), felt);
-    for (u32 i = 0; i < TF_CARDS; ++i) {
+    for (u32 i = 0; i < cards_n; ++i) {
         const u32 seat = i % (TF_SEATS + 1u), k = i / (TF_SEATS + 1u);
         const f32 ang = (f32)seat * 1.5707963f;
         f32 x = -0.45f + 0.09f * (f32)(k % 10u), y = -0.55f - 0.14f * (f32)(k / 10u);
@@ -867,6 +876,17 @@ static void tf_scene(tfx *f) {
     world_light(&f->scene, 0, &key,
                 trs((de_vec3){0}, de_v3_normalize((de_vec3){towards.y, -towards.x, 0.0f}),
                     acosf(-towards.z), 1));
+    /* DENG-1276: BENCH_BASELINE extra point lights (Playfoil has 4 lights), no shadows. */
+    for (u32 l = 0; l < g_tfb.extra_lights; ++l) {
+        const DeLight pt = {.kind = DE_LIGHT_POINT,
+                            .color = {1.0f, 0.9f, 0.8f},
+                            .intensity = 400.0f,
+                            .range = 3.0f,
+                            .source_radius = 0.05f};
+        const f32 a = 1.5707963f * (f32)l;
+        world_light(&f->scene, 1u + l, &pt,
+                    trs((de_vec3){1.2f * cosf(a), 1.0f * sinf(a), 0.8f}, (de_vec3){0, 0, 1}, 0, 1));
+    }
     for (u32 i = 0; i < f->scene.f.instances.count; ++i)
         f->scene.f.instances.flags[i] |= (u8)DE__RW_INST_CAST_SHADOWS;
     /* A seat's view of the table, steep enough that the felt fills the frame. */
@@ -1131,7 +1151,7 @@ static void tf_measure(tfx *f, const char *what, bool breakdown) {
     qsort(ms, TF_FRAMES, sizeof ms[0], cmp_f64);
     printf("perf note: %s: %u x %u, %u frames: frame p50 %.2f ms, mean %.2f ms, p95 %.2f ms; "
            "gpu mean %.2f ms; fence wait mean %.2f ms\n",
-           what, TF_WIDTH, TF_HEIGHT, TF_FRAMES, ms[TF_FRAMES / 2], sum / TF_FRAMES,
+           what, g_tfb.width, g_tfb.height, TF_FRAMES, ms[TF_FRAMES / 2], sum / TF_FRAMES,
            ms[TF_FRAMES * 95 / 100], gpu / TF_FRAMES, wait / TF_FRAMES);
     if (!breakdown)
         return;
@@ -1369,7 +1389,136 @@ TEST_F(table_frame, perf_world_panels_metal, tfx) {
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
 
+/* ---- DENG-1276: GPU baseline matrix ----------------------------------------------------------
+ * BENCH_BASELINE=1 runs ONE configuration (perf_baseline_metal) and prints a "BASELINE" line and
+ * one "BASELINE.pass" line per pass (mean ms over TF_FRAMES). Knobs, all optional:
+ *   BENCH_W, BENCH_H (output size, default 1280 x 768), BENCH_SCALE (render_scale, 2), BENCH_MSAA,
+ *   BENCH_FIF (frames in flight, 2), BENCH_PIPELINED (r.pipelined, 0), BENCH_CARDS (100),
+ *   BENCH_LIGHTS (extra point lights, 0), BENCH_SET ("key=int,..." over the render settings:
+ *   tier, shadows, ao, reflections, gi, volumetrics, sss, upscaler, aa, rt_shadows, aniso),
+ *   BENCH_CVARS ("name=value,..." engine cvars, for example r.rt.restir_di=1), BENCH_NOENV (1: no
+ *   environment), BENCH_SET also takes disabled_passes (DE_RENDER_PASS_OFF_* mask).
+ * Without BENCH_BASELINE the test skips, and perf_1280x768_metal skips when it is set. */
+static u32 tfb_u32(const char *name, u32 def) {
+    const char *v = getenv(name);
+    return v && *v ? (u32)strtoul(v, NULL, 10) : def;
+}
+
+static bool tfb_on(void) {
+    const char *v = getenv("BENCH_BASELINE");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+static void tfb_apply_set(de_render_settings *s, const char *list) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        const int v = atoi(eq + 1);
+        if (!strcmp(tok, "tier")) s->tier = (de_tier)v;
+        else if (!strcmp(tok, "shadows")) s->shadows = (de_quality)v;
+        else if (!strcmp(tok, "ao")) s->ao = (de_quality)v;
+        else if (!strcmp(tok, "reflections")) s->reflections = (de_quality)v;
+        else if (!strcmp(tok, "gi")) s->gi = (de_quality)v;
+        else if (!strcmp(tok, "volumetrics")) s->volumetrics = (de_quality)v;
+        else if (!strcmp(tok, "sss")) s->sss = (de_quality)v;
+        else if (!strcmp(tok, "upscaler")) s->upscaler = (de_upscaler)v;
+        else if (!strcmp(tok, "aa")) s->aa = (de_antialias)v;
+        else if (!strcmp(tok, "rt_shadows")) s->rt_shadows = v != 0;
+        else if (!strcmp(tok, "aniso")) s->max_anisotropy = (f32)v;
+        else if (!strcmp(tok, "disabled_passes")) s->disabled_passes = (u32)v;
+        else if (!strcmp(tok, "simple")) *s = de_render_settings_preset_simple();
+    }
+}
+
+static void tfb_apply_cvars(const char *list) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        (void)de_cvar_set(de_cvar_find(tok), eq + 1);
+    }
+}
+
+#define TFB_PASSES_MAX 256u
+TEST_F(table_frame, perf_baseline_metal, tfx) {
+    if (!tfb_on())
+        SKIP("BENCH_BASELINE=1 not set");
+    g_tfb.width = tfb_u32("BENCH_W", TF_WIDTH);
+    g_tfb.height = tfb_u32("BENCH_H", TF_HEIGHT);
+    g_tfb.cards = tfb_u32("BENCH_CARDS", TF_CARDS);
+    g_tfb.msaa = tfb_u32("BENCH_MSAA", 0u);
+    g_tfb.fif = tfb_u32("BENCH_FIF", 2u);
+    g_tfb.extra_lights = tfb_u32("BENCH_LIGHTS", 0u);
+    g_tfb.pipelined = tfb_u32("BENCH_PIPELINED", 0u) != 0u;
+    const char *sc = getenv("BENCH_SCALE");
+    g_tfb.scale = sc && *sc ? (f32)atof(sc) : 2.0f;
+    tf_open(f, DE_GPU_METAL);
+    if (getenv("BENCH_CVARS"))
+        tfb_apply_cvars(getenv("BENCH_CVARS"));
+    if (getenv("BENCH_SET")) {
+        de_render_settings s = de_renderer_get_settings(f->r);
+        tfb_apply_set(&s, getenv("BENCH_SET"));
+        de_renderer_set_settings(f->r, &s);
+    }
+    tf_scene(f);
+    if (tfb_u32("BENCH_NOENV", 0u) == 0u) /* BENCH_NOENV=1: no environment (no IBL lookups) */
+        tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    static char names[TFB_PASSES_MAX][64];
+    static f64 sum_ms[TFB_PASSES_MAX];
+    u32 n = 0;
+    f64 ms[TF_FRAMES], gpu = 0.0, total = 0.0, wait = 0.0, rec = 0.0, idle = 0.0, gap = 0.0;
+    u64 last = de_time_now_ns();
+    for (u32 i = 0; i < TF_FRAMES; ++i) {
+        tf_frame(f);
+        const u64 now = de_time_now_ns();
+        ms[i] = (f64)(now - last) * 1e-6;
+        last = now;
+        total += ms[i];
+        const de_render_stats *st = de_renderer_stats(f->r);
+        gpu += st->gpu_ms;
+        wait += st->frame_wait_ms;
+        rec += st->cpu_record_ms;
+        idle += st->gpu_idle_ms;
+        gap += st->gpu_gap_ms;
+        for (u32 p = 0; p < st->pass_count; ++p) {
+            u32 k = 0;
+            while (k < n && strcmp(names[k], st->pass_names[p]) != 0)
+                ++k;
+            if (k == n && n < TFB_PASSES_MAX)
+                snprintf(names[n++], sizeof names[0], "%s", st->pass_names[p]);
+            if (k < n)
+                sum_ms[k] += (f64)st->pass_gpu_ms[p];
+        }
+    }
+    qsort(ms, TF_FRAMES, sizeof ms[0], cmp_f64);
+    const u32 w = g_tfb.width, h = g_tfb.height;
+    printf("BASELINE out=%ux%u scale=%.2f msaa_req=%u msaa_used=%u fif=%u pipelined=%u cards=%u "
+           "lights=%u set=\"%s\" cvars=\"%s\" frame_p50=%.2f frame_mean=%.2f gpu_mean=%.2f "
+           "gap=%.2f idle=%.2f wait=%.2f record=%.2f passes=%u\n",
+           w, h, (double)g_tfb.scale, g_tfb.msaa, de_renderer_msaa_samples(f->r), g_tfb.fif,
+           g_tfb.pipelined, g_tfb.cards, 1u + g_tfb.extra_lights,
+           getenv("BENCH_SET") ? getenv("BENCH_SET") : "",
+           getenv("BENCH_CVARS") ? getenv("BENCH_CVARS") : "", ms[TF_FRAMES / 2],
+           total / TF_FRAMES, gpu / TF_FRAMES, gap / TF_FRAMES, idle / TF_FRAMES,
+           wait / TF_FRAMES, rec / TF_FRAMES, n);
+    for (u32 k = 0; k < n; ++k)
+        printf("BASELINE.pass %-40s %.3f\n", names[k], sum_ms[k] / TF_FRAMES);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+}
+
 TEST_F(table_frame, perf_1280x768_metal, tfx) {
+    if (tfb_on())
+        SKIP("BENCH_BASELINE=1: see perf_baseline_metal");
     tf_open(f, DE_GPU_METAL);
     if (tf_card_finishes())
         printf("perf note: BENCH_CARD_FINISHES=1: face-up cards glossy, matte, holo and metallic "
