@@ -149,3 +149,12 @@ if(TARGET de_audio)
     target_sources(de_audio PRIVATE
         audio_reflect.c spatial/attenuation.c spatial/spatial_internal.h)
 endif()
+
+# DENG-107: bus effect chains (bus_effects.c) and the effect kinds behind the de__fx_vtable
+# interface (dsp/dsp_internal.h; DENG-108 and DENG-109 add theirs to dsp/effect_registry.c). In
+# de_audio, not de_audio_dsp: effects run in the mixer, not in the deterministic DSP library.
+if(TARGET de_audio)
+    target_sources(de_audio PRIVATE
+        bus_effects.c dsp/dsp_internal.h dsp/effect_registry.c dsp/biquad.c dsp/eq.c
+        dsp/dynamics.c dsp/delay.c)
+endif()

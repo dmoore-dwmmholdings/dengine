@@ -113,6 +113,8 @@ void de__bus_mix(de_audio *a, f32 *out, u32 frames) {
         u32 parent = b->parent < 64 && a->buses[b->parent].active ? b->parent : 0;
         f32 *dest = id ? a->bus_buf + (size_t)parent * a->block_frames * a->channels : out;
         f32 peak = 0, sumsq = 0;
+        if (b->fx_head != 0) /* DENG-107: sum, then the effect chain, then volume and mute */
+            de__fx_chain_run(a, id, source, frames);
         for (u32 f = 0; f < frames; ++f) {
             f32 gain = de__audio_ramp_next(&b->gain);
             if (b->mute)

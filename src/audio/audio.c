@@ -40,6 +40,7 @@ static void free_storage(de_audio *a) {
     de__audio_ring_free(a);
     de__stream_shutdown(a);
     de__voice_storage_free(a);
+    de__fx_pool_free(a); /* DENG-107 */
     if (a->voices != NULL)
         DE_FREE(al, a->voices, sizeof(de__voice) * a->voice_count);
     if (a->voice_gen != NULL)
@@ -155,6 +156,10 @@ de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_
                        "de_audio_create: background_audio needs DE_AUDIO_SESSION_PLAYBACK");
     if (manual && desc->backend != DE_AUDIO_NULL)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "audio: manual mode needs DE_AUDIO_NULL");
+    if (desc->max_effects > 1024 || desc->max_large_effects > 64) /* DENG-107 */
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_audio_create: max_effects %u above 1024 or max_large_effects %u above 64",
+                       desc->max_effects, desc->max_large_effects);
 
     i64 blocks = de_cvar_int(buffer_blocks_cvar());
     if (blocks < (i64)DE__AUDIO_MIN_RING_BLOCKS)
@@ -192,6 +197,9 @@ de_result de__audio_create_ex(const de_audio_desc *desc, const de__audio_create_
     de_result r = a->assets ? de_audio_register_sound_type(a->assets) : DE_OK;
     if (r == DE_OK)
         r = alloc_storage(a);
+    if (r == DE_OK) /* DENG-107 */
+        r = de__fx_pool_init(a, desc->max_effects ? desc->max_effects : 64u,
+                             desc->max_large_effects ? desc->max_large_effects : 8u);
     if (r == DE_OK)
         r = de__audio_ring_init(a, (u32)blocks);
     if (r == DE_OK) {
