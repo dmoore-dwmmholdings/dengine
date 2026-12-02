@@ -140,3 +140,14 @@ if(TARGET de_audio)
     de_add_test(NAME audio_attenuation SOURCES test_attenuation.c LIBS de_audio)
     target_include_directories(test_audio_attenuation PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-107: bus effect chains and the effect kinds (src/audio/bus_effects.c, src/audio/dsp/).
+if(TARGET de_audio)
+    de_add_test(NAME audio_dsp_filters SOURCES test_dsp_filters.c LIBS de_audio)
+    target_include_directories(test_audio_dsp_filters PRIVATE "${DE_ROOT_DIR}/src")
+    de_add_test(NAME audio_dsp_dynamics SOURCES test_dsp_dynamics.c LIBS de_audio)
+    target_include_directories(test_audio_dsp_dynamics PRIVATE "${DE_ROOT_DIR}/src")
+    de_add_test(NAME audio_bus_effects SOURCES test_bus_effects.c LIBS de_audio de_test_support
+                TIMEOUT 120)
+    target_include_directories(test_audio_bus_effects PRIVATE "${DE_ROOT_DIR}/src")
+endif()

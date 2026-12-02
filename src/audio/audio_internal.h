@@ -80,6 +80,11 @@ typedef enum de__audio_cmd_op {
     DE__ACMD_BUS_VOLUME,
     DE__ACMD_BUS_MUTE,
     DE__ACMD_BUS_PARENT, /* DENG-1223: u.param.parent; the editor's mixer re-parents buses */
+    /* DENG-107 bus effects: `voice` = de_effect.id, u.fx. */
+    DE__ACMD_FX_INSERT, /* append slot to the chain of u.fx.bus */
+    DE__ACMD_FX_REMOVE, /* unlink and free the slot */
+    DE__ACMD_FX_BYPASS, /* u.fx.param = 0 or 1 */
+    DE__ACMD_FX_PARAM,  /* u.fx.param (index), u.fx.value (clamped) */
     DE__ACMD_OP_COUNT_
 } de__audio_cmd_op;
 
@@ -116,6 +121,10 @@ typedef struct de__audio_cmd {
             void *user;
             u64 arg;
         } fn;
+        struct {
+            u32 bus, param;
+            f32 value;
+        } fx; /* DENG-107 */
     } u;
 } de__audio_cmd;
 
@@ -142,6 +151,7 @@ typedef struct de__audio_bus {
      * de__audio_bus_meter_take. Peak and sum of squares are f32 bits; `meter_samples` counts the
      * channel samples in the sum. */
     de_atomic_u32 meter_peak, meter_sumsq, meter_samples;
+    u32 fx_head; /* DENG-107: first effect slot + 1 of the chain, 0 = none (audio thread) */
 } de__audio_bus;
 typedef struct de__voice_reservation {
     de_atomic_u32 priority, busy;
@@ -289,6 +299,14 @@ struct de_audio {
      * "parents have lower ids" rule, so the order is computed from depth. 0 = recompute. */
     u8 bus_order[64];
     u32 bus_order_count;
+
+    /* DENG-107: bus effect pool (bus_effects.c). Slots [0, fx_small) hold states of at most
+     * fx_small_size bytes, [fx_small, fx_count) the large ones. Allocated at create. */
+    struct de__fx_slot *fx_slots;
+    de_atomic_u32 *fx_gen;
+    void *fx_state_mem;
+    u32 fx_count, fx_small, fx_small_size, fx_large_size;
+    de_mpmc fx_free_small, fx_free_large; /* u32 slot */
 };
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -458,4 +476,10 @@ void de__bus_on_control(de_audio *a, const de__audio_cmd *cmd);
 void de__bus_mix(de_audio *a, f32 *out, u32 frames);
 void de__stream_service(de_audio *a);
 void de__stream_shutdown(de_audio *a);
+
+/* DENG-107 bus effects (bus_effects.c). */
+de_result de__fx_pool_init(de_audio *a, u32 max_effects, u32 max_large_effects);
+void de__fx_pool_free(de_audio *a);
+void de__fx_on_command(de_audio *a, const de__audio_cmd *cmd); /* audio thread */
+void de__fx_chain_run(de_audio *a, u32 bus, f32 *buf, u32 frames); /* audio thread */
 #endif /* DE_AUDIO_INTERNAL_H */

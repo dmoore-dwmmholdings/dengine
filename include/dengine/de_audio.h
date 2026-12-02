@@ -103,6 +103,12 @@ typedef struct de_audio_desc {
                            */
     /** iOS and iPadOS audio session (DENG-892); desktop ignores it */
     de_audio_session_desc session;
+    /** DENG-107: bus effects that can exist at once (de_audio_effect_add). Their state is
+     * allocated here, at create. 0 = 64; max 1024. */
+    u32 max_effects;
+    /** DENG-107: effects with a large state (more than 16 KiB: DE_FX_DELAY's 2 s line, reverb,
+     * convolution) that can exist at once, in addition to `max_effects`. 0 = 8; max 64. */
+    u32 max_large_effects;
 } de_audio_desc;
 
 /**
@@ -199,8 +205,51 @@ typedef enum de_effect_kind {
     DE_FX_DELAY,
     DE_FX_DUCKER
 } de_effect_kind;
+/**
+ * DENG-107: appends an effect of `kind` to the effect chain of bus `b`. A bus sums its inputs, runs
+ * its chain in insertion order, in place, then applies its volume and mute. The effect state comes
+ * from the pool allocated at create (de_audio_desc.max_effects, max_large_effects) and is set to
+ * the kind's defaults here; the mixer links it in at the start of its next block. Parameters set
+ * before the effect first runs apply at once (no smoothing). Not for the audio thread.
+ *
+ * Kinds and their parameters (de_name of the string; ranges are clamped):
+ * - DE_FX_EQ: 4 bands (band 0 low shelf, 1 and 2 peak, 3 high shelf). `gain_db` (output, -60..24,
+ *   0), and per band n = 0..3: `bn_gain_db` (-24..24, 0), `bn_freq_hz` (20..20000; 100, 500, 2000,
+ *   8000), `bn_q` (0.1..20; 0.707, 1, 1, 0.707).
+ * - DE_FX_LOWPASS, DE_FX_HIGHPASS: `cutoff_hz` (10..22000; 20000 low-pass, 20 high-pass), `q`
+ *   (0.1..20, 0.707), `slope` (12 or 24 dB/octave, 12), `gain_db` (-60..24, 0).
+ * - DE_FX_COMPRESSOR: feed-forward, stereo-linked. `threshold_db` (-60..0, -20), `ratio` (1..50,
+ *   4), `knee_db` (0..24, 6), `attack_ms` (0.1..500, 10), `release_ms` (1..5000, 100),
+ *   `makeup_db` (0..40, 0), `rms` (0 = peak detector, 1 = RMS, 0).
+ * - DE_FX_LIMITER: lookahead peak limiter. `ceiling_db` (-40..0, -1; no output sample exceeds
+ *   it), `lookahead_ms` (0..5, 5; a change clears the lookahead buffer), `release_ms` (1..5000, 50).
+ *   Its latency is de_audio_effect_latency().
+ * - DE_FX_DELAY: `time_ms` (1..2000, 250), `feedback` (0..0.99, 0.3), `damping_hz` (low-pass in
+ *   the feedback loop, 0 = off, else 20..20000; 0), `wet` (0..1, 0.5), `dry` (0..1, 1),
+ *   `ping_pong` (0 or 1, 0).
+ * - DE_FX_REVERB, DE_FX_CONVOLUTION, DE_FX_DUCKER: not implemented yet (DENG-108, DENG-109).
+ *
+ * @return the effect, or an invalid handle with the error context set: DE_ERR_INVALID_ARGUMENT
+ *         (`a` NULL, an invalid bus or kind), DE_ERR_UNSUPPORTED (a kind not implemented yet),
+ *         DE_ERR_BUSY (the pool is full, or the command queue is full).
+ */
 DE_API de_effect de_audio_effect_add(de_audio *a, de_bus b, de_effect_kind kind);
+/**
+ * Sets parameter `param` of effect `e` (names: de_audio_effect_add). The mixer applies it at the
+ * start of its next block and moves continuous values there over about 10 ms (one-pole), so a
+ * change makes no click. An unknown name logs a warning on the calling thread and is ignored; a
+ * stale handle is ignored. Not for the audio thread.
+ */
 DE_API void de_audio_effect_param(de_audio *a, de_effect e, de_name param, f32 value);
+/** DENG-107: removes effect `e` from its bus at the start of the mixer's next block; its slot
+ * goes back to the pool. The handle is stale at once. A stale handle is ignored. */
+DE_API void de_audio_effect_remove(de_audio *a, de_effect e);
+/** DENG-107: a bypassed effect stays in the chain with its state frozen and passes the signal
+ * through unchanged. A stale handle is ignored. */
+DE_API void de_audio_effect_bypass(de_audio *a, de_effect e, bool bypass);
+/** DENG-107: the delay the effect adds to the signal, in mixer frames (DE_FX_LIMITER: its
+ * lookahead; every other kind so far: 0). 0 for a stale handle. Any thread. */
+DE_API u32 de_audio_effect_latency(const de_audio *a, de_effect e);
 DE_API void de_audio_ducker_sidechain(de_audio *a, de_effect ducker, de_bus key);
 
 /* ---------- Voices ---------- */
