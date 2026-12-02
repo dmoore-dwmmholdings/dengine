@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Build a pinned Debian glibc sysroot for Linux cross builds (DENG-1124).
 
-Usage: tools/sysroot/fetch_linux_sysroot.py [--manifest FILE] [--out DIR] [--cache DIR] [--keep-cache]
+Usage: tools/sysroot/fetch_linux_sysroot.py [--arch amd64|arm64] [--manifest FILE] [--out DIR]
+                                            [--cache DIR] [--keep-cache]
+
+--arch picks the manifest debian-bookworm-<arch>.json next to this script (default amd64; arm64
+is for the linux-sysroot-arm64-* presets, DENG-1263). --manifest names a manifest file instead.
+Each manifest's own "arch" must match --arch when both are given.
 
 Downloads each .deb named in the manifest from snapshot.debian.org (the only host used), checks
 its sha256, and extracts it with bsdtar into DIR. No root, no Docker. Absolute symlinks in the
@@ -13,6 +18,7 @@ from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_HOSTS = ("snapshot.debian.org", "deb.debian.org")
+ARCHES = ("amd64", "arm64")
 DEFAULT_ROOT = "/Volumes/Code/research/dengine/.sysroots"
 
 
@@ -64,12 +70,18 @@ def relativise_symlinks(root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", default=os.path.join(HERE, "debian-bookworm-amd64.json"))
+    ap.add_argument("--arch", choices=ARCHES, help="target sysroot architecture (default amd64)")
+    ap.add_argument("--manifest", help="manifest file (default: debian-bookworm-<arch>.json)")
     ap.add_argument("--out")
     ap.add_argument("--cache")
     ap.add_argument("--keep-cache", action="store_true")
     a = ap.parse_args()
-    m = json.load(open(a.manifest))
+    manifest = a.manifest or os.path.join(HERE, "debian-bookworm-%s.json" % (a.arch or "amd64"))
+    m = json.load(open(manifest))
+    if a.arch and m["arch"] != a.arch:
+        sys.exit("%s is a %s manifest, but --arch %s was given" % (manifest, m["arch"], a.arch))
+    if m["arch"] not in ARCHES:
+        sys.exit("%s: unsupported arch %r" % (manifest, m["arch"]))
     name = "debian-%s-%s" % (m["suite"], m["arch"])
     out = os.path.abspath(a.out or os.path.join(DEFAULT_ROOT, name))
     cache = os.path.abspath(a.cache or out + ".debcache")
