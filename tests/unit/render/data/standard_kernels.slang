@@ -9,6 +9,7 @@
 //              over the sphere (cos(theta) x phi), for the quadratures
 //   cs_f0      thread c: the Fresnel parameters of the case's surface
 //   cs_resolve thread c: resolve_gbuffer of a material made from the case (no textures)
+//   cs_normal  thread c: de_tangent_normal_from_texel of the texel in p2 (DENG-1267)
 import bindless;
 import push_constants;
 import "brdf/bsdf_common";
@@ -16,6 +17,7 @@ import "brdf/sampling";
 import "materials/material_interface";
 import "materials/standard/standard_base";
 import "materials/standard/standard";
+import "visbuffer/gbuffer";
 
 /// Floats each thread writes.
 static const uint SK_OUT = 4;
@@ -166,4 +168,16 @@ void cs_resolve(uint3 id : SV_DispatchThreadID, uniform SkParams pc)
     write_out(pc, c * 3u + 1u, float4(s.specular_color, s.specular));
     write_out(pc, c * 3u + 2u, float4(s.base_color.x, s.roughness, s.metallic,
                                       float(s.brdf_lut == DE_BINDLESS_INVALID ? 1u : 0u)));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_normal(uint3 id : SV_DispatchThreadID, uniform SkParams pc)
+{
+    uint c = id.x;
+    if (c >= pc.count)
+        return;
+    float4 p0, p1, p2;
+    load_case(pc, c, p0, p1, p2);
+    write_out(pc, c, float4(de_tangent_normal_from_texel(p2), 0.0));
 }

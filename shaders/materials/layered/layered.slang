@@ -41,6 +41,7 @@ __exported import "../material_interface";
 import "../../brdf/thin_film";
 import "../../scene/scene_types";
 import "../../visbuffer/resolve_model";
+import "../../visbuffer/gbuffer";
 import "../standard/standard";
 
 public static const uint DE_LAYERED_MAX_LAYERS = 4;
@@ -170,7 +171,7 @@ public struct LayeredModel : IMaterialModel
         if (de_resolve_texture(m, DE_RESOLVE_TEX_NORMAL, unused) != DE_BINDLESS_INVALID &&
             v.has_tangent)
         {
-            float3 tn = (nm.xyz * 2.0 - 1.0) * float3(m.pbr.z, m.pbr.z, 1.0);
+            float3 tn = de_tangent_normal_from_texel(nm) * float3(m.pbr.z, m.pbr.z, 1.0);
             float3 t0 = normalize(tangent.xyz - n * dot(n, tangent.xyz));
             float3 b0 = cross(n, t0) * tangent.w;
             n = normalize(t0 * tn.x + b0 * tn.y + n * tn.z);

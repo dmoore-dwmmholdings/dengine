@@ -41,6 +41,7 @@ import "../../brdf/ggx";
 import "../../brdf/sampling";
 import "../../scene/scene_types";
 import "../../visbuffer/resolve_model";
+import "../../visbuffer/gbuffer";
 import standard_base;
 import layer_sheen;
 import layer_clearcoat;
@@ -123,7 +124,7 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
         if (de_resolve_texture(m, DE_RESOLVE_TEX_NORMAL, unused) != DE_BINDLESS_INVALID &&
             v.has_tangent)
         {
-            float3 tn = (nm.xyz * 2.0 - 1.0) * float3(m.pbr.z, m.pbr.z, 1.0);
+            float3 tn = de_tangent_normal_from_texel(nm) * float3(m.pbr.z, m.pbr.z, 1.0);
             float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
             float3 b = cross(n, t) * tangent.w;
             n = normalize(t * tn.x + b * tn.y + n * tn.z);

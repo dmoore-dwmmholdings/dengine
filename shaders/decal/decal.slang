@@ -153,7 +153,7 @@ void cs_decal(uint3 tid : SV_DispatchThreadID, uniform DecalParams pc)
         roughness = lerp(roughness, saturate(rough), alpha);
         if (d.tex.z != DE_BINDLESS_INVALID)
         {
-            float3 tn = de_tex2d(d.tex.z).SampleGrad(smp, uv, dx, dy).xyz * 2.0 - 1.0;
+            float3 tn = de_tangent_normal_from_texel(de_tex2d(d.tex.z).SampleGrad(smp, uv, dx, dy));
             tn.xy *= d.pbr.z;
             float3 t = d.axis_x.xyz - normal * dot(normal, d.axis_x.xyz);
             float tl = dot(t, t);

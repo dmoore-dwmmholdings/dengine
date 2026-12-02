@@ -158,3 +158,12 @@ public DeGbSurface gb_decode(float4 gb0, float4 gb1, float4 gb2)
     s.specular = gb2.a;
     return s;
 }
+
+/// DENG-1267: a tangent-space normal from a sampled normal-map texel. BC5 holds only x and y (its
+/// blue reads 0), so z is rebuilt: sqrt(1 - x^2 - y^2). For a map that also stores z (uncompressed)
+/// the result is the same up to quantisation, so one path serves every format.
+public float3 de_tangent_normal_from_texel(float4 texel)
+{
+    float2 xy = texel.xy * 2.0 - 1.0;
+    return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+}
