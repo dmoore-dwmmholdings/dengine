@@ -783,7 +783,8 @@ static de_result cache_build(de__shadow_atlas *s, const de__view_frame *vf,
                                   entry->tile[3] / (2.f * tangent), (f32)de_cvar_float(s->cv_pcss),
                                   de__shadow_bias_pack(l->shadow_depth_bias,
                                                        l->shadow_normal_bias)},
-                .filter_state = {2u, (u32)vf->settings->shadows, (u32)vf->frame_index,
+                .filter_state = {2u, (u32)vf->settings->shadows | de__shadow_filter_flags(),
+                                 (u32)vf->frame_index,
                                  taps < 16u ? 16u : taps}};
         }
     }
@@ -917,9 +918,10 @@ de_result de__shadow_atlas_build(de__shadow_atlas *s, const de__view_frame *vf,
                : vf->settings->shadows == DE_QUALITY_MEDIUM ? 8
                : vf->settings->shadows == DE_QUALITY_HIGH   ? 16
                                                             : 32;
+    u32 flags = de__shadow_filter_flags();
     for (u32 i = 1; i < DE__ATLAS_RECORDS; ++i) {
         receiver->data[i].map.taps = taps;
-        receiver->data[i].map.filter_state[1] = (u32)vf->settings->shadows;
+        receiver->data[i].map.filter_state[1] = (u32)vf->settings->shadows | flags;
         receiver->data[i].map.filter_state[2] = (u32)vf->frame_index;
         receiver->data[i].map.filter_state[3] = taps < 16u ? 16u : taps;
         receiver->data[i].map.uv_projection[2] = (f32)de_cvar_float(s->cv_pcss);

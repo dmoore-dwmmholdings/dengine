@@ -74,6 +74,12 @@ typedef struct de__shadow_map_ref {
     u32 filter_state[4];     /* projection: 1 ortho / 2 perspective, quality, frame, blocker taps */
 } de__shadow_map_ref;
 de_cvar de__shadow_pcss_register(void);
+/* DENG-1286: shader flags for `filter_state[1]` (the quality sits in the low 8 bits), from the
+ * cvars r.shadow_pcf_folded (0x100: constant Vogel taps, not bit-identical to the run-time ones)
+ * r.shadow_medium_lite (0x200: a cheaper Medium) and r.shadow_low_dither (0x400: Low taps rotated
+ * per shadow texel). All default off, so the default
+ * `filter_state[1]` is the plain quality. */
+u32 de__shadow_filter_flags(void);
 /* DENG-1270: per-light bias scales of a local light, two half floats in `uv_projection[3]`
  * (low 16 bits depth, high 16 bits normal; a 0 half = the default scale 1). Invalid, zero or
  * negative scales pack as the default, so default lights keep a 0.0f word. */

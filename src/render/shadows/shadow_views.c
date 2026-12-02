@@ -363,6 +363,27 @@ de_result de__shadow_copy_layer(de__shadow_views *s, de_rg *g, de_rg_resource de
 
 /* Both map owners may be constructed independently by internal tests. Registry ownership stays
  * in core; a second owner reuses the same user-configured handle without resetting its value. */
+static bool shadow_flag_cvar(const char *name, const char *help) {
+    de_cvar cv = de_cvar_find(name);
+    if (!DE_HANDLE_VALID(cv))
+        cv = de_cvar_register(&(de_cvar_desc){
+            .name = name, .type = DE_CVAR_BOOL, .default_number = 0, .help = help});
+    return DE_HANDLE_VALID(cv) && de_cvar_bool(cv);
+}
+u32 de__shadow_filter_flags(void) {
+    u32 f = 0u;
+    if (shadow_flag_cvar("r.shadow_pcf_folded",
+                         "Shadow PCF/PCSS from constant Vogel taps (faster; not bit-identical)"))
+        f |= 0x100u;
+    if (shadow_flag_cvar("r.shadow_medium_lite",
+                         "Cheaper Medium shadows: 8 blocker taps and folded taps"))
+        f |= 0x200u;
+    if (shadow_flag_cvar("r.shadow_low_dither",
+                         "Low shadows: rotate the 4 taps per shadow texel (no fixed pattern)"))
+        f |= 0x400u;
+    return f;
+}
+
 de_cvar de__shadow_pcss_register(void) {
     de_cvar cv = de_cvar_find("r.pcss_max_radius_texels");
     if (!DE_HANDLE_VALID(cv))

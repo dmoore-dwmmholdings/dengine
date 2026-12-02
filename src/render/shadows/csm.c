@@ -479,7 +479,8 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
                 .uv_projection = {1.f / (2.f * v->fit[layer].radius),
                                   1.f / (2.f * v->fit[layer].radius),
                                   (f32)de_cvar_float(s->cv_pcss), 0.f},
-                .filter_state = {1u, (u32)vf->settings->shadows, (u32)vf->frame_index,
+                .filter_state = {1u, (u32)vf->settings->shadows | de__shadow_filter_flags(),
+                                 (u32)vf->frame_index,
                                  taps < 16u ? 16u : taps}};
         }
         v->entities[l] = world->entity[index];
