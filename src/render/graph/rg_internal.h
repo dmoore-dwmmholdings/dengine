@@ -609,6 +609,12 @@ typedef struct de__rg_exec {
     u32 pub_cap;
     char *pub_text;
     u32 pub_text_cap;
+    /** DENG-1275: scratch for the profiler's GPU zones (DE_PROFILE builds, only while the
+     * profiler runs): de_gpu_zone records and the clamped ticks they index. */
+    void *prof_zones;
+    u32 prof_zone_cap;
+    u64 *prof_ticks;
+    u32 prof_tick_cap;
     /** DENG-415: command lists this graph has primed the device's pool with, per queue
      * (DE__RG_TIMING_SLOTS + 1 frames' worth of its largest frame; see rg_execute.c). */
     u32 primed[DE_QUEUE_COUNT_];
