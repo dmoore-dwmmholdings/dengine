@@ -664,6 +664,45 @@ TEST_F(rg_execute, stats_latency, xfx) {
     de_gpu_buffer_destroy(f->dev, rb);
 }
 
+/* DENG-1275: published frames reach the profiler as GPU zones, a context per queue that ran a
+ * timed pass (null device: it has no clock, the first zone calibrates). Nothing is made while the
+ * profiler is stopped. SKIPs the profiler half in a build without a backend. */
+TEST_F(rg_execute, gpu_zones_to_profiler, xfx) {
+#ifdef DE_PROFILE
+    open_null(f, false);
+    de_gpu_device *d = f->dev;
+    de_gpu_buffer rb =
+        de_gpu_buffer_create(f->dev, &(de_gpu_buffer_desc){.size = 64u * 64u * 8u,
+                                                           .usage = DE_USAGE_COPY_DST,
+                                                           .memory = DE_MEM_READBACK,
+                                                           .name = "rb"});
+    ASSERT_TRUE(DE_HANDLE_VALID(rb));
+    for (u32 frame = 0; frame < 6; ++frame) {
+        if (frame == 3) {
+            EXPECT_EQ(d->prof_gpu_context[DE_QUEUE_GRAPHICS], 0u); /* profiler off so far */
+            if (de_prof_init() != DE_OK) {
+                SKIP("no profiler backend in this build (DE_TRACY off)");
+            }
+        }
+        frame_begin(f);
+        de_rg_resource out = de_rg_import_texture(f->g, f->out, DE_ACCESS_NONE);
+        de_rg_pass *l = de_rg_add_pass(f->g, "lighting", DE_QUEUE_GRAPHICS, NULL, NULL);
+        de_rg_write(l, out, DE_ACCESS_RENDER_TARGET);
+        de_rg_pass *c = de_rg_add_pass(f->g, "copyout", DE_QUEUE_COPY, NULL, NULL);
+        de_rg_read(c, out, DE_ACCESS_COPY_SRC);
+        de_rg_write(c, de_rg_import_buffer(f->g, rb, DE_ACCESS_NONE), DE_ACCESS_COPY_DST);
+        frame_run(f, NULL, 300 + frame);
+    }
+    EXPECT_NE(d->prof_gpu_context[DE_QUEUE_GRAPHICS], 0u);
+    EXPECT_NE(d->prof_gpu_context[DE_QUEUE_COPY], 0u);
+    EXPECT_EQ(d->prof_gpu_context[DE_QUEUE_COMPUTE], 0u); /* no compute pass ran */
+    de_prof_shutdown();
+    de_gpu_buffer_destroy(f->dev, rb);
+#else
+    SKIP("no DE_PROFILE in this build");
+#endif
+}
+
 /* ---------- No heap allocation after warm-up (DENG-173, DENG-415) ---------- */
 
 static void start_tasks(xfx *f) {

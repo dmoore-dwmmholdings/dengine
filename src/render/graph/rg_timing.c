@@ -148,6 +148,78 @@ static f32 ticks_ms(de_gpu_device *d, de_gpu_queue q, const u64 *t, u32 begin) {
 }
 
 /* Size of the published block for `n` passes: name pointers, then times, then queues. */
+#ifdef DE_PROFILE
+/* ---------- GPU zones in the profiler (DENG-1275) ----------
+ * Each published frame is sent to the profiler as GPU zones, one Tracy context per queue (the
+ * RHI makes them, calibrated against the CPU clock: de_gpu_profile_zones). The graphics context
+ * holds a zone for the frame span (the graph's name) with the graphics passes inside it; the
+ * compute and copy contexts hold their passes at the top level. Zone names are the pass names.
+ * Passes that overlap on the GPU (Metal runs the encoders of one list concurrently) would open
+ * zones out of order, which Tracy cannot draw, so each pass's span is clamped to start no
+ * earlier than the previous zone of its queue ended; its duration shrinks by the overlap.
+ * Nothing runs unless the profiler runs, and none of it is compiled without DE_PROFILE. */
+
+static const u32 k_queue_zone_color[DE_QUEUE_COUNT_] = {0x3D7DD8u, 0xE08A2Eu, 0x3FA95Bu};
+
+static void profile_queue(de_rg *g, de__rg_exec *x, const de__rg_tslot *ts, de_gpu_queue q,
+                          const u64 *main_ticks, const u64 *copy_ticks) {
+    const u32 hq = heap_of(q);
+    const u64 *t = hq == DE__RG_HEAP_COPY ? copy_ticks : main_ticks;
+    const u32 used = ts->used[hq];
+    if (!t || !used)
+        return;
+    const u32 n = ts->pass_count;
+    const bool frame = q == DE_QUEUE_GRAPHICS && used > DE__RG_QUERY_FRAME_BEGIN + 1u;
+    if (!grow(g, &x->prof_zones, &x->prof_zone_cap, n + 1u, sizeof(de_gpu_zone), 0) ||
+        !grow(g, (void **)&x->prof_ticks, &x->prof_tick_cap, 2u * (n + 1u), sizeof(u64), 0))
+        return;
+    de_gpu_zone *zones = (de_gpu_zone *)x->prof_zones;
+    u64 *out = x->prof_ticks;
+    u32 nz = 0, nt = 0;
+    u64 prev_end = 0;
+    const u32 depth = frame ? 1u : 0u;
+    if (frame) {
+        zones[nz++] = (de_gpu_zone){.name = g->name,
+                                    .color = k_queue_zone_color[q],
+                                    .begin = nt,
+                                    .end = nt + 1u,
+                                    .depth = 0};
+        out[nt++] = t[DE__RG_QUERY_FRAME_BEGIN];
+        out[nt++] = t[DE__RG_QUERY_FRAME_BEGIN + 1u];
+    }
+    for (u32 i = 0; i < n; ++i) {
+        const de__rg_tpass *tp = &ts->passes[i];
+        if (tp->queue != q || tp->query == DE__RG_NONE || tp->query + 1u >= used)
+            continue;
+        u64 b = t[tp->query], e = t[tp->query + 1u];
+        const bool ok = b && e && b != UINT64_MAX && e != UINT64_MAX;
+        if (ok) {
+            if (b < prev_end)
+                b = prev_end;
+            if (e < b)
+                e = b;
+            prev_end = e;
+        }
+        zones[nz++] = (de_gpu_zone){.name = ts->names + tp->name_off,
+                                    .color = 0,
+                                    .begin = nt,
+                                    .end = nt + 1u,
+                                    .depth = depth};
+        out[nt++] = ok ? b : 0;
+        out[nt++] = ok ? e : 0;
+    }
+    de_gpu_profile_zones(x->device, q, zones, nz, out, nt);
+}
+
+static void profile_publish(de_rg *g, de__rg_exec *x, const de__rg_tslot *ts,
+                            const u64 *const ticks[DE__RG_HEAP_COUNT]) {
+    if (!de_prof_running())
+        return;
+    for (u32 q = 0; q < DE_QUEUE_COUNT_; ++q)
+        profile_queue(g, x, ts, (de_gpu_queue)q, ticks[DE__RG_HEAP_MAIN], ticks[DE__RG_HEAP_COPY]);
+}
+#endif /* DE_PROFILE */
+
 static size_t pub_block_size(u32 n) {
     return (size_t)n * (sizeof(const char *) + sizeof(f32) + sizeof(de_gpu_queue));
 }
@@ -214,6 +286,9 @@ static void publish(de_rg *g, de__rg_exec *x, de__rg_tslot *ts) {
             de_gpu_timestamp_to_ms(x->device, DE_QUEUE_GRAPHICS, t[DE__RG_QUERY_FRAME_BEGIN + 1u]);
     }
     DE_PROFILE_PLOT("render.rg.gpu_ms", x->pub.gpu_ms);
+#ifdef DE_PROFILE
+    profile_publish(g, x, ts, ticks);
+#endif
 }
 
 void de__rg_timing_collect(de_rg *g, de__rg_exec *x, bool wait) {
@@ -383,5 +458,7 @@ void de__rg_timing_release(de_rg *g, de__rg_exec *x) {
     x->pub_block = NULL;
     x->pub_cap = 0;
     free_array(g, (void **)&x->pub_text, &x->pub_text_cap, 1);
+    free_array(g, &x->prof_zones, &x->prof_zone_cap, sizeof(de_gpu_zone));
+    free_array(g, (void **)&x->prof_ticks, &x->prof_tick_cap, sizeof(u64));
     memset(&x->pub, 0, sizeof x->pub);
 }
