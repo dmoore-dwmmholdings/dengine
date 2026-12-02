@@ -30,7 +30,8 @@ struct de__gtao {
     de__vis_shared *vis;
     de_renderer *renderer;
     de__vis_kernel kernels[4];
-    de_cvar radius, falloff, thickness, bent;
+    de__vis_kernel prefilter, fast; /* DENG-1282 */
+    de_cvar radius, falloff, thickness, bent, prefilter_cvar;
     gtao_view views[DE__VIEW_MAX];
 };
 typedef struct gtao_pass {
@@ -39,7 +40,8 @@ typedef struct gtao_pass {
     de__gtao_params pc;
     u32 kind;
     de_rg_resource depth, normal, motion, raw, spatial, previous, previous_surface;
-    de_rg_resource history, history_surface, packed, output, bent;
+    de_rg_resource history, history_surface, packed, output, bent, lin;
+    u32 lin_mips;
 } gtao_pass;
 
 static void release_view(de__gtao *s, gtao_view *v) {
@@ -99,10 +101,32 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         p->v->info.bent = p->bent.id ? de_rg_texture(pass, p->bent) : (de_gpu_texture){0};
         return;
     }
+    if (p->kind == 5) {
+        de_gpu_texture t = de_rg_texture(pass, p->lin);
+        de__gtao_prefilter_params fp = {.scene = pc.scene,
+                                        .slot = pc.slot,
+                                        .depth = texture(p, pass, p->depth, false),
+                                        .width = pc.width,
+                                        .height = pc.height,
+                                        .mips = p->lin_mips,
+                                        .radius = pc.radius};
+        u32 *m = &fp.m0;
+        for (u32 i = 0; i < p->lin_mips; ++i)
+            m[i] = de_gpu_texture_bindless(p->s->dev, t, i, true);
+        de_gpu_cmd_set_pipeline(cmd, p->s->prefilter.pipeline);
+        de_gpu_cmd_push_constants(cmd, &fp, sizeof fp);
+        de_gpu_cmd_dispatch(cmd, (pc.width + 15) / 16, (pc.height + 15) / 16, 1);
+        de_atomic_fetch_add_u32(&p->v->dispatches, 1, DE_ATOMIC_RELAXED);
+        return;
+    }
     pc.depth = texture(p, pass, p->depth, false);
     pc.normal = texture(p, pass, p->normal, false);
     if (p->kind == 0)
         pc.raw = texture(p, pass, p->raw, true);
+    if (p->kind == 0 && p->lin.id) {
+        pc.lin = de_gpu_texture_bindless(p->s->dev, de_rg_texture(pass, p->lin), 0, false);
+        pc.lin_mips = p->lin_mips;
+    }
     if (p->kind == 1) {
         pc.raw = texture(p, pass, p->raw, true);
         pc.spatial = texture(p, pass, p->spatial, true);
@@ -119,7 +143,8 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     }
     if (p->kind == 3)
         pc.packed = de_gpu_buffer_bindless(p->s->dev, de_rg_buffer(pass, p->packed));
-    de_gpu_cmd_set_pipeline(cmd, p->s->kernels[p->kind].pipeline);
+    de_gpu_cmd_set_pipeline(
+        cmd, (p->kind == 0 && p->lin.id ? p->s->fast : p->s->kernels[p->kind]).pipeline);
     de_gpu_cmd_push_constants(cmd, &pc, sizeof pc);
     u32 w = p->kind == 3 ? pc.pitch_ao / 4 : pc.tw, h = p->kind == 3 ? pc.height : pc.th;
     de_gpu_cmd_dispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
@@ -163,16 +188,22 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "GTAO: configuration");
     u32 tw, th, slices, steps;
     de__gtao_quality(vf->settings->ao, vf->width, vf->height, &tw, &th, &slices, &steps);
+    const bool prefilter = cfg.prefilter && s->prefilter.pipeline.id && s->fast.pipeline.id;
+    if (prefilter && cfg.prefilter >= 2 && vf->settings->ao >= DE_QUALITY_HIGH) {
+        tw = (vf->width + 1u) / 2u; /* DENG-1282: High traces at half resolution */
+        th = (vf->height + 1u) / 2u;
+    }
     de_result result = reserve(s, v, vf, tw, th);
     if (result != DE_OK)
         return result;
     bool history = v->valid && v->frame + 1 == vf->frame_index && v->quality == vf->settings->ao &&
                    v->config.radius == cfg.radius && v->config.falloff == cfg.falloff &&
-                   v->config.thickness == cfg.thickness && v->config.bent == cfg.bent;
+                   v->config.thickness == cfg.thickness && v->config.bent == cfg.bent &&
+                   v->config.prefilter == cfg.prefilter;
     history = history && !vc->occlusion_reset &&
               memcmp(vf->prev_view_proj.m, v->view_proj.m, sizeof v->view_proj.m) == 0;
     de_rg *g = vf->graph;
-    gtao_pass *p = de_arena_push_zero(g->arena, 5 * sizeof *p, 16);
+    gtao_pass *p = de_arena_push_zero(g->arena, 6 * sizeof *p, 16);
     if (!p)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "GTAO: graph parameters");
     const u32 write = v->last ^ 1u, pitch_ao = (vf->width + 255u) & ~255u,
@@ -204,7 +235,22 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
                               .memory = DE_MEM_GPU_ONLY,
                               .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                               .name = "gtao.packed"});
-    if (!raw.id || !spatial.id || !output.id || !packed.id || (cfg.bent && !bent.id) ||
+    de_rg_resource lin = {0};
+    u32 lin_mips = 0;
+    if (prefilter) {
+        u32 longest = vf->width > vf->height ? vf->width : vf->height;
+        lin_mips = 1;
+        while (lin_mips < 5 && (longest >> lin_mips) > 0)
+            ++lin_mips;
+        lin = de_rg_create_texture(g, &(de_gpu_texture_desc){.width = vf->width,
+                                                             .height = vf->height,
+                                                             .format = DE_FMT_R32_FLOAT,
+                                                             .mip_count = lin_mips,
+                                                             .usage = DE_USAGE_STORAGE |
+                                                                      DE_USAGE_SAMPLED,
+                                                             .name = "gtao.view_depth"});
+    }
+    if ((prefilter && !lin.id) || !raw.id || !spatial.id || !output.id || !packed.id || (cfg.bent && !bent.id) ||
         bent_offset > UINT32_MAX)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "GTAO: graph resources");
     p[0] = (gtao_pass){
@@ -218,6 +264,8 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
         .packed = packed,
         .output = output,
         .bent = bent,
+        .lin = lin,
+        .lin_mips = lin_mips,
         .previous = de_rg_import_texture(g, v->history[v->last], v->access[v->last]),
         .previous_surface = de_rg_import_texture(g, v->surface[v->last], v->access[v->last]),
         .history = de_rg_import_texture(g, v->history[write], v->access[write]),
@@ -242,6 +290,16 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
                .history_weight = .96875f}};
     const char *names[] = {"gtao.raw", "gtao.spatial", "gtao.temporal", "gtao.pack",
                            "gtao.publish"};
+    if (prefilter) {
+        p[5] = p[0];
+        p[5].kind = 5;
+        de_rg_pass *pre = de_rg_add_pass(g, "gtao.prefilter", DE_QUEUE_GRAPHICS, execute, &p[5]);
+        if (!pre)
+            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "GTAO: graph pass");
+        de_rg_read(pre, vc->scene_views, DE_ACCESS_SHADER_READ);
+        de_rg_read(pre, p[5].depth, DE_ACCESS_SHADER_READ);
+        de_rg_write(pre, lin, DE_ACCESS_SHADER_WRITE);
+    }
     for (u32 i = 0; i < 5; ++i) {
         if (i)
             p[i] = p[0];
@@ -254,8 +312,11 @@ de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_co
             de_rg_read(pass, p[i].depth, DE_ACCESS_SHADER_READ);
             de_rg_read(pass, p[i].normal, DE_ACCESS_SHADER_READ);
         }
-        if (i == 0)
+        if (i == 0) {
             de_rg_write(pass, raw, DE_ACCESS_SHADER_WRITE);
+            if (lin.id)
+                de_rg_read(pass, lin, DE_ACCESS_SHADER_READ);
+        }
         if (i == 1) {
             de_rg_read(pass, raw, DE_ACCESS_SHADER_READ);
             de_rg_write(pass, raw, DE_ACCESS_SHADER_WRITE);
@@ -321,7 +382,8 @@ static void stage(de__view_frame *vf, void *user) {
     de__gtao_config config = {.radius = (f32)de_cvar_float(s->radius),
                               .falloff = (f32)de_cvar_float(s->falloff),
                               .thickness = (f32)de_cvar_float(s->thickness),
-                              .bent = de_cvar_int(s->bent) != 0};
+                              .bent = de_cvar_int(s->bent) != 0,
+                              .prefilter = (u32)de_cvar_int(s->prefilter_cvar)};
     u32 slot = (vf->view.id & 255u) - 1u;
     de_result result = de__gtao_build(
         s, vf, vc, &config, de__lighting_view_inputs(de__views_lighting(s->renderer), slot));
@@ -353,6 +415,18 @@ de_result de__gtao_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__
             de__engine_shader_code_free(&code);
         }
     }
+    const char *extra[] = {"cs_gtao_prefilter", "cs_gtao_fast"};
+    de__vis_kernel *extra_kernel[] = {&s->prefilter, &s->fast};
+    const u32 extra_push[] = {sizeof(de__gtao_prefilter_params), sizeof(de__gtao_params)};
+    for (u32 i = 0; i < 2 && vis->enabled && result == DE_OK; ++i) {
+        de__engine_shader_code code;
+        result = de__vis_shader_load(vis, "gtao", &extra[i], 1, &code);
+        if (result == DE_OK) {
+            result = de__vis_kernel_create(vis, &code, 0, extra[i], group, extra_push[i],
+                                           extra_kernel[i]);
+            de__engine_shader_code_free(&code);
+        }
+    }
     if (result != DE_OK) {
         de__gtao_destroy(s);
         return result;
@@ -374,6 +448,8 @@ de_result de__gtao_create(de_renderer *r, de__gtao **out) {
         .name = "r.ao_thickness", .type = DE_CVAR_FLOAT, .default_number = .2, .min = 0, .max = 1});
     s->bent = de_cvar_register(&(de_cvar_desc){
         .name = "r.ao_bent_normals", .type = DE_CVAR_INT, .default_number = 0, .min = 0, .max = 1});
+    s->prefilter_cvar = de_cvar_register(&(de_cvar_desc){
+        .name = "r.gtao_prefilter", .type = DE_CVAR_INT, .default_number = 0, .min = 0, .max = 2});
     result = de__view_register_stage(r, DE__VIEW_SLOT_LIGHTING, -30, "gtao", stage, s);
     if (result != DE_OK) {
         de__gtao_destroy(s);
@@ -390,6 +466,8 @@ void de__gtao_destroy(de__gtao *s) {
         release_view(s, &s->views[i]);
     for (u32 i = 0; i < 4; ++i)
         de__vis_kernel_destroy(s->vis, &s->kernels[i]);
+    de__vis_kernel_destroy(s->vis, &s->prefilter);
+    de__vis_kernel_destroy(s->vis, &s->fast);
     DE_FREE(s->alloc, s, sizeof *s);
 }
 void de__gtao_complete(de__gtao *s, de_view view, const de_rg *graph, bool attempted,
