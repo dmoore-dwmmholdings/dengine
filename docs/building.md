@@ -243,19 +243,20 @@ cmake --build --preset linux-sysroot-dev --target de_platform test_mdns_avahi
 file build/linux-sysroot-dev/tests/unit/platform/test_mdns_avahi   # ELF 64-bit ... x86-64
 ```
 
-For aarch64 (arm64) Linux, build the arm64 sysroot from `tools/sysroot/debian-bookworm-arm64.json`
-(the same Debian snapshot and package versions, each `.deb` pinned by sha256) and use the
-`linux-sysroot-arm64-*` presets. They set the cache variable `DE_LINUX_ARCH=aarch64`:
+For aarch64 (arm64) Linux, build the arm64 sysroot with `--arch arm64`. The script reads
+`tools/sysroot/debian-bookworm-arm64.json` (the same Debian snapshot and package versions, each
+`.deb` pinned by sha256). Then use the `linux-sysroot-arm64-*` presets. They set the cache variable `DE_LINUX_ARCH=aarch64`:
 
 ```sh
-tools/sysroot/fetch_linux_sysroot.py --manifest tools/sysroot/debian-bookworm-arm64.json
+tools/sysroot/fetch_linux_sysroot.py --arch arm64
 export DE_LINUX_SYSROOT=/Volumes/Code/research/dengine/.sysroots/debian-bookworm-arm64
 cmake --preset linux-sysroot-arm64-dev   # also: linux-sysroot-arm64-debug
 cmake --build --preset linux-sysroot-arm64-dev
 file build/linux-sysroot-arm64-dev/tests/unit/platform/test_mdns_avahi   # ELF 64-bit ... ARM aarch64
 ```
 
-`DE_LINUX_ARCH` is `x86_64` (the default, so the x86-64 presets are unchanged) or `aarch64`. The
+`--arch` is `amd64` (the default) or `arm64`. `--manifest FILE` names a manifest directly; its
+`arch` must match `--arch` if both are given. `DE_LINUX_ARCH` is `x86_64` (the default, so the x86-64 presets are unchanged) or `aarch64`. The
 sysroot must match it: `DE_LINUX_SYSROOT` for an arm64 preset must be the arm64 sysroot. To
 configure directly, add `-DDE_LINUX_ARCH=aarch64`. The arm64 binaries are built and linked only;
 running them on arm64 Linux is not verified.
