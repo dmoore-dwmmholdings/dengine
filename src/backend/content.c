@@ -4558,6 +4558,89 @@ static void h_item_action(de_backend_request *req, de_backend_response *resp, vo
     respond_item(&rc, resp, 200, it.id);
 }
 
+/* The {account_id} route parameter as an account of this tenant; 404 account_not_found for a bad
+ * id or an account that never signed in to this tenant. */
+static bool load_account(reqctx *rc, de_backend_request *req, de_backend_response *resp,
+                         i64 *account) {
+    bool in = false;
+    if (!parse_id(de_backend_request_param(req, "account_id"), account)) {
+        fail(resp, 404, "account_not_found", "no such account in this game");
+        return false;
+    }
+    if (de__auth_account_in_tenant(rc->c->auth, *account, rc->tenant_c, &in) != DE_OK) {
+        fail_db(rc->c, resp, false);
+        return false;
+    }
+    if (!in) {
+        fail(resp, 404, "account_not_found", "no such account in this game");
+        return false;
+    }
+    return true;
+}
+
+/* GET moderation/accounts/{account_id} (DENG-1257): the account's moderation state in this
+ * tenant, so a moderator need not scan audit rows. "banned" is a ban in force now (an expired
+ * ban reads false); "banned_since", "ban_expires_at" and "ban_reason" are null when not banned.
+ * "warnings" counts the account's warnings here; "last_warning_at" is null when there are none. */
+static void h_mod_account(de_backend_request *req, de_backend_response *resp, void *user) {
+    reqctx rc;
+    i64 account = 0;
+    if (!start(user, req, resp, &rc) || !moderator(&rc, req, resp, NULL) ||
+        !load_account(&rc, req, resp, &account))
+        return;
+    const arg a_ban[] = {AI(account), AI(now_s(rc.c))};
+    const arg a_acc[] = {AI(account)};
+    de_backend_stmt *ban = NULL, *warn = NULL;
+    bool ban_row = false, warn_row = false;
+    if (tstmt(rc.c->db,
+              "SELECT at, expires_at, reason FROM tenant_ban WHERE tenant = ?1"
+              " AND account_id = ?2 AND (expires_at IS NULL OR expires_at > ?3)",
+              rc.tenant, a_ban, 2, &ban) != DE_OK ||
+        de_backend_stmt_step(ban, &ban_row) != DE_OK ||
+        tstmt(rc.c->db,
+              "SELECT count(*), max(at) FROM moderation_warning WHERE tenant = ?1"
+              " AND account_id = ?2",
+              rc.tenant, a_acc, 1, &warn) != DE_OK ||
+        de_backend_stmt_step(warn, &warn_row) != DE_OK) {
+        de_backend_stmt_finalize(ban);
+        de_backend_stmt_finalize(warn);
+        fail_db(rc.c, resp, false);
+        return;
+    }
+    const i64 warnings = warn_row ? de_backend_stmt_column_i64(warn, 0) : 0;
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("account_id"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("banned"));
+    de_backend_jw_bool(jw, ban_row);
+    de_backend_jw_key(jw, DE_STR("banned_since"));
+    if (ban_row)
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(ban, 0));
+    else
+        de_backend_jw_null(jw);
+    de_backend_jw_key(jw, DE_STR("ban_expires_at"));
+    if (ban_row && !de_backend_stmt_column_is_null(ban, 1))
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(ban, 1));
+    else
+        de_backend_jw_null(jw);
+    de_backend_jw_key(jw, DE_STR("ban_reason"));
+    if (ban_row)
+        de_backend_jw_string(jw, de_backend_stmt_column_text(ban, 2));
+    else
+        de_backend_jw_null(jw);
+    de_backend_jw_key(jw, DE_STR("warnings"));
+    de_backend_jw_i64(jw, warnings);
+    de_backend_jw_key(jw, DE_STR("last_warning_at"));
+    if (warnings > 0)
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(warn, 1));
+    else
+        de_backend_jw_null(jw);
+    de_backend_jw_object_end(jw);
+    de_backend_stmt_finalize(ban);
+    de_backend_stmt_finalize(warn);
+}
+
 /* Records a warning on a tenant account (DENG-1244): a moderation_warning row, a "warning"
  * notice the player reads from GET notices, and an audit entry, in one transaction. Answers
  * 200 {"account_id","warning","reason","at","warnings"}, the last being the account's count. */
@@ -4604,6 +4687,31 @@ static void warn_account(reqctx *rc, de_backend_response *resp, i64 account, de_
     de_backend_jw_object_end(jw);
 }
 
+/* 200 {"account_id","banned"} for an unban; a ban adds "scope": "tenant", "expires_at" (null for
+ * none) and "already_banned" (DENG-1256: true when the account was already banned and nothing
+ * changed). */
+static void respond_ban(de_backend_response *resp, i64 account, bool ban, i64 expires_at,
+                        bool already) {
+    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("account_id"));
+    de_backend_jw_i64(jw, account);
+    de_backend_jw_key(jw, DE_STR("banned"));
+    de_backend_jw_bool(jw, ban);
+    if (ban) {
+        de_backend_jw_key(jw, DE_STR("scope"));
+        de_backend_jw_cstr(jw, "tenant");
+        de_backend_jw_key(jw, DE_STR("expires_at"));
+        if (expires_at > 0)
+            de_backend_jw_i64(jw, expires_at);
+        else
+            de_backend_jw_null(jw);
+        de_backend_jw_key(jw, DE_STR("already_banned"));
+        de_backend_jw_bool(jw, already);
+    }
+    de_backend_jw_object_end(jw);
+}
+
 static void h_account_action(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     de_str reason;
@@ -4617,19 +4725,8 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
         return;
     }
     i64 account = 0;
-    bool in = false;
-    if (!parse_id(de_backend_request_param(req, "account_id"), &account)) {
-        fail(resp, 404, "account_not_found", "no such account in this game");
+    if (!load_account(&rc, req, resp, &account))
         return;
-    }
-    if (de__auth_account_in_tenant(rc.c->auth, account, rc.tenant_c, &in) != DE_OK) {
-        fail_db(rc.c, resp, false);
-        return;
-    }
-    if (!in) {
-        fail(resp, 404, "account_not_found", "no such account in this game");
-        return;
-    }
     if (account == rc.caller) {
         fail(resp, 409, "own_account",
              warn ? "you cannot warn yourself" : "you cannot ban yourself");
@@ -4675,6 +4772,20 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
     }
     bool ok;
     if (ban) {
+        /* DENG-1256: a ban on an account already banned here (a ban in force now) is idempotent.
+         * It answers 200 "already_banned": true with the ban in force, and changes nothing: no
+         * new ban row values and no audit row. An expired ban counts as not banned. The check
+         * runs inside the BEGIN IMMEDIATE transaction, so two concurrent bans write one row. */
+        de__ban cur = {0};
+        if (ban_check(account, rc.tenant, &cur, rc.c) != DE_OK) {
+            fail_db(rc.c, resp, true);
+            return;
+        }
+        if (cur.banned) {
+            (void)de_backend_db_rollback(rc.c->db);
+            respond_ban(resp, account, true, cur.expires_at, true);
+            return;
+        }
         /* A tenant ban: only this tenant's routes refuse it (DBE-R9.AC4, DBE-R45.AC1). */
         const arg args[] = {AI(account), AS(reason), AI(rc.caller), AI(now_s(rc.c)),
                             expires_at > 0 ? AI(expires_at) : ANULL};
@@ -4697,22 +4808,7 @@ static void h_account_action(de_backend_request *req, de_backend_response *resp,
         fail_db(rc.c, resp, true);
         return;
     }
-    de_backend_jw *jw = de_backend_respond_writer(resp, 200);
-    de_backend_jw_object_begin(jw);
-    de_backend_jw_key(jw, DE_STR("account_id"));
-    de_backend_jw_i64(jw, account);
-    de_backend_jw_key(jw, DE_STR("banned"));
-    de_backend_jw_bool(jw, ban);
-    if (ban) {
-        de_backend_jw_key(jw, DE_STR("scope"));
-        de_backend_jw_cstr(jw, "tenant");
-        de_backend_jw_key(jw, DE_STR("expires_at"));
-        if (expires_at > 0)
-            de_backend_jw_i64(jw, expires_at);
-        else
-            de_backend_jw_null(jw);
-    }
-    de_backend_jw_object_end(jw);
+    respond_ban(resp, account, ban, expires_at, false);
 }
 
 static void h_audit(de_backend_request *req, de_backend_response *resp, void *user) {
@@ -5035,6 +5131,8 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
          DE_BACKEND_CLASS_API},
         {DE_BACKEND_GET, "moderation/items/{id}", h_mod_item, 0, DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "moderation/items/{id}/{action}", h_item_action, 0,
+         DE_BACKEND_CLASS_API},
+        {DE_BACKEND_GET, "moderation/accounts/{account_id}", h_mod_account, 0,
          DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, "moderation/accounts/{account_id}/{action}", h_account_action, 0,
          DE_BACKEND_CLASS_API},

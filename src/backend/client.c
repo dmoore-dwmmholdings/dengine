@@ -769,6 +769,18 @@ de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call *
     return start_opts(c, "DELETE", path, (de_str){NULL, 0}, false, (call_opts){true, false}, out);
 }
 
+de_result de_backend_moderation_account_get(de_backend_client *c, i64 account_id,
+                                            de_backend_call **out) {
+    if (!out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_moderation_account_get: NULL out");
+    *out = NULL;
+    if (!c || account_id <= 0)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_moderation_account_get: bad arguments");
+    char path[64];
+    (void)snprintf(path, sizeof path, "moderation/accounts/%lld", (long long)account_id);
+    return start(c, "GET", path, (de_str){NULL, 0}, false, out);
+}
+
 bool de_backend_call_done(const de_backend_call *call) {
     if (!call)
         return true;

@@ -311,6 +311,15 @@ DE_API de_result de_backend_auth_link(de_backend_client *c, de_str body, de_back
 /** Unlinks credential `id`: DELETE /v1/account/credentials/{id}. The last one is refused
  * (DE_BACKEND_E_LAST_CREDENTIAL). Never blocks. */
 DE_API de_result de_backend_auth_unlink(de_backend_client *c, i64 id, de_backend_call **out);
+/**
+ * Reads an account's moderation state in this tenant: GET /v1/{tenant}/moderation/accounts/{id}
+ * (DENG-1257). Needs the moderator or admin role (DE_BACKEND_E_ROLE_REQUIRED otherwise); an
+ * account not in the tenant is DE_BACKEND_E_ACCOUNT_NOT_FOUND. The reply is {"account_id",
+ * "banned", "banned_since", "ban_expires_at", "ban_reason", "warnings", "last_warning_at"}.
+ * Never blocks.
+ */
+DE_API de_result de_backend_moderation_account_get(de_backend_client *c, i64 account_id,
+                                                   de_backend_call **out);
 
 typedef struct de_backend_call_result {
     de_backend_client_error error; /**< DE_BACKEND_CLIENT_OK for a 2xx reply */
