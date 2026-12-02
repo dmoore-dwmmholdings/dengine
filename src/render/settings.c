@@ -11,6 +11,7 @@
  * Deck and Apple M1/M2). This file does not keep a second device list.
  */
 #include "render/renderer_internal.h"
+#include "render/shadows/shadows_internal.h"
 
 #include "platform/de_atomic.h"
 
@@ -410,6 +411,9 @@ void de__render_cvars_init(de_renderer *r) {
         reg_number("r.dynamic_res_min_scale",
                    "Dynamic resolution: the lowest render scale it may choose, 0.33 to 1",
                    DE_CVAR_FLOAT, 0.5, 0.33, 1.0);
+    /* DENG-1286: the shadow filter cvars exist from the start, so a client can set them before
+     * the first shadow pass creates the shadow owners. */
+    (void)de__shadow_filter_flags();
     void *expected = NULL;
     r->cvars.owner =
         de_atomic_cas_ptr(&g_cvar_owner, &expected, r, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE);
