@@ -1313,17 +1313,26 @@ static void csm_retry_test(lx *f, de_gpu_backend backend) {
     standalone_csm_end(f, 0, false, false);
     // Find a bounded late-cascade arena failure from the current backend's actual builder
     // footprint. No backend-dependent byte constant defines whether this regression runs.
-    u32 late_budget = 0;
-    for (u32 budget = 2048; budget <= 65536 && !late_budget; budget += 512) {
+    // Take the middle of the late-failure range, not its first step: the measured frame below
+    // (another camera and cadence) has a slightly different footprint, and a budget at the edge
+    // of the range made the result depend on the exact size of the builder's allocations.
+    u32 late_lo = 0, late_hi = 0;
+    for (u32 budget = 2048; budget <= 65536; budget += 512) {
         de_result probe = standalone_csm_build(f, 0, 0, budget);
         de__csm_info measured;
         de__csm_get(f->csm, (de_view){.id = 1}, &measured);
         EXPECT_TRUE(probe == DE_OK || probe == DE_ERR_OUT_OF_MEMORY);
-        if (probe == DE_ERR_OUT_OF_MEMORY && measured.draws >= 2 && measured.draws < 4)
-            late_budget = budget;
+        const bool late = probe == DE_ERR_OUT_OF_MEMORY && measured.draws >= 2 && measured.draws < 4;
         standalone_csm_end(f, 0, false, false);
+        if (late) {
+            late_lo = late_lo ? late_lo : budget;
+            late_hi = budget;
+        } else if (late_lo) {
+            break;
+        }
     }
-    ASSERT_GT(late_budget, 0u);
+    ASSERT_GT(late_lo, 0u);
+    const u32 late_budget = late_lo + (late_hi - late_lo) / 2u;
     ASSERT_EQ(standalone_csm_build(f, 0, 0, 0), DE_OK);
     de__csm_info reserved, unchanged;
     de__csm_get(f->csm, (de_view){.id = 1}, &reserved);

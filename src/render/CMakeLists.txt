@@ -624,3 +624,11 @@ if(TARGET de_render)
         passes/decal/decal.h
         passes/decal/decal.c)
 endif()
+
+# DENG-1265: MSAA edge anti-aliasing of the visibility-buffer frame (passes/vis/msaa.c): the
+# coverage pass "vis.msaa.coverage" (shaders/visbuffer/vis_msaa.slang through vis_mesh and
+# vis_alpha) and the post stage "vis.msaa_resolve" (engine shader vis_msaa_resolve,
+# shaders/visbuffer/msaa_resolve.slang). On with de_renderer_desc.msaa_samples 2 or 4.
+if(TARGET de_render)
+    target_sources(de_render PRIVATE passes/vis/msaa.c)
+endif()

@@ -137,6 +137,17 @@ typedef struct de_renderer_desc {
     de_window window;
     u32 frames_in_flight; /**< 0 = 2; clamped to 2..3 */
     bool hdr_output;      /**< if the display supports it (S18; ignored until then) */
+    /**
+     * MSAA samples of the visibility-buffer frame (DENG-1265): 0 or 1 = off; 2 or 4 = edge
+     * anti-aliasing. 3 counts as 2, more than 4 as 4. The renderer lowers it to a count the
+     * device supports (de_gpu_caps.render_sample_counts) and falls back to 1 without mesh
+     * shaders; de_renderer_msaa_samples reports the count in use. The vis buffer and shading
+     * stay at one sample per pixel: a pass draws the visible geometry again into multisampled
+     * coverage targets, and a post stage before the temporal history blends each edge pixel with
+     * its neighbours by the measured coverage. Metal runtime verified; D3D12 and Vulkan compile
+     * (runtime unverified).
+     */
+    u32 msaa_samples;
 } de_renderer_desc;
 
 /**
@@ -153,6 +164,9 @@ DE_API de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **
  * system first (its unloads use the renderer's uploader), and the device after. NULL is
  * ignored. */
 DE_API void de_renderer_destroy(de_renderer *r);
+/** The MSAA sample count the visibility-buffer frame uses (DENG-1265): 1 when MSAA is off, was
+ * not asked for, or the device cannot run it; else 2 or 4. NULL reports 1. */
+DE_API u32 de_renderer_msaa_samples(const de_renderer *r);
 /** Advances queued GPU asset uploads without rendering or acquiring/presenting an image.
  * Main thread, outside Extract/render callbacks. Waits for prior CPU render recording, then
  * submits pending copies and their graphics-queue acquires. Does not advance the render frame

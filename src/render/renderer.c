@@ -38,6 +38,7 @@
 #include "render/materials/material_instances.h"
 #include "render/materials/material_models.h"
 #include "render/views_internal.h"
+#include "render/passes/vis/vis_stages.h"
 #include "render/scene/gpu_scene.h"
 #include "render/rt/rt_internal.h"
 #include "render/world/render_world.h"
@@ -147,6 +148,20 @@ static void base_reasons(const de_gpu_tier_report *rep, char *buf, size_t cap) {
     }
 }
 
+u32 de__renderer_msaa_clamp(u32 want, const de_gpu_caps *caps) {
+    if (want <= 1u || caps == NULL || !caps->mesh_shaders)
+        return 1u;
+    u32 n = want >= 4u ? 4u : 2u;
+    while (n > 1u && (caps->render_sample_counts & n) == 0u)
+        n >>= 1;
+    return n;
+}
+
+u32 de_renderer_msaa_samples(const de_renderer *r) {
+    const de__vis_shared *s = r != NULL ? de__views_vis(r) : NULL;
+    return s != NULL && s->msaa_samples > 1u ? s->msaa_samples : 1u;
+}
+
 de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     if (out != NULL)
         *out = NULL;
@@ -180,6 +195,7 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     r->types = desc->types;
     r->window = desc->window;
     r->hdr_output = desc->hdr_output;
+    r->msaa_samples = de__renderer_msaa_clamp(desc->msaa_samples, caps);
     r->caps = *caps;
     r->report = report;
     r->log = de_log_register_category("render", DE_LOG_INFO);

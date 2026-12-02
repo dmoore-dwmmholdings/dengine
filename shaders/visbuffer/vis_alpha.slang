@@ -35,6 +35,7 @@ import "../sprite/sprite_vis";
 import "../scene/scene_types";
 import "../visbuffer/vis_types";
 import "../visbuffer/vis_decode";
+import "../visbuffer/vis_msaa";
 
 /// The base-colour texture slot of DeGpuMaterial.textures (de_cooked_tex_slot).
 public static const uint DE_VIS_ALPHA_TEX_BASE_COLOR = 0;
@@ -222,6 +223,28 @@ uint ps_alpha_mesh(AlphaVertex v, AlphaPixel p, uniform AlphaParams pc) : SV_Tar
     if (!alpha_keep(sc, p.material, v.uv, pc.sampler, p.dither, v.pos.xy))
         discard;
     return p.id;
+}
+
+/// DENG-1265: the push constants of ps_alpha_mesh_cov, the MSAA coverage pass of the alpha bucket
+/// (src/render/passes/vis/msaa.c): AlphaParams (ms_alpha reads those first 32 bytes) plus the
+/// single-sample vis IDs.
+struct AlphaCovParams
+{
+    AlphaParams alpha;
+    uint ids;   // the raw vis-ID buffer (de_bytes; vis.classify.copy)
+    uint pitch; // its row pitch in bytes
+    uint size;  // width | height << 16
+    uint pad;
+};
+
+/// DENG-1265: ps_alpha_mesh's alpha test, then the MSAA coverage outputs (vis_msaa.slang).
+[shader("fragment")]
+VisMsaaCoverage ps_alpha_mesh_cov(AlphaVertex v, AlphaPixel p, uniform AlphaCovParams pc)
+{
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.alpha.scene)[pc.alpha.view_slot];
+    if (!alpha_keep(sc, p.material, v.uv, pc.alpha.sampler, p.dither, v.pos.xy))
+        discard;
+    return vis_msaa_coverage(p.id, v.pos.xy, pc.ids, pc.pitch, pc.size);
 }
 
 // ---------- Compute path's draw ----------

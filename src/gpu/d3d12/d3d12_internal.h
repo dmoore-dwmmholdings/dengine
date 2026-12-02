@@ -636,6 +636,13 @@ typedef struct d3d12_cmd {
     /* DENG-328 (d3d12_dred.c): the list as ID3D12GraphicsCommandList2 (WriteBufferImmediate),
      * queried on the first breadcrumb and not counted, like list6. */
     ID3D12GraphicsCommandList2 *list2;
+    /* DENG-1265 (d3d12_cmd.c): MSAA color resolves that begin_render saw and end_render runs. */
+    struct {
+        ID3D12Resource *src, *dst;
+        UINT src_sub;
+        DXGI_FORMAT format;
+    } resolves[DE_GPU_MAX_COLOR_ATTACHMENTS];
+    u32 resolve_count;
 } d3d12_cmd;
 
 /** User fence payload: a timeline ID3D12Fence. */

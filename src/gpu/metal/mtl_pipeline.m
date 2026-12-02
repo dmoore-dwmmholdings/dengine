@@ -455,7 +455,7 @@ static void set_blend(MTLRenderPipelineColorAttachmentDescriptor *a, de_gpu_blen
             if ((p)->depth_format == DE_FMT_D32_FLOAT_S8)                                          \
                 (rd).stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;           \
         }                                                                                          \
-        (rd).rasterSampleCount = 1;                                                                \
+        (rd).rasterSampleCount = (desc)->sample_count > 1 ? (desc)->sample_count : 1; /* DENG-1265 */ \
     } while (0)
 
 static MTLCullMode cull_mode(de_gpu_cull c) {

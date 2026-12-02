@@ -60,6 +60,11 @@ void de__mtl_caps_fill(void *device, de_gpu_caps *caps) {
         caps->mesh_shaders = metal3; /* object + mesh stages: Metal 3 on Apple7+ */
         caps->mesh_max_output_vertices = caps->mesh_shaders ? 256u : 0u;
         caps->mesh_max_output_primitives = caps->mesh_shaders ? 512u : 0u;
+        caps->render_sample_counts = 1u; /* DENG-1265: 1 always; 2 and 4 when supported */
+        if ([dev supportsTextureSampleCount:2])
+            caps->render_sample_counts |= 2u;
+        if ([dev supportsTextureSampleCount:4])
+            caps->render_sample_counts |= 4u;
 
         /* EDR is the macOS HDR path (CAMetalLayer, DENG-288); whether the display shows it is a
          * swapchain question. VRR (ProMotion / adaptive sync) is driven by the display link. */

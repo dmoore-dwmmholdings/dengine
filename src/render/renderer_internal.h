@@ -113,6 +113,11 @@ typedef struct de__render_cvars {
 
 /* ---------- The renderer ---------- */
 
+/** DENG-1265: the MSAA sample count of de_renderer_desc.msaa_samples `want` on a device of
+ * `caps`: 1 (off), 2 or 4 (3 counts as 2, more than 4 as 4; halved until the device supports it;
+ * 1 without mesh shaders, which the coverage pass needs). */
+u32 de__renderer_msaa_clamp(u32 want, const de_gpu_caps *caps);
+
 struct de_renderer {
     const de_allocator *alloc;
     de_gpu_device *dev;
@@ -123,6 +128,7 @@ struct de_renderer {
     de_log_category log;
     u32 frames_in_flight;
     bool hdr_output;
+    u32 msaa_samples; /**< DENG-1265: de_renderer_desc.msaa_samples clamped to the device (1 = off) */
 
     de_gpu_caps caps;          /**< a copy (pure functions take it) */
     de_gpu_tier_report report; /**< de_gpu_evaluate_tier of `caps` */

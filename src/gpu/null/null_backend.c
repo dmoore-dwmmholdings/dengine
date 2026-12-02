@@ -112,6 +112,7 @@ static de_result null_device_create(de_gpu_device *d, const de_gpu_device_desc *
     caps->timestamp_frequency = 1000000000u;
     caps->mesh_max_output_vertices = 256;
     caps->mesh_max_output_primitives = 256;
+    caps->render_sample_counts = 1u | 2u | 4u;
     caps->base_tier_ok = true;
     return DE_OK;
 }

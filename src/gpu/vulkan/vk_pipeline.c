@@ -548,7 +548,7 @@ de_result de__vk_pipeline_create(de_gpu_device *d, de__gpu_pipeline *p,
         VkPipelineMultisampleStateCreateInfo ms;
         memset(&ms, 0, sizeof ms);
         ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = (VkSampleCountFlagBits)p->sample_count; /* DENG-1265: 1, 2 or 4 */
 
         VkPipelineDepthStencilStateCreateInfo ds;
         memset(&ds, 0, sizeof ds);

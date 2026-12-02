@@ -26,6 +26,8 @@ de_engine_shader(vis_raster_draw    visbuffer/vis_vs_ps.slang)
 de_engine_shader(vis_alpha          visbuffer/vis_alpha.slang)
 de_engine_shader(vis_classify       visbuffer/classify.slang)
 de_engine_shader(vis_pick           visbuffer/pick.slang)
+# DENG-1265: the MSAA resolve of the vis buffer (src/render/passes/vis/msaa.c).
+de_engine_shader(vis_msaa_resolve   visbuffer/msaa_resolve.slang)
 # Inline the reconstruction only for this hot compute resolve, not shared RT shading helpers.
 de_engine_shader(vis_resolve        visbuffer/resolve_standard.slang
                  PERMUTATIONS "DE_VIS_RESOLVE_INLINE=1")

@@ -382,6 +382,14 @@ de_result de__gpu_validate_pipeline_desc(de_gpu_device *d, const de_gpu_pipeline
         return de__gpu_fail(d, DE_ERR_INVALID_ARGUMENT,
                             "%s(\"%s\"): push_constant_bytes %u is not a multiple of 4", F, n,
                             desc->push_constant_bytes);
+    if (desc->sample_count > 1) { /* DENG-1265 */
+        const u32 mask = d->caps.render_sample_counts ? d->caps.render_sample_counts : 1u;
+        if ((desc->sample_count != 2 && desc->sample_count != 4) || !(mask & desc->sample_count))
+            return de__gpu_fail(d, DE_ERR_UNSUPPORTED,
+                                "%s(\"%s\"): sample_count %u is not supported (caps."
+                                "render_sample_counts 0x%x)",
+                                F, n, desc->sample_count, mask);
+    }
     switch (desc->kind) {
     case DE_PIPE_COMPUTE:
         if (!blob_ok(&desc->cs))

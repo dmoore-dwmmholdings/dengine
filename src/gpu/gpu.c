@@ -936,6 +936,10 @@ static de_gpu_pipeline pipeline_create(de_gpu_device *d, const de_gpu_pipeline_d
     for (u32 i = 0; i < p->color_count; ++i)
         p->color_formats[i] = desc->color_formats[i];
     p->depth_format = desc->kind == DE_PIPE_COMPUTE ? DE_FMT_UNKNOWN : desc->depth_format;
+    p->sample_count = (desc->kind == DE_PIPE_GRAPHICS || desc->kind == DE_PIPE_MESH) &&
+                              desc->sample_count > 1
+                          ? desc->sample_count
+                          : 1u; /* DENG-1265 */
     copy_name(p->name, desc->name);
     de__gpu_default_name(p->name, DE__GPU_PIPELINE, id); /* DENG-326 */
     for (u32 i = 0; i < 3; ++i) {
@@ -1378,6 +1382,17 @@ void de_gpu_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
               "%s(\"%s\"): color %u (\"%s\") lacks DE_USAGE_RENDER_TARGET", F, c->name, i, t->name);
         CHECK(colors[i].mip < t->mip_count && colors[i].layer < t->depth_or_layers,
               "%s(\"%s\"): color %u mip/layer is outside \"%s\"", F, c->name, i, t->name);
+        if (colors[i].resolve.id) { /* DENG-1265 */
+            CMD_RESOLVE(r, de__gpu_texture, DE__GPU_TEXTURE, colors[i].resolve.id, F);
+            CHECK(t->sample_count > 1,
+                  "%s(\"%s\"): color %u (\"%s\") has a resolve target but one sample", F, c->name, i,
+                  t->name);
+            CHECK(r->sample_count == 1 && (r->usage & DE_USAGE_RENDER_TARGET) &&
+                      r->format == t->format && r->width == t->width && r->height == t->height,
+                  "%s(\"%s\"): resolve target \"%s\" of color %u must be a single-sample render "
+                  "target of the same format and size",
+                  F, c->name, r->name, i);
+        }
     }
     if (depth) {
         CMD_RESOLVE(t, de__gpu_texture, DE__GPU_TEXTURE, depth->texture.id, F);

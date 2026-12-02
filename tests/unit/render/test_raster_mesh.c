@@ -43,6 +43,7 @@
 #include "render/graph/rg_internal.h"
 #include "render/loaders/render_assets.h"
 #include "render/passes/vis/vis_stages.h"
+#include "render/renderer_internal.h"
 #include "render/scene/gpu_scene.h"
 #include "render/shaders/engine_shaders.h"
 #include "render/world/render_world.h"
@@ -424,6 +425,10 @@ typedef struct rm_result {
     u32 mat_count, mat_alloc;
     u32 raster_path;
     de_mat4 view_proj;
+    /* DENG-1265: the MSAA coverage outputs (when the pass ran: msaa_samples > 1) */
+    u32 msaa_samples;
+    u8 *msaa_self; /* width x height, R8 */
+    u8 *msaa_nbr;  /* width x height x 4, RGBA8: left, right, up, down */
 } rm_result;
 
 typedef struct rmx {
@@ -504,6 +509,8 @@ static void rmx_teardown(rmx *f) {
     }
     free(f->res.ids);
     free(f->res.depth);
+    free(f->res.msaa_self);
+    free(f->res.msaa_nbr);
     free(f->res.visible);
     free(f->res.inst);
     free(f->res.mat);
@@ -627,6 +634,9 @@ typedef struct rb_pass {
     de_rg_resource ids, depth, visible, counters, args[DE__VIS_PHASES];
     u32 pitch;
     u64 ids_off, depth_off, visible_off, visible_bytes, counters_off, args_off;
+    de_rg_resource msaa_self, msaa_nbr; /* DENG-1265 */
+    u32 self_pitch, nbr_pitch;
+    u64 self_off, nbr_off;
 } rb_pass;
 
 static void readback_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
@@ -644,6 +654,12 @@ static void readback_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
         if (DE_HANDLE_VALID(p->args[i]))
             de_gpu_cmd_copy_buffer(cmd, rb, p->args_off + 64u * i, de_rg_buffer(pass, p->args[i]),
                                    0, sizeof(de__vis_raster_args));
+    if (DE_HANDLE_VALID(p->msaa_self)) {
+        de_gpu_cmd_copy_texture_to_buffer(cmd, rb, p->self_off, p->self_pitch,
+                                          de_rg_texture(pass, p->msaa_self), 0, 0);
+        de_gpu_cmd_copy_texture_to_buffer(cmd, rb, p->nbr_off, p->nbr_pitch,
+                                          de_rg_texture(pass, p->msaa_nbr), 0, 0);
+    }
 }
 
 static void ensure_rb(rmx *f, u64 bytes) {
@@ -728,7 +744,18 @@ static bool rmx_frame(rmx *f) {
         rp->args_off = rp->counters_off + 256u;
         rp->visible_off = rp->args_off + 256u;
         rp->visible_bytes = (u64)vc->visible_capacity * sizeof(de__vis_meshlet);
-        ensure_rb(f, rp->visible_off + rp->visible_bytes);
+        u64 end = rp->visible_off + rp->visible_bytes;
+        res->msaa_samples = vc->msaa_samples;
+        if (DE_HANDLE_VALID(vc->msaa_self) && DE_HANDLE_VALID(vc->msaa_neighbour)) {
+            rp->msaa_self = vc->msaa_self;
+            rp->msaa_nbr = vc->msaa_neighbour;
+            rp->self_pitch = (u32)align_up(f->width, 256u);
+            rp->nbr_pitch = (u32)align_up((u64)f->width * 4u, 256u);
+            rp->self_off = align_up(end, 512u);
+            rp->nbr_off = align_up(rp->self_off + (u64)rp->self_pitch * f->height, 512u);
+            end = rp->nbr_off + (u64)rp->nbr_pitch * f->height;
+        }
+        ensure_rb(f, end);
         de_rg_pass *p =
             de_rg_add_pass(f->g, "test.readback", DE_QUEUE_GRAPHICS, readback_execute, rp);
         de_rg_read(p, rp->ids, DE_ACCESS_COPY_SRC);
@@ -738,6 +765,10 @@ static bool rmx_frame(rmx *f) {
         for (u32 i = 0; i < DE__VIS_PHASES; ++i)
             if (DE_HANDLE_VALID(rp->args[i]))
                 de_rg_read(p, rp->args[i], DE_ACCESS_COPY_SRC);
+        if (DE_HANDLE_VALID(rp->msaa_self)) {
+            de_rg_read(p, rp->msaa_self, DE_ACCESS_COPY_SRC);
+            de_rg_read(p, rp->msaa_nbr, DE_ACCESS_COPY_SRC);
+        }
         de_rg_write(p, de_rg_import_buffer(f->g, f->rb, DE_ACCESS_NONE), DE_ACCESS_COPY_DST);
         /* The depth back to SHADER_READ before the command list ends: Vulkan validation checks
          * the HZB build's sampled read of it against its layout at the end of the command
@@ -795,6 +826,18 @@ static bool rmx_frame(rmx *f) {
     grow((void **)&res->visible, &res->visible_alloc, res->visible_stored, sizeof(de__vis_meshlet));
     if (res->visible_stored > 0)
         memcpy(res->visible, m + rp->visible_off, res->visible_stored * sizeof(de__vis_meshlet));
+    if (DE_HANDLE_VALID(rp->msaa_self)) {
+        if (res->msaa_self == NULL) {
+            res->msaa_self = (u8 *)zalloc(px);
+            res->msaa_nbr = (u8 *)zalloc(px * 4u);
+        }
+        for (u32 y = 0; y < f->height; ++y) {
+            memcpy(res->msaa_self + (size_t)y * f->width, m + rp->self_off + (u64)y * rp->self_pitch,
+                   f->width);
+            memcpy(res->msaa_nbr + (size_t)y * f->width * 4u,
+                   m + rp->nbr_off + (u64)y * rp->nbr_pitch, (size_t)f->width * 4u);
+        }
+    }
     return true;
 }
 
@@ -1295,6 +1338,132 @@ static void split_dispatch(rmx *f, de_gpu_backend b) {
     de__vis_meshlet_set_debug(f->vis, NULL);
 }
 
+
+/* ---------- DENG-1265: MSAA edge coverage ---------- */
+
+/* A scalar "shade" per instance (background 0): the colour the resolve blends. */
+static f32 msaa_shade_of_key(u64 k) {
+    return k == NO_KEY ? 0.0f : (u32)(k >> 32) == 0u ? 1.0f : 0.4f;
+}
+
+static f32 msaa_shade_at(const rmx *f, i32 x, i32 y) {
+    x = x < 0 ? 0 : x >= (i32)f->width ? (i32)f->width - 1 : x;
+    y = y < 0 ? 0 : y >= (i32)f->height ? (i32)f->height - 1 : y;
+    return msaa_shade_of_key(gpu_key(f, f->res.ids[(size_t)y * f->width + (size_t)x]));
+}
+
+/* msaa_resolve.slang on the CPU, with the shades of msaa_shade_of_key as the lit colour. */
+static f32 msaa_resolve_cpu(const rmx *f, u32 x, u32 y) {
+    const size_t i = (size_t)y * f->width + x;
+    const f32 center = msaa_shade_at(f, (i32)x, (i32)y);
+    const f32 self = (f32)f->res.msaa_self[i] / 255.0f;
+    if (self >= 1.0f)
+        return center;
+    static const i32 offs[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    const bool own_empty = f->res.ids[i] == DE__VIS_ID_EMPTY;
+    f32 sum = center * self, total = self, wsum = 0.0f;
+    i32 empty = -1;
+    for (u32 k = 0; k < 4; ++k) {
+        const f32 w = (f32)f->res.msaa_nbr[i * 4u + k] / 255.0f;
+        sum += msaa_shade_at(f, (i32)x + offs[k][0], (i32)y + offs[k][1]) * w;
+        total += w;
+        wsum += w;
+        i32 nx = (i32)x + offs[k][0], ny = (i32)y + offs[k][1];
+        nx = nx < 0 ? 0 : nx >= (i32)f->width ? (i32)f->width - 1 : nx;
+        ny = ny < 0 ? 0 : ny >= (i32)f->height ? (i32)f->height - 1 : ny;
+        if (empty < 0 && !own_empty &&
+            f->res.ids[(size_t)ny * f->width + (size_t)nx] == DE__VIS_ID_EMPTY)
+            empty = (i32)k;
+    }
+    const f32 rest = 1.0f - self - wsum > 0.0f ? 1.0f - self - wsum : 0.0f;
+    if (rest > 0.0f) {
+        sum += rest * (empty >= 0 ? msaa_shade_at(f, (i32)x + offs[empty][0],
+                                                  (i32)y + offs[empty][1])
+                                  : center);
+        total += rest;
+    }
+    return total > 0.0f ? sum / total : center;
+}
+
+/* Two slanted quads (one in front of the other) on the background, 4x MSAA. The reference is the
+ * CPU rasterizer at 4x4 samples per pixel, box-filtered. The MSAA resolve (emulated on the CPU
+ * from the GPU's coverage outputs and vis IDs) must be much closer to it than the one-sample
+ * image; interior pixels must be untouched. No golden image. */
+static void msaa_edge_coverage(rmx *f, de_gpu_backend b) {
+    rmx_open(f, b, 4u);
+    if ((de_gpu_get_caps(f->dev)->render_sample_counts & 4u) == 0u)
+        SKIP("the device has no 4-sample render targets");
+    ASSERT_EQ(de__vis_msaa_set_samples(f->vis, 4u), DE_OK);
+    EXPECT_EQ(f->vis->msaa_samples, 4u);
+    const mesh_style st = {.meshlets = 1,
+                           .half = 0.0f,
+                           .patch_min = 2.0f,
+                           .patch_max = 2.0f,
+                           .facing = true,
+                           .normal = {0, -1, 0}};
+    const u32 m = rmx_mesh(f, &st);
+    /* Rotations about the view axis (+y) keep the quads facing the camera; the edges slant. */
+    const de_quat qa = de_quat_axis_angle((de_vec3){0, 1, 0}, 0.35f);
+    const de_quat qb = de_quat_axis_angle((de_vec3){0, 1, 0}, -0.6f);
+    world_set(&f->w, 0, m, de_affine_from_trs((de_vec3){-0.5f, 5.0f, 0.2f}, qa, (de_vec3){1, 1, 1}),
+              MAT_DOUBLE);
+    world_set(&f->w, 1, m, de_affine_from_trs((de_vec3){0.9f, 9.0f, -0.4f}, qb, (de_vec3){2, 2, 2}),
+              MAT_DOUBLE);
+    ASSERT_TRUE(rmx_frame(f));
+    ASSERT_EQ(f->res.msaa_samples, 4u);
+    ASSERT_TRUE(f->res.msaa_self != NULL);
+
+    /* The reference: 4x4 samples per pixel. */
+    const u32 W = f->width, H = f->height, S = 4u;
+    rmx hi = *f;
+    hi.width = W * S;
+    hi.height = H * S;
+    ref_image ref;
+    cpu_raster(&hi, true, &ref);
+    f64 err_one = 0.0, err_msaa = 0.0;
+    u32 edge_px = 0, interior_changed = 0, fractional = 0;
+    for (u32 y = 0; y < H; ++y)
+        for (u32 x = 0; x < W; ++x) {
+            f32 gt = 0.0f;
+            for (u32 sy = 0; sy < S; ++sy)
+                for (u32 sx = 0; sx < S; ++sx)
+                    gt += msaa_shade_of_key(ref.key[(size_t)(y * S + sy) * hi.width + x * S + sx]);
+            gt /= (f32)(S * S);
+            const f32 one = msaa_shade_at(f, (i32)x, (i32)y);
+            const f32 aa = msaa_resolve_cpu(f, x, y);
+            const size_t i = (size_t)y * W + x;
+            const u8 self = f->res.msaa_self[i];
+            fractional += self > 0u && self < 255u;
+            /* A pixel whose 3x3 neighbourhood is one instance (or all background) keeps its
+             * shade exactly. */
+            bool uniform = true;
+            for (i32 dy = -1; dy <= 1; ++dy)
+                for (i32 dx = -1; dx <= 1; ++dx)
+                    uniform &= msaa_shade_at(f, (i32)x + dx, (i32)y + dy) == one;
+            if (uniform) {
+                interior_changed += fabsf(aa - one) > 1e-6f;
+                continue;
+            }
+            ++edge_px;
+            err_one += fabs((f64)one - gt);
+            err_msaa += fabs((f64)aa - gt);
+        }
+    free(ref.key);
+    free(ref.depth);
+    printf("msaa: %u edge pixels, %u fractional, mean error 1x %.4f, 4x MSAA %.4f\n", edge_px,
+           fractional, edge_px ? err_one / edge_px : 0.0, edge_px ? err_msaa / edge_px : 0.0);
+    EXPECT_GT(edge_px, 100u);
+    EXPECT_GT(fractional, 50u);
+    EXPECT_EQ(interior_changed, 0u);
+    EXPECT_TRUE(err_msaa < 0.5 * err_one);
+
+    /* Back to one sample: no coverage pass at all. */
+    ASSERT_EQ(de__vis_msaa_set_samples(f->vis, 1u), DE_OK);
+    EXPECT_TRUE(f->vis->msaa == NULL);
+    ASSERT_TRUE(rmx_frame(f));
+    EXPECT_EQ(f->res.msaa_samples, 0u);
+}
+
 #define GPU_TESTS(backend_suffix, backend)                                                         \
     TEST_F(raster_mesh, ids_match_cpu_ref_##backend_suffix, rmx) {                                 \
         ids_match_cpu_ref(f, backend);                                                             \
@@ -1313,6 +1482,9 @@ static void split_dispatch(rmx *f, de_gpu_backend b) {
     }                                                                                              \
     TEST_F(raster_mesh, split_dispatch_##backend_suffix, rmx) {                                    \
         split_dispatch(f, backend);                                                                \
+    }                                                                                              \
+    TEST_F(raster_mesh, msaa_edge_coverage_##backend_suffix, rmx) {                                \
+        msaa_edge_coverage(f, backend);                                                            \
     }
 
 GPU_TESTS(metal, DE_GPU_METAL)
@@ -1335,6 +1507,27 @@ TEST_F(raster_mesh, ids_match_cpu_ref_metal_shader_validation, rmx) {
  * ============================================================================================== */
 
 /* The split of a phase into mesh dispatches of at most 2^22 groups. */
+/* DENG-1265: the renderer's MSAA sample count against the device's caps. */
+TEST(raster_mesh, msaa_samples_clamp) {
+    de_gpu_caps c = {0};
+    c.mesh_shaders = true;
+    c.render_sample_counts = 0x7u; /* 1, 2, 4 */
+    EXPECT_EQ(de__renderer_msaa_clamp(0, &c), 1u);
+    EXPECT_EQ(de__renderer_msaa_clamp(1, &c), 1u);
+    EXPECT_EQ(de__renderer_msaa_clamp(2, &c), 2u);
+    EXPECT_EQ(de__renderer_msaa_clamp(3, &c), 2u);
+    EXPECT_EQ(de__renderer_msaa_clamp(4, &c), 4u);
+    EXPECT_EQ(de__renderer_msaa_clamp(8, &c), 4u);
+    c.render_sample_counts = 0x3u; /* 1, 2 */
+    EXPECT_EQ(de__renderer_msaa_clamp(4, &c), 2u);
+    c.render_sample_counts = 0x1u;
+    EXPECT_EQ(de__renderer_msaa_clamp(4, &c), 1u);
+    c.render_sample_counts = 0x7u;
+    c.mesh_shaders = false; /* the coverage pass needs mesh shaders */
+    EXPECT_EQ(de__renderer_msaa_clamp(4, &c), 1u);
+    EXPECT_EQ(de__renderer_msaa_clamp(4, NULL), 1u);
+}
+
 TEST(raster_mesh, split_cpu) {
     EXPECT_EQ(de__vis_mesh_dispatch_count(0), 1u);
     EXPECT_EQ(de__vis_mesh_dispatch_count(65536u), 1u);
