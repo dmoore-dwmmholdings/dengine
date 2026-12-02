@@ -2017,6 +2017,8 @@ de_result de_backend_tenancy_create(de_backend_server *srv, const de_backend_ten
         rd.method = routes[i].m;
         rd.scope = routes[i].s;
         rd.pattern = routes[i].pattern;
+        /* DELETE /v1/account has an empty pattern, which would give it an empty route name. */
+        rd.name = routes[i].pattern[0] ? NULL : "account";
         rd.handler = routes[i].fn;
         rd.user = tc;
         rd.max_body_bytes = routes[i].body ? routes[i].body : 4096u;

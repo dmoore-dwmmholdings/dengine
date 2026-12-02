@@ -513,9 +513,9 @@ static bool load_spec(api_run *a, de_str text) {
                 o->scope = DE_BACKEND_SCOPE_PUBLIC;
             else
                 o->scope = DE_BACKEND_SCOPE_TENANT; /* a tenant's own route: /v1/<tenant>/... */
-            /* x-route-name must be present; a route registered without a name writes it empty. */
+            /* x-route-name must be present and not empty (DENG-1067). */
             const char *missing = NULL;
-            if (de_backend_json_get(opj, "x-route-name") == NULL)
+            if (rn.len == 0)
                 missing = "x-route-name";
             else if (de_backend_json_string(de_backend_json_get(opj, "x-rate-class")).len == 0)
                 missing = "x-rate-class";
