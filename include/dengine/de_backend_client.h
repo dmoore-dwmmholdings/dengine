@@ -122,6 +122,7 @@ struct de_task_system; /* de_task.h */
     X(NOT_ENOUGH_PLAYERS, "not_enough_players") \
     X(NOT_FOUND, "not_found") \
     X(NOT_HOST, "not_host") \
+    X(NOT_LINK_SHARED, "not_link_shared") \
     X(NOT_OWNER, "not_owner") \
     X(NOT_PENDING_REVIEW, "not_pending_review") \
     X(NOT_PUBLIC, "not_public") \

@@ -1846,12 +1846,44 @@ TEST(backend_content, share_code_rotation_is_owner_only_and_revokes) {
     env_close(&e);
 }
 
+/* DENG-1259: rotating is for link_shared items only; every other owner state is 409. */
+TEST(backend_content, share_code_rotation_needs_link_shared) {
+    env e;
+    env_open(&e);
+    char code[64], buf[64], before[48], after[48];
+    const i64 id = make_item(&e, k_three, 1);
+    /* Draft. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_link_shared");
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    at_str(e.r.body, "share_code", before, sizeof before);
+    /* Private and public. */
+    const char *const states[] = {"private", "public"};
+    for (u32 i = 0; i < 2; ++i) {
+        ASSERT_EQ(publish(&e, id, states[i]), 200);
+        EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 409);
+        EXPECT_STREQ(code_of(&e.r, code), "not_link_shared");
+        ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+        EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), states[i]);
+        at_str(e.r.body, "share_code", after, sizeof after);
+        EXPECT_STREQ(after, before); /* nothing rotated */
+    }
+    /* A non-owner still gets 403 before the state check; link_shared works. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/share-code/rotate", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    ASSERT_EQ(publish(&e, id, "link_shared"), 200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/share-code/rotate", id, 0), 200);
+    env_close(&e);
+}
+
 TEST(backend_content, rotated_share_codes_are_random_and_unique) {
     env e;
     env_open(&e);
     enum { N = 32 };
     static char codes[N + 1][48];
     const i64 id = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id, "link_shared"), 200);
     ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
     at_str(e.r.body, "share_code", codes[0], sizeof codes[0]);
     for (u32 i = 1; i <= N; ++i) {
@@ -1866,6 +1898,7 @@ TEST(backend_content, rotated_share_codes_are_random_and_unique) {
     }
     /* Another item's code is unrelated to this one's. */
     const i64 other = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, other, "link_shared"), 200);
     char other_code[48];
     ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", other, 0), 200);
     at_str(e.r.body, "share_code", other_code, sizeof other_code);

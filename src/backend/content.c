@@ -2002,32 +2002,39 @@ static bool lookup_answer(de_backend_content *c, const de_backend_content_ctx *x
     info->found = DE_BACKEND_ITEM_FOUND;
     info->state = state;
     info->owned = owner != 0 && owner == x->account_id;
+    const bool shared = !info->owned && state == DE_BACKEND_LISTING_LINK_SHARED;
     const bool shown = info->owned || state == DE_BACKEND_LISTING_PUBLIC;
-    if (!shown)
+    if (!shown && !shared)
         return true; /* someone else's unlisted item: that it exists and its state, no more */
-    info->owner = owner;
-    info->listed_version = listed;
-    if (!info->owned) {
+    if (shown) {
+        info->owner = owner;
+        info->listed_version = listed;
+    }
+    if (!info->owned && !shared) {
         /* Other players see only the listed version (DBE-R6). */
         info->version_ok = listed > 0 && (key->version == 0 || key->version == listed);
+        info->version_exists = info->version_ok;
         return true;
     }
+    /* Owned, or link-shared (DENG-1258): whether the version is stored with its bytes kept. A
+     * link-shared item of someone else answers only this flag, nothing else about its versions. */
+    bool stored = false;
     if (key->version == 0) {
-        info->version_ok = latest > 0;
-        return true;
+        stored = latest > 0;
+    } else {
+        const arg vargs[] = {AI(key->item_id), AI(key->version)};
+        if (tstmt(c->db,
+                  "SELECT 1 FROM content_version WHERE tenant = ?1 AND item_id = ?2 AND version = ?3"
+                  " AND collected_at IS NULL",
+                  tenant, vargs, 2, &st) != DE_OK)
+            return false;
+        const de_result vr = de_backend_stmt_step(st, &stored);
+        de_backend_stmt_finalize(st);
+        if (vr != DE_OK)
+            return false;
     }
-    const arg vargs[] = {AI(key->item_id), AI(key->version)};
-    if (tstmt(c->db,
-              "SELECT 1 FROM content_version WHERE tenant = ?1 AND item_id = ?2 AND version = ?3"
-              " AND collected_at IS NULL",
-              tenant, vargs, 2, &st) != DE_OK)
-        return false;
-    bool vrow = false;
-    const de_result vr = de_backend_stmt_step(st, &vrow);
-    de_backend_stmt_finalize(st);
-    if (vr != DE_OK)
-        return false;
-    info->version_ok = vrow;
+    info->version_exists = stored;
+    info->version_ok = info->owned && stored;
     return true;
 }
 
@@ -3995,7 +4002,8 @@ static void h_withdraw(de_backend_request *req, de_backend_response *resp, void 
 
 /* POST items/{id}/share-code/rotate (DENG-1254): the owner replaces the item's share code with a
  * new random one (SHARE_BYTES from the CSPRNG, base64url). The old code stops resolving at once;
- * the state does not change. Owner only, in any state (a new code only narrows access); audited
+ * the state does not change. Owner only, and only while the item is link_shared (DENG-1259: 409
+ * not_link_shared in any other state); audited
  * with the owner, never with either code. 200 the item, which carries the new "share_code". */
 static void h_share_rotate(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
@@ -4004,6 +4012,10 @@ static void h_share_rotate(de_backend_request *req, de_backend_response *resp, v
         return;
     if (!is_owner(&rc, &it)) {
         fail(resp, 403, "not_owner", "only the item's owner can change its share code");
+        return;
+    }
+    if (it.state != DE_BACKEND_LISTING_LINK_SHARED) {
+        fail(resp, 409, "not_link_shared", "only a link_shared item has a share code to rotate");
         return;
     }
     u8 raw[SHARE_BYTES];
