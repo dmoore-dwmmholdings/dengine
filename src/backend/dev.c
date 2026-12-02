@@ -20,11 +20,13 @@ struct de_backend_dev {
     de_backend_auth *auth;
     de_backend_tenancy *tc;
     de_backend_content *content;
+    de_backend_lobbies *lobbies;
 };
 
 void de_backend_dev_destroy(de_backend_dev *d) {
     if (!d)
         return;
+    de_backend_lobbies_destroy(d->lobbies);
     de_backend_content_destroy(d->content);
     de_backend_tenancy_destroy(d->tc);
     de_backend_auth_destroy(d->auth);
@@ -36,6 +38,8 @@ void de_backend_dev_destroy(de_backend_dev *d) {
 de_backend_server *de_backend_dev_server(de_backend_dev *d) { return d ? d->srv : NULL; }
 de_backend_content *de_backend_dev_content(de_backend_dev *d) { return d ? d->content : NULL; }
 de_backend_tenancy *de_backend_dev_tenancy(de_backend_dev *d) { return d ? d->tc : NULL; }
+de_backend_auth *de_backend_dev_auth(de_backend_dev *d) { return d ? d->auth : NULL; }
+de_backend_lobbies *de_backend_dev_lobbies(de_backend_dev *d) { return d ? d->lobbies : NULL; }
 
 /* Applies the game's tenant config, forced to environment "dev" and given the dev provider. */
 static de_result apply_config(de_backend_dev *d, const de_backend_game_config *game) {
@@ -135,6 +139,16 @@ de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev 
         cd.auth = d->auth;
         cd.tenancy = d->tc;
         r = de_backend_content_create(d->srv, &cd, &d->content);
+    }
+    if (r == DE_OK) {
+        /* Lobbies, like every module, are created before the tenancy load. The dev lobby host
+         * takes the lobby host's seat as session host and issues no connect tokens. */
+        de_backend_lobbies_desc ld;
+        memset(&ld, 0, sizeof ld);
+        ld.auth = d->auth;
+        ld.tenancy = d->tc;
+        ld.content = d->content;
+        r = de_backend_lobbies_create(d->srv, &ld, &d->lobbies);
     }
     for (u32 i = 0; r == DE_OK && i < desc->type_count; ++i)
         r = de_backend_content_register_type(d->content, &desc->types[i]);

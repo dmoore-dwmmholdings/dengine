@@ -2,6 +2,7 @@
  *
  * DBE-R23.AC1 errors_name_file_line_key     DBE-R23.AC2 tenant_config_round_trips
  * DBE-R26.AC2 binds_localhost_only           DBE-R26.AC3 dev_provider_refused_in_production
+ * DENG-1262 lobby_and_table_start
  * also: dev sign-in over a loopback socket, the dev route only in dev mode. */
 #include <stdio.h>
 #include <string.h>
@@ -393,5 +394,64 @@ TEST(backend_dev, dev_sign_in_works) {
     EXPECT_EQ(r.status, 400);
     ASSERT_TRUE(at_request(srv, "POST", "/v1/cards/auth/dev", NULL, "{}", &r));
     EXPECT_EQ(r.status, 400);
+    de_backend_dev_destroy(dev);
+}
+
+/* DENG-1262: dev mode wires the lobbies module and exposes the auth and lobbies handles, so a
+ * game can create a lobby, start a table and redeem a join ticket on it. */
+TEST(backend_dev, lobby_and_table_start) {
+    de_backend_game_config g;
+    ASSERT_EQ(parse("[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n", &g, NULL, 0),
+              DE_OK);
+    de_backend_dev_desc d = {0};
+    d.game = &g;
+    de_backend_dev *dev = NULL;
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    de_backend_server *srv = de_backend_dev_server(dev);
+    EXPECT_TRUE(de_backend_dev_auth(dev) != NULL);
+    de_backend_lobbies *lob = de_backend_dev_lobbies(dev);
+    ASSERT_TRUE(lob != NULL);
+    EXPECT_TRUE(de_backend_dev_auth(NULL) == NULL);
+    EXPECT_TRUE(de_backend_dev_lobbies(NULL) == NULL);
+    EXPECT_EQ(de_backend_server_audit_routes(srv, NULL, NULL), 0u);
+
+    char tok[2][1024];
+    i64 acc[2];
+    static const char *const users[2] = {"{\"user\":\"alice\"}", "{\"user\":\"bob\"}"};
+    bt_resp r;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(at_request(srv, "POST", "/v1/cards/auth/dev", NULL, users[i], &r));
+        ASSERT_EQ(r.status, 200);
+        at_str(r.body, "access_token", tok[i], sizeof tok[i]);
+        acc[i] = at_int(r.body, "account_id");
+    }
+    ASSERT_TRUE(at_request(srv, "POST", "/v1/cards/lobbies", tok[0], "{}", &r));
+    ASSERT_EQ(r.status, 201);
+    const i64 id = at_int(r.body, "id");
+    char code[16], body[64], path[96];
+    at_str(r.body, "join_code", code, sizeof code);
+    snprintf(body, sizeof body, "{\"code\":\"%s\"}", code);
+    ASSERT_TRUE(at_request(srv, "POST", "/v1/cards/lobbies/join", tok[1], body, &r));
+    ASSERT_EQ(r.status, 200);
+    snprintf(path, sizeof path, "/v1/cards/lobbies/%lld/start", (long long)id);
+    ASSERT_TRUE(at_request(srv, "POST", path, tok[0], "{}", &r));
+    ASSERT_EQ(r.status, 200);
+
+    de_backend_lobby_session ls;
+    ASSERT_EQ(de_backend_lobbies_session(lob, "cards", id, &ls), DE_OK);
+    ASSERT_EQ(ls.count, 2u);
+    EXPECT_EQ(ls.accounts[0], acc[0]);
+    EXPECT_EQ(ls.accounts[1], acc[1]);
+
+    snprintf(path, sizeof path, "/v1/cards/lobbies/%lld/ticket", (long long)id);
+    ASSERT_TRUE(at_request(srv, "POST", path, tok[1], "{}", &r));
+    ASSERT_EQ(r.status, 201);
+    char ticket[128];
+    at_str(r.body, "ticket", ticket, sizeof ticket);
+    de_backend_join_ticket jt;
+    ASSERT_EQ(de_backend_lobbies_redeem_ticket(lob, "cards", ticket, &jt), DE_OK);
+    EXPECT_EQ(jt.lobby_id, id);
+    EXPECT_EQ(jt.account_id, acc[1]);
+    EXPECT_EQ(de_backend_lobbies_close(lob, "cards", id), DE_OK);
     de_backend_dev_destroy(dev);
 }

@@ -2427,6 +2427,13 @@ DE_API void de_backend_dev_destroy(de_backend_dev *dev);
 DE_API de_backend_server *de_backend_dev_server(de_backend_dev *dev);
 DE_API de_backend_content *de_backend_dev_content(de_backend_dev *dev);
 DE_API de_backend_tenancy *de_backend_dev_tenancy(de_backend_dev *dev);
+/** The dev backend's auth handle (DENG-1262): for game code that starts a table or session host
+ * against it. Owned by `dev`; valid until de_backend_dev_destroy. NULL for NULL. */
+DE_API de_backend_auth *de_backend_dev_auth(de_backend_dev *dev);
+/** The dev backend's lobbies module (DENG-1262): redeem join tickets, read a started lobby's
+ * session and close it, as a session host would. Owned by `dev`. No connect key is set, so the
+ * ticket route issues no connect tokens. NULL for NULL. */
+DE_API de_backend_lobbies *de_backend_dev_lobbies(de_backend_dev *dev);
 
 /* ---------- Conformance suite (DENG-958, Disegno DBE-R39) ---------- */
 
