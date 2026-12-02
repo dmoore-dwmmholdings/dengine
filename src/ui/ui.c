@@ -41,6 +41,15 @@ static u32 insert_record(de_ui *ui, de_entity entity) {
         if (ui->record_count > ui->capacity)
             ui->record_count = ui->capacity;
         DE_FAIL(DE_ERR_OUT_OF_MEMORY, "UI node capacity exceeded");
+        /* DENG-1272: the node is skipped, so nothing else says why it is not drawn. */
+        ++ui->stats.dropped_nodes;
+        if (!ui->capacity_logged) {
+            ui->capacity_logged = true;
+            DE_WARN(de_log_register_category("ui", DE_LOG_INFO),
+                    "UI node capacity %u reached (de_ui_desc.max_nodes): further nodes, and any "
+                    "world panel among them, are not laid out or drawn",
+                    ui->capacity);
+        }
         return DE_UI_NONE_INDEX;
     }
     de_ui_record *record = &ui->records[index];
