@@ -387,6 +387,13 @@ typedef struct de__gpu_backend_vtable {
     void (*cmd_accel_emit)(de_gpu_cmd *, de__gpu_accel *);
     bool (*accel_compacted_size)(de_gpu_device *, de__gpu_accel *, u64 *);
     void (*cmd_accel_compact)(de_gpu_cmd *, de__gpu_accel *, de__gpu_accel *);
+    /* DENG-1281: native temporal upscaler (Metal: MetalFX). All NULL: unsupported. */
+    bool (*temporal_scaler_supported)(de_gpu_device *d);
+    de_result (*temporal_scaler_create)(de_gpu_device *d, const de_gpu_temporal_scaler_desc *desc,
+                                        de_gpu_temporal_scaler **out);
+    void (*temporal_scaler_destroy)(de_gpu_device *d, de_gpu_temporal_scaler *s);
+    void (*cmd_temporal_scale)(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
+                               const de_gpu_temporal_scale_args *args);
     /* DENG-734: reserved descriptors between the shared buffer and acceleration ranges.
      * D3D12 puts its buffers' read-only views here; zero preserves ordinary shared numbering. */
     u32 bindless_shared_buffer_srv_count;

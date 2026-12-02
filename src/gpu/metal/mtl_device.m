@@ -350,6 +350,10 @@ const de__gpu_backend_vtable de__gpu_metal_vtable = {
     .cmd_accel_emit = de__mtl_accel_emit,
     .accel_compacted_size = de__mtl_accel_read,
     .cmd_accel_compact = de__mtl_accel_compact, /* DENG-410 */
+    .temporal_scaler_supported = de__mtl_temporal_scaler_supported, /* DENG-1281 */
+    .temporal_scaler_create = de__mtl_temporal_scaler_create,
+    .temporal_scaler_destroy = de__mtl_temporal_scaler_destroy,
+    .cmd_temporal_scale = de__mtl_cmd_temporal_scale,
 };
 
 /* ---------- Accessors ---------- */

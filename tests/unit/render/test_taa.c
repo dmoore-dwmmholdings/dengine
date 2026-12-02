@@ -7,6 +7,7 @@
 #include "gpu/gpu_backend.h"
 #include "render/post/jitter.h"
 #include "render/upscale/upscaler.h"
+#define MFX_FLIP_LIMIT .06
 #include <dengine/de_platform.h>
 #include <math.h>
 #include <string.h>
@@ -1390,6 +1391,123 @@ TEST_F(taa, rendered_frame_arena_failure_refuses_unfiltered_frame, taa_scene) {
     EXPECT_EQ(opaque_dispatches, 1u);
     EXPECT_TRUE(opaque_last_reset);
 }
+
+/* ---------- DENG-1281: MetalFX temporal upscaler ---------- */
+static void mfx_settings(taa_scene *f, de_upscaler upscaler, f32 scale) {
+    de_render_settings settings = de_renderer_get_settings(f->renderer);
+    settings.upscaler = upscaler;
+    settings.render_scale = scale;
+    de_view_set_settings(f->renderer, f->views[0], &settings);
+}
+static void mfx_frames(taa_scene *f, u32 count) {
+    for (u32 i = 0; i < count; ++i)
+        scene_frame(f, false);
+}
+static void mfx_scene(taa_scene *f, bool lines) {
+    (void)scene_object(f, (de_dvec3){-.9, -.8, 0}, (de_vec3){1.7f, 1.3f, 1}, .37f);
+    for (u32 i = 0; lines && i < 7; ++i)
+        (void)scene_object(f, (de_dvec3){-1.5 + (f64)i * .4, 1.0, 0},
+                           (de_vec3){4.f / SCENE_SIZE, 1.2f, 1}, .19f);
+}
+TEST_F(taa, rendered_metalfx_is_explicit_only, taa_scene) {
+    open_scene(f, .67f);
+    if (!de_gpu_temporal_scaler_supported(f->device))
+        SKIP("MetalFX is not supported on this device");
+    mfx_scene(f, true);
+    de__upscaler_view_info info;
+    /* Today's defaults: AUTO and TAA never use MetalFX, although it is registered. */
+    mfx_settings(f, DE_UPSCALE_AUTO, .67f);
+    mfx_frames(f, 6);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &info));
+    EXPECT_EQ(info.kind, DE_UPSCALE_TAA);
+    mfx_settings(f, DE_UPSCALE_TAA, .67f);
+    mfx_frames(f, 6);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &info));
+    EXPECT_EQ(info.kind, DE_UPSCALE_TAA);
+    /* An explicit request selects it. */
+    mfx_settings(f, DE_UPSCALE_METALFX, .67f);
+    mfx_frames(f, 6);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &info));
+    EXPECT_EQ(info.kind, DE_UPSCALE_METALFX);
+    EXPECT_TRUE(info.initialized);
+    EXPECT_EQ(de__upscaler_select(DE_UPSCALE_AUTO, DE_GPU_METAL, 1u << DE_UPSCALE_TAA),
+              DE_UPSCALE_TAA);
+}
+TEST_F(taa, rendered_metalfx_refusal_falls_back_to_taa, taa_scene) {
+    open_scene(f, .67f);
+    refused_inits = opaque_destroys = 0;
+    static const de__upscaler_backend refused = {"Refusing MetalFX", DE_UPSCALE_METALFX,
+                                                 refused_init,       opaque_resize,
+                                                 opaque_dispatch,    opaque_destroy};
+    ASSERT_EQ(de__upscalers_register(f->renderer, &refused), DE_OK);
+    mfx_scene(f, true);
+    mfx_settings(f, DE_UPSCALE_METALFX, .67f);
+    mfx_frames(f, 32);
+    scene_frame(f, true);
+    de__upscaler_view_info info;
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &info));
+    EXPECT_EQ(info.kind, DE_UPSCALE_TAA);
+    EXPECT_EQ(refused_inits, 1u);
+    EXPECT_TRUE(scene_flip(f) <= .06);
+    /* Without a registered backend the selection is TAA too. */
+    EXPECT_EQ(de__upscaler_select(DE_UPSCALE_METALFX, DE_GPU_METAL, 0), DE_UPSCALE_TAA);
+}
+TEST_F(taa, rendered_metalfx_resets_on_cut_and_resolution_change, taa_scene) {
+    open_scene(f, .67f);
+    if (!de_gpu_temporal_scaler_supported(f->device))
+        SKIP("MetalFX is not supported on this device");
+    mfx_scene(f, true);
+    mfx_settings(f, DE_UPSCALE_METALFX, .67f);
+    mfx_frames(f, 12);
+    de__upscaler_view_info a, b;
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &a));
+    ASSERT_EQ(a.kind, DE_UPSCALE_METALFX);
+    mfx_frames(f, 8); /* steady: no reset */
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
+    EXPECT_EQ(b.resets, a.resets);
+    /* A resolution change from the dynamic-resolution controller: one reset, same backend. */
+    mfx_settings(f, DE_UPSCALE_METALFX, .5f);
+    mfx_frames(f, 8);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
+    EXPECT_EQ(b.kind, DE_UPSCALE_METALFX);
+    EXPECT_GT(b.size.input_width, 0u);
+    EXPECT_TRUE(b.size.input_width < a.size.input_width);
+    EXPECT_EQ(b.size.output_width, a.size.output_width);
+    EXPECT_EQ(b.resets, a.resets + 1u);
+    /* Back to the first size reuses the cached scaler; it still resets once. */
+    mfx_settings(f, DE_UPSCALE_METALFX, .67f);
+    mfx_frames(f, 8);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
+    EXPECT_EQ(b.resets, a.resets + 2u);
+    /* A camera cut resets. */
+    DeTransform *t = de_entity_get(f->world, f->cameras[0], f->transform);
+    t->position.x += 1.5;
+    mfx_frames(f, 3);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
+    EXPECT_EQ(b.resets, a.resets + 3u);
+    mfx_frames(f, 12);
+    ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
+    EXPECT_EQ(b.resets, a.resets + 3u);
+}
+/* No goldens: both upscalers are compared with the 16x supersampled reference of the same scene,
+ * computed in the test (FLIP mean) on a rotated quad's edges. MetalFX at 0.67 must stay close to
+ * native quality; TAA's number is printed for comparison (this scene is TAA's best case). */
+TEST_F(taa, rendered_metalfx_quality_against_taa_at_two_thirds_scale, taa_scene) {
+    open_scene(f, .67f);
+    if (!de_gpu_temporal_scaler_supported(f->device))
+        SKIP("MetalFX is not supported on this device");
+    mfx_scene(f, false);
+    f64 error[2];
+    for (u32 i = 0; i < 2; ++i) {
+        mfx_settings(f, i ? DE_UPSCALE_METALFX : DE_UPSCALE_TAA, .67f);
+        mfx_frames(f, 96);
+        scene_frame(f, true);
+        error[i] = scene_flip(f);
+    }
+    printf("scale 0.67 FLIP mean vs 16xSSAA: TAA %.6g, MetalFX %.6g\n", error[0], error[1]);
+    EXPECT_TRUE(error[1] <= MFX_FLIP_LIMIT);
+    EXPECT_TRUE(error[1] > 0 && error[0] > 0);
+}
 #endif
 
 #else
@@ -1414,6 +1532,10 @@ TAA_METAL_TEST_REQUIRES_MACOS(rendered_custom_hdr_without_geometry_and_gap_reset
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_native_init_failure_falls_back_once)
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_failed_resize_does_not_publish_history)
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_frame_arena_failure_refuses_unfiltered_frame)
+TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_is_explicit_only)
+TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_refusal_falls_back_to_taa)
+TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_resets_on_cut_and_resolution_change)
+TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_quality_against_taa_at_two_thirds_scale)
 #endif
 #undef TAA_METAL_TEST_REQUIRES_MACOS
 #endif

@@ -19,6 +19,7 @@ typedef struct de__upscale_inputs {
     f32 pre_exposure, previous_pre_exposure;
     f32 delta_seconds, sharpen;
     bool reset, linear_depth;
+    de_gpu_format depth_format; /**< DE_FMT_D32_FLOAT (zero) or DE_FMT_R32_FLOAT (blank views) */
 } de__upscale_inputs;
 typedef struct de__upscale_outputs {
     de_gpu_texture color, history_color, history_depth;
@@ -41,6 +42,9 @@ de_upscaler de__upscaler_select(de_upscaler request, de_gpu_backend backend, u32
 /** Negative texture bias while upscaling only; extra bias is finite, clamped to 0..4. */
 f32 de__upscaler_mip_bias(de__upscale_size size, f32 extra_bias);
 const de__upscaler_backend *de__taa_backend(void);
+/** DENG-1281: MetalFX. Registered when the RHI reports a native scaler, and eligible only for an
+ * explicit `r.upscaler metalfx`, never for AUTO. A later de__upscalers_register replaces it. */
+const de__upscaler_backend *de__metalfx_backend(void);
 
 struct de__view_frame;
 typedef struct de__upscalers de__upscalers;
@@ -57,4 +61,12 @@ void de__upscalers_forget(de_renderer *renderer, de_view view);
 void de__upscalers_prepare(struct de__view_frame *frame);
 /** Publish ping-pong state only after the graph successfully submits. */
 void de__upscalers_complete(de_renderer *renderer, de_view view, u64 frame, bool submitted);
+/** Test and diagnostics view of one view's upscaler (DENG-1281). false: the view has none yet. */
+typedef struct de__upscaler_view_info {
+    de_upscaler kind; /**< the backend in use (after fallback) */
+    u32 resets;       /**< history resets so far (camera cuts, size changes, settings) */
+    bool initialized;
+    de__upscale_size size;
+} de__upscaler_view_info;
+bool de__upscalers_view_info(de_renderer *renderer, de_view view, de__upscaler_view_info *out);
 #endif

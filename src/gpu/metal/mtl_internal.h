@@ -396,6 +396,14 @@ void de__mtl_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de__gpu_buffer *dst, u64 
  * or when the command buffer cannot make one. */
 void *de__mtl_cmd_encoder(de_gpu_cmd *c, de__mtl_encoder_kind kind);
 
+/* DENG-1281 (mtl_metalfx.m): MetalFX temporal scaler. */
+bool de__mtl_temporal_scaler_supported(de_gpu_device *d);
+de_result de__mtl_temporal_scaler_create(de_gpu_device *d, const de_gpu_temporal_scaler_desc *desc,
+                                         de_gpu_temporal_scaler **out);
+void de__mtl_temporal_scaler_destroy(de_gpu_device *d, de_gpu_temporal_scaler *s);
+void de__mtl_cmd_temporal_scale(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
+                                const de_gpu_temporal_scale_args *args);
+
 /** A copy between a buffer and mip `mip`, layer `layer` of a texture, in Metal's terms. */
 typedef struct de__mtl_copy_region {
     u32 width, height, depth; /* texels of the mip (all slices of a 3D mip) */
