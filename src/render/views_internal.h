@@ -232,6 +232,13 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
                            u64 frame_index);
 /** The size of the swapchain or offscreen target the output graph renders into (views.c reads
  * it for the viewports). Render thread. */
+/** DENG-1291: true when this frame may be skipped: the renderer renders on demand, nothing woke it
+ * since the last frame it rendered (no view setter, no mark_dirty, the same target size and the
+ * same settings in r->frame) and `scene_pending` is false (the GPU scene has no changes to send).
+ * When it returns false the state it compares is taken as the frame about to render. */
+bool de__views_skip_frame(de_renderer *r, u32 width, u32 height, bool scene_pending);
+/** The frame that de__views_skip_frame let through failed: the next one renders. */
+void de__views_frame_failed(de_renderer *r);
 void de__views_set_output_size(de_renderer *r, u32 width, u32 height, de_gpu_format format);
 
 /* ---------- Composite (passes/composite.c) ---------- */

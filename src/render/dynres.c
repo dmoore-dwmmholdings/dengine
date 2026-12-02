@@ -30,6 +30,44 @@ static void limits(f32 min_scale, f32 max_scale, u32 *lo, u32 *hi) {
         *lo = *hi;
 }
 
+static void rescale(de__dynres *d, u32 from, u32 to);
+
+void de__dynres_seed(de__dynres *d, f32 scale, f32 min_scale, f32 max_scale) {
+    if (!(scale > 0.0f) || !isfinite(scale))
+        return;
+    u32 lo, hi;
+    limits(min_scale, max_scale, &lo, &hi);
+    u32 to = (u32)floorf(scale * (f32)DE__DYNRES_STEPS + 0.5f);
+    if (to > hi)
+        to = hi;
+    if (to < lo)
+        to = lo;
+    if (!d->active) {
+        d->active = true;
+        d->steps = to;
+        return;
+    }
+    if (to == d->steps)
+        return;
+    const u32 from = d->steps;
+    d->steps = to;
+    if (d->ring_n > 0 && from > 0)
+        rescale(d, from, to);
+    d->calm = 0;
+    d->wait = DE__DYNRES_SETTLE;
+}
+
+void de__dynres_hold(de__dynres *d, bool on, f32 min_scale, f32 max_scale) {
+    d->hold = on;
+    if (on && !d->active) {
+        u32 lo, hi;
+        limits(min_scale, max_scale, &lo, &hi);
+        d->active = true;
+        d->steps = hi;
+    }
+    d->calm = 0;
+}
+
 f32 de__dynres_scale(de__dynres *d, f32 min_scale, f32 max_scale) {
     u32 lo, hi;
     limits(min_scale, max_scale, &lo, &hi);
@@ -100,6 +138,10 @@ void de__dynres_update(de__dynres *d, f32 target_ms, f32 min_scale, f32 max_scal
     if (d->ring_n < DE__DYNRES_WINDOW)
         ++d->ring_n;
 
+    if (d->hold) { /* DENG-1292: frozen; the filters above keep following the timings */
+        d->calm = 0;
+        return;
+    }
     if (d->wait > 0) {
         --d->wait;
         return;

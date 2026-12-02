@@ -1449,6 +1449,63 @@ TEST_F(gpu_scene, incremental_bytes_scatter, gsx) {
     incremental(f, true);
 }
 
+/* ---------- unchanged_uploads_nothing (DENG-1293): slots marked dirty with the same data,
+ * a gap in the frame numbers and a new origin upload only the entries that differ ---------- */
+
+static void unchanged(gsx *f, bool scatter) {
+    gsx_open(f, &(open_opts){.backend = DE_GPU_NULL,
+                             .instances = 512,
+                             .lights = 16,
+                             .scatter = scatter,
+                             .seed = 11});
+    populate(f, 400, 8);
+    ASSERT_TRUE(gsx_frame(f));
+    static_frame(f);
+    const de__gpu_scene_stats *st = de__gpu_scene_stats_get(f->gs);
+    ASSERT_EQ(st->frame_bytes, 0u);
+
+    /* Every instance and light marked dirty, nothing changed: nothing uploads. */
+    frw_begin(&f->w);
+    for (u32 s = 0; s < f->w.f.instances.count; ++s)
+        idirty(&f->w, s);
+    for (u32 s = 0; s < f->w.f.lights.count; ++s)
+        ldirty(&f->w, s);
+    frw_end(&f->w);
+    ASSERT_TRUE(gsx_frame(f));
+    EXPECT_EQ(st->frame_bytes, 0u);
+    EXPECT_EQ(st->frame_entries[DE__GS_INSTANCES], 0u);
+    EXPECT_EQ(st->frame_entries[DE__GS_LIGHTS], 0u);
+    EXPECT_GE(st->frame_unchanged, f->w.f.instances.count);
+
+    /* A gap in the render-world frames re-checks every slot: still nothing. */
+    frw_begin(&f->w);
+    f->w.f.frame += 3u;
+    frw_end(&f->w);
+    ASSERT_TRUE(gsx_frame(f));
+    EXPECT_EQ(st->frame_bytes, 0u);
+
+    /* All dirty, and one of them really moved: just that entry uploads. */
+    frw_begin(&f->w);
+    frw_move_inst(&f->w, 123u);
+    for (u32 s = 0; s < f->w.f.instances.count; ++s)
+        idirty(&f->w, s);
+    frw_end(&f->w);
+    ASSERT_TRUE(gsx_frame(f));
+    EXPECT_EQ(st->frame_entries[DE__GS_INSTANCES], 1u);
+    EXPECT_EQ(st->frame_bytes, sizeof(de__gs_instance) + (scatter ? 4u : 0u));
+    static_frame(f);
+    EXPECT_EQ(st->frame_bytes, 0u);
+    EXPECT_EQ(f->checked, f->frames); /* the GPU tables match the world every frame */
+}
+
+TEST_F(gpu_scene, unchanged_uploads_nothing, gsx) {
+    unchanged(f, false);
+}
+
+TEST_F(gpu_scene, unchanged_uploads_nothing_scatter, gsx) {
+    unchanged(f, true);
+}
+
 /* ---------- random_ops_readback: 1000 frames of random changes, every table checked ---------- */
 
 static void random_ops_ex(gsx *f, de_gpu_backend b, bool scatter, bool builtin, u32 frames) {

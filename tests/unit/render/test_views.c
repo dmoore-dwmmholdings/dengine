@@ -1617,3 +1617,152 @@ TEST_F(views, dynres_target_keeps_gpu_timers_on_metal, vfx) {
     EXPECT_TRUE(de_cvar_bool(timers));
     set_cvar("r.rg_gpu_timers", "1");
 }
+
+/* ---- DENG-1291: render on demand ------------------------------------------------------------ */
+
+TEST_F(views, render_on_demand_skips_unchanged_frames, vfx) {
+    start(f, DE_GPU_NULL);
+    const de_view main = de_renderer_main_view(f->r);
+    ASSERT_TRUE(de_entity_alive(f->w, camera(f, main, 0)));
+    /* Off by default: every frame renders and none is skipped. */
+    EXPECT_FALSE(de_renderer_render_on_demand(f->r));
+    for (u32 i = 0; i < 4; ++i) {
+        ASSERT_EQ(frame(f), DE_OK);
+        EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    }
+    const u32 base = info(f, main).executed;
+    EXPECT_EQ(base, 4u);
+    EXPECT_EQ(de_renderer_stats(f->r)->frames_skipped, 0u);
+
+    /* On: the frame that turns it on renders; then nothing woke it, so the frames skip. */
+    de_renderer_set_render_on_demand(f->r, true);
+    EXPECT_TRUE(de_renderer_render_on_demand(f->r));
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    for (u32 i = 0; i < 5; ++i) {
+        ASSERT_EQ(frame(f), DE_OK);
+        EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+        EXPECT_FLOAT_EQ(de_renderer_stats(f->r)->gpu_ms, 0.0f, 0.0);
+        EXPECT_EQ(de_renderer_stats(f->r)->pass_count, 0u);
+        EXPECT_EQ(de_renderer_stats(f->r)->gpu_scene_upload_bytes, 0u);
+    }
+    EXPECT_EQ(info(f, main).executed, base + 1u);
+    EXPECT_EQ(de_renderer_stats(f->r)->frames_skipped, 5u);
+
+    /* The client wakes it: that frame renders, the next one skips again. */
+    de_renderer_mark_dirty(f->r);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    EXPECT_EQ(info(f, main).executed, base + 2u);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+    de_view_mark_dirty(f->r, main);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, main).executed, base + 3u);
+    /* A stale handle wakes nothing. */
+    de_view_mark_dirty(f->r, (de_view){0});
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+
+    /* A view setter wakes it; so does a change of the settings. */
+    de_view_set_max_fps(f->r, main, 0);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+    de_render_settings s = de_renderer_get_settings(f->r);
+    s.render_scale = s.render_scale == 1.0f ? 0.75f : 1.0f;
+    de_renderer_set_settings(f->r, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+
+    /* A paused view: one frame composites the change, then the frames skip; resuming wakes it. */
+    const de_view inset = view(f, "inset", 0, 0, 0.5f, 0.5f, 1, (de_gpu_texture){0});
+    ASSERT_TRUE(DE_HANDLE_VALID(inset));
+    ASSERT_TRUE(de_entity_alive(f->w, camera(f, inset, 1)));
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    const u32 inset_runs = info(f, inset).executed;
+    de_view_set_paused(f->r, inset, true);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    for (u32 i = 0; i < 3; ++i) {
+        ASSERT_EQ(frame(f), DE_OK);
+        EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+    }
+    EXPECT_EQ(info(f, inset).executed, inset_runs);
+    de_view_set_paused(f->r, inset, false);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    EXPECT_EQ(info(f, inset).executed, inset_runs + 1u);
+
+    /* Off again: every frame renders. */
+    de_renderer_set_render_on_demand(f->r, false);
+    for (u32 i = 0; i < 3; ++i) {
+        ASSERT_EQ(frame(f), DE_OK);
+        EXPECT_FALSE(de_renderer_stats(f->r)->frame_skipped);
+    }
+    stop(f);
+}
+
+/* ---- DENG-1292: dynamic resolution, seed and hold ------------------------------------------- */
+
+TEST_F(views, dynres_seed_and_hold_without_a_target, vfx) {
+    start(f, DE_GPU_NULL);
+    const de_view mv = de_renderer_main_view(f->r);
+    ASSERT_TRUE(de_entity_alive(f->w, camera(f, (de_view){0}, 0.0)));
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    s.render_scale = 1.0f;
+    s.dynamic_res_target_ms = 0.0f;
+    s.dynamic_res_min_scale = 0.5f;
+    de_view_set_settings(f->r, mv, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    const u32 full_w = info(f, mv).width;
+    ASSERT_TRUE(full_w > 3u);
+    /* Default: unchanged. A seed alone waits for a controller (no target, no hold). */
+    de_view_dynres_seed(f->r, mv, 0.5f);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, mv).width, full_w);
+    /* A hold with a target of 0 renders at the held scale (the pending seed: 0.5). */
+    de_view_dynres_hold(f->r, mv, 0.0f);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, mv).width, full_w / 2u);
+    /* Hold at a given scale. */
+    de_view_dynres_hold(f->r, mv, 0.75f);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, mv).width, (full_w * 3u + 2u) / 4u);
+    /* Release with a target of 0: back to render_scale. */
+    de_view_dynres_release(f->r, mv);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, mv).width, full_w);
+    /* A stale handle is ignored. */
+    de_view_dynres_seed(f->r, (de_view){0}, 0.5f);
+    de_view_dynres_hold(f->r, (de_view){0}, 0.5f);
+    de_view_dynres_release(f->r, (de_view){0});
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_EQ(info(f, mv).width, full_w);
+    stop(f);
+}
+
+TEST_F(views, dynres_seed_starts_a_target_controller, vfx) {
+    start(f, DE_GPU_NULL);
+    const de_view mv = de_renderer_main_view(f->r);
+    ASSERT_TRUE(de_entity_alive(f->w, camera(f, (de_view){0}, 0.0)));
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    s.render_scale = 1.0f;
+    s.dynamic_res_target_ms = 16.6f;
+    s.dynamic_res_min_scale = 0.5f;
+    de_view_dynres_seed(f->r, mv, 0.5f); /* before the controller starts */
+    de_view_set_settings(f->r, mv, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    const u32 w = info(f, mv).width; /* the controller started at the seed, not at 1 */
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(info(f, mv).width <= w);
+    s.dynamic_res_target_ms = 0.0f;
+    de_view_set_settings(f->r, mv, &s);
+    ASSERT_EQ(frame(f), DE_OK);
+    EXPECT_TRUE(info(f, mv).width > w); /* off: render_scale 1 again */
+    stop(f);
+}

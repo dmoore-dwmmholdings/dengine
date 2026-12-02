@@ -621,6 +621,39 @@ de_result de_renderer_render_frame(de_renderer *r) {
     if (de__render_world_current(r) == NULL)
         de__renderer_kick_prepare(r);
 
+    /* DENG-1291: render on demand: nothing woke the renderer, so the last image stays. The GPU
+     * scene's update ran in step 3 (its dirty marks stay for the frame that renders). */
+    {
+        u32 tw = 0, th = 0;
+        if (DE_HANDLE_VALID(r->swapchain)) {
+            de_mutex_lock(&r->lock);
+            tw = r->window_w;
+            th = r->window_h;
+            de_mutex_unlock(&r->lock);
+        } else {
+            const de__gpu_texture *ot = de__gpu_get_texture(r->dev, r->offscreen);
+            tw = ot != NULL ? ot->width : 0;
+            th = ot != NULL ? ot->height : 0;
+        }
+        const bool sized = !DE_HANDLE_VALID(r->swapchain) ||
+                           (tw == r->swapchain_w && th == r->swapchain_h);
+        if (n > 0 && sized && de_renderer_render_on_demand(r) &&
+            de__views_skip_frame(r, tw, th, de__gpu_scene_pending(r->gpu_scene))) {
+            r->stats.frame_skipped = true;
+            r->stats.frames_skipped++;
+            r->stats.gpu_ms = 0.0f;
+            r->stats.gpu_gap_ms = r->stats.gpu_idle_ms = r->stats.gpu_frame_ms = 0.0f;
+            r->stats.cpu_record_ms = 0.0f;
+            r->stats.dynamic_res_scale = 0.0f;
+            r->stats.gpu_scene_upload_bytes = 0;
+            r->stats.pass_count = 0;
+            r->stats.pass_names = NULL;
+            r->stats.pass_gpu_ms = NULL;
+            return DE_OK;
+        }
+        r->stats.frame_skipped = false;
+    }
+
     /* 4. The target: the swapchain (resized to the window first) or the offscreen texture. */
     de_gpu_texture target = r->offscreen;
     u32 final_access = DE__RENDER_OFFSCREEN_FINAL_ACCESS;
@@ -660,6 +693,8 @@ de_result de_renderer_render_frame(de_renderer *r) {
 
     /* 5 + 6. The views, then the output graph; the frame fence is signalled with N + 1. */
     const de_result vr = de__views_render(r, arena, target, final_access, n);
+    if (vr != DE_OK)
+        de__views_frame_failed(r); /* DENG-1291 */
     de__gpu_scene_views_end(r->gpu_scene, r->frame_fence, n + 1u); /* DENG-177 */
     de__gpu_scene_fill_stats(r->gpu_scene, &r->stats);
     de__material_fill_stats(r, &r->stats); /* DENG-302 */

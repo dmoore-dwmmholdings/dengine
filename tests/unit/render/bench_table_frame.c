@@ -1520,6 +1520,58 @@ TEST_F(table_frame, perf_dynres_metal, tfx) {
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
 
+/* DENG-1291 / DENG-1293: idle cost of the table scene. BENCH_IDLE=1 renders the scene still for
+ * BENCH_IDLE_FRAMES frames (120) and prints the GPU ms per second and the scene upload bytes per
+ * frame, first with the view running ("IDLE running"), then, when the renderer has render on
+ * demand, with it on and the view paused ("IDLE paused"). Each line: gpu_ms_per_s= and
+ * upload_bytes_per_frame= over the frames after the warm-up. */
+static void tf_idle_run(tfx *f, const char *what, u32 frames) {
+    f64 gpu = 0.0, up = 0.0;
+    const u64 t0 = de_time_now_ns();
+    for (u32 i = 0; i < frames; ++i) {
+        tf_frame(f);
+        const de_render_stats *st = de_renderer_stats(f->r);
+        gpu += st->gpu_ms;
+        up += (f64)st->gpu_scene_upload_bytes;
+    }
+    const f64 secs = (f64)(de_time_now_ns() - t0) * 1e-9;
+    printf("IDLE %s: frames=%u wall_s=%.2f gpu_ms_per_s=%.2f upload_bytes_per_frame=%.1f\n", what,
+           frames, secs, gpu / secs, up / frames);
+}
+
+TEST_F(table_frame, perf_idle_metal, tfx) {
+    if (tfb_u32("BENCH_IDLE", 0u) == 0u)
+        SKIP("BENCH_IDLE=1 not set");
+    g_tfb.width = tfb_u32("BENCH_W", TF_WIDTH);
+    g_tfb.height = tfb_u32("BENCH_H", TF_HEIGHT);
+    g_tfb.cards = tfb_u32("BENCH_CARDS", TF_CARDS);
+    g_tfb.msaa = 0u;
+    g_tfb.fif = 2u;
+    g_tfb.extra_lights = 0u;
+    g_tfb.pipelined = false;
+    g_tfb.scale = 1.0f;
+    tf_open(f, DE_GPU_METAL);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    const u32 frames = tfb_u32("BENCH_IDLE_FRAMES", 120u);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    tf_idle_run(f, "running", frames);
+    /* Render on demand, view paused: one frame composites the pause, then nothing is drawn. */
+    de_renderer_set_render_on_demand(f->r, true);
+    de_view_set_paused(f->r, de_renderer_main_view(f->r), true);
+    tf_frame(f);
+    tf_frame(f);
+    tf_idle_run(f, "paused", frames);
+    printf("IDLE frames_skipped=%llu\n", (unsigned long long)de_renderer_stats(f->r)->frames_skipped);
+    /* Resume: the frame renders again. */
+    de_view_set_paused(f->r, de_renderer_main_view(f->r), false);
+    tf_frame(f);
+    ASSERT_TRUE(!de_renderer_stats(f->r)->frame_skipped);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+}
+
 #define TFB_PASSES_MAX 256u
 TEST_F(table_frame, perf_baseline_metal, tfx) {
     if (!tfb_on())

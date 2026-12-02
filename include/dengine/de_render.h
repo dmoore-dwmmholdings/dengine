@@ -398,6 +398,43 @@ DE_API void de_view_set_max_fps(de_renderer *r, de_view v, u32 fps);
 /** Pauses only this view's rendering, retaining its last output and GPU resources. Resuming
  * makes the next frame eligible immediately. Main thread; stale handles are ignored. */
 DE_API void de_view_set_paused(de_renderer *r, de_view v, bool paused);
+/**
+ * DENG-1291: render on demand. Off by default (every frame renders, as before). While on, a frame
+ * that nothing woke skips the GPU scene upload, every view graph, the composite and the present:
+ * the last presented image stays, and the frame costs no GPU time. de_render_stats.frame_skipped
+ * says so, and frames_skipped counts them. The renderer wakes by itself on a resize of the target,
+ * a change of the renderer settings or cvars, a change the GPU scene has to send (instances,
+ * lights, meshes, materials), and any view setter (create, destroy, viewport, settings, pause and
+ * resume, mask, dynamic resolution, ...). Everything else the client must mark: a camera move,
+ * input, UI that changed, a hook that draws something new, an asset that finished loading, an
+ * animation: call de_renderer_mark_dirty (or de_view_mark_dirty) in the frame it happens; that
+ * frame renders. Pausing a view with de_view_set_paused still stops that view's graph; with
+ * render on demand on, the frame after the pause (and the one after the resume) composites, and
+ * the frames in between skip. Turning it on or off renders the next frame. Main thread.
+ */
+DE_API void de_renderer_set_render_on_demand(de_renderer *r, bool on);
+DE_API bool de_renderer_render_on_demand(const de_renderer *r);
+/** Wakes the renderer: the next frame renders (render on demand only; harmless otherwise). */
+DE_API void de_renderer_mark_dirty(de_renderer *r);
+/** As de_renderer_mark_dirty, for a live view handle; a stale handle is ignored. */
+DE_API void de_view_mark_dirty(de_renderer *r, de_view v);
+/**
+ * DENG-1292: the view's dynamic-resolution controller (de_render_settings.dynamic_res_target_ms).
+ * `de_view_dynres_seed` sets the scale it renders at, in (0, 1+], clamped to
+ * [dynamic_res_min_scale, render_scale] and rounded to a step of 1/32. A controller that has not
+ * started starts there instead of at render_scale; a running one moves there at once and keeps
+ * its filters (rescaled). The seed waits for the controller when none runs (a target of 0).
+ * `de_view_dynres_hold` freezes the scale until `de_view_dynres_release`: with a `scale` above 0
+ * the view holds that scale (as a seed), with 0 it holds the scale it has now. A hold also works
+ * with a target of 0 (the view then renders at the held scale, and the GPU timers are not forced
+ * on); releasing it with a target of 0 returns to render_scale. A target of 0 resets the
+ * controller's filters as before, but not the seed or the hold. Defaults: no seed, no hold, and
+ * the behaviour is unchanged. Pixel-art views ignore all three. Main thread; stale handles are
+ * ignored.
+ */
+DE_API void de_view_dynres_seed(de_renderer *r, de_view v, f32 scale);
+DE_API void de_view_dynres_hold(de_renderer *r, de_view v, f32 scale);
+DE_API void de_view_dynres_release(de_renderer *r, de_view v);
 /* ---------- Picking (SPEC §20.1; DENG-239) ----------
  * What is under a pixel of a view, read from the view's visibility buffer: the entity (its
  * de_entity bits, as the render world has them) and the triangle. Only visibility-buffer geometry
@@ -1905,6 +1942,9 @@ typedef struct de_render_stats {
     /** (DENG-1280) The lowest render scale among the views the dynamic-resolution controller drives
      * this frame (de_render_settings.dynamic_res_target_ms > 0); 0 when none. */
     f32 dynamic_res_scale;
+    /* DENG-1291: render on demand */
+    bool frame_skipped;   /**< the last frame was skipped (nothing woke the renderer) */
+    u64 frames_skipped;   /**< frames skipped since the renderer was created */
 } de_render_stats;
 DE_API const de_render_stats *de_renderer_stats(const de_renderer *r);
 

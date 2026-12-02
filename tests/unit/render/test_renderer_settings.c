@@ -1643,6 +1643,73 @@ TEST(renderer, dynres_hysteresis) {
     EXPECT_TRUE(sc > low);
 }
 
+/* DENG-1292: seed, hold and release. */
+TEST(renderer, dynres_seed_starts_at_the_scale) {
+    de__dynres d = {0};
+    /* Before the controller starts: it starts at the seed (a step: 0.75 = 24/32). */
+    de__dynres_seed(&d, 0.75f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 0.75f, 0.0);
+    /* Clamped to the limits and rounded to a step; bad values are ignored. */
+    de__dynres_reset(&d);
+    de__dynres_seed(&d, 0.1f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 0.5f, 0.0);
+    de__dynres_reset(&d);
+    de__dynres_seed(&d, 4.0f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 1.0f, 0.0);
+    de__dynres_reset(&d);
+    de__dynres_seed(&d, 0.0f, 0.5f, 1.0f);
+    de__dynres_seed(&d, -1.0f, 0.5f, 1.0f);
+    de__dynres_seed(&d, NAN, 0.5f, 1.0f);
+    EXPECT_FALSE(d.active);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 1.0f, 0.0); /* the default start */
+    /* A seeded controller then adapts: a fast GPU walks it up from the seed, one step at a time. */
+    de__dynres_reset(&d);
+    de__dynres_seed(&d, 0.5f, 0.5f, 1.0f);
+    f32 sc = de__dynres_scale(&d, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(sc, 0.5f, 0.0);
+    sc = dr_run(&d, 16.6f, 0.5f, 1.0f, 0.5f, 1.0f, 200, NULL);
+    EXPECT_FLOAT_EQ(sc, 1.0f, 0.0);
+    /* A running controller moves to the seed at once, keeps its filters and settles. */
+    de__dynres_reset(&d);
+    (void)dr_run(&d, 16.6f, 0.5f, 1.0f, 4.0f, 24.0f, 60, NULL);
+    const f32 ema = d.ema_ms;
+    const u32 n = d.ring_n;
+    de__dynres_seed(&d, 0.9f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 29.0f / 32.0f, 0.0);
+    EXPECT_EQ(d.ring_n, n);
+    EXPECT_TRUE(d.ema_ms > 0.0f && ema > 0.0f);
+    EXPECT_EQ(d.wait, (u32)DE__DYNRES_SETTLE);
+}
+
+TEST(renderer, dynres_hold_and_release) {
+    de__dynres d = {0};
+    /* Hold the scale the controller has reached, under a load that would move it. */
+    f32 sc = dr_run(&d, 16.6f, 0.5f, 1.0f, 4.0f, 24.0f, 120, NULL);
+    EXPECT_TRUE(sc < 1.0f);
+    de__dynres_hold(&d, true, 0.5f, 1.0f);
+    EXPECT_TRUE(d.hold);
+    const f32 held = sc;
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.5f, 1.0f, 40.0f, 200.0f, 100, NULL), held, 0.0); /* slow */
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.5f, 1.0f, 0.5f, 1.0f, 100, NULL), held, 0.0);    /* fast */
+    /* The filters kept following the timings: no reset (the scale and the samples are still there). */
+    EXPECT_TRUE(d.active);
+    EXPECT_EQ(d.ring_n, (u32)DE__DYNRES_WINDOW);
+    /* Release: the controller adapts again from where it was held (a fast GPU: it rises). */
+    de__dynres_hold(&d, false, 0.5f, 1.0f);
+    EXPECT_FALSE(d.hold);
+    EXPECT_TRUE(dr_run(&d, 16.6f, 0.5f, 1.0f, 0.5f, 1.0f, 200, NULL) > held);
+    /* Hold at a given scale: seed, then hold. Holding before the start starts at the maximum. */
+    de__dynres_reset(&d);
+    de__dynres_hold(&d, true, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(de__dynres_scale(&d, 0.5f, 1.0f), 1.0f, 0.0);
+    de__dynres_seed(&d, 0.625f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(dr_run(&d, 16.6f, 0.5f, 1.0f, 40.0f, 200.0f, 100, NULL), 0.625f, 0.0);
+    EXPECT_TRUE(d.hold); /* a seed does not release it */
+    /* A reset (the old behaviour of a target of 0) forgets the hold in the controller. */
+    de__dynres_reset(&d);
+    EXPECT_FALSE(d.hold);
+}
+
 TEST(renderer, dynres_clamps) {
     /* Never below the minimum, however slow the GPU. */
     de__dynres d = {0};
