@@ -1707,6 +1707,26 @@ TEST_F(views, render_on_demand_skips_unchanged_frames, vfx) {
     stop(f);
 }
 
+/* DENG-1297: a read-only query never wakes a renderer that renders on demand. */
+TEST_F(views, layout_info_query_does_not_dirty, vfx) {
+    start(f, DE_GPU_NULL);
+    de_renderer_set_render_on_demand(f->r, true);
+    const de_view inset = view(f, "inset", 0, 0, 0.5f, 0.5f, 1, (de_gpu_texture){0});
+    ASSERT_TRUE(DE_HANDLE_VALID(inset));
+    ASSERT_TRUE(de_entity_alive(f->w, camera(f, inset, 1)));
+    ASSERT_EQ(frame(f), DE_OK);
+    de_view_set_paused(f->r, inset, true);
+    ASSERT_EQ(frame(f), DE_OK);
+    for (u32 i = 0; i < 4; ++i) {
+        de_view_frame_info li;
+        (void)de_view_layout_info(f->r, inset, &li);
+        (void)de_view_layout_info(f->r, (de_view){0}, &li);
+        ASSERT_EQ(frame(f), DE_OK);
+        EXPECT_TRUE(de_renderer_stats(f->r)->frame_skipped);
+    }
+    stop(f);
+}
+
 /* ---- DENG-1292: dynamic resolution, seed and hold ------------------------------------------- */
 
 TEST_F(views, dynres_seed_and_hold_without_a_target, vfx) {
