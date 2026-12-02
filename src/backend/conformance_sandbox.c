@@ -16,6 +16,10 @@
  * the host.
  *
  * Windows has no hook worker (DENG-1157): every check is skipped, with that reason. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* clock_gettime, nanosleep under -std=c11 */
+#endif
+
 #include "backend_internal.h"
 
 #include <stdarg.h>

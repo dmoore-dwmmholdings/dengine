@@ -347,6 +347,14 @@
       ]
     },
     {
+      "name": "linux-sysroot-shipping",
+      "displayName": "Linux x64 cross (clang + lld + sysroot) Shipping",
+      "inherits": [
+        "os-linux-sysroot",
+        "cfg-shipping"
+      ]
+    },
+    {
       "name": "os-linux-sysroot-arm64",
       "hidden": true,
       "inherits": [
@@ -374,6 +382,14 @@
       ]
     },
     {
+      "name": "linux-sysroot-arm64-shipping",
+      "displayName": "Linux arm64 cross (clang + lld + sysroot) Shipping",
+      "inherits": [
+        "os-linux-sysroot-arm64",
+        "cfg-shipping"
+      ]
+    },
+    {
       "name": "windows-xwin-debug",
       "displayName": "Windows x64 cross (clang-cl + xwin) Debug",
       "inherits": [
@@ -387,6 +403,14 @@
       "inherits": [
         "os-windows-xwin",
         "cfg-dev"
+      ]
+    },
+    {
+      "name": "windows-xwin-shipping",
+      "displayName": "Windows x64 cross (clang-cl + xwin) Shipping",
+      "inherits": [
+        "os-windows-xwin",
+        "cfg-shipping"
       ]
     },
     {
@@ -744,6 +768,13 @@
       "configurePreset": "linux-sysroot-dev"
     },
     {
+      "name": "linux-sysroot-shipping",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-shipping"
+    },
+    {
       "name": "linux-sysroot-arm64-debug",
       "inherits": [
         "host-not-linux"
@@ -758,6 +789,13 @@
       "configurePreset": "linux-sysroot-arm64-dev"
     },
     {
+      "name": "linux-sysroot-arm64-shipping",
+      "inherits": [
+        "host-not-linux"
+      ],
+      "configurePreset": "linux-sysroot-arm64-shipping"
+    },
+    {
       "name": "windows-xwin-debug",
       "inherits": [
         "host-not-windows"
@@ -770,6 +808,13 @@
         "host-not-windows"
       ],
       "configurePreset": "windows-xwin-dev"
+    },
+    {
+      "name": "windows-xwin-shipping",
+      "inherits": [
+        "host-not-windows"
+      ],
+      "configurePreset": "windows-xwin-shipping"
     },
     {
       "name": "ios-sim-debug",

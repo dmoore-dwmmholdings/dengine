@@ -99,8 +99,8 @@ that can use it (a `condition` on the host system), so `cmake --list-presets` on
 | Windows clang-cl | `windows-clang-cl-debug`, `windows-clang-cl-dev`, `windows-clang-cl-release`, `windows-clang-cl-shipping` | Windows | none (`clang-cl` from the VS prompt) | primary Windows compiler |
 | Windows MSVC | `windows-msvc-debug`, `windows-msvc-release` | Windows | none (`cl` from the VS prompt) | portability check |
 | Windows headless | `windows-headless-release` | Windows | none (`clang-cl`) | `DE_HEADLESS=ON` (server) |
-| Windows cross | `windows-xwin-debug`, `windows-xwin-dev` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
-| Linux cross | `linux-sysroot-debug`, `linux-sysroot-dev` (x86_64); `linux-sysroot-arm64-debug`, `linux-sysroot-arm64-dev` (aarch64) | macOS, Windows | `linux-sysroot.cmake` | build only: needs `DE_LINUX_SYSROOT` ([Linux from a sysroot](#linux-from-a-sysroot)); the output is a Linux binary |
+| Windows cross | `windows-xwin-debug`, `windows-xwin-dev`, `windows-xwin-shipping` | macOS, Linux | `windows-clang-cl-xwin.cmake` | build only: no test presets, the output is a Windows binary |
+| Linux cross | `linux-sysroot-debug`, `linux-sysroot-dev`, `linux-sysroot-shipping` (x86_64); `linux-sysroot-arm64-debug`, `linux-sysroot-arm64-dev`, `linux-sysroot-arm64-shipping` (aarch64) | macOS, Windows | `linux-sysroot.cmake` | build only: needs `DE_LINUX_SYSROOT` ([Linux from a sysroot](#linux-from-a-sysroot)); the output is a Linux binary |
 | iOS / iPadOS | `ios-sim-debug`, `ios-sim-dev`, `ios-device-debug`, `ios-device-release` | macOS | `ios-simulator-arm64.cmake`, `ios-arm64.cmake` | build only: no tests or tools; see [iOS and iPadOS](#ios-and-ipados) |
 | Host alias | `dev` | macOS | `macos-arm64.cmake` | same settings as `macos-dev`, built in `build/dev/` |
 
@@ -190,6 +190,11 @@ license. The repository never contains them, and the build never downloads them 
    cmake --build --preset windows-xwin-dev
    file build/windows-xwin-dev/<target>.exe     # PE32+ executable ... x86-64
    ```
+
+For a Shipping binary (static link, no dev tooling), use `windows-xwin-shipping` in the same way.
+The Linux cross family has `linux-sysroot-shipping` and `linux-sysroot-arm64-shipping`. A client
+such as DIDE calls `cmake --preset <name>` and `cmake --build --preset <name>` with these names.
+The Linux presets need `DE_LINUX_SYSROOT`.
 
 The test executables are Windows programs, so there is no `ctest` preset for this family. Run
 them on Windows or in CI.

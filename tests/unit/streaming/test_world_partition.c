@@ -1360,11 +1360,11 @@ typedef struct TXNote {
     char label[24];
 } TXNote;
 
+#if DE_HAS_COOKER && defined(DE_STREAMING_HAS_WORLD_COOK)
 static const de_field_info k_xnote_fields[] = {
     DE_FIELD(TXNote, label, DE_FK_STRING, DE_FIELD_DEFAULT),
 };
 
-#if defined(DE_STREAMING_HAS_WORLD_COOK)
 /* Writes wptmp:/xt/<name>/ (manifest and `scene`) and cooks it with --registry `reg` (a native
  * path). The exit code; the output is in g_xref_out. */
 static int typed_cook(const char *name, const char *scene, const char *reg) {
