@@ -6,6 +6,11 @@
 //                            the same tiles and one of them returns at once (DENG-1209)
 //   cs_lighting_standard[_direct]_only  the two for the Standard model's tiles only, without the
 //                            other models' paths (DENG-1218)
+//   cs_lighting_standard[_direct]_b0..b3  (DENG-1283) the Standard model's tiles by feature bucket
+//                            (classify.slang: none, clearcoat, sheen, clearcoat + sheen), with
+//                            only those layers compiled in; bucket 4 (all) is the _only kernels.
+//                            Bucket 0 never loads a material record. pc.model holds the model
+//                            in its low 8 bits and the classification list above them.
 //   cs_lighting_clear_split  8 x 8 threads per group: the diffuse and specular targets to 0 (only
 //                            when the frame has them)
 //   cs_lighting_standard     de_lighting_tiles<StandardModel>: one 64-thread group per tile
@@ -233,11 +238,16 @@ void pixel_tangent(inout SurfaceData s, uint id, uint2 p, DeSceneConstants sc, L
 /// DENG-1218: STANDARD 1 is the kernel of the Standard model's tiles only (pc.model is
 /// DE_GPU_MATERIAL_MODEL_STANDARD): the sprite's height path, which no Standard pixel takes, is
 /// compiled out. Same output.
-public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STANDARD : int>(
-    uint3 group, uint t, LightingParams pc)
+public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STANDARD : int,
+                              let BARE : int>(uint3 group, uint t, LightingParams pc)
 {
+    // DENG-1283: pc.model holds the material model in its low 8 bits and the classification
+    // list of the dispatch above them (the model's list, or one of the Standard model's feature
+    // buckets: cs_classify's DE_VIS_CLASSIFY_BUCKET0 + b).
+    uint model = pc.model & 0xFFu;
+    uint list = pc.model >> 8;
     uint index = de_vis_group_index(group);
-    uint count = de_bytes(pc.args).load(pc.model * 16u + 12u);
+    uint count = de_bytes(pc.args).load(list * 16u + 12u);
     if (index >= count)
         return;
     DeLightingView lv = de_robuffer<DeLightingView>(pc.view)[pc.entry];
@@ -245,10 +255,10 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
     bool no_local = restir || de_bytes(pc.cl.counters).load(DE_LIGHTING_COUNTER_LOCAL) == 0u;
     if (no_local != (LOCAL == 0))
         return; // the other variant lights this tile (uniform over the dispatch)
-    uint packed = de_bytes(pc.lists).load((pc.model * pc.tile_count + index) * 4u);
+    uint packed = de_bytes(pc.lists).load((list * pc.tile_count + index) * 4u);
     uint tx = packed & 0xFFFFu, ty = packed >> 16;
     if (t == 0u)
-        de_rwbytes(pc.tile_counters).atomic_add(pc.model * 4u, 1u);
+        de_rwbytes(pc.tile_counters).atomic_add(model * 4u, 1u);
     DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
     Texture2D<float4> depth = de_tex2d(pc.depth);
     Texture2D<float4> gb0 = de_tex2d(pc.gb0);
@@ -264,6 +274,9 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
     float2 inv_size = float2(1.0 / float(pc.width), 1.0 / float(pc.height));
     bool slots_on = lv.inputs.material_slots != DE_BINDLESS_INVALID &&
                     lv.inputs.material_records != DE_BINDLESS_INVALID;
+    // DENG-1283: BARE 1 is a tile list of Standard pixels none of whose materials has a layer the
+    // lighting reads (M compiles every layer out): there is no material to load, so the slot, its
+    // record and the vis ID are never read. The G-buffer's Standard parameters are all it needs.
     for (uint i = t; i < pc.tile * pc.tile; i += DE_LIGHTING_GROUP)
     {
         uint2 p = uint2(tx * pc.tile + i % pc.tile, ty * pc.tile + i / pc.tile);
@@ -274,7 +287,7 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
         if (lit.a < 0.5)
             continue; // no surface
         DeGbSurface g = gb_decode(gb0.Load(pl), gb1.Load(pl), gb2.Load(pl));
-        if (g.model != pc.model || (g.flags & DE_GB_FLAG_UNLIT) != 0u)
+        if (g.model != model || (g.flags & DE_GB_FLAG_UNLIT) != 0u)
             continue;
         float z = depth.Load(pl).r;
         if (!(z > 0.0))
@@ -294,22 +307,26 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
         // only for the tangent. A sprite with a height texture, and every pixel of a frame
         // without the slots, take pixel_material as before. Same values, same output.
         uint id = DE_VIS_ID_EMPTY;
-        DeGpuMaterial m;
-        bool have;
+        DeGpuMaterial m = (DeGpuMaterial)0;
+        bool have = false;
         uint slot = DE_LIGHTING_SLOT_UNWRITTEN;
-        if (slots_on)
-            slot = de_bytes(lv.inputs.material_slots).load(p.y * pc.ids_pitch + p.x * 4u);
-        if (slot != DE_LIGHTING_SLOT_UNWRITTEN)
+        if (BARE == 0)
         {
-            DeLightingMaterial rec =
-                de_robuffer<DeLightingMaterial>(lv.inputs.material_records)[max(slot, 1u) - 1u];
-            m = de_lighting_material_expand(rec);
-            have = slot != 0u && (m.flags & DE_GPU_MATERIAL_READY) != 0u;
-            if (have && STANDARD == 0 && (rec.words.w & DE_LIGHTING_MATERIAL_SPRITE_HEIGHT) != 0u)
+            if (slots_on)
+                slot = de_bytes(lv.inputs.material_slots).load(p.y * pc.ids_pitch + p.x * 4u);
+            if (slot != DE_LIGHTING_SLOT_UNWRITTEN)
+            {
+                DeLightingMaterial rec =
+                    de_robuffer<DeLightingMaterial>(lv.inputs.material_records)[max(slot, 1u) - 1u];
+                m = de_lighting_material_expand(rec);
+                have = slot != 0u && (m.flags & DE_GPU_MATERIAL_READY) != 0u;
+                if (have && STANDARD == 0 &&
+                    (rec.words.w & DE_LIGHTING_MATERIAL_SPRITE_HEIGHT) != 0u)
+                    have = pixel_material(p, sc, pc, id, m);
+            }
+            else
                 have = pixel_material(p, sc, pc, id, m);
         }
-        else
-            have = pixel_material(p, sc, pc, id, m);
         if (have)
         {
             M.layers_from_material(s, m);
@@ -363,7 +380,7 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
 void cs_lighting_standard(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                           uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 1, 0>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 1, 0, 0>(group, thread.x, pc);
 }
 
 /// DENG-1209: cs_lighting_standard without the local light loop (no local lights, or ReSTIR DI).
@@ -372,7 +389,7 @@ void cs_lighting_standard(uint3 group : SV_GroupID, uint3 thread : SV_GroupThrea
 void cs_lighting_standard_direct(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                  uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 0, 0>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 0, 0, 0>(group, thread.x, pc);
 }
 
 // DENG-1218: the two for the Standard model's tiles (lighting_pass.c deferred_execute).
@@ -381,7 +398,7 @@ void cs_lighting_standard_direct(uint3 group : SV_GroupID, uint3 thread : SV_Gro
 void cs_lighting_standard_only(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 1, 1>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 1, 1, 0>(group, thread.x, pc);
 }
 
 [shader("compute")]
@@ -389,7 +406,74 @@ void cs_lighting_standard_only(uint3 group : SV_GroupID, uint3 thread : SV_Group
 void cs_lighting_standard_direct_only(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                                       uniform LightingParams pc)
 {
-    de_lighting_tiles<StandardModel, 0, 1>(group, thread.x, pc);
+    de_lighting_tiles<StandardModel, 0, 1, 0>(group, thread.x, pc);
+}
+
+// DENG-1283: the Standard model's tiles by feature bucket (classify.slang): the layers of the
+// bucket compiled in only. Bucket 0 (none) loads no material at all. The "all" bucket is
+// cs_lighting_standard[_direct]_only. [full, direct] x [none, clearcoat, sheen, clearcoat+sheen].
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_b0(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                            uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<0>, 1, 1, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_b1(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                            uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>, 1, 1, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_b2(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                            uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_SHEEN>, 1, 1, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_b3(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                            uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN>, 1, 1, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_b0(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                   uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<0>, 0, 1, 1>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_b1(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                   uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>, 0, 1, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_b2(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                   uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_SHEEN>, 0, 1, 0>(group, thread.x, pc);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_lighting_standard_direct_b3(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
+                                   uniform LightingParams pc)
+{
+    de_lighting_tiles<StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN>, 0, 1, 0>(group, thread.x, pc);
 }
 
 [shader("compute")]

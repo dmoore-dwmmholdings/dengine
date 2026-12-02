@@ -16,6 +16,14 @@
 //   cs_classify_args   one 64-thread group: per list, a DeVisDispatchArgs of one group per tile
 //                      (de_vis_dispatch_args), the list's length in `count`
 //
+// DENG-1283: the buffers hold DE_VIS_CLASSIFY_ALL_LISTS lists: after the background list come the
+// Standard model's feature buckets (DE_VIS_CLASSIFY_BUCKET0 + b). cs_classify ORs, per tile, the
+// bucket codes of the materials its Standard pixels use (DeGpuMaterial.features, the CPU-derived
+// superset of the layers the lighting finds in the material record) and appends the tile once to
+// the list of the resulting bucket: 0 none, 1 clearcoat, 2 sheen, 3 clearcoat + sheen, 4 all
+// (any other layer: anisotropy, iridescence, transmission, volume, diffuse transmission,
+// subsurface). A tile holding no Standard pixel is in no bucket list. Any tile size.
+//
 // The vis IDs come from a raw buffer copy of the vis-ID target (classify.c): the target has no
 // sampled or storage view (a uint image in the float-typed bindless tables fails Vulkan
 // validation), and resolve (DENG-238) reads the same buffer.
@@ -27,10 +35,15 @@ import push_constants;
 import "../scene/scene_types";
 import "../visbuffer/vis_types";
 import "../visbuffer/vis_decode";
+import "../materials/material_interface";
 
 /// Lists: one per material model, then the background list (pixels with no ID).
 public static const uint DE_VIS_CLASSIFY_LISTS = 33;
 public static const uint DE_VIS_CLASSIFY_BACKGROUND = 32;
+/// DENG-1283: the Standard model's feature buckets follow the background list.
+public static const uint DE_VIS_CLASSIFY_BUCKETS = 5;
+public static const uint DE_VIS_CLASSIFY_ALL_LISTS = 38;
+public static const uint DE_VIS_CLASSIFY_BUCKET0 = 33;
 /// A tile entry: x in the low 16 bits, y in the high ones.
 public static const uint DE_VIS_CLASSIFY_TILE_BITS = 16;
 /// Threads per group of every kernel.
@@ -61,10 +74,21 @@ struct ClassifyParams
     uint reserved2;
 };
 
-/// The material model of visible-list entry `entry`'s triangles: the model of the instance's
-/// material for the meshlet's submesh, or Standard for the default material (DE_GPU_NONE), a
-/// slot past the table, a material not loaded yet, or a mesh without meshlet records.
-uint entry_model(uint entry, ClassifyParams pc)
+/// DENG-1283: the layer bits entry_info returns above the model (bits 8-10): clearcoat, sheen,
+/// and any other layer.
+#define CL_COAT 0x100u
+#define CL_SHEEN 0x200u
+#define CL_OTHER 0x400u
+#define CL_LAYERS_OTHER                                                                          \
+    (DE_MATERIAL_FEATURE_ANISOTROPY | DE_MATERIAL_FEATURE_IRIDESCENCE |                          \
+     DE_MATERIAL_FEATURE_TRANSMISSION | DE_MATERIAL_FEATURE_VOLUME |                             \
+     DE_MATERIAL_FEATURE_DIFFUSE_TRANSMISSION | DE_MATERIAL_FEATURE_SUBSURFACE)
+
+/// The material model of visible-list entry `entry`'s triangles (low 8 bits): the model of the
+/// instance's material for the meshlet's submesh, or Standard for the default material
+/// (DE_GPU_NONE), a slot past the table, a material not loaded yet, or a mesh without meshlet
+/// records. Above it (CL_*): the material's layers (0 for the Standard fallbacks).
+uint entry_info(uint entry, ClassifyParams pc)
 {
     if (entry >= pc.visible_count)
         return DE_GPU_MATERIAL_MODEL_STANDARD;
@@ -79,17 +103,25 @@ uint entry_model(uint entry, ClassifyParams pc)
     DeGpuMaterial m = de_robuffer<DeGpuMaterial>(pc.materials)[slot];
     if ((m.flags & DE_GPU_MATERIAL_READY) == 0)
         return DE_GPU_MATERIAL_MODEL_STANDARD;
-    return m.model & (DE_GPU_MATERIAL_MODELS - 1u);
+    uint info = m.model & (DE_GPU_MATERIAL_MODELS - 1u);
+    if ((m.features & DE_MATERIAL_FEATURE_CLEARCOAT) != 0u)
+        info |= CL_COAT;
+    if ((m.features & DE_MATERIAL_FEATURE_SHEEN) != 0u)
+        info |= CL_SHEEN;
+    if ((m.features & CL_LAYERS_OTHER) != 0u)
+        info |= CL_OTHER;
+    return info;
 }
 
 groupshared uint gs_mask[DE_VIS_CLASSIFY_GROUP / 8u];
 groupshared uint gs_background[DE_VIS_CLASSIFY_GROUP / 8u];
+groupshared uint gs_layers[DE_VIS_CLASSIFY_GROUP / 8u]; // DENG-1283: the Standard pixels' CL_*
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_classify_clear(uint3 thread : SV_GroupThreadID, uniform ClassifyParams pc)
 {
-    if (thread.x < DE_VIS_CLASSIFY_LISTS)
+    if (thread.x < DE_VIS_CLASSIFY_ALL_LISTS)
         de_rwbytes(pc.counters).store(thread.x * 4u, 0u);
 }
 
@@ -109,16 +141,17 @@ void cs_classify(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
     {
         gs_mask[t] = 0u;
         gs_background[t] = 0u;
+        gs_layers[t] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint tx = group.x * per_group + local;
     uint y = group.y * pc.tile + row;
-    uint mask = 0u, background = 0u;
+    uint mask = 0u, background = 0u, layers = 0u;
     if (tx < pc.tiles_x && y < pc.height)
     {
         DeBytes ids = de_bytes(pc.ids);
-        uint last_entry = DE_VIS_ID_EMPTY, last_model = 0u;
+        uint last_entry = DE_VIS_ID_EMPTY, last_model = 0u, last_layers = 0u;
         uint x0 = tx * pc.tile;
         uint x1 = min(x0 + pc.tile, pc.width);
         for (uint x = x0; x < x1; ++x)
@@ -133,15 +166,20 @@ void cs_classify(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
             if (entry != last_entry)
             {
                 last_entry = entry;
-                last_model = entry_model(entry, pc);
+                uint info = entry_info(entry, pc);
+                last_model = info & 0xFFu;
+                last_layers = last_model == DE_GPU_MATERIAL_MODEL_STANDARD ? (info & ~0xFFu) : 0u;
             }
             mask |= 1u << last_model;
+            layers |= last_layers;
         }
     }
     if (mask != 0u)
         InterlockedOr(gs_mask[local], mask);
     if (background != 0u)
         InterlockedOr(gs_background[local], 1u);
+    if (layers != 0u)
+        InterlockedOr(gs_layers[local], layers);
     GroupMemoryBarrierWithGroupSync();
 
     // The masks, and each tile once into the list of each model it holds (and the background).
@@ -164,6 +202,23 @@ void cs_classify(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
                 .store((k * pc.tile_count + at) * 4u, x | (group.y << DE_VIS_CLASSIFY_TILE_BITS));
         }
     }
+
+    // DENG-1283: each tile with a Standard pixel once into its feature bucket's list.
+    if (t < per_group)
+    {
+        uint x = group.x * per_group + t;
+        uint m = gs_mask[t];
+        if (x < pc.tiles_x && ((m >> DE_GPU_MATERIAL_MODEL_STANDARD) & 1u) != 0u)
+        {
+            uint l = gs_layers[t];
+            uint b = (l & CL_OTHER) != 0u ? 4u : (((l & CL_COAT) != 0u ? 1u : 0u) |
+                                                  ((l & CL_SHEEN) != 0u ? 2u : 0u));
+            uint k = DE_VIS_CLASSIFY_BUCKET0 + b;
+            uint at = de_rwbytes(pc.counters).atomic_add(k * 4u, 1u);
+            de_rwbytes(pc.lists)
+                .store((k * pc.tile_count + at) * 4u, x | (group.y << DE_VIS_CLASSIFY_TILE_BITS));
+        }
+    }
 }
 
 [shader("compute")]
@@ -171,7 +226,7 @@ void cs_classify(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
 void cs_classify_args(uint3 thread : SV_GroupThreadID, uniform ClassifyParams pc)
 {
     uint t = thread.x;
-    if (t >= DE_VIS_CLASSIFY_LISTS)
+    if (t >= DE_VIS_CLASSIFY_ALL_LISTS)
         return;
     DeVisDispatchArgs a = de_vis_dispatch_args(de_rwbytes(pc.counters).load(t * 4u));
     de_rwbytes(pc.args).store4(t * 16u, uint4(a.x, a.y, a.z, a.count));

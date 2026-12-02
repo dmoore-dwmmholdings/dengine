@@ -452,6 +452,9 @@ struct de__lighting {
     /* DENG-1218: deferred_direct and deferred for the Standard model's tiles only ([0] direct,
      * [1] full; without the other models' paths). */
     de__vis_kernel deferred_standard[2];
+    /* DENG-1283: the same for the feature buckets none, clearcoat, sheen and clearcoat + sheen
+     * ([0] direct, [1] full); the "all" bucket is deferred_standard. */
+    de__vis_kernel deferred_bucket[2][4];
     /* The LTC tables: RGBA32F and RG32F, DE__LTC_SIZE square, uploaded at create (one blocking
      * copy), DE_ACCESS_SHADER_READ ever after. */
     de_gpu_texture ltc1, ltc2;

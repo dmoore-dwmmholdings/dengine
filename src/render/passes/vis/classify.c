@@ -43,6 +43,9 @@ typedef struct cl_state {
 static const de__vis_layout_const k_consts[] = {
     {"DE_VIS_CLASSIFY_LISTS", DE__VIS_CLASSIFY_LISTS},
     {"DE_VIS_CLASSIFY_BACKGROUND", DE__VIS_CLASSIFY_BACKGROUND},
+    {"DE_VIS_CLASSIFY_BUCKETS", DE__VIS_CLASSIFY_BUCKETS},
+    {"DE_VIS_CLASSIFY_ALL_LISTS", DE__VIS_CLASSIFY_ALL_LISTS},
+    {"DE_VIS_CLASSIFY_BUCKET0", DE__VIS_CLASSIFY_LISTS},
     {"DE_VIS_CLASSIFY_TILE_BITS", DE__VIS_CLASSIFY_TILE_BITS},
     {"DE_VIS_CLASSIFY_GROUP", DE__VIS_CLASSIFY_GROUP},
 };
@@ -183,15 +186,15 @@ void de__vis_classify(de_rg *g, de__vis_context *vc) {
                                  .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_DST | DE_USAGE_COPY_SRC,
                                  .name = "vis.vis_ids_buffer"});
     const de_rg_resource counters =
-        de_rg_create_buffer(g, &(de_gpu_buffer_desc){.size = DE__VIS_CLASSIFY_LISTS * 4u,
+        de_rg_create_buffer(g, &(de_gpu_buffer_desc){.size = DE__VIS_CLASSIFY_ALL_LISTS * 4u,
                                                      .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                                                      .name = "vis.classify_counters"});
     const de_rg_resource lists = de_rg_create_buffer(
-        g, &(de_gpu_buffer_desc){.size = (u64)DE__VIS_CLASSIFY_LISTS * tile_count * 4u,
+        g, &(de_gpu_buffer_desc){.size = (u64)DE__VIS_CLASSIFY_ALL_LISTS * tile_count * 4u,
                                  .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                                  .name = "vis.classify_tiles"});
     const de_rg_resource args = de_rg_create_buffer(
-        g, &(de_gpu_buffer_desc){.size = DE__VIS_CLASSIFY_LISTS * 16u,
+        g, &(de_gpu_buffer_desc){.size = DE__VIS_CLASSIFY_ALL_LISTS * 16u,
                                  .usage = DE_USAGE_STORAGE | DE_USAGE_INDIRECT | DE_USAGE_COPY_SRC,
                                  .name = "vis.classify_args"});
     const de_rg_resource masks =
@@ -277,4 +280,5 @@ void de__vis_classify(de_rg *g, de__vis_context *vc) {
     vc->classify_tiles = lists;
     vc->classify_args = args;
     vc->classify_masks = masks;
+    vc->classify_buckets = true;
 }
