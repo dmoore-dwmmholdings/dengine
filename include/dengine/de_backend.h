@@ -351,6 +351,11 @@ typedef struct de_backend_route_desc {
     /** Let a banned account in (DBE-R45.AC4): only for the account's own export and deletion
      * routes. Every other route answers a banned account 403 account_banned. */
     bool allow_banned;
+    /** Tenant scope only: the id of the service whose service token (DENG-1035) this route
+     * takes, for example "session-host". The route then accepts that token for its own tenant
+     * and nothing else: player and operator tokens are refused. NULL = a normal route, which
+     * refuses service tokens. Not with skip_auth. */
+    const char *service;
     /** The route's rate-limit class (DBE-R35); 0 = DE_BACKEND_CLASS_API. */
     de_backend_route_class route_class;
     /** A deprecated route: the date it goes away, as an HTTP date (IMF-fixdate, for example
@@ -434,6 +439,7 @@ typedef struct de_backend_route_info {
     const char *tenant; /**< tenant scope: the one tenant served; NULL = every tenant */
     u32 max_body_bytes; /**< as declared; 0 = the tenant's limit, else limits.max_body_bytes */
     bool skip_auth;
+    const char *service; /**< the service id whose token the route takes; NULL = none */
     bool authenticated; /**< the auth hook runs before the handler (now, with the hooks set) */
     bool rate_limited;  /**< rate limits run before the handler (now, with the hooks set) */
     de_backend_route_class route_class;
@@ -745,6 +751,22 @@ typedef struct de_backend_principal {
     i64 family_id;   /**< the refresh-token family the access token belongs to */
     i64 expires_at;  /**< Unix seconds */
 } de_backend_principal;
+
+/** Id of the session host service in service tokens and routes. */
+#define DE_BACKEND_SERVICE_SESSION_HOST "session-host"
+
+/**
+ * Mints a service token (DENG-1035): a signed credential for a service in another process, such
+ * as the session host. It is signed with the first signing key (so key rotation applies), has its
+ * own "des1." prefix and a "svc" type, and carries the service id, one tenant and an expiry.
+ * Only routes declared with de_backend_route_desc.service accept it. `ttl_s` 0 = 30 days, at
+ * most 365 days. `out` receives a NUL-terminated token of at most 512 bytes. Operators get one
+ * through POST /v1/_admin/service-tokens {"service","tenant","ttl_s"?}. Never log the token.
+ * DE_ERR_INVALID_ARGUMENT for a bad id or ttl, or a buffer under 512 bytes.
+ */
+DE_API de_result de_backend_auth_mint_service_token(de_backend_auth *auth, const char *service,
+                                                    const char *tenant, u32 ttl_s, char *out,
+                                                    size_t cap);
 
 /** True and `*out` filled when the request carried a valid access token. */
 DE_API bool de_backend_auth_principal(const de_backend_request *req, de_backend_principal *out);
@@ -2211,6 +2233,39 @@ typedef struct de_backend_saves_desc {
 DE_API de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves_desc *desc,
                                          de_backend_saves **out);
 DE_API void de_backend_saves_destroy(de_backend_saves *s);
+
+/* ---------- Session-host routes (DENG-1035, Disegno DBE-R14, DBE §8) ---------- */
+
+/*
+ * HTTP routes for a session host that runs in another process. They do the same work as the C
+ * calls de_backend_leaderboards_submit() and de_backend_lobbies_redeem_ticket(), which the
+ * in-process host (de_session_pool) keeps using. The credential is a service token
+ * (de_backend_auth_mint_service_token) with service "session-host" for the route's tenant; player
+ * and operator tokens are refused, and so is a token of another tenant or service, an expired
+ * or a forged one. Class api. Both are POST, so they take an Idempotency-Key.
+ *
+ *   POST session-host/scores           {"board","content_item"?,"account_id","score"}  204
+ *                                       404 board_not_found; 422 invalid_body, unknown_account
+ *   POST session-host/tickets/redeem   {"ticket"}  200 {"lobby_id","account_id","seat"}
+ *                                       404 ticket_not_found (unknown, used or older than 60 s)
+ *
+ * Denied: 401 unauthenticated (no Bearer), invalid_service_token, token_expired;
+ * 403 tenant_mismatch, service_mismatch.
+ */
+typedef struct de_backend_session_host_api de_backend_session_host_api;
+
+typedef struct de_backend_session_host_api_desc {
+    de_backend_auth *auth;                   /**< required: checks that a scored account exists */
+    de_backend_lobbies *lobbies;             /**< required */
+    de_backend_leaderboards *leaderboards;   /**< required */
+} de_backend_session_host_api_desc;
+
+/** Adds the routes to `srv`. Create it after auth, lobbies and leaderboards, before
+ * de_backend_tenancy_load(); destroy it before them. */
+DE_API de_result de_backend_session_host_api_create(de_backend_server *srv,
+                                                    const de_backend_session_host_api_desc *desc,
+                                                    de_backend_session_host_api **out);
+DE_API void de_backend_session_host_api_destroy(de_backend_session_host_api *api);
 
 /* ---------- Match history (DENG-1094, Disegno DBE-R48) ---------- */
 

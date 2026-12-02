@@ -41,6 +41,11 @@
 #define STEAM_TICKET_MAX    4096u
 #define APPLE_TOKEN_MAX     16384u
 #define ACCESS_TOKEN_MAX    2048u
+#define SERVICE_PREFIX      "des1." /* service token: "des1.<kid>.<payload>.<mac>" (DENG-1035) */
+#define SERVICE_TOKEN_MAX   512u
+#define SERVICE_ID_MAX      32u
+#define SERVICE_TTL_DEFAULT (30 * 86400)
+#define SERVICE_TTL_MAX     (365 * 86400)
 #define FETCH_WORKERS_MAX   4u     /* auth worker threads for provider fetches (DENG-1005) */
 #define FETCH_JOBS_MAX      64u    /* fetches queued, running or waiting to be read */
 #define FETCH_TIMEOUT_MS    10000u /* de_backend_auth_desc.fetch_timeout_ms = 0 */
@@ -505,6 +510,63 @@ const char *de__auth_parse_steam_reply(de__barena *arena, de_str body, char stea
 
 /* ---------- Server tokens ---------- */
 
+/* "<prefix><kid>.<base64url(payload)>.<base64url(HMAC-SHA-256)>", signed with the first key. The
+ * MAC covers the prefix, so a token of one type never verifies as another. */
+static de_result seal_token(de_backend_auth *a, const char *prefix, de_str text, char *out,
+                            size_t cap) {
+    const auth_key *k = &a->keys[0];
+    const size_t kl = strlen(k->kid);
+    const size_t need = 5 + kl + 1 + de__b64url_encoded_len(text.len) + 1 + 43 + 1;
+    if (need > cap)
+        return DE_FAIL(DE_ERR_INTERNAL, "auth: token too long");
+    size_t o = 0;
+    memcpy(out, prefix, 5);
+    o = 5;
+    memcpy(out + o, k->kid, kl);
+    o += kl;
+    out[o++] = '.';
+    o += de__b64url_encode(text.ptr, text.len, out + o);
+    u8 mac[32];
+    de__hmac_sha256(k->secret, k->len, out, o, mac);
+    out[o++] = '.';
+    o += de__b64url_encode(mac, 32, out + o);
+    out[o] = '\0';
+    return DE_OK;
+}
+
+/* Splits a token "<prefix><kid>.<payload>.<mac>" and checks its MAC against the key named by
+ * the kid (every key verifies, so rotation works), in constant time. On success `*pay` is the
+ * base64url payload. Returns false for any malformed, oversized or forged token. */
+static bool verify_token(const de_backend_auth *a, de_str tok, const char *prefix, size_t max,
+                         de_str *pay) {
+    if (tok.len < 6 || tok.len > max || memcmp(tok.ptr, prefix, 5) != 0)
+        return false;
+    const char *kid0 = tok.ptr + 5;
+    const char *end = tok.ptr + tok.len;
+    const char *d1 = memchr(kid0, '.', (size_t)(end - kid0));
+    if (!d1)
+        return false;
+    const char *d2 = memchr(d1 + 1, '.', (size_t)(end - d1 - 1));
+    if (!d2 || memchr(d2 + 1, '.', (size_t)(end - d2 - 1)))
+        return false;
+    const de_str kid = {kid0, (size_t)(d1 - kid0)};
+    const auth_key *key = NULL;
+    for (u32 i = 0; i < a->key_count; ++i) {
+        if (str_is(kid, a->keys[i].kid))
+            key = &a->keys[i];
+    }
+    if (!key)
+        return false;
+    u8 mac[32], got[33];
+    size_t got_len = 0;
+    de__hmac_sha256(key->secret, key->len, tok.ptr, (size_t)(d2 - tok.ptr), mac);
+    if (!de__b64url_decode((de_str){d2 + 1, (size_t)(end - d2 - 1)}, got, sizeof got, &got_len) ||
+        got_len != 32 || !de__ct_equal(mac, got, 32))
+        return false;
+    *pay = (de_str){d1 + 1, (size_t)(d2 - d1 - 1)};
+    return true;
+}
+
 static de_result make_access(de_backend_auth *a, i64 account, de_str tenant, i64 family, i64 now,
                              char *out, size_t cap) {
     de_backend_jw *jw = NULL;
@@ -525,26 +587,8 @@ static de_result make_access(de_backend_auth *a, i64 account, de_str tenant, i64
     de_backend_jw_object_end(jw);
     de_str text;
     de_result r = de_backend_jw_text(jw, &text);
-    if (r == DE_OK) {
-        const auth_key *k = &a->keys[0];
-        const size_t kl = strlen(k->kid);
-        const size_t need = 5 + kl + 1 + de__b64url_encoded_len(text.len) + 1 + 43 + 1;
-        if (need > cap) {
-            r = DE_FAIL(DE_ERR_INTERNAL, "auth: access token too long");
-        } else {
-            size_t o = 0;
-            memcpy(out, ACCESS_PREFIX, 5);
-            o = 5;
-            memcpy(out + o, k->kid, kl);
-            o += kl;
-            out[o++] = '.';
-            o += de__b64url_encode(text.ptr, text.len, out + o);
-            u8 mac[32];
-            de__hmac_sha256(k->secret, k->len, out, o, mac);
-            out[o++] = '.';
-            o += de__b64url_encode(mac, 32, out + o);
-        }
-    }
+    if (r == DE_OK)
+        r = seal_token(a, ACCESS_PREFIX, text, out, cap);
     de_backend_jw_destroy(jw);
     return r;
 }
@@ -553,34 +597,13 @@ static de_result make_access(de_backend_auth *a, i64 account, de_str tenant, i64
  * to answer with. */
 static const char *check_access(de_backend_auth *a, de__barena *arena, de_str tok,
                                 de_backend_principal *p, char tenant_buf[TENANT_ID_MAX + 1]) {
-    if (tok.len < 6 || tok.len > ACCESS_TOKEN_MAX || memcmp(tok.ptr, ACCESS_PREFIX, 5) != 0)
-        return "invalid_access_token";
-    const char *kid0 = tok.ptr + 5;
-    const char *end = tok.ptr + tok.len;
-    const char *d1 = memchr(kid0, '.', (size_t)(end - kid0));
-    if (!d1)
-        return "invalid_access_token";
-    const char *d2 = memchr(d1 + 1, '.', (size_t)(end - d1 - 1));
-    if (!d2 || memchr(d2 + 1, '.', (size_t)(end - d2 - 1)))
-        return "invalid_access_token";
-    const de_str kid = {kid0, (size_t)(d1 - kid0)};
-    const auth_key *key = NULL;
-    for (u32 i = 0; i < a->key_count; ++i) {
-        if (str_is(kid, a->keys[i].kid))
-            key = &a->keys[i];
-    }
-    if (!key)
-        return "invalid_access_token";
-    u8 mac[32], got[33];
-    size_t got_len = 0;
-    de__hmac_sha256(key->secret, key->len, tok.ptr, (size_t)(d2 - tok.ptr), mac);
-    if (!de__b64url_decode((de_str){d2 + 1, (size_t)(end - d2 - 1)}, got, sizeof got, &got_len) ||
-        got_len != 32 || !de__ct_equal(mac, got, 32))
+    de_str pay;
+    if (!verify_token(a, tok, ACCESS_PREFIX, ACCESS_TOKEN_MAX, &pay))
         return "invalid_access_token";
     de_str pj;
     de_backend_json *pl = NULL;
     de_backend_json_error err;
-    if (!b64_into_arena(arena, (de_str){d1 + 1, (size_t)(d2 - d1 - 1)}, 1024, &pj) ||
+    if (!b64_into_arena(arena, pay, 1024, &pj) ||
         de__json_parse(arena, pj, 4, &pl, &err) != DE_OK)
         return "invalid_access_token";
     i64 acc = 0, fam = 0, exp = 0;
@@ -600,6 +623,175 @@ static const char *check_access(de_backend_auth *a, de__barena *arena, de_str to
     p->expires_at = exp;
     p->tenant = (de_str){tenant_buf, ten.len};
     return NULL;
+}
+
+/* ---------- Service tokens (DENG-1035) ----------
+ * A signed credential for a session host in another process. It uses the access-token signing
+ * keys and their rotation but has its own prefix ("des1.") and its own type claim, so the MAC of
+ * one kind never verifies as the other. Claims: typ "svc", dep (deployment), svc (service id),
+ * tenant, iat, exp. Only routes declared with a `service` accept it; every other route reads a
+ * "des1." token as an invalid access token, and a service route reads a "dea1." token (player or
+ * operator) as an invalid service token. */
+
+static bool valid_service_id(const char *s) {
+    const size_t n = s ? strlen(s) : 0;
+    if (n == 0 || n > SERVICE_ID_MAX || !(s[0] >= 'a' && s[0] <= 'z'))
+        return false;
+    for (size_t i = 1; i < n; ++i) {
+        const char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+static bool valid_tenant_chars(const char *s) {
+    const size_t n = s ? strlen(s) : 0;
+    if (n == 0 || n > TENANT_ID_MAX)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+de_result de_backend_auth_mint_service_token(de_backend_auth *a, const char *service,
+                                             const char *tenant, u32 ttl_s, char *out,
+                                             size_t cap) {
+    if (!a || !out || cap == 0)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "mint_service_token: NULL argument");
+    out[0] = '\0';
+    if (!valid_service_id(service) || !valid_tenant_chars(tenant) ||
+        ttl_s > (u32)SERVICE_TTL_MAX)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "mint_service_token: bad service, tenant or ttl");
+    const i64 now = now_s(a);
+    const i64 ttl = ttl_s ? (i64)ttl_s : (i64)SERVICE_TTL_DEFAULT;
+    de_backend_jw *jw = NULL;
+    DE_TRY(de_backend_jw_create(a->alloc, &jw));
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("typ"));
+    de_backend_jw_cstr(jw, "svc");
+    de_backend_jw_key(jw, DE_STR("dep"));
+    de_backend_jw_cstr(jw, a->deployment);
+    de_backend_jw_key(jw, DE_STR("svc"));
+    de_backend_jw_cstr(jw, service);
+    de_backend_jw_key(jw, DE_STR("tenant"));
+    de_backend_jw_cstr(jw, tenant);
+    de_backend_jw_key(jw, DE_STR("iat"));
+    de_backend_jw_i64(jw, now);
+    de_backend_jw_key(jw, DE_STR("exp"));
+    de_backend_jw_i64(jw, now + ttl);
+    de_backend_jw_object_end(jw);
+    de_str text;
+    de_result r = de_backend_jw_text(jw, &text);
+    if (r == DE_OK) {
+        char tmp[SERVICE_TOKEN_MAX];
+        r = seal_token(a, SERVICE_PREFIX, text, tmp, sizeof tmp);
+        if (r == DE_OK) {
+            const size_t n = strlen(tmp);
+            if (n + 1 > cap)
+                r = DE_FAIL(DE_ERR_INVALID_ARGUMENT, "mint_service_token: buffer too small");
+            else
+                memcpy(out, tmp, n + 1);
+        }
+        crypto_wipe(tmp, sizeof tmp);
+    }
+    de_backend_jw_destroy(jw);
+    return r;
+}
+
+/* Checks a service token. Returns NULL and fills `svc` and `tenant`, or the error code. */
+static const char *check_service(de_backend_auth *a, de__barena *arena, de_str tok,
+                                 char svc[SERVICE_ID_MAX + 1], char tenant[TENANT_ID_MAX + 1],
+                                 i64 *exp_out) {
+    de_str pay;
+    if (!verify_token(a, tok, SERVICE_PREFIX, SERVICE_TOKEN_MAX, &pay))
+        return "invalid_service_token";
+    de_str pj;
+    de_backend_json *pl = NULL;
+    de_backend_json_error err;
+    if (!b64_into_arena(arena, pay, 512, &pj) || de__json_parse(arena, pj, 4, &pl, &err) != DE_OK)
+        return "invalid_service_token";
+    i64 exp = 0;
+    const de_str sv = json_str(pl, "svc");
+    const de_str ten = json_str(pl, "tenant");
+    if (!str_is(json_str(pl, "typ"), "svc") || !str_is(json_str(pl, "dep"), a->deployment) ||
+        !de_backend_json_i64(de_backend_json_get(pl, "exp"), &exp) || !sv.ptr ||
+        sv.len == 0 || sv.len > SERVICE_ID_MAX || !ten.ptr || ten.len == 0 ||
+        ten.len > TENANT_ID_MAX)
+        return "invalid_service_token";
+    if (exp <= now_s(a))
+        return "token_expired";
+    memcpy(svc, sv.ptr, sv.len);
+    svc[sv.len] = 0;
+    memcpy(tenant, ten.ptr, ten.len);
+    tenant[ten.len] = 0;
+    *exp_out = exp;
+    return NULL;
+}
+
+/* POST /v1/_admin/service-tokens {"service","tenant","ttl_s"?}: an operator mints a token
+ * (the admin scope already checked the operator role, network list and audit reason). */
+static void h_service_mint(de_backend_request *req, de_backend_response *resp, void *user) {
+    de_backend_auth *a = user;
+    const de_backend_json *body = NULL;
+    if (de_backend_request_json(req, resp, &body) != DE_OK)
+        return;
+    const de_str sv = json_str(body, "service");
+    const de_str ten = json_str(body, "tenant");
+    i64 ttl = 0;
+    const de_backend_json *tj = de_backend_json_get(body, "ttl_s");
+    if (!body || de_backend_json_type_of(body) != DE_BACKEND_JSON_OBJECT || !sv.ptr ||
+        !ten.ptr || sv.len > SERVICE_ID_MAX || ten.len > TENANT_ID_MAX ||
+        (tj && (!de_backend_json_i64(tj, &ttl) || ttl < 0 || ttl > SERVICE_TTL_MAX))) {
+        fail(resp, 422, "invalid_body",
+             "body must be {\"service\",\"tenant\",\"ttl_s\"?} with ttl_s up to 31536000");
+        return;
+    }
+    char svc[SERVICE_ID_MAX + 1], tn[TENANT_ID_MAX + 1];
+    memcpy(svc, sv.ptr, sv.len);
+    svc[sv.len] = 0;
+    memcpy(tn, ten.ptr, ten.len);
+    tn[ten.len] = 0;
+    bool known = false;
+    if (a->srv) {
+        const u32 n = de_backend_server_tenant_count(a->srv);
+        for (u32 i = 0; i < n && !known; ++i) {
+            de_backend_tenant_info ti;
+            if (de_backend_server_tenant_info(a->srv, i, &ti) == DE_OK && strcmp(ti.id, tn) == 0)
+                known = true;
+        }
+    }
+    if (!valid_service_id(svc) || !valid_tenant_chars(tn)) {
+        fail(resp, 422, "invalid_body", "service or tenant is not a valid id");
+        return;
+    }
+    if (!known) {
+        fail(resp, 404, "tenant_not_found", "no such tenant");
+        return;
+    }
+    char tok[SERVICE_TOKEN_MAX];
+    if (de_backend_auth_mint_service_token(a, svc, tn, (u32)ttl, tok, sizeof tok) != DE_OK) {
+        de_error_clear();
+        fail(resp, 500, "internal_error", "could not mint the token");
+        return;
+    }
+    const i64 life = ttl ? ttl : (i64)SERVICE_TTL_DEFAULT;
+    de_backend_jw *w = de_backend_respond_writer(resp, 201);
+    de_backend_jw_object_begin(w);
+    de_backend_jw_key(w, DE_STR("service_token"));
+    de_backend_jw_cstr(w, tok);
+    de_backend_jw_key(w, DE_STR("service"));
+    de_backend_jw_cstr(w, svc);
+    de_backend_jw_key(w, DE_STR("tenant"));
+    de_backend_jw_cstr(w, tn);
+    de_backend_jw_key(w, DE_STR("expires_in"));
+    de_backend_jw_i64(w, life);
+    de_backend_jw_object_end(w);
+    (void)de_backend_response_header(resp, "Cache-Control", "no-store");
+    crypto_wipe(tok, sizeof tok);
 }
 
 /* Family still live, of this tenant, and the account not deleted. The tenant is checked too:
@@ -1902,6 +2094,44 @@ static bool auth_hook(de_backend_request *req, de_backend_response *resp, de_bac
         fail(resp, 500, "internal_error", "out of memory");
         return false;
     }
+    const char *need_svc = de__backend_request_service(req);
+    if (need_svc) {
+        /* A service route takes only a service token: a player or operator token is invalid
+         * here (DENG-1035). */
+        char svc[SERVICE_ID_MAX + 1];
+        i64 exp = 0;
+        const char *scode =
+            check_service(a, de__backend_request_arena(req), tok, svc, box->tenant, &exp);
+        if (!scode) {
+            const de_str rt = de_backend_request_tenant(req);
+            const size_t tl = strlen(box->tenant);
+            if (rt.len != tl || memcmp(rt.ptr, box->tenant, tl) != 0)
+                scode = "tenant_mismatch";
+            else if (strcmp(svc, need_svc) != 0)
+                scode = "service_mismatch";
+        }
+        if (scode && strcmp(scode, "tenant_mismatch") == 0) {
+            fail(resp, 403, scode, "the token is for another tenant");
+            return false;
+        }
+        if (scode && strcmp(scode, "service_mismatch") == 0) {
+            fail(resp, 403, scode, "the token is for another service");
+            return false;
+        }
+        if (scode) {
+            (void)de_backend_response_header(resp, "WWW-Authenticate",
+                                             "Bearer error=\"invalid_token\"");
+            fail(resp, 401, scode,
+                 strcmp(scode, "token_expired") == 0 ? "the service token expired"
+                                                      : "the service token is invalid");
+            return false;
+        }
+        box->p = (de_backend_principal){0};
+        box->p.tenant = (de_str){box->tenant, strlen(box->tenant)};
+        box->p.expires_at = exp;
+        de__backend_request_set_auth(req, box);
+        return true;
+    }
     const char *code =
         check_access(a, de__backend_request_arena(req), tok, &box->p, box->tenant);
     if (!code && scope == DE_BACKEND_SCOPE_TENANT) {
@@ -2130,6 +2360,8 @@ de_result de_backend_auth_create(de_backend_server *srv, const de_backend_auth_d
          DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_GET, DE_BACKEND_SCOPE_TENANT, "auth/session", h_session, false,
          DE_BACKEND_CLASS_API},
+        {DE_BACKEND_POST, DE_BACKEND_SCOPE_ADMIN, "service-tokens", h_service_mint, false,
+         DE_BACKEND_CLASS_AUTH},
         {DE_BACKEND_GET, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_list, false,
          DE_BACKEND_CLASS_API},
         {DE_BACKEND_POST, DE_BACKEND_SCOPE_ACCOUNT, "credentials", h_cred_link, false,
