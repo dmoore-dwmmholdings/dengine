@@ -470,6 +470,34 @@ TEST(material_2d, sort_is_stable_by_view_stage_layer) {
     EXPECT_FALSE(de__r2d_can_merge(&x, &z));
 }
 
+/* ---- Sampler / mip selection (DENG-1294) ------------------------------------------------------ */
+
+TEST(material_2d, linear_sampler_is_trilinear) {
+    de_gpu_sampler_desc d;
+    de__r2d_sampler_desc(false, 8.0f, &d);
+    EXPECT_EQ(d.min, DE_FILTER_LINEAR);
+    EXPECT_EQ(d.mag, DE_FILTER_LINEAR);
+    EXPECT_EQ(d.mip, DE_FILTER_LINEAR); /* a nearest mip filter gave moire when minified */
+    EXPECT_EQ(d.u, DE_ADDR_CLAMP);
+    EXPECT_EQ(d.v, DE_ADDR_CLAMP);
+    EXPECT_TRUE(d.max_aniso == 8.0f);
+    de__r2d_sampler_desc(false, 99.0f, &d);
+    EXPECT_TRUE(d.max_aniso == 16.0f);
+    de__r2d_sampler_desc(false, NAN, &d);
+    EXPECT_TRUE(d.max_aniso == 1.0f);
+    de__r2d_sampler_desc(false, 0.0f, &d);
+    EXPECT_TRUE(d.max_aniso == 1.0f);
+}
+
+TEST(material_2d, nearest_sampler_keeps_pixel_art_exact) {
+    de_gpu_sampler_desc d;
+    de__r2d_sampler_desc(true, 16.0f, &d);
+    EXPECT_EQ(d.min, DE_FILTER_NEAREST);
+    EXPECT_EQ(d.mag, DE_FILTER_NEAREST);
+    EXPECT_EQ(d.mip, DE_FILTER_NEAREST);
+    EXPECT_TRUE(d.max_aniso == 1.0f);
+}
+
 /* ---- Frames through the hooks --------------------------------------------------------------- */
 
 TEST_F(material_2d, frames_record_through_the_hooks, mfx) {
