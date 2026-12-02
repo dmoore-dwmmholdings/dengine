@@ -46,7 +46,7 @@ static const struct {
 } k_comps[] = {
     {"DeCamera", 9, offsetof(DeRenderComponents, camera)},
     {"DeMeshRenderer", 5, offsetof(DeRenderComponents, mesh_renderer)},
-    {"DeLight", 10, offsetof(DeRenderComponents, light)},
+    {"DeLight", 16, offsetof(DeRenderComponents, light)},
     {"DeEnvironment", 3, offsetof(DeRenderComponents, environment)},
     {"DeSprite", 17, offsetof(DeRenderComponents, sprite)},
     {"DeSky", 15, offsetof(DeRenderComponents, sky)},
@@ -443,6 +443,12 @@ TEST_F(render_components, legacy_light_selection_and_high_bit_roundtrip, cfx) {
     EXPECT_EQ(light.view_mask, 0u);
     EXPECT_FLOAT_EQ(light.intensity, 17, 0);
     light.view_mask = 0x80000002u;
+    light.shadow_depth_bias = 2.5f;
+    light.shadow_normal_bias = .25f;
+    light.shadow_distance = 40.f;
+    light.contact_shadows = true;
+    light.contact_shadow_length = .5f;
+    light.contact_shadow_thickness = .1f;
     de_mem_writer mw;
     de_mem_writer_init(&mw, &f->alloc);
     de_writer writer = de_writer_from_mem(&mw);
@@ -454,6 +460,12 @@ TEST_F(render_components, legacy_light_selection_and_high_bit_roundtrip, cfx) {
     ASSERT_EQ(de_deserialize_object(f->types, type, &copy, NULL, &reader), DE_OK);
     EXPECT_EQ(copy.view_mask, 0x80000002u);
     EXPECT_FLOAT_EQ(copy.intensity, 17, 0);
+    EXPECT_FLOAT_EQ(copy.shadow_depth_bias, 2.5, 0);
+    EXPECT_FLOAT_EQ(copy.shadow_normal_bias, .25, 0);
+    EXPECT_FLOAT_EQ(copy.shadow_distance, 40, 0);
+    EXPECT_TRUE(copy.contact_shadows);
+    EXPECT_FLOAT_EQ(copy.contact_shadow_length, .5, 0);
+    EXPECT_FLOAT_EQ(copy.contact_shadow_thickness, .1, 1e-7);
     de_mem_writer_free(&mw);
 }
 
@@ -506,6 +518,13 @@ TEST_F(render_components, defaults, cfx) {
         EXPECT_FLOAT_EQ(l.source_radius, 0.05, 1e-7);
         EXPECT_TRUE(l.cast_shadows);
         EXPECT_EQ(l.view_mask, 0u);
+        /* DENG-1270: every shadow tuning field starts at "engine default". */
+        EXPECT_FLOAT_EQ(l.shadow_depth_bias, 0.0, 0);
+        EXPECT_FLOAT_EQ(l.shadow_normal_bias, 0.0, 0);
+        EXPECT_FLOAT_EQ(l.shadow_distance, 0.0, 0);
+        EXPECT_FALSE(l.contact_shadows);
+        EXPECT_FLOAT_EQ(l.contact_shadow_length, 0.0, 0);
+        EXPECT_FLOAT_EQ(l.contact_shadow_thickness, 0.0, 0);
 
         DeEnvironment env;
         construct_from(f, "DeEnvironment", &env, sizeof env, fill);

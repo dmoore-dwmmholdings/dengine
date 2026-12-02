@@ -7,13 +7,16 @@ DE_EXTERN_C_BEGIN
 typedef struct de__contact_light {
     u32 entity[2], kind, channel;
     f32 position_range[4], direction_radius[4];
+    /* DENG-1270: per-light override of the ray length and the occluder thickness (metres, 0 = the
+     * global value), the opt-in flag (1.0 = DeLight.contact_shadows) and padding. */
+    f32 length, thickness, enabled, reserved;
 } de__contact_light;
 typedef struct de__contact_metadata {
     u32 header[4]; /* directional image, local image, local count, directional valid */
     de__contact_light light[5];
 } de__contact_metadata;
-DE_STATIC_ASSERT(sizeof(de__contact_light) == 48, "ContactLightRecord is 48 bytes");
-DE_STATIC_ASSERT(sizeof(de__contact_metadata) == 256, "Contact metadata is 256 bytes");
+DE_STATIC_ASSERT(sizeof(de__contact_light) == 64, "ContactLightRecord is 64 bytes");
+DE_STATIC_ASSERT(sizeof(de__contact_metadata) == 336, "Contact metadata is 336 bytes");
 DE_STATIC_ASSERT(offsetof(de__contact_metadata, light) == 16, "Contact header is 16 bytes");
 typedef struct de__contact_config {
     f32 length, thickness, normal_bias;
@@ -31,6 +34,12 @@ void de__contact_select(const de__rw_lights *lights, u64 directional, u32 max_lo
 void de__contact_select_view(const de__rw_lights *lights, u64 directional, u32 max_locals,
                              f32 cutoff, u32 excluded_light_mask, const de__view_hidden *hidden,
                              de__contact_metadata *out);
+/** As de__contact_select_view. With `only_enabled`, lights without DeLight.contact_shadows are
+ * skipped (the global contact shadow length is 0 and only opted-in lights get them). Opted-in
+ * local lights are selected before the others, then by brightness. */
+void de__contact_select_ex(const de__rw_lights *lights, u64 directional, u32 max_locals, f32 cutoff,
+                           u32 excluded_light_mask, const de__view_hidden *hidden,
+                           bool only_enabled, de__contact_metadata *out);
 typedef struct de__contact de__contact;
 de_result de__contact_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__vis_shared *vis,
                                 de__contact **out);

@@ -26,7 +26,16 @@ static de__contact_light record(const de__rw_lights *w, u32 i, u32 channel, f32 
         .kind = (u32)l->kind,
         .channel = channel,
         .position_range = {t->m[9], t->m[10], t->m[11], de__atlas_light_range(l, cutoff)},
-        .direction_radius = {d.x, d.y, d.z, l->source_radius}};
+        .direction_radius = {d.x, d.y, d.z, l->source_radius},
+        .length = l->contact_shadows && l->contact_shadow_length > 0.f &&
+                          isfinite(l->contact_shadow_length)
+                      ? l->contact_shadow_length
+                      : 0.f,
+        .thickness = l->contact_shadows && l->contact_shadow_thickness > 0.f &&
+                             isfinite(l->contact_shadow_thickness)
+                         ? l->contact_shadow_thickness
+                         : 0.f,
+        .enabled = l->contact_shadows ? 1.f : 0.f};
 }
 void de__contact_select(const de__rw_lights *w, u64 directional, u32 max_locals, f32 cutoff,
                         de__contact_metadata *out) {
@@ -35,6 +44,12 @@ void de__contact_select(const de__rw_lights *w, u64 directional, u32 max_locals,
 void de__contact_select_view(const de__rw_lights *w, u64 directional, u32 max_locals, f32 cutoff,
                              u32 excluded_light_mask, const de__view_hidden *hidden,
                              de__contact_metadata *out) {
+    de__contact_select_ex(w, directional, max_locals, cutoff, excluded_light_mask, hidden, false,
+                          out);
+}
+void de__contact_select_ex(const de__rw_lights *w, u64 directional, u32 max_locals, f32 cutoff,
+                           u32 excluded_light_mask, const de__view_hidden *hidden,
+                           bool only_enabled, de__contact_metadata *out) {
     memset(out, 0, sizeof *out);
     if (!w)
         return;
@@ -42,11 +57,14 @@ void de__contact_select_view(const de__rw_lights *w, u64 directional, u32 max_lo
         max_locals = 4u;
     u32 selected[4] = {0}, count = 0;
     f32 scores[4] = {0};
+    bool enabled_at[4] = {false};
     for (u32 i = 0; i < w->count; ++i) {
         const DeLight *l = &w->light[i];
         if (!w->entity[i] || !l->cast_shadows || !(l->intensity > 0.f) || !isfinite(l->intensity) ||
             !de__light_in_view(l, excluded_light_mask) ||
             de__view_hidden_contains(hidden, w->entity[i]))
+            continue;
+        if (only_enabled && !l->contact_shadows)
             continue;
         if (l->kind == DE_LIGHT_DIRECTIONAL) {
             if (directional && w->entity[i] == directional) {
@@ -60,9 +78,13 @@ void de__contact_select_view(const de__rw_lights *w, u64 directional, u32 max_lo
         const f32 score = brightness(l);
         if (!(score > 0.f) || !isfinite(score))
             continue;
+        const bool enabled = l->contact_shadows;
         u32 at = 0;
-        while (at < count && (scores[at] > score ||
-                              (scores[at] == score && w->entity[selected[at]] < w->entity[i])))
+        while (at < count &&
+               (enabled_at[at] > enabled ||
+                (enabled_at[at] == enabled &&
+                 (scores[at] > score ||
+                  (scores[at] == score && w->entity[selected[at]] < w->entity[i])))))
             ++at;
         if (at >= max_locals)
             continue;
@@ -71,9 +93,11 @@ void de__contact_select_view(const de__rw_lights *w, u64 directional, u32 max_lo
         for (u32 j = count - 1u; j > at; --j) {
             selected[j] = selected[j - 1u];
             scores[j] = scores[j - 1u];
+            enabled_at[j] = enabled_at[j - 1u];
         }
         selected[at] = i;
         scores[at] = score;
+        enabled_at[at] = enabled;
     }
     out->header[2] = count;
     for (u32 i = 0; i < count; ++i)
@@ -158,8 +182,21 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
                                                            .normal_bias = .001f,
                                                            .steps = 16u,
                                                            .max_locals = 4u};
-    if (vf->settings->shadows == DE_QUALITY_OFF || vf->probe_capture || cfg.length == 0.f)
+    if (vf->settings->shadows == DE_QUALITY_OFF || vf->probe_capture)
         return DE_OK;
+    /* DENG-1270: lights that opt in (DeLight.contact_shadows) get contact shadows even while the
+     * global length is 0; then only they are selected, with the default 0.3 m global length. */
+    bool only_enabled = false;
+    if (cfg.length == 0.f) {
+        if (!vf->world)
+            return DE_OK;
+        const de__rw_lights *w = &vf->world->lights;
+        for (u32 i = 0; i < w->count && !only_enabled; ++i)
+            only_enabled = w->entity[i] && w->light[i].contact_shadows;
+        if (!only_enabled)
+            return DE_OK;
+        cfg.length = .3f;
+    }
     if (!isfinite(cfg.length) || cfg.length < 0.f || !isfinite(cfg.thickness) ||
         cfg.thickness <= 0.f || !isfinite(cfg.normal_bias) || cfg.normal_bias < 0.f ||
         cfg.steps < 1u || cfg.steps > 64u || cfg.max_locals > 4u)
@@ -170,9 +207,9 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
         return DE_FAIL(DE_ERR_INTERNAL, "contact kernel unavailable");
     de__contact_metadata data;
     de_cvar cutoff = de_cvar_find("r.light_cutoff_lux");
-    de__contact_select_view(&vf->world->lights, directional, cfg.max_locals,
-                            cutoff.id ? (f32)de_cvar_float(cutoff) : .05f, vf->excluded_light_mask,
-                            vf->hidden, &data);
+    de__contact_select_ex(&vf->world->lights, directional, cfg.max_locals,
+                          cutoff.id ? (f32)de_cvar_float(cutoff) : .05f, vf->excluded_light_mask,
+                          vf->hidden, only_enabled, &data);
     if (!data.header[2] && !data.header[3])
         return DE_OK;
     const u32 ring = (u32)(vf->frame_index % DE__VIS_FRAME_RING);

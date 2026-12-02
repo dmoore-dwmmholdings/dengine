@@ -323,6 +323,27 @@ static u64 hash(u64 h, const void *data, size_t size) {
     }
     return h;
 }
+/* Positive half float of v in [1/64, 64], round to nearest. */
+static u32 bias_half(f32 v) {
+    if (!(v > 0.f) || !isfinite(v))
+        v = 1.f;
+    v = fminf(fmaxf(v, 1.f / 64.f), 64.f);
+    u32 b;
+    memcpy(&b, &v, sizeof b);
+    u32 h = ((((b >> 23) & 255u) - 112u) << 10) | ((b >> 13) & 0x3ffu);
+    return h + ((b >> 12) & 1u);
+}
+f32 de__shadow_bias_pack(f32 depth_scale, f32 normal_scale) {
+    const bool d = depth_scale > 0.f && isfinite(depth_scale) && depth_scale != 1.f;
+    const bool n = normal_scale > 0.f && isfinite(normal_scale) && normal_scale != 1.f;
+    if (!d && !n)
+        return 0.f;
+    /* The high half is never 0, so the word is a normal float on every backend. */
+    const u32 bits = bias_half(depth_scale) | (bias_half(normal_scale) << 16);
+    f32 out;
+    memcpy(&out, &bits, sizeof out);
+    return out;
+}
 f32 de__atlas_light_range(const DeLight *l, f32 cutoff) {
     if (!l)
         return 0;
@@ -760,7 +781,8 @@ static de_result cache_build(de__shadow_atlas *s, const de__view_frame *vf,
                 .depth_projection = {near_z, range, tangent, l->source_radius},
                 .uv_projection = {entry->tile[2] / (2.f * tangent),
                                   entry->tile[3] / (2.f * tangent), (f32)de_cvar_float(s->cv_pcss),
-                                  0.f},
+                                  de__shadow_bias_pack(l->shadow_depth_bias,
+                                                       l->shadow_normal_bias)},
                 .filter_state = {2u, (u32)vf->settings->shadows, (u32)vf->frame_index,
                                  taps < 16u ? 16u : taps}};
         }

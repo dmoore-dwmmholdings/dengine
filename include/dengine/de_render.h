@@ -792,6 +792,20 @@ typedef struct DeLight {
     bool cast_shadows;
     u32 view_mask; /**< Analytic-light view inclusion bits; 0 or ~0u = all views (legacy default).
                     */
+    /* DENG-1270: per-light shadow tuning. Zero in every field = today's behaviour. */
+    f32 shadow_depth_bias;  /**< Scale of the slope-scaled depth bias; 0 = default (1). Raise it
+                             * to stop acne, lower it to stop peter-panning. Range 1/64 to 64. */
+    f32 shadow_normal_bias; /**< Scale of the receiver offset along the normal; 0 = default (1).
+                             * Range 1/64 to 64 for local lights. */
+    f32 shadow_distance;    /**< Directional only, metres from the camera; 0 = `r.shadow_distance`.
+                             * Beyond it this light casts no cascade shadow. */
+    bool contact_shadows;   /**< Opt in to screen-space contact shadows for this light. Off by
+                             * default. While `r.contact_shadow_length` is 0 only opted-in lights
+                             * get them (0.3 m); otherwise they also take a contact slot before
+                             * lights that are not opted in. */
+    f32 contact_shadow_length;    /**< Ray length in metres; 0 = `r.contact_shadow_length`. */
+    f32 contact_shadow_thickness; /**< Occluder thickness in metres (a thicker value catches
+                                   * thin objects lying on a surface); 0 = global. */
 } DeLight;
 
 /** Local radiance influence. Extent is half size (sphere uses extent.x), in metres. */
@@ -1753,7 +1767,9 @@ typedef struct DeWater {
  * - DeMeshRenderer: layer_mask ~0u, cast_shadows and visible_in_rt true.
  * - DeLight: DE_LIGHT_POINT, white, de_light_default_intensity(DE_LIGHT_POINT), range 0
  *   (physical cutoff), spot_outer pi/4 (spot_inner 0), area_size 1 x 1 m, source_radius
- *   0.05 m, cast_shadows true, view_mask 0 (all views, including legacy scenes).
+ *   0.05 m, cast_shadows true, view_mask 0 (all views, including legacy scenes), and the
+ *   shadow_depth_bias, shadow_normal_bias, shadow_distance, contact_shadows,
+ *   contact_shadow_length and contact_shadow_thickness fields 0 (engine defaults, DENG-1270).
  * - DeEnvironment: intensity 1. DeSprite: uv_rect (0, 0, 1, 1), size 1 x 1 m, pivot (0.5, 0.5),
  *   white, cast_shadows true.
  * - DeSky: 12 h, latitude 45 degrees, turbidity 2, cloud_coverage 0.5, day_of_year 80,

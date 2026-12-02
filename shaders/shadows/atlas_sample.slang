@@ -46,7 +46,11 @@ public float atlas_shadow(uint metadata, uint index, float3 p, float3 normal)
     float3 light = (s.position.xyz - p) / max(distance,1e-8);
     float ndl = saturate(dot(normal, light));
     float slope = sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.1);
-    float4 h = float4(p + normal * texel * 0.5, 1.0);
+    // DENG-1270: per-light bias scales, two halves in map.uv_projection.w (0 = both default).
+    uint packed = asuint(s.map.uv_projection.w);
+    float depth_scale = packed == 0u ? 1.0 : f16tof32(packed & 0xffffu);
+    float normal_scale = packed == 0u ? 1.0 : f16tof32(packed >> 16u);
+    float4 h = float4(p + normal * texel * 0.5 * normal_scale, 1.0);
     float4 clip = float4(dot(s.matrix[0],h),dot(s.matrix[1],h),
                          dot(s.matrix[2],h),dot(s.matrix[3],h));
     float3 uvz = clip.xyz / max(clip.w, 1e-8);
@@ -55,7 +59,7 @@ public float atlas_shadow(uint metadata, uint index, float3 p, float3 normal)
     // Perspective reverse-Z derivative, in depth per metre; near/far stay explicit metadata.
     float derivative = s.projection.x * s.projection.y /
                        max((s.projection.y - s.projection.x) * clip.w * clip.w, 1e-8);
-    uvz.z += derivative * texel * (0.5 + min(slope, 4.0));
+    uvz.z += derivative * texel * (0.5 + min(slope, 4.0)) * depth_scale;
     float value = shadow_filter(s.map, uvz, 1.5 / float(s.map.resolution));
     return eligible && covered && distance <= s.position.w && first.identity.w != 0u ? value : 1.0;
 }

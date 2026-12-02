@@ -128,6 +128,15 @@ struct de__csm {
     csm_view views[DE__VIEW_MAX], capture_maps;
     de_cvar cv_lights, cv_distance, cv_far_interval, cv_pcss;
 };
+/* DENG-1270: the per-light shadow distance override (0 or invalid = the global r.shadow_distance). */
+static f32 light_distance(const DeLight *l, f32 global, f32 near_z) {
+    f32 d = l->shadow_distance > 0.f && isfinite(l->shadow_distance) ? l->shadow_distance : global;
+    return d <= near_z ? near_z + 1 : d;
+}
+/* A per-light scale; 0, negative or non-finite values mean the default scale 1. */
+static f32 light_scale(f32 v) {
+    return v > 0.f && isfinite(v) ? v : 1.f;
+}
 static void csm_release(de__csm *s, csm_view *v) {
     de__view_hidden_release(v->hidden);
     if (!v->borrowed) {
@@ -370,6 +379,11 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
     data[0].sphere[1] = cam.position.y;
     data[0].sphere[2] = cam.position.z;
     data[0].sphere[3] = cam.distance;
+    for (u32 l = 0; l < lights; ++l) {
+        const f32 d = light_distance(&world->light[selected[l]], cam.distance, cam.near_z);
+        if (d > data[0].sphere[3])
+            data[0].sphere[3] = d;
+    }
     data[0].light[0] = cam.forward.x;
     data[0].light[1] = cam.forward.y;
     data[0].light[2] = cam.forward.z;
@@ -392,8 +406,12 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
         const de_affine *xf = &world->transform[index];
         de_vec3 direction =
             de_v3_normalize_safe((de_vec3){-xf->m[6], -xf->m[7], -xf->m[8]}, (de_vec3){0, 0, -1});
+        const DeLight *light = &world->light[index];
+        de__csm_camera lcam = cam;
+        lcam.distance = light_distance(light, cam.distance, cam.near_z);
+        const bool distance_override = lcam.distance != cam.distance;
         de__csm_cascade fitted[4];
-        DE_TRY(de__csm_fit(&cam, direction, count, resolution, fitted));
+        DE_TRY(de__csm_fit(&lcam, direction, count, resolution, fitted));
         for (u32 c = 0; c < count; ++c) {
             u32 layer = l * count + c;
             mirrors[layer] =
@@ -439,7 +457,12 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
             entry->light[1] = direction.y;
             entry->light[2] = direction.z;
             entry->light[3] = v->fit[layer].texel;
-            entry->params[0] = 1.f / (cam.distance + 2.f * v->fit[layer].radius);
+            entry->params[0] = 1.f / (lcam.distance + 2.f * v->fit[layer].radius);
+            entry->params[3] = light_scale(light->shadow_depth_bias);
+            f32 normal_scale = light_scale(light->shadow_normal_bias);
+            memcpy(&entry->identity[2], &normal_scale, sizeof normal_scale);
+            if (distance_override)
+                memcpy(&entry->identity[3], &lcam.distance, sizeof lcam.distance);
             entry->params[1] = world->light[index].source_radius;
             entry->params[2] = .1f;
             entry->identity[0] = (u32)world->entity[index];
@@ -451,7 +474,7 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
                 .resolution = resolution,
                 .uv_clamp = {.5f / resolution, .5f / resolution, 1.f - .5f / resolution,
                              1.f - .5f / resolution},
-                .depth_projection = {0.f, cam.distance + 2.f * v->fit[layer].radius, 0.f,
+                .depth_projection = {0.f, lcam.distance + 2.f * v->fit[layer].radius, 0.f,
                                      world->light[index].source_radius},
                 .uv_projection = {1.f / (2.f * v->fit[layer].radius),
                                   1.f / (2.f * v->fit[layer].radius),

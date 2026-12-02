@@ -281,6 +281,18 @@ static de_result reg_light(de_world *w, de_component *out) {
         DE_FIELD_EX(
             DeLight, view_mask, DE_FK_U32, AUTHORED,
             {0, 0, 0, "Per-view analytic-light selection; 0 or all bits = every view", 0, 0}),
+        DE_FIELD_EX(DeLight, shadow_depth_bias, DE_FK_F32, AUTHORED,
+                    {0, 64, 0, "Scale of the shadow depth bias; 0 = default (1)", 0, 0}),
+        DE_FIELD_EX(DeLight, shadow_normal_bias, DE_FK_F32, AUTHORED,
+                    {0, 64, 0, "Scale of the shadow normal offset; 0 = default (1)", 0, 0}),
+        DE_FIELD_EX(DeLight, shadow_distance, DE_FK_F32, AUTHORED,
+                    {0, 0, "m", "Directional shadow distance; 0 = r.shadow_distance", 0, 0}),
+        DE_FIELD_EX(DeLight, contact_shadows, DE_FK_BOOL, AUTHORED,
+                    {0, 0, 0, "Opt in to screen-space contact shadows for this light", 0, 0}),
+        DE_FIELD_EX(DeLight, contact_shadow_length, DE_FK_F32, AUTHORED,
+                    {0, 0, "m", "Contact shadow ray length; 0 = r.contact_shadow_length", 0, 0}),
+        DE_FIELD_EX(DeLight, contact_shadow_thickness, DE_FK_F32, AUTHORED,
+                    {0, 0, "m", "Contact shadow occluder thickness; 0 = global", 0, 0}),
     };
     return register_component(w, DE_TYPE_DESC(DeLight, 2, k_fields), construct_light, out);
 }

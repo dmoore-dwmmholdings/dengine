@@ -761,6 +761,73 @@ static void sphere_blend_test(lx *f, de_gpu_backend backend) {
 BLEND_TEST(metal, DE_GPU_METAL)
 BLEND_TEST(vulkan, DE_GPU_VULKAN)
 BLEND_TEST(d3d12, DE_GPU_D3D12)
+/* DENG-1270: per-light depth bias, normal bias and shadow distance, through the production
+ * sampler. One cascade over a uniform-in-y map (left half lit, right half occluded). */
+static f32 bias_query(lx *f, de_gpu_texture map, f32 x, const f32 normal[3], f32 inverse_range,
+                      f32 depth_scale, f32 normal_scale, f32 limit) {
+    de__csm_gpu records[9] = {0};
+    records[0].identity[0] = 1;
+    records[0].identity[1] = 1;
+    records[0].sphere[2] = 10.f;
+    records[0].sphere[3] = 200.f;
+    records[0].light[2] = -1.f;
+    de__csm_gpu *r = &records[1];
+    r->identity[0] = 123;
+    r->sphere[3] = 100.f;
+    r->matrix[0][0] = 1.f; /* u = x * .5 + .5 */
+    r->matrix[2][3] = .5f; /* depth .5 for every receiver */
+    r->light[2] = -1.f;
+    r->light[3] = 1.f; /* world texel size */
+    r->params[0] = inverse_range;
+    r->params[3] = depth_scale;
+    memcpy(&r->identity[2], &normal_scale, 4);
+    memcpy(&r->identity[3], &limit, 4);
+    r->map = (de__shadow_map_ref){
+        .texture = de_gpu_texture_bindless(f->dev, map, 0, false),
+        .resolution = 64,
+        .taps = 32,
+        .uv_clamp = {.5f / 64, .5f / 64, 63.5f / 64, 63.5f / 64}};
+    shadow_query q = {.position = {x, 0.f, 0.f, 1.f},
+                      .normal = {normal[0], normal[1], normal[2], 0.f},
+                      .identity = {123, 0, 0, 0}};
+    f32 out[4] = {0};
+    shadow_queries(f, records, &q, 1, 1, 0, out);
+    return out[0];
+}
+static void light_bias_test(lx *f, de_gpu_backend backend) {
+    lx_open(f, backend);
+    f32 pixels[4096];
+    for (u32 i = 0; i < 4096; ++i)
+        pixels[i] = (i % 64) < 32 ? 0.f : .75f;
+    de_gpu_texture split = shadow_test_texture(f, pixels);
+    for (u32 i = 0; i < 4096; ++i)
+        pixels[i] = .53f;
+    de_gpu_texture flat = shadow_test_texture(f, pixels);
+    const f32 up[3] = {0.f, 0.f, 1.f}, side[3] = {1.f, 0.f, 0.f};
+    /* Depth bias: the receiver (depth .5) is biased by .05 * scale against a map at .53. */
+    EXPECT_FLOAT_EQ(bias_query(f, flat, 0.f, up, .1f, 0.f, 0.f, 0.f), 1.f, 1e-5);
+    EXPECT_FLOAT_EQ(bias_query(f, flat, 0.f, up, .1f, 1.f, 0.f, 0.f), 1.f, 1e-5);
+    EXPECT_FLOAT_EQ(bias_query(f, flat, 0.f, up, .1f, 2.f, 0.f, 0.f), 1.f, 1e-5);
+    EXPECT_TRUE(bias_query(f, flat, 0.f, up, .1f, .2f, 0.f, 0.f) < .5f);
+    /* Normal bias: a side-facing receiver at x = -.2 is pushed .5 * scale along +x. */
+    EXPECT_TRUE(bias_query(f, split, -.2f, side, 0.f, 0.f, 0.f, 0.f) < .5f);
+    EXPECT_TRUE(bias_query(f, split, -.2f, side, 0.f, 0.f, 1.f, 0.f) < .5f);
+    EXPECT_FLOAT_EQ(bias_query(f, split, -.2f, side, 0.f, 0.f, .1f, 0.f), 1.f, 1e-5);
+    /* Shadow distance: the receiver is 10 m from the camera plane; a 5 m limit unshadows it. */
+    EXPECT_TRUE(bias_query(f, flat, 0.f, up, .1f, .2f, 0.f, 0.f) < .5f);
+    EXPECT_TRUE(bias_query(f, flat, 0.f, up, .1f, .2f, 0.f, 15.f) < .5f);
+    EXPECT_FLOAT_EQ(bias_query(f, flat, 0.f, up, .1f, .2f, 0.f, 5.f), 1.f, 1e-5);
+    EXPECT_EQ(validation_errors(f->dev), 0);
+    de_gpu_texture_destroy(f->dev, split);
+    de_gpu_texture_destroy(f->dev, flat);
+}
+#define BIAS_TEST(tag, backend)                                                                    \
+    TEST_F(csm, per_light_bias_and_distance_##tag, lx) {                                           \
+        light_bias_test(f, backend);                                                               \
+    }
+BIAS_TEST(metal, DE_GPU_METAL)
+BIAS_TEST(vulkan, DE_GPU_VULKAN)
+BIAS_TEST(d3d12, DE_GPU_D3D12)
 #define FILTER_TEST(tag, backend)                                                                  \
     TEST_F(csm, pcf_kernel_and_clamp_##tag, lx) {                                                  \
         filter_test(f, backend);                                                                   \
