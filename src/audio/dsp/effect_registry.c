@@ -3,7 +3,7 @@
 
 #include <math.h>
 
-/* Indexed by de_effect_kind. DENG-108 fills REVERB and CONVOLUTION, DENG-109 DUCKER. */
+/* Indexed by de_effect_kind. DENG-108 fills REVERB and CONVOLUTION, DENG-109 added DUCKER. */
 static const de__fx_vtable *const registry[DE__FX_KIND_COUNT] = {
     [DE_FX_EQ] = &de__fx_eq,
     [DE_FX_LOWPASS] = &de__fx_lowpass,
@@ -13,7 +13,7 @@ static const de__fx_vtable *const registry[DE__FX_KIND_COUNT] = {
     [DE_FX_REVERB] = NULL,
     [DE_FX_CONVOLUTION] = NULL,
     [DE_FX_DELAY] = &de__fx_delay,
-    [DE_FX_DUCKER] = NULL,
+    [DE_FX_DUCKER] = &de__fx_ducker,
 };
 
 const de__fx_vtable *de__fx_lookup(de_effect_kind kind) {

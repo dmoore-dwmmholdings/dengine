@@ -158,3 +158,10 @@ if(TARGET de_audio)
         bus_effects.c dsp/dsp_internal.h dsp/effect_registry.c dsp/biquad.c dsp/eq.c
         dsp/dynamics.c dsp/delay.c)
 endif()
+
+# DENG-109: sidechain ducker (dsp/ducker.c), the bus mix order (bus_order.c) and mix snapshots
+# (snapshots.c, snapshots_internal.h; the TOML loader uses core's tomlc17 entry point).
+if(TARGET de_audio)
+    target_sources(de_audio PRIVATE
+        bus_order.c snapshots.c snapshots_internal.h dsp/ducker.c)
+endif()

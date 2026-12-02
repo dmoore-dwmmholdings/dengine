@@ -151,3 +151,12 @@ if(TARGET de_audio)
                 TIMEOUT 120)
     target_include_directories(test_audio_bus_effects PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# DENG-109: sidechain ducker, bus mix order and mix snapshots.
+if(TARGET de_audio)
+    de_add_test(NAME audio_ducker SOURCES test_ducker.c LIBS de_audio de_test_support TIMEOUT 120)
+    target_include_directories(test_audio_ducker PRIVATE "${DE_ROOT_DIR}/src")
+    de_add_test(NAME audio_snapshots SOURCES test_snapshots.c LIBS de_audio de_test_support
+                TIMEOUT 120)
+    target_include_directories(test_audio_snapshots PRIVATE "${DE_ROOT_DIR}/src")
+endif()
