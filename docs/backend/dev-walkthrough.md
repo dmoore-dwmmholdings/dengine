@@ -13,6 +13,24 @@ sign-in provider, tenancy and content in one process. It binds loopback only (an
 is `DE_ERR_INVALID_ARGUMENT`), keeps SQLite in memory unless you pass `db_path`, and has no TLS.
 Your program calls `de_backend_server_poll` in its loop.
 
+## Client integration: lobbies and the auth handle (DENG-1262)
+
+Dev mode also wires the lobbies module (the `lobbies/*` routes and matchmaking, with the tenant's
+default `lobbies` config). Two accessors give game code what a table host needs:
+
+- `de_backend_dev_auth(dev)` returns the `de_backend_auth` handle (for example to verify access tokens).
+- `de_backend_dev_lobbies(dev)` returns the `de_backend_lobbies` handle. A table host uses it with
+  `de_backend_lobbies_session` (seats and content of a started lobby), `de_backend_lobbies_redeem_ticket`
+  and `de_backend_lobbies_close`.
+
+Both are owned by `dev` and stay valid until `de_backend_dev_destroy`. Flow to start a table:
+players sign in at `POST /v1/{tenant}/auth/dev`, one creates a lobby (`POST lobbies`), others join
+by code, the host starts it (`POST lobbies/{id}/start`), then each player fetches a ticket
+(`POST lobbies/{id}/ticket`) and the table host redeems it. Dev mode sets no connect key, so the
+ticket route issues no connect tokens; the session host is the lobby host. The server still binds
+loopback only and the `dev` provider is still refused in production configs. Playfoil can drop
+`pf_table_dev` and use these accessors. The test `backend_dev.lobby_and_table_start` shows the flow.
+
 Not there yet (so not in this walkthrough): the `de backend dev` command (dev mode is a library
 call; `examples/backend_dev` is the small host), the hook worker and the session host with hot
 reload (DENG-1043, DENG-1044), and a two-seat session.
