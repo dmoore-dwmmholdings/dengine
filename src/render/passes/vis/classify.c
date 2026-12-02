@@ -80,10 +80,10 @@ de_result de__vis_classify_init(de__vis_shared *s) {
     memset(st, 0, sizeof *st);
     st->cv_tile = de_cvar_register(&(de_cvar_desc){
         .name = "r.classify_tile",
-        .help = "Material classification: tile edge in pixels, 8 or 16 (resolve runs one group "
-                "per tile of each material model)",
+        .help = "Material classification: tile edge in pixels, 8 or 16 (resolve runs one group per "
+                "tile of each material model); 16 spreads the per-thread cost over more pixels",
         .type = DE_CVAR_INT,
-        .default_number = 8,
+        .default_number = 16,
         .min = 8,
         .max = 16});
     de_error_clear();
