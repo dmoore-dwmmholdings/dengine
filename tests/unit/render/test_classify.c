@@ -91,6 +91,7 @@ static void scene_material(scene *sc, u32 i, u32 model, bool ready) {
     memset(&sc->mat[i], 0, sizeof sc->mat[i]);
     sc->mat[i].model = model;
     sc->mat[i].flags = ready ? DE__GS_MATERIAL_READY : 0u;
+    sc->mat[i].features = 0u;
     if (i >= sc->mat_count)
         sc->mat_count = i + 1u;
 }
@@ -137,13 +138,65 @@ static u32 entry_model(const scene *sc, u32 e) {
     return de__vis_classify_model(sc->mat, sc->mat_count, slot);
 }
 
+/* DENG-1283: the layer bits of the Standard model's feature buckets: 1 clearcoat, 2 sheen, 4 any
+ * other layer. */
+static u32 layer_bits(u32 features) {
+    u32 b = 0;
+    if ((features & DE__MATERIAL_FEATURE_CLEARCOAT) != 0u)
+        b |= 1u;
+    if ((features & DE__MATERIAL_FEATURE_SHEEN) != 0u)
+        b |= 2u;
+    if ((features &
+         (DE__MATERIAL_FEATURE_ANISOTROPY | DE__MATERIAL_FEATURE_IRIDESCENCE |
+          DE__MATERIAL_FEATURE_TRANSMISSION | DE__MATERIAL_FEATURE_VOLUME |
+          DE__MATERIAL_FEATURE_DIFFUSE_TRANSMISSION | DE__MATERIAL_FEATURE_SUBSURFACE)) != 0u)
+        b |= 4u;
+    return b;
+}
+
+/* The layer bits of visible-list entry `e`'s material (0 for every Standard fallback and every
+ * other model: only a READY Standard material has them). */
+static u32 entry_layers(const scene *sc, u32 e) {
+    if (entry_model(sc, e) != DE__GS_MATERIAL_MODEL_STANDARD)
+        return 0u;
+    const de__vis_meshlet *vm = &sc->visible[e];
+    const de__gs_instance *in = &sc->inst[vm->instance];
+    const de__gs_mesh *mesh = &sc->mesh[in->mesh];
+    if (mesh->meshlets == 0 || vm->meshlet >= mesh->meshlet_count)
+        return 0u; /* the fallbacks: Standard, no layers */
+    u32 w;
+    memcpy(&w, &sc->records[in->mesh][(size_t)vm->meshlet * DE_COOKED_MESHLET_SIZE + 8u], 4);
+    const u32 submesh = w >> 16;
+    const u32 slot = submesh < DE__GS_INSTANCE_MATERIALS
+                         ? in->materials[submesh / 4u].v[submesh % 4u]
+                         : DE__GS_NONE;
+    if (slot == DE__GS_NONE || slot >= sc->mat_count ||
+        (sc->mat[slot].flags & DE__GS_MATERIAL_READY) == 0u)
+        return 0u;
+    return layer_bits(sc->mat[slot].features);
+}
+
 /* A random scene: materials of every model (some not READY), meshes with random submeshes (one
  * without meshlet records), instances with random slots (some past the table, some NONE), and a
  * visible list (some meshlets past the mesh's count). */
 static void scene_random(scene *sc, rng *g) {
     memset(sc, 0, sizeof *sc);
     for (u32 i = 0; i < 48u; ++i)
+    {
         scene_material(sc, i, rnd(g) % DE__GS_MATERIAL_MODELS, rnd(g) % 8u != 0u);
+        /* DENG-1283: mostly plain materials, some with a clearcoat or sheen, a few with another
+         * layer, and bits that are no layer (double-sided, alpha mask). */
+        static const u32 k_feat[8] = {0u,
+                                      0u,
+                                      DE__MATERIAL_FEATURE_CLEARCOAT,
+                                      DE__MATERIAL_FEATURE_SHEEN,
+                                      DE__MATERIAL_FEATURE_CLEARCOAT | DE__MATERIAL_FEATURE_SHEEN,
+                                      DE__MATERIAL_FEATURE_DOUBLE_SIDED,
+                                      DE__MATERIAL_FEATURE_ANISOTROPY,
+                                      DE__MATERIAL_FEATURE_CLEARCOAT |
+                                          DE__MATERIAL_FEATURE_TRANSMISSION};
+        sc->mat[i].features = k_feat[rnd(g) % 8u];
+    }
     for (u32 m = 0; m < MESHES; ++m) {
         u32 sub[MESH_MESHLETS];
         for (u32 k = 0; k < MESH_MESHLETS; ++k)
@@ -192,7 +245,7 @@ typedef struct ccx {
     /* Results. */
     u32 tile, tiles_x, tiles_y, tile_count;
     u32 *lists, *masks, *ids_copy;
-    de__vis_dispatch_args args[DE__VIS_CLASSIFY_LISTS];
+    de__vis_dispatch_args args[DE__VIS_CLASSIFY_ALL_LISTS];
     f32 classify_ms; /* GPU time of the classify passes (0 when not timed) */
     bool print_passes;
     u32 alpha_first; /* > 0: visible entries from here are the alpha bucket's region */
@@ -442,7 +495,7 @@ static void rb_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     const rb_pass *p = (const rb_pass *)user;
     const de_gpu_buffer rb = p->f->rb;
     de_gpu_cmd_copy_buffer(cmd, rb, 0, de_rg_buffer(pass, p->args), 0,
-                           DE__VIS_CLASSIFY_LISTS * 16u);
+                           DE__VIS_CLASSIFY_ALL_LISTS * 16u);
     de_gpu_cmd_copy_buffer(cmd, rb, p->lists_off, de_rg_buffer(pass, p->lists), 0, p->lists_bytes);
     de_gpu_cmd_copy_buffer(cmd, rb, p->masks_off, de_rg_buffer(pass, p->masks), 0, p->masks_bytes);
     de_gpu_cmd_copy_buffer(cmd, rb, p->ids_off, de_rg_buffer(pass, p->ids_buffer), 0, p->ids_bytes);
@@ -502,7 +555,7 @@ static bool ccx_run(ccx *f) {
     rp->args = vc->classify_args;
     rp->masks = vc->classify_masks;
     rp->ids_buffer = vc->vis_ids_buffer;
-    rp->lists_bytes = (u64)DE__VIS_CLASSIFY_LISTS * f->tile_count * 4u;
+    rp->lists_bytes = (u64)DE__VIS_CLASSIFY_ALL_LISTS * f->tile_count * 4u;
     rp->masks_bytes = (u64)f->tile_count * 4u;
     rp->ids_bytes = (u64)up->pitch * f->height;
     rp->lists_off = 1024u;
@@ -572,20 +625,24 @@ static bool ccx_run(ccx *f) {
 typedef struct ref {
     u32 *mask;      /* per tile: models */
     u8 *background; /* per tile: a pixel holds no ID */
+    u8 *layers;     /* per tile: layer_bits of its Standard pixels (DENG-1283) */
 } ref;
 
 static ref ref_build(const ccx *f) {
     ref r;
     r.mask = (u32 *)zalloc((size_t)f->tile_count * 4u);
     r.background = (u8 *)zalloc(f->tile_count);
+    r.layers = (u8 *)zalloc(f->tile_count);
     for (u32 y = 0; y < f->height; ++y)
         for (u32 x = 0; x < f->width; ++x) {
             const u32 t = (y / f->tile) * f->tiles_x + x / f->tile;
             const u32 id = f->ids[(size_t)y * f->width + x];
             if (id == DE__VIS_ID_EMPTY)
                 r.background[t] = 1;
-            else
+            else {
                 r.mask[t] |= 1u << entry_model(&f->sc, de__vis_id_meshlet(id));
+                r.layers[t] |= (u8)entry_layers(&f->sc, de__vis_id_meshlet(id));
+            }
         }
     return r;
 }
@@ -593,6 +650,15 @@ static ref ref_build(const ccx *f) {
 static void ref_free(ref *r) {
     free(r->mask);
     free(r->background);
+    free(r->layers);
+}
+
+/* DENG-1283: the Standard bucket of tile `t`: 0 none, 1 clearcoat, 2 sheen, 3 both, 4 all (any
+ * other layer); -1 when the tile holds no Standard pixel. */
+static int ref_bucket(const ref *r, u32 t) {
+    if (((r->mask[t] >> DE__GS_MATERIAL_MODEL_STANDARD) & 1u) == 0u)
+        return -1;
+    return (r->layers[t] & 4u) != 0u ? 4 : (int)(r->layers[t] & 3u);
 }
 
 /* How many times tile `t` is in list `k` (the GPU's). */
@@ -632,6 +698,31 @@ static void expect_matches(const ccx *f, const char *what) {
             const bool in = k == DE__VIS_CLASSIFY_BACKGROUND ? r.background[t] != 0
                                                              : ((r.mask[t] >> k) & 1u) != 0;
             bad += !in || seen[t] != 0;
+            seen[t] = 1;
+        }
+        entries += a.count;
+    }
+    /* DENG-1283: each tile with a Standard pixel once in its bucket's list, in no other. */
+    for (u32 b = 0; b < DE__VIS_CLASSIFY_BUCKETS; ++b) {
+        const u32 k = DE__VIS_CLASSIFY_LISTS + b;
+        u32 want = 0;
+        for (u32 t = 0; t < f->tile_count; ++t)
+            want += ref_bucket(&r, t) == (int)b;
+        const de__vis_dispatch_args a = f->args[k];
+        const de__vis_dispatch_args e = de__vis_dispatch_args_for(want);
+        EXPECT_EQ(a.count, want);
+        EXPECT_EQ(a.x, e.x);
+        EXPECT_EQ(a.y, e.y);
+        memset(seen, 0, (size_t)f->tile_count * 4u);
+        for (u32 i = 0; i < a.count && i < f->tile_count; ++i) {
+            const u32 v = f->lists[(size_t)k * f->tile_count + i];
+            const u32 tx = v & 0xFFFFu, ty = v >> DE__VIS_CLASSIFY_TILE_BITS;
+            if (tx >= f->tiles_x || ty >= f->tiles_y) {
+                ++bad;
+                continue;
+            }
+            const u32 t = ty * f->tiles_x + tx;
+            bad += ref_bucket(&r, t) != (int)b || seen[t] != 0;
             seen[t] = 1;
         }
         entries += a.count;

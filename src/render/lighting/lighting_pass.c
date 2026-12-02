@@ -204,6 +204,10 @@ static void kernels_free(de__lighting *lt) {
                            &lt->deferred,      &lt->deferred_direct, &lt->clear_split,
                            &lt->heatmap,       &lt->deferred_standard[0],
                            &lt->deferred_standard[1], &lt->cascades,
+                           &lt->deferred_bucket[0][0], &lt->deferred_bucket[0][1],
+                           &lt->deferred_bucket[0][2], &lt->deferred_bucket[0][3],
+                           &lt->deferred_bucket[1][0], &lt->deferred_bucket[1][1],
+                           &lt->deferred_bucket[1][2], &lt->deferred_bucket[1][3],
                            &lt->material_records};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
@@ -265,6 +269,16 @@ static de_result kernels_load(de__lighting *lt) {
                                          "cs_lighting_standard_only",
                                          "cs_cascade_debug",
                                          "cs_lighting_material_records"};
+    /* DENG-1283: the Standard feature buckets, full then direct (a second load: a load takes at
+     * most DE__ENGINE_SHADER_MAX_ENTRIES entries). */
+    static const char *const k_bucket[8] = {"cs_lighting_standard_b0",
+                                         "cs_lighting_standard_b1",
+                                         "cs_lighting_standard_b2",
+                                         "cs_lighting_standard_b3",
+                                         "cs_lighting_standard_direct_b0",
+                                         "cs_lighting_standard_direct_b1",
+                                         "cs_lighting_standard_direct_b2",
+                                         "cs_lighting_standard_direct_b3"};
     r = de__vis_shader_load(s, "lighting_deferred", k_def, 8, &code);
     if (r != DE_OK)
         return r;
@@ -288,6 +302,22 @@ static de_result kernels_load(de__lighting *lt) {
     if (r == DE_OK) /* DENG-1279 */
         r = de__vis_kernel_create(s, &code, 7, "lighting material records", g64, pb,
                                   &lt->material_records);
+    de__engine_shader_code_free(&code);
+    if (r != DE_OK)
+        return r;
+    r = de__vis_shader_load(s, "lighting_deferred", k_bucket, 8, &code);
+    if (r != DE_OK)
+        return r;
+    /* DENG-1283: [1] full (entries 0-3), [0] direct (4-7), buckets none .. clearcoat + sheen. */
+    for (u32 v = 0; v < 2 && r == DE_OK; ++v)
+        for (u32 b = 0; b < 4 && r == DE_OK; ++b) {
+            static const char *const k_name[4] = {"lighting deferred standard b0",
+                                                  "lighting deferred standard b1",
+                                                  "lighting deferred standard b2",
+                                                  "lighting deferred standard b3"};
+            r = de__vis_kernel_create(s, &code, (v == 1 ? 0u : 4u) + b, k_name[b], g64, pb,
+                                      &lt->deferred_bucket[v][b]);
+        }
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -525,6 +555,7 @@ typedef struct lp_pass {
     u32 probe_entry, probe_sampler;
     f32 probe_view_z[4];
     u8 *inputs_dst;  /**< the inputs of this frame's constants entry (the deferred pass) */
+    bool buckets;    /**< DENG-1283: classification's lists hold the Standard feature buckets */
     u32 model_mask;  /**< DENG-1218: the models whose tile lists may hold tiles (DENG-1184) */
     u32 input_flags; /**< DENG-339: bit 0 is an opaque-only indirect specular override. */
     de_gpu_buffer rb;
@@ -640,12 +671,25 @@ static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
         for (u32 bits = mask; bits != 0u; bits &= bits - 1u) {
             const u32 m = (u32)de__bitset_ctz64(bits);
             if (m == DE__GS_MATERIAL_MODEL_STANDARD) {
-                de_gpu_cmd_set_pipeline(cmd, p->lt->deferred_standard[v].pipeline);
+                /* DENG-1283: one dispatch per feature bucket of the Standard tiles (the "all"
+                 * one is deferred_standard); without the buckets, the one list with "all". */
+                const u32 nb = p->buckets ? DE__VIS_CLASSIFY_BUCKETS : 1u;
+                for (u32 b = 0; b < nb; ++b) {
+                    const u32 list = p->buckets ? DE__VIS_CLASSIFY_LISTS + b : m;
+                    const bool all = !p->buckets || b == DE__VIS_CLASSIFY_BUCKETS - 1u;
+                    de_gpu_cmd_set_pipeline(cmd, all ? p->lt->deferred_standard[v].pipeline
+                                                     : p->lt->deferred_bucket[v][b].pipeline);
+                    pc.model = m | (list << 8); /* the model, and the list above it */
+                    de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
+                    de_gpu_cmd_dispatch_indirect(cmd, args, (u64)list * 16u);
+                }
+                generic = false; /* the pipeline bound is not *k[v] */
+                continue;
             } else if (!generic) {
                 de_gpu_cmd_set_pipeline(cmd, *k[v]);
                 generic = true;
             }
-            pc.model = m;
+            pc.model = m | (m << 8);
             de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
             de_gpu_cmd_dispatch_indirect(cmd, args, (u64)m * 16u);
         }
@@ -920,6 +964,7 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
         b.specular = lc->specular;
         b.lists = vc->classify_tiles;
         b.args = vc->classify_args;
+        b.buckets = vc->classify_buckets;
         b.tile_counters = lc->tile_counters;
         b.lights = lc->lights;
         b.dir_lights = lc->dir_lights;

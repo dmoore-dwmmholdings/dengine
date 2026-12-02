@@ -540,6 +540,12 @@ typedef struct de__vis_context {
     de_rg_resource classify_args;
     /** Per tile, its model mask (bit m: model m; raw u32 at entry y * classify_tiles_x + x). */
     de_rg_resource classify_masks;
+    /** DENG-1283: true when classify_tiles / classify_args also hold the Standard model's feature
+     * buckets: lists DE__VIS_CLASSIFY_LISTS + b (b < DE__VIS_CLASSIFY_BUCKETS; 0 none, 1
+     * clearcoat, 2 sheen, 3 clearcoat + sheen, 4 all) hold the tiles whose Standard pixels use
+     * at most those layers (the OR of their materials' features; a tile is in exactly one bucket
+     * when it holds a Standard pixel). The tile size is any classify tile size. */
+    bool classify_buckets;
 
     /* ---- DENG-239: picking (picking.c) ---- */
     /** The view's output size in pixels (its viewport): pick coordinates are in it. Equal to the
@@ -873,6 +879,11 @@ const de__vis_layout_const *de__vis_raster_compute_layout_consts(u32 *count);
 /** Lists of classify_tiles: one per material model, then the background list. */
 #define DE__VIS_CLASSIFY_LISTS      (DE__GS_MATERIAL_MODELS + 1u)
 #define DE__VIS_CLASSIFY_BACKGROUND DE__GS_MATERIAL_MODELS
+/** DENG-1283: the Standard model's feature buckets (none, clearcoat, sheen, clearcoat + sheen,
+ * all): lists DE__VIS_CLASSIFY_LISTS + b of the real classify's buffers, which are sized for
+ * DE__VIS_CLASSIFY_ALL_LISTS lists. */
+#define DE__VIS_CLASSIFY_BUCKETS   5u
+#define DE__VIS_CLASSIFY_ALL_LISTS (DE__VIS_CLASSIFY_LISTS + DE__VIS_CLASSIFY_BUCKETS)
 /** A tile entry: x in the low 16 bits, y in the high 16. */
 #define DE__VIS_CLASSIFY_TILE_BITS 16u
 /** Threads per group of cs_classify (one group per tile). */
