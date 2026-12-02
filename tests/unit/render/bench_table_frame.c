@@ -1250,8 +1250,9 @@ static void tf_hash_stage(de__view_frame *vf, void *user) {
 }
 
 /* One more frame with the hash stage armed; prints the lighting targets' and the output's hashes. */
-static void tf_hash(tfx *f, const char *what) {
+static void tf_hash_get(tfx *f, const char *what, u64 hashes[TF_HASH_TARGETS + 1]) {
     memset(g_th.it, 0, sizeof g_th.it);
+    memset(hashes, 0, (TF_HASH_TARGETS + 1) * sizeof hashes[0]);
     g_th.armed = true;
     tf_frame(f);
     g_th.armed = false;
@@ -1261,10 +1262,11 @@ static void tf_hash(tfx *f, const char *what) {
     if (DE_HANDLE_VALID(g_th.rb)) {
         const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, g_th.rb);
         for (u32 i = 0; i < TF_HASH_TARGETS; ++i)
-            if (m != NULL && g_th.it[i].live)
-                printf(" %s %016llx", names[i],
-                       (unsigned long long)tf_fnv(m, g_th.it[i].off, g_th.it[i].pitch,
-                                                  g_th.it[i].w * 8u, g_th.it[i].h));
+            if (m != NULL && g_th.it[i].live) {
+                hashes[i] = tf_fnv(m, g_th.it[i].off, g_th.it[i].pitch, g_th.it[i].w * 8u,
+                                   g_th.it[i].h);
+                printf(" %s %016llx", names[i], (unsigned long long)hashes[i]);
+            }
     }
     /* The offscreen output (RGBA8, left in DE__RENDER_OFFSCREEN_FINAL_ACCESS = COPY_SRC). */
     const u32 pitch = (TF_WIDTH * 4u + 255u) & ~255u;
@@ -1281,10 +1283,26 @@ static void tf_hash(tfx *f, const char *what) {
               DE_OK);
     de_gpu_wait_idle(f->dev);
     const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, out);
-    if (m != NULL)
-        printf(" output %016llx", (unsigned long long)tf_fnv(m, 0, pitch, TF_WIDTH * 4u, TF_HEIGHT));
+    if (m != NULL) {
+        hashes[TF_HASH_TARGETS] = tf_fnv(m, 0, pitch, TF_WIDTH * 4u, TF_HEIGHT);
+        printf(" output %016llx", (unsigned long long)hashes[TF_HASH_TARGETS]);
+    }
     printf("\n");
     de_gpu_buffer_destroy(f->dev, out);
+}
+
+static void tf_hash(tfx *f, const char *what) {
+    u64 hashes[TF_HASH_TARGETS + 1];
+    tf_hash_get(f, what, hashes);
+}
+
+/* Whether the last frame ran a pass called `name`. */
+static bool tf_has_pass(tfx *f, const char *name) {
+    const de_render_stats *st = de_renderer_stats(f->r);
+    for (u32 p = 0; p < st->pass_count; ++p)
+        if (strcmp(st->pass_names[p], name) == 0)
+            return true;
+    return false;
 }
 
 /* DENG-1219: 8 world panels, the HUD plates of Playfoil's seats: 0.36 x 0.12 m at 256 px/m,
@@ -1514,6 +1532,50 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
     for (u32 k = 0; k < n; ++k)
         printf("BASELINE.pass %-40s %.3f\n", names[k], sum_ms[k] / TF_FRAMES);
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+}
+
+/* DENG-1279: the table has clearcoat faces and sheen felt, so the resolve writes the pixels'
+ * material slots and lighting reads the slots' compact records (r.lighting.material_slots 1, the
+ * default). The lighting targets and the output must hash the same as with the vis-ID walk
+ * (r.lighting.material_slots 0). Not a perf run: it needs no BENCH_ knob and skips on its own
+ * where Metal is missing (tf_open). */
+TEST_F(table_frame, material_slots_identical_metal, tfx) {
+    if (tfb_on())
+        SKIP("BENCH_BASELINE=1: see perf_baseline_metal");
+    tf_open(f, DE_GPU_METAL);
+    g_th.dev = f->dev;
+    ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_TRANSPARENT, -1000000, "bench.hash",
+                                      tf_hash_stage, NULL),
+              DE_OK);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    /* Contact shadows jitter with the frame index: without shadows two frames hash the same. */
+    de_render_settings st = de_renderer_get_settings(f->r);
+    st.shadows = DE_QUALITY_OFF;
+    de_renderer_set_settings(f->r, &st);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    u64 on[TF_HASH_TARGETS + 1], off[TF_HASH_TARGETS + 1];
+    tf_hash_get(f, "material slots on", on);
+    tf_hash_get(f, "material slots on", on);
+    EXPECT_TRUE(tf_has_pass(f, "lighting.material_records"));
+    ASSERT_EQ(de_cvar_set(de_cvar_find("r.lighting.material_slots"), "0"), DE_OK);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    tf_hash_get(f, "material slots off", off);
+    tf_hash_get(f, "material slots off", off);
+    EXPECT_FALSE(tf_has_pass(f, "lighting.material_records"));
+    EXPECT_NE(on[TF_HASH_LIGHTING], 0u);
+    for (u32 i = 0; i < TF_HASH_TARGETS + 1; ++i)
+        EXPECT_EQ(on[i], off[i]);
+    de__view_unregister_stage(f->r, tf_hash_stage, NULL);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+    if (DE_HANDLE_VALID(g_th.rb)) {
+        de_gpu_wait_idle(f->dev);
+        de_gpu_buffer_destroy(f->dev, g_th.rb);
+    }
+    memset(&g_th, 0, sizeof g_th);
 }
 
 TEST_F(table_frame, perf_1280x768_metal, tfx) {

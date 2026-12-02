@@ -23,6 +23,15 @@
  * DE_FMT_RGBA16_FLOAT   the HDR lighting target: resolve writes emissive radiance (rgb; a = 1 where
  * a surface is), cleared to 0
  *
+ * slots   (DENG-1279, appended; a raw u32 buffer, not a texture: the bindless texture heap is
+ *         float4-typed, and the vis IDs already live in a buffer of the same shape) the pixel's
+ *         material slot + 1 (0: no material), 4 bytes per pixel, rows of the vis IDs' pitch
+ *         (vc->gbuffer_slots). Written by the resolve only for a frame whose scene has a layered
+ *         material (a permutation above the base one), so a frame without layers does not create
+ *         it; lighting then reads the material's compact lighting record
+ *         (deferred_lighting.slang DeLightingMaterial) through it instead of walking the vis ID
+ *         to the material. Pixels the resolve did not write are never read (lighting skips them).
+ *
  * Pixels no triangle covers keep the clear values: GB0..GB2 0, motion 0, lighting 0 (a = 0).
  */
 #ifndef DE_RENDER_PASSES_VIS_GBUFFER_H

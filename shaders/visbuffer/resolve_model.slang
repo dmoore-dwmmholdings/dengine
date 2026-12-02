@@ -36,6 +36,13 @@ import "../visbuffer/feedback";
 
 /// ResolveParams.flags
 public static const uint DE_RESOLVE_DEBUG = 1; // also write the debug position and UV targets
+/// DENG-1279: ResolveParams.flags >> this is the material slot buffer's bindless index (0 = none;
+/// resolve.c RS_SLOTS_SHIFT): a raw u32 per pixel, rows `pitch` bytes apart, the pixel's material
+/// slot + 1 (0: no material). In flags so ResolveParams keeps the 112 bytes game models built on.
+public static const uint DE_RESOLVE_SLOTS_SHIFT = 8;
+/// What cs_resolve_clear writes to the slot buffer: no kernel wrote the pixel's slot (a game
+/// model's kernel built before the slots); lighting then walks the vis ID.
+public static const uint DE_RESOLVE_SLOT_UNWRITTEN = 0xFFFFFFFFu;
 /// Threads per group of the per-tile kernels.
 public static const uint DE_RESOLVE_GROUP = 64;
 /// de_cooked_tex_slot values the Standard model samples.
@@ -74,7 +81,7 @@ public struct ResolveParams
     public uint counters;          // raw u32 per model: tiles processed (DE_ACCESS_SHADER_WRITE)
     public uint debug_pos;         // test-only RGBA32F targets (flags DE_RESOLVE_DEBUG)
     public uint debug_uv;
-    public uint flags;
+    public uint flags;             // DE_RESOLVE_DEBUG; the material slot buffer above it
     public uint time_bits;         // asfloat: seconds since the renderer started (DENG-771)
 };
 
@@ -265,6 +272,14 @@ public void de_resolve_tiles<M : IMaterialModel>(uint3 group, uint t, ResolvePar
         // DENG-304: emission is pre-exposed like every radiance in the HDR lighting target.
         float exposure = sc.pre_exposure > 0.0 ? sc.pre_exposure : 1.0;
         de_rwtex2d(pc.lighting)[p] = float4(s.emissive * exposure, 1.0);
+        uint slots = pc.flags >> DE_RESOLVE_SLOTS_SHIFT;
+        if (slots != DE_BINDLESS_INVALID) // DENG-1279: the lighting pass's material lookup
+        {
+            uint slot = de_resolve_material(r);
+            bool have = sc.materials != DE_BINDLESS_INVALID && slot != DE_GPU_NONE &&
+                        slot < sc.material_count;
+            de_rwbytes(slots).store(p.y * pc.pitch + p.x * 4u, have ? slot + 1u : 0u);
+        }
         if ((pc.flags & DE_RESOLVE_DEBUG) != 0u)
         {
             de_rwtex2d(pc.debug_pos)[p] = float4(v.position, 1.0);

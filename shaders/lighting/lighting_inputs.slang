@@ -45,11 +45,12 @@ public struct LightingInputs
     public uint rt_shadow_config;
     public uint cloud_shadow;       // DENG-208: CloudShadow header ring (de_bytes), 0 = no clouds
     public uint cloud_shadow_entry; // DENG-208: this frame's entry in it
-    public uint rt_reserved2;
+    public uint material_slots;     // DENG-1279: the resolve's material slot + 1 per pixel (raw u32,
+                                    // rows LightingParams.ids_pitch apart); 0 = none this frame
     public uint restir_diffuse;
     public uint restir_specular;
     public uint restir_distance;
-    public uint restir_reserved;
+    public uint material_records;   // DENG-1279: DeLightingMaterial per material slot (de_robuffer)
 };
 
 /// Texel `p` of input texture `index`, or `fallback` without one.

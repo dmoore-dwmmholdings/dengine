@@ -57,6 +57,9 @@ void cs_resolve_clear(uint3 id : SV_DispatchThreadID, uniform ResolveParams pc)
     de_rwtex2d(pc.motion)[id.xy] = z;
     if (pc.lighting != DE_BINDLESS_INVALID) // DENG-305: resolve.c clears it as a render target
         de_rwtex2d(pc.lighting)[id.xy] = z;
+    uint slots = pc.flags >> DE_RESOLVE_SLOTS_SHIFT; // DENG-1279
+    if (slots != DE_BINDLESS_INVALID)
+        de_rwbytes(slots).store(id.y * pc.pitch + id.x * 4u, DE_RESOLVE_SLOT_UNWRITTEN);
     if ((pc.flags & DE_RESOLVE_DEBUG) != 0u)
     {
         de_rwtex2d(pc.debug_pos)[id.xy] = z;

@@ -71,6 +71,10 @@ static u32 rs_float_bits(f32 f) {
 
 /** ResolveParams.flags */
 #define RS_DEBUG 1u
+/** DENG-1279: ResolveParams.flags bits 8 and up hold the bindless index of the material slot
+ * buffer (gbuffer.h; 0 = none). It rides in flags so ResolveParams keeps its 112 bytes, which the
+ * game models' resolve kernels (DE__MATERIAL_MODEL_RESOLVE_PUSH) were built against. */
+#define RS_SLOTS_SHIFT 8u
 /** Bytes of the counters at the start of each readback entry. */
 #define RS_COUNTER_BYTES (DE__GS_MATERIAL_MODELS * 4u)
 
@@ -98,11 +102,14 @@ typedef struct rs_state {
     rs_view views[DE__VIEW_MAX];
     de__vis_resolve_debug debug;
     de_cvar cv_feedback; /**< r.texture_feedback */
+    de_cvar cv_slots;    /**< DENG-1279: r.lighting.material_slots */
     u32 dispatches;      /**< DENG-1184: vis.resolve dispatches of the last resolve built */
 } rs_state;
 
 static const de__vis_layout_const k_consts[] = {
     {"DE_RESOLVE_DEBUG", RS_DEBUG},
+    {"DE_RESOLVE_SLOTS_SHIFT", RS_SLOTS_SHIFT},
+    {"DE_RESOLVE_SLOT_UNWRITTEN", 0xFFFFFFFFu},
     {"DE_RESOLVE_GROUP", 64u},
     {"DE_RESOLVE_TEX_BASE_COLOR", 0u},
     {"DE_RESOLVE_TEX_METAL_ROUGH", 1u},
@@ -157,6 +164,13 @@ de_result de__vis_resolve_init(de__vis_shared *s) {
                 "counts) back every frame (on for the residency manager, S20)",
         .type = DE_CVAR_BOOL,
         .default_number = 0});
+    st->cv_slots = de_cvar_register(&(de_cvar_desc){
+        .name = "r.lighting.material_slots",
+        .help = "Deferred lighting: the resolve writes each pixel's material slot and lighting reads "
+                "a compact per-slot record instead of walking the vis ID to the material (only "
+                "for frames with a layered material; DENG-1279). The output is identical",
+        .type = DE_CVAR_BOOL,
+        .default_number = 1});
     de_error_clear();
     const u32 max_tex = de_gpu_get_caps(s->dev)->max_bindless_textures;
     st->feedback_capacity =
@@ -291,6 +305,7 @@ typedef struct rs_pass {
     u32 groups_x, groups_y;
     de_rg_resource ids, lists, args, scene, visible, feedback, counters, debug_pos, debug_uv;
     de_rg_resource targets[DE__GB_COUNT];
+    de_rg_resource slots; /**< DENG-1279: the material slot buffer (invalid: not written) */
     de_gpu_buffer rb;
     u64 rb_offset;
 } rs_pass;
@@ -316,6 +331,7 @@ static rs_params params(const rs_pass *p, const de_rg_pass *pass) {
         pc.targets[t] = tex_index(p, pass, p->targets[t]);
     pc.debug_pos = tex_index(p, pass, p->debug_pos);
     pc.debug_uv = tex_index(p, pass, p->debug_uv);
+    pc.flags |= buf_index(p, pass, p->slots) << RS_SLOTS_SHIFT;
     return pc;
 }
 
@@ -495,6 +511,28 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     base.model_mask = (vc->gpu_scene != NULL ? de__gpu_scene_material_models(vc->gpu_scene) : ~0u) |
                       1u << DE__GS_MATERIAL_MODEL_STANDARD;
     st->dispatches = de__bitset_popcount64(base.model_mask);
+    /* DENG-1279: the material slot target, only when the frame has a layered material (a
+     * permutation above the base one among the models it dispatches, or a registered model, whose
+     * layers the Standard view may keep) and the resolve clear can fill it. Cleared to
+     * DE_RESOLVE_SLOT_UNWRITTEN: a kernel that does not write the slots (a game model built before
+     * them) leaves its pixels there, and lighting walks the vis ID for those as it always did. */
+    vc->gbuffer_slots = (de_rg_resource){0};
+    if (vc->gpu_scene != NULL && DE_HANDLE_VALID(vc->scene_materials) &&
+        vc->scene_material_count > 0 && DE_HANDLE_VALID(st->cv_slots) &&
+        de_cvar_bool(st->cv_slots)) {
+        bool layered = false;
+        for (u32 bits = base.model_mask; bits != 0; bits &= bits - 1u) {
+            const u32 m = de__bitset_ctz64(bits);
+            if (m != DE__GS_MATERIAL_MODEL_UNLIT &&
+                (base.perm[m] != 0u || m >= DE__MATERIAL_MODEL_FIRST_GAME))
+                layered = true;
+        }
+        if (layered)
+            vc->gbuffer_slots = de_rg_create_buffer(
+                g, &(de_gpu_buffer_desc){.size = (u64)vc->vis_ids_pitch * vc->height,
+                                         .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
+                                         .name = "vis.material_slots"});
+    }
     /* Each pass names only the resources it declares (de_rg_* need a declared access). */
     rs_pass b_clear = base;
     memcpy(b_clear.targets, vc->gbuffer, sizeof b_clear.targets);
@@ -504,6 +542,7 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     b_fb.feedback = feedback;
     b_fb.counters = counters;
     rs_pass b_res = b_clear;
+    b_res.slots = vc->gbuffer_slots;
     b_res.ids = vc->vis_ids_buffer;
     b_res.lists = vc->classify_tiles;
     b_res.args = vc->classify_args;
@@ -517,6 +556,7 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     /* DENG-305: the compute clear leaves the lighting target to vis.resolve.clear_lighting. */
     rs_pass b_clear_cs = b_clear;
     b_clear_cs.targets[DE__GB_LIGHTING] = (de_rg_resource){0};
+    b_clear_cs.slots = vc->gbuffer_slots;
     rs_pass *pl = pass_data(vc, &b_clear);
     rs_pass *pc = pass_data(vc, &b_clear_cs), *pf = pass_data(vc, &b_fb),
             *pr = pass_data(vc, &b_res), *pb = pass_data(vc, &b_rb);
@@ -530,6 +570,8 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     for (u32 t = 0; t < DE__GB_COUNT; ++t)
         if (t != DE__GB_LIGHTING)
             de_rg_write(p, vc->gbuffer[t], DE_ACCESS_SHADER_WRITE);
+    if (DE_HANDLE_VALID(vc->gbuffer_slots))
+        de_rg_write(p, vc->gbuffer_slots, DE_ACCESS_SHADER_WRITE);
     if (debug) {
         de_rg_write(p, vc->resolve_debug_pos, DE_ACCESS_SHADER_WRITE);
         de_rg_write(p, vc->resolve_debug_uv, DE_ACCESS_SHADER_WRITE);
@@ -552,6 +594,10 @@ void de__vis_resolve(de_rg *g, de__vis_context *vc) {
     for (u32 t = 0; t < DE__GB_COUNT; ++t) {
         de_rg_read(p, vc->gbuffer[t], DE_ACCESS_SHADER_READ);
         de_rg_write(p, vc->gbuffer[t], DE_ACCESS_SHADER_WRITE);
+    }
+    if (DE_HANDLE_VALID(vc->gbuffer_slots)) {
+        de_rg_read(p, vc->gbuffer_slots, DE_ACCESS_SHADER_READ);
+        de_rg_write(p, vc->gbuffer_slots, DE_ACCESS_SHADER_WRITE);
     }
     if (debug) {
         de_rg_read(p, vc->resolve_debug_pos, DE_ACCESS_SHADER_READ);

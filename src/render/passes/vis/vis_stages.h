@@ -553,6 +553,11 @@ typedef struct de__vis_context {
      * DE_ACCESS_SHADER_WRITE; readers declare their access (STORAGE | SAMPLED | COPY_SRC).
      * Motion omits SAMPLED when concrete settings disable all current AO/SSR/SSGI readers. */
     de_rg_resource gbuffer[5];
+    /** DENG-1279: the pixel's material slot + 1 (0: none), a raw u32 per pixel in rows
+     * vis_ids_pitch bytes apart like the vis IDs (the G-buffer's appended material slot target;
+     * gbuffer.h). Invalid unless the frame has a model that needs layers and every resolve
+     * kernel of it writes the slots (resolve.c). */
+    de_rg_resource gbuffer_slots;
     /** Tests (de__vis_resolve_set_debug): RGBA32F world position (xyz, 1) and UV0 / UV1 per
      * pixel of a resolved surface. Invalid otherwise. */
     de_rg_resource resolve_debug_pos, resolve_debug_uv;

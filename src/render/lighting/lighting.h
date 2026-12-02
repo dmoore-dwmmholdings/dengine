@@ -99,6 +99,12 @@ typedef struct de__ibl_gpu {
 } de__ibl_gpu;
 DE_STATIC_ASSERT(sizeof(de__ibl_gpu) == 192, "DeIbl is 192 bytes");
 
+/** deferred_lighting.slang DeLightingMaterial (DENG-1279): the compact per-slot record. */
+#define DE__LIGHTING_MATERIAL_BYTES 80u
+/** DeLightingMaterial.words.w: a sprite with a height texture (lighting takes its material by the
+ * vis ID, as without the slots). */
+#define DE__LIGHTING_MATERIAL_SPRITE_HEIGHT 0x80000000u
+
 /** DeLightingView (448 bytes): one view's lighting constants for one frame. */
 typedef struct de__lighting_view {
     u32 tiles_x, tiles_y, slices, tile_px;
@@ -441,6 +447,7 @@ struct de__lighting {
     de__vis_kernel light_clear, light_prep, light_count, light_scan, light_fill; /* lighting_cull */
     de__vis_kernel deferred, clear_split, heatmap; /* lighting_deferred */
     de__vis_kernel cascades; /* lighting_deferred: the shadow cascades view (DENG-1211) */
+    de__vis_kernel material_records; /* lighting_deferred: DeLightingMaterial per slot (DENG-1279) */
     de__vis_kernel deferred_direct; /* lighting_deferred, no local light loop (DENG-1209) */
     /* DENG-1218: deferred_direct and deferred for the Standard model's tiles only ([0] direct,
      * [1] full; without the other models' paths). */

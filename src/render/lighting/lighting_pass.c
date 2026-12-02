@@ -8,6 +8,9 @@
  *   (clusters.c)              the cluster bounds and the light lists
  *   lighting.clear_split      the diffuse and specular targets to 0 (split     targets: WRITE
  *                             frames only: r.split_lighting)
+ *   lighting.material_records DENG-1279: only when the resolve wrote the pixels' material slots
+ *                             (a layered material is on screen): a DeLightingMaterial per slot of
+ *                             the material table                                records: WRITE
  *   lighting.deferred         one indirect dispatch per material model on      G-buffer, depth,
  * lists, classification's tile lists (classify_args, byte inputs: READ; 16 m), Unlit (model 1)
  * skipped: per pixel of the  lighting, split model, the clustered direct light and the targets,
@@ -95,6 +98,8 @@ static const de__lighting_const k_consts[] = {
     {"DE_LTC_SIZE", DE__LTC_SIZE},
     {"DE_LTC_DISK_SIDES", 12u},
     {"DE_LIGHTING_GROUP", 64u},
+    {"DE_LIGHTING_MATERIAL_SPRITE_HEIGHT", DE__LIGHTING_MATERIAL_SPRITE_HEIGHT},
+    {"DE_LIGHTING_SLOT_UNWRITTEN", 0xFFFFFFFFu},
     {"DE_IBL_ENVIRONMENT", DE__IBL_ENVIRONMENT}, /* DENG-304 */
     {"DE_IBL_STRIP_FACES", DE__IBL_STRIP_FACES},
     {"DE_INPUT_SPECULAR_OPAQUE", DE__INPUT_SPECULAR_OPAQUE},
@@ -198,7 +203,8 @@ static void kernels_free(de__lighting *lt) {
                            &lt->light_count,   &lt->light_scan,  &lt->light_fill,
                            &lt->deferred,      &lt->deferred_direct, &lt->clear_split,
                            &lt->heatmap,       &lt->deferred_standard[0],
-                           &lt->deferred_standard[1], &lt->cascades};
+                           &lt->deferred_standard[1], &lt->cascades,
+                           &lt->material_records};
     for (u32 i = 0; i < sizeof k / sizeof k[0]; ++i)
         de__vis_kernel_destroy(s, k[i]);
 }
@@ -251,14 +257,15 @@ static de_result kernels_load(de__lighting *lt) {
     if (r != DE_OK)
         return r;
 
-    static const char *const k_def[7] = {"cs_lighting_standard",
+    static const char *const k_def[8] = {"cs_lighting_standard",
                                          "cs_lighting_clear_split",
                                          "cs_cluster_heatmap",
                                          "cs_lighting_standard_direct",
                                          "cs_lighting_standard_direct_only",
                                          "cs_lighting_standard_only",
-                                         "cs_cascade_debug"};
-    r = de__vis_shader_load(s, "lighting_deferred", k_def, 7, &code);
+                                         "cs_cascade_debug",
+                                         "cs_lighting_material_records"};
+    r = de__vis_shader_load(s, "lighting_deferred", k_def, 8, &code);
     if (r != DE_OK)
         return r;
     const u32 pb = (u32)sizeof(lp_params);
@@ -278,6 +285,9 @@ static de_result kernels_load(de__lighting *lt) {
                                   &lt->deferred_standard[1]);
     if (r == DE_OK) /* DENG-1211 */
         r = de__vis_kernel_create(s, &code, 6, "lighting shadow cascades", g8, pb, &lt->cascades);
+    if (r == DE_OK) /* DENG-1279 */
+        r = de__vis_kernel_create(s, &code, 7, "lighting material records", g64, pb,
+                                  &lt->material_records);
     de__engine_shader_code_free(&code);
     return r;
 }
@@ -507,6 +517,8 @@ typedef struct lp_pass {
     de_rg_resource depth, gb[3], lighting, diffuse, specular, lists, args, tile_counters;
     de_rg_resource lights, dir_lights, grid, list, counters, ltc1, ltc2;
     de_rg_resource ids, visible; /**< DENG-429: the vis IDs and the visible list */
+    de_rg_resource slots, records; /**< DENG-1279: the resolve's material slots; the records */
+    u32 record_count;              /**< DENG-1279: entries of `records` */
     de_rg_resource inputs[16];
     u32 rt_shadow_extent, rt_shadow_config;
     u32 cloud_shadow_header, cloud_shadow_entry; /**< DENG-208 */
@@ -560,6 +572,17 @@ static void clear_split_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *u
     de_gpu_cmd_dispatch(cmd, (pc.width + 7u) / 8u, (pc.height + 7u) / 8u, 1);
 }
 
+/* DENG-1279: one DeLightingMaterial per slot of the material table. */
+static void records_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
+    const lp_pass *p = (const lp_pass *)user;
+    lp_params pc = p->pc;
+    pc.lists = buf_index(p, pass, p->records);
+    pc.tile_count = p->record_count;
+    de_gpu_cmd_set_pipeline(cmd, p->lt->material_records.pipeline);
+    de_gpu_cmd_push_constants(cmd, &pc, (u32)sizeof pc);
+    de_gpu_cmd_dispatch(cmd, (pc.tile_count + 63u) / 64u, 1, 1);
+}
+
 static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     const lp_pass *p = (const lp_pass *)user;
     lp_params pc = params(p, pass);
@@ -569,6 +592,8 @@ static void deferred_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user
         .restir_diffuse = tex_index(p, pass, p->inputs[12], false),
         .restir_specular = tex_index(p, pass, p->inputs[13], false),
         .restir_distance = tex_index(p, pass, p->inputs[14], false),
+        .material_slots = buf_index(p, pass, p->slots), /* DENG-1279: 0 without them */
+        .material_records = buf_index(p, pass, p->records),
         .rt_shadow_visibility = tex_index(p, pass, p->inputs[9], false),
         .rt_shadow_distance = tex_index(p, pass, p->inputs[10], false),
         .rt_shadow_keys = buf_index(p, pass, p->inputs[11]),
@@ -941,11 +966,37 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
                         (in.ao_gtao ? DE__INPUT_AO_GTAO : 0u) |
                         (DE_HANDLE_VALID(in.atlas_records) ? DE__INPUT_ATLAS_METADATA : 0u) |
                         (DE_HANDLE_VALID(in.contact_records) ? DE__INPUT_CONTACT_METADATA : 0u);
+        /* DENG-1279: the resolve wrote the pixels' material slots (only for a frame with a layered
+         * material): lighting takes each pixel's layers from the slot's compact record. */
+        if (DE_HANDLE_VALID(vc->gbuffer_slots) && DE_HANDLE_VALID(vc->scene_materials) &&
+            vc->scene_material_count > 0 && DE_HANDLE_VALID(b.ids)) {
+            b.records = de_rg_create_buffer(
+                g, &(de_gpu_buffer_desc){
+                       .size = (u64)vc->scene_material_count * DE__LIGHTING_MATERIAL_BYTES,
+                       .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
+                       .name = "lighting.material_records"});
+            if (!DE_HANDLE_VALID(b.records))
+                return DE_OK;
+            b.slots = vc->gbuffer_slots;
+            b.record_count = vc->scene_material_count;
+            lp_pass *pr = pass_data(vc, &b);
+            if (pr == NULL)
+                return DE_OK;
+            de_rg_pass *rp = de_rg_add_pass(g, "lighting.material_records", DE_QUEUE_GRAPHICS,
+                                            records_execute, pr);
+            de_rg_read(rp, vc->scene_views, DE_ACCESS_SHADER_READ);
+            de_rg_read(rp, vc->scene_materials, DE_ACCESS_SHADER_READ);
+            de_rg_write(rp, b.records, DE_ACCESS_SHADER_WRITE);
+        }
         lp_pass *pd = pass_data(vc, &b);
         if (pd == NULL)
             return DE_OK;
         de_rg_pass *p =
             de_rg_add_pass(g, "lighting.deferred", DE_QUEUE_GRAPHICS, deferred_execute, pd);
+        if (DE_HANDLE_VALID(b.slots)) {
+            de_rg_read(p, b.slots, DE_ACCESS_SHADER_READ);
+            de_rg_read(p, b.records, DE_ACCESS_SHADER_READ);
+        }
         de_rg_read(p, vc->depth, DE_ACCESS_SHADER_READ);
         for (u32 t = 0; t < 3; ++t)
             if (b.gb[t].id)
