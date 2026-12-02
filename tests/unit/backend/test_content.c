@@ -1428,8 +1428,9 @@ TEST(backend_content, blobs_are_content_addressed) {
 
 /* ---------- DENG-1253, DENG-1254: owner withdraw and share-code rotation ---------- */
 
-/* An item that was public (with an open player report), then published again into review.
- * Sets *report and *listing to the two open queue entries. */
+/* An item that was public (with an open player report), then published to link_shared into
+ * review: the whole item is held (a public-to-public republish keeps the item public instead,
+ * DENG-1261). Sets *report and *listing to the two open queue entries. */
 static i64 held_item(env *e, i64 *report, i64 *listing) {
     const i64 id = make_item(e, k_three, 2);
     g_publish = DE_BACKEND_HOOK_ALLOW;
@@ -1438,7 +1439,7 @@ static i64 held_item(env *e, i64 *report, i64 *listing) {
               201);
     *report = at_int(e->r.body, "id");
     g_publish = DE_BACKEND_HOOK_REVIEW;
-    ASSERT_EQ(publish(e, id, "public"), 202);
+    ASSERT_EQ(publish(e, id, "link_shared"), 202);
     *listing = at_int(e->r.body, "queue_entry");
     g_publish = DE_BACKEND_HOOK_ALLOW;
     return id;
@@ -1528,6 +1529,266 @@ TEST(backend_content, admin_withdraw_notifies_owner) {
     EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "withdraw");
     EXPECT_EQ(at_int(e.r.body, "actor"), e.player_acc);
     EXPECT_EQ(at_int(e.r.body, "owner"), e.owner_acc);
+    env_close(&e);
+}
+
+/* ---------- DENG-1261: a pending version keeps the approved version public ---------- */
+
+/* An item public at version 1, with version 2 published to public into review. Sets *entry to
+ * the listing entry of version 2. */
+static i64 pending_item(env *e, i64 *entry) {
+    const i64 id = make_item(e, k_three, 1);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    ASSERT_EQ(publish(e, id, "public"), 200);
+    ASSERT_EQ(reqf(e, "POST", e->owner, "{\"data\":\"YmJi\",\"changelog\":\"v2\"}",
+                   "items/%lld/versions", id, 0),
+              201);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(e, id, "public"), 202);
+    *entry = at_int(e->r.body, "queue_entry");
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    return id;
+}
+
+/* What a player is served: the item's listed version, and the data of versions/latest. */
+static void expect_player_sees(env *e, i64 id, i64 version, const char *data) {
+    char buf[64];
+    EXPECT_TRUE(listed(e, id));
+    ASSERT_EQ(reqf(e, "GET", e->player, NULL, "items/%lld", id, 0), 200);
+    EXPECT_STREQ(at_str(e->r.body, "state", buf, sizeof buf), "public");
+    EXPECT_EQ(at_int(e->r.body, "version"), version);
+    EXPECT_TRUE(strstr(e->r.body, "pending_version") == NULL); /* owner only */
+    ASSERT_EQ(reqf(e, "GET", e->player, NULL, "items/%lld/versions/latest", id, 0), 200);
+    EXPECT_EQ(at_int(e->r.body, "version"), version);
+    EXPECT_STREQ(at_str(e->r.body, "data", buf, sizeof buf), data);
+}
+
+TEST(backend_content, pending_version_keeps_listed_version_public) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    /* The 202 names both versions; the item stays public. */
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "public");
+    EXPECT_TRUE(entry > 0);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "public");
+    EXPECT_EQ(at_int(e.r.body, "version"), 1);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 2);
+    /* Players keep version 1: browse, GET, latest, and the versions list. Version 2 is 404. */
+    expect_player_sees(&e, id, 1, "YWFh");
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/%lld", id, 2), 404);
+    ASSERT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions", id, 0), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"version\":2") == NULL);
+    /* The owner reads the pending version. */
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld/versions/%lld", id, 2), 200);
+    EXPECT_STREQ(at_str(e.r.body, "data", buf, sizeof buf), "YmJi");
+    /* The queue row names the version in review and the version players see. */
+    ASSERT_EQ(req(&e, "GET", "moderation/queue", e.mod, NULL), 200);
+    EXPECT_TRUE(has_id(e.r.body, entry));
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    EXPECT_EQ(at_int(e.r.body, "listed_version"), 1);
+    EXPECT_STREQ(at_str(e.r.body, "item_state", buf, sizeof buf), "public");
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "version_review");
+    env_close(&e);
+}
+
+TEST(backend_content, pending_version_approve_lists_it) {
+    env e;
+    env_open(&e);
+    char buf[64], code[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    /* Only a moderator of the tenant approves. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"ok\"}", "moderation/queue/%lld/approve",
+                   entry, 0),
+              403);
+    EXPECT_STREQ(code_of(&e.r, code), "role_required");
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"reason\":\"ok\"}", "moderation/queue/%lld/approve",
+                   entry, 0),
+              403);
+    expect_player_sees(&e, id, 1, "YWFh");
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"looks fine\"}",
+                   "moderation/queue/%lld/approve", entry, 0),
+              200);
+    expect_player_sees(&e, id, 2, "YmJi");
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "version_approved");
+    /* The audit row records the version. */
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "approve");
+    EXPECT_EQ(at_int(e.r.body, "target"), entry);
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    /* With nothing pending, the next publish runs again. */
+    ASSERT_EQ(publish(&e, id, "public"), 200);
+    env_close(&e);
+}
+
+TEST(backend_content, pending_version_reject_keeps_old_version) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    ASSERT_EQ(reqf(&e, "POST", e.mod, "{\"reason\":\"broken level\"}",
+                   "moderation/queue/%lld/reject", entry, 0),
+              200);
+    expect_player_sees(&e, id, 1, "YWFh");
+    EXPECT_EQ(reqf(&e, "GET", e.player, NULL, "items/%lld/versions/%lld", id, 2), 404);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "public");
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "version_rejected");
+    EXPECT_STREQ(at_str(e.r.body, "reason", buf, sizeof buf), "broken level");
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "reject");
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    /* The owner may submit it again. */
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, id, "public"), 202);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 2);
+    env_close(&e);
+}
+
+/* The choice for a second publish while a version is pending: 409 version_pending, for every
+ * target state. The owner withdraws the pending version first (or waits). */
+TEST(backend_content, second_publish_while_pending_is_409) {
+    env e;
+    env_open(&e);
+    char code[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    ASSERT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"Y2Nj\",\"changelog\":\"v3\"}",
+                   "items/%lld/versions", id, 0),
+              201);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    EXPECT_EQ(publish(&e, id, "public"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "version_pending");
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    EXPECT_EQ(publish(&e, id, "public"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "version_pending");
+    EXPECT_EQ(publish(&e, id, "private"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "version_pending");
+    EXPECT_EQ(publish(&e, id, "link_shared"), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "version_pending");
+    /* Nothing changed: still version 1 for players, version 2 pending, one open entry. */
+    expect_player_sees(&e, id, 1, "YWFh");
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 2);
+    EXPECT_EQ(count_rows(&e, "SELECT count(*) FROM moderation_queue WHERE status = 'open'"), 1);
+    env_close(&e);
+}
+
+TEST(backend_content, withdraw_pending_version_keeps_item_public) {
+    env e;
+    env_open(&e);
+    char buf[64], code[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    /* Denials: another player, a moderator alone, no token, another tenant, a bad id. */
+    EXPECT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/withdraw", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", e.mod, NULL, "items/%lld/withdraw", id, 0), 403);
+    EXPECT_STREQ(code_of(&e.r, code), "not_owner");
+    EXPECT_EQ(reqf(&e, "POST", NULL, NULL, "items/%lld/withdraw", id, 0), 401);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", 999999, 0), 404);
+    char tok[512], path[128];
+    ASSERT_EQ(sign_in(&e, "beta", &e.owner_dev, tok, NULL), 200);
+    snprintf(path, sizeof path, "/v1/beta/items/%lld/withdraw", (long long)id);
+    ASSERT_TRUE(at_request(e.srv, "POST", path, tok, NULL, &e.r));
+    EXPECT_EQ(e.r.status, 404);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 2);
+    /* The owner withdraws: version 2 is dropped, the item stays public at version 1. */
+    ASSERT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "public");
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    expect_player_sees(&e, id, 1, "YWFh");
+    ASSERT_EQ(req(&e, "GET", "moderation/queue?status=resolved", e.mod, NULL), 200);
+    EXPECT_TRUE(has_id(e.r.body, entry));
+    EXPECT_STREQ(at_str(e.r.body, "resolution", buf, sizeof buf), "withdrawn");
+    EXPECT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"ok\"}", "moderation/queue/%lld/approve", entry, 0),
+        409);
+    EXPECT_STREQ(code_of(&e.r, code), "already_resolved");
+    expect_player_sees(&e, id, 1, "YWFh");
+    ASSERT_EQ(req(&e, "GET", "moderation/audit", e.mod, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "action", buf, sizeof buf), "withdraw");
+    EXPECT_EQ(at_int(e.r.body, "actor"), e.owner_acc);
+    EXPECT_EQ(at_int(e.r.body, "target"), id);
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    /* Nothing pending now: a second withdraw is 409. */
+    EXPECT_EQ(reqf(&e, "POST", e.owner, NULL, "items/%lld/withdraw", id, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "not_pending_review");
+    /* An admin's withdraw sends the owner a notice. */
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, id, "public"), 202);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    ASSERT_EQ(de_backend_tenancy_grant_role(e.tc, "alpha", e.player_acc, DE_BACKEND_ROLE_ADMIN),
+              DE_OK);
+    ASSERT_EQ(reqf(&e, "POST", e.player, NULL, "items/%lld/withdraw", id, 0), 200);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "public");
+    ASSERT_EQ(req(&e, "GET", "notices", e.owner, NULL), 200);
+    EXPECT_STREQ(at_str(e.r.body, "kind", buf, sizeof buf), "withdrawn");
+    env_close(&e);
+}
+
+TEST(backend_content, takedown_and_unlist_drop_pending_version) {
+    env e;
+    env_open(&e);
+    char code[64];
+    i64 entry = 0;
+    const i64 id = pending_item(&e, &entry);
+    ASSERT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"rule 4\"}", "moderation/items/%lld/takedown", id, 0),
+        200);
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    EXPECT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"ok\"}", "moderation/queue/%lld/approve", entry, 0),
+        409);
+    EXPECT_STREQ(code_of(&e.r, code), "already_resolved");
+    ASSERT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"appeal\"}", "moderation/items/%lld/restore", id, 0),
+        200);
+    expect_player_sees(&e, id, 1, "YWFh");
+    /* Unlist drops a pending version too. */
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, id, "public"), 202);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    ASSERT_EQ(
+        reqf(&e, "POST", e.mod, "{\"reason\":\"stale\"}", "moderation/items/%lld/unlist", id, 0),
+        200);
+    EXPECT_FALSE(listed(&e, id));
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    env_close(&e);
+}
+
+/* A first publish, and a move from public to link_shared, still hold the whole item. */
+TEST(backend_content, first_publish_still_holds_item) {
+    env e;
+    env_open(&e);
+    char buf[64];
+    const i64 id = make_item(&e, k_three, 1);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, id, "public"), 202);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "pending_review");
+    EXPECT_TRUE(strstr(e.r.body, "pending_version") == NULL);
+    EXPECT_FALSE(listed(&e, id));
+    ASSERT_EQ(reqf(&e, "GET", e.owner, NULL, "items/%lld", id, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "pending_version"), 0);
+    g_publish = DE_BACKEND_HOOK_ALLOW;
+    const i64 id2 = make_item(&e, k_three, 1);
+    ASSERT_EQ(publish(&e, id2, "public"), 200);
+    g_publish = DE_BACKEND_HOOK_REVIEW;
+    ASSERT_EQ(publish(&e, id2, "link_shared"), 202);
+    EXPECT_STREQ(at_str(e.r.body, "state", buf, sizeof buf), "pending_review");
+    EXPECT_FALSE(listed(&e, id2));
     env_close(&e);
 }
 

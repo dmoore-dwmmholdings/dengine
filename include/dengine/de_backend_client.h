@@ -173,6 +173,7 @@ struct de_task_system; /* de_task.h */
     X(VERSION_COLLECTED, "version_collected") \
     X(VERSION_CONFLICT, "version_conflict") \
     X(VERSION_NOT_FOUND, "version_not_found") \
+    X(VERSION_PENDING, "version_pending") \
     X(VERSION_TOO_LARGE, "version_too_large") \
     X(WRONG_KIND, "wrong_kind")
 

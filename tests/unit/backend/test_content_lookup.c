@@ -7,6 +7,7 @@
  * lookup_answers_by_owner_and_state  owned, public, someone else's private, taken down, unknown
  *                                    id, other type, unlisted version; two runs per call
  * lookup_never_crosses_tenants       another tenant's public item is NOT_FOUND
+ * pending_version_lookup_is_owner_only  a pending version: the owner only (DENG-1261)
  * publish_hook_sees_lookups_and_text the publish hook gets the snapshot, title and description
  * lookup_limits                      past DE_BACKEND_CONTENT_LOOKUP_MAX refs: UNAVAILABLE
  * lookup_in_forked_worker            the same answers from a sandboxed worker (POSIX)
@@ -352,6 +353,49 @@ TEST(backend_content_lookup, lookup_answers_by_owner_and_state) {
     g_lk_runs = 0;
     EXPECT_EQ(lk_post_refs(&e, game, "none"), 422);
     EXPECT_EQ(g_lk_runs, 1u);
+    lk_close(&e);
+}
+
+/* DENG-1261: while a new version of a public item waits for review, other players' lookups see
+ * only the listed version; the owner's lookup of the pending version works. */
+TEST(backend_content_lookup, pending_version_lookup_is_owner_only) {
+    lk_env e;
+    lk_open(&e, DE_BACKEND_HOOK_ISOLATION_IN_PROCESS);
+    const i64 mine = lk_item(&e, "alpha", e.owner, "pf.deck", 1, "public");
+    const i64 other = lk_item(&e, "alpha", e.player, "pf.deck", 1, "public");
+    de_backend_jw *jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    ASSERT_EQ(de_backend_tenancy_apply(
+                  e.tc,
+                  DE_STR("{\"id\":\"alpha\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                         "\"content\":{\"types\":{\"pf.deck\":{\"review\":[\"public\"]}}}}"),
+                  false, jw),
+              DE_OK);
+    de_backend_jw_destroy(jw);
+    char path[96];
+    const struct {
+        i64 id;
+        const char *token;
+    } items[] = {{mine, e.owner}, {other, e.player}};
+    for (u32 i = 0; i < 2; ++i) {
+        snprintf(path, sizeof path, "items/%lld/versions", (long long)items[i].id);
+        ASSERT_EQ(lk_req(&e, "alpha", "POST", path, items[i].token, "{\"data\":\"YmJi\"}"), 201);
+        snprintf(path, sizeof path, "items/%lld/publish", (long long)items[i].id);
+        ASSERT_EQ(lk_req(&e, "alpha", "POST", path, items[i].token, "{\"state\":\"public\"}"), 202);
+        EXPECT_EQ(at_int(e.r.body, "pending_version"), 2);
+    }
+    const i64 game = lk_game(&e);
+    char refs[256];
+    snprintf(refs, sizeof refs, "pf.deck %lld 2,pf.deck %lld 2,pf.deck %lld 1", (long long)mine,
+             (long long)other, (long long)other);
+    ASSERT_EQ(lk_post_refs(&e, game, refs), 422);
+    const long long o = (long long)e.owner_acc, p = (long long)e.player_acc;
+    EXPECT_TRUE(LK_HAS(&e, "pf.deck %lld 2: found=1 state=public owned=1 owner=%lld listed=1 ok=1",
+                       (long long)mine, o));
+    EXPECT_TRUE(LK_HAS(&e, "pf.deck %lld 2: found=1 state=public owned=0 owner=%lld listed=1 ok=0",
+                       (long long)other, p));
+    EXPECT_TRUE(LK_HAS(&e, "pf.deck %lld 1: found=1 state=public owned=0 owner=%lld listed=1 ok=1",
+                       (long long)other, p));
     lk_close(&e);
 }
 
