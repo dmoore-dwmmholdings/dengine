@@ -42,7 +42,7 @@ typedef struct temporal_view {
     de_render_settings settings;
     de_mat4 matrix;
     u64 camera, frame, epoch;
-    u32 last, access[2];
+    u32 last, access[2], resets;
     u32 layer_mask, excluded_light_mask;
     f32 exposure, mip_bias;
     bool initialized, valid, reset, pending;
@@ -90,7 +90,8 @@ void de__upscalers_prepare(de__view_frame *f) {
     }
     u32 available = 0;
     for (u32 i = 1; i < 4; ++i)
-        if (r->upscalers->backends[i])
+        if (r->upscalers->backends[i] &&
+            (r->upscalers->backends[i] != de__metalfx_backend() || (u32)f->settings->upscaler == i))
             available |= 1u << i;
     const de_upscaler selected =
         de__upscaler_select(f->settings->upscaler, r->caps.backend, available);
@@ -111,8 +112,10 @@ void de__upscalers_prepare(de__view_frame *f) {
                f->world->origin_changed || difference > .25f || v->layer_mask != f->layer_mask ||
                v->excluded_light_mask != f->excluded_light_mask || v->mip_bias != mip_bias ||
                !de__render_settings_equal(&v->settings, f->settings);
-    if (v->reset)
+    if (v->reset) {
         v->epoch = f->frame_index;
+        ++v->resets;
+    }
     v->size = size;
     v->settings = *f->settings;
     v->matrix = f->view_proj;
@@ -253,6 +256,7 @@ static void stage(de__view_frame *f, void *user) {
                                             : lc     ? lc->view.pre_exposure
                                                      : 1,
                    .reset = v->reset,
+                   .depth_format = vc && vc->depth.id ? DE_FMT_D32_FLOAT : DE_FMT_R32_FLOAT,
                    .delta_seconds = f->world ? f->world->delta_seconds : 0,
                    .sharpen = (f32)de_cvar_float(s->sharpen)}};
     p->output = de_rg_create_texture(
@@ -260,10 +264,14 @@ static void stage(de__view_frame *f, void *user) {
                                   .height = f->output_height,
                                   .format = DE_FMT_RGBA16_FLOAT,
                                   .usage = DE_USAGE_STORAGE | DE_USAGE_SAMPLED | DE_USAGE_COPY_SRC,
-                                  .name = "post.taa"});
+                                  .name = v->implementation->kind == DE_UPSCALE_METALFX
+                                              ? "post.metalfx"
+                                              : "post.taa"});
     if (!p->output.id)
         return;
-    de_rg_pass *pass = de_rg_add_pass(g, "post.taa", DE_QUEUE_GRAPHICS, execute, p);
+    de_rg_pass *pass = de_rg_add_pass(
+        g, v->implementation->kind == DE_UPSCALE_METALFX ? "post.metalfx" : "post.taa",
+        DE_QUEUE_GRAPHICS, execute, p);
     if (!pass)
         return;
     const de_rg_resource reads[] = {p->color, p->depth, p->motion, p->previous_color,
@@ -310,6 +318,9 @@ de_result de__upscalers_create(de_renderer *r) {
     *s = (de__upscalers){.renderer = r};
     s->backends[DE_UPSCALE_TAA] = de__taa_backend();
     r->upscalers = s;
+    /* DENG-1281: explicit-only, so AUTO and every default stay on TAA. */
+    if (r->caps.backend == DE_GPU_METAL && de_gpu_temporal_scaler_supported(r->dev))
+        s->backends[DE_UPSCALE_METALFX] = de__metalfx_backend();
     s->sharpen = de_cvar_register(&(de_cvar_desc){.name = "r.taa.sharpen", .type = DE_CVAR_FLOAT});
     s->extra_bias =
         de_cvar_register(&(de_cvar_desc){.name = "r.taa.mip_bias", .type = DE_CVAR_FLOAT});
@@ -320,7 +331,9 @@ de_result de__upscalers_register(de_renderer *r, const de__upscaler_backend *bac
         !backend->dispatch || !backend->destroy ||
         (backend->kind != DE_UPSCALE_FSR && backend->kind != DE_UPSCALE_METALFX))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "upscalers: invalid vendor implementation");
-    if (r->upscalers->backends[backend->kind])
+    /* A built-in explicit-only backend (MetalFX) can be replaced; anything else cannot. */
+    const de__upscaler_backend *existing = r->upscalers->backends[backend->kind];
+    if (existing && existing != de__metalfx_backend())
         return DE_FAIL(DE_ERR_ALREADY_EXISTS, "upscalers: backend is already registered");
     r->upscalers->backends[backend->kind] = backend;
     return DE_OK;
@@ -334,4 +347,15 @@ void de__upscalers_destroy(de_renderer *r) {
             s->views[i].implementation->destroy(s->views[i].backend);
     DE_FREE(r->alloc, s, sizeof *s);
     r->upscalers = NULL;
+}
+
+bool de__upscalers_view_info(de_renderer *r, de_view view, de__upscaler_view_info *out) {
+    temporal_view *v = view_of(r, view);
+    if (!v || !out || v->view.id != view.id || !v->implementation)
+        return false;
+    *out = (de__upscaler_view_info){.kind = v->implementation->kind,
+                                    .resets = v->resets,
+                                    .initialized = v->initialized,
+                                    .size = v->size};
+    return true;
 }

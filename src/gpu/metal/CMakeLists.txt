@@ -30,6 +30,8 @@ set(_de_mtl_objc_sources
     mtl_errors.m
     mtl_accel.m
     mtl_intersection.m
+    # DENG-1281: MetalFX temporal scaler
+    mtl_metalfx.m
 )
 de_add_module(
     NAME gpu_metal
@@ -38,7 +40,7 @@ de_add_module(
         mtl_internal.h
         ${_de_mtl_objc_sources}
     DEPS gpu
-    LIBS "-framework Metal" "-framework QuartzCore" "-framework Foundation"
+    LIBS "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-weak_framework MetalFX"
     OPTIONAL_OPTION DE_GPU_METAL
 )
 set_source_files_properties(${_de_mtl_objc_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

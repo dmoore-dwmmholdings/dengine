@@ -894,5 +894,43 @@ DE_API de_result de_gpu_enumerate_adapters(de_gpu_backend backend, de_gpu_adapte
  */
 DE_API de_result de_gpu_cmd_reserve(de_gpu_device *d, de_gpu_queue q, u32 count);
 
+/* ---------- Native temporal upscaler (DENG-1281) ---------- */
+
+/** A backend-native temporal upscaler (Metal: MTLFXTemporalScaler). Opaque; it owns its history. */
+typedef struct de_gpu_temporal_scaler de_gpu_temporal_scaler;
+typedef struct de_gpu_temporal_scaler_desc {
+    u32 input_width, input_height;   /**< size of the input textures */
+    u32 output_width, output_height; /**< size of the output texture */
+    de_gpu_format color_format, depth_format, motion_format, output_format;
+    f32 min_scale; /**< lowest input/output content ratio later dispatches use (0: the exact size) */
+} de_gpu_temporal_scaler_desc;
+typedef struct de_gpu_temporal_scale_args {
+    de_gpu_texture color, depth, motion; /**< input size; need DE_USAGE_SAMPLED */
+    de_gpu_texture exposure;             /**< optional 1x1 exposure texture; zero: pre_exposure only */
+    de_gpu_texture output;               /**< output size; needs DE_USAGE_STORAGE */
+    /** Used part of the input textures (at most their size); zero: all of them. */
+    u32 content_width, content_height;
+    f32 jitter_x, jitter_y; /**< raster jitter in input pixels, positive y down */
+    /** Motion texel to input pixels towards the previous frame (the engine's NDC deltas: -w/2, +h/2). */
+    f32 motion_scale_x, motion_scale_y;
+    f32 pre_exposure;
+    bool reset, depth_reversed;
+} de_gpu_temporal_scale_args;
+/** True when the device has a native temporal upscaler (Metal with MetalFX); any thread. */
+DE_API bool de_gpu_temporal_scaler_supported(de_gpu_device *d);
+/** Creates a scaler for one size and format set. It may allocate and compile. */
+DE_API de_result de_gpu_temporal_scaler_create(de_gpu_device *d,
+                                               const de_gpu_temporal_scaler_desc *desc,
+                                               de_gpu_temporal_scaler **out);
+/** Destroys it after the device is idle (a stall: call it for rare size changes and teardown). */
+DE_API void de_gpu_temporal_scaler_destroy(de_gpu_device *d, de_gpu_temporal_scaler *s);
+/**
+ * Records one upscale outside render passes. It is a full barrier on both sides: the inputs must be
+ * written before the call (declare them DE_ACCESS_SHADER_READ) and `output` is
+ * DE_ACCESS_SHADER_WRITE. Nothing is recorded without native support or with mismatched sizes.
+ */
+DE_API void de_gpu_cmd_temporal_scale(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
+                                      const de_gpu_temporal_scale_args *args);
+
 DE_EXTERN_C_END
 #endif

@@ -1757,6 +1757,53 @@ void de_gpu_cmd_copy_texture_to_buffer(de_gpu_cmd *c, de_gpu_buffer dst, u64 dst
         c->device->vt->cmd_copy_texture_to_buffer(c, db, dst_off, row_pitch, t, mip, layer);
 }
 
+bool de_gpu_temporal_scaler_supported(de_gpu_device *d) {
+    return d && d->vt->temporal_scaler_supported && d->vt->temporal_scaler_create &&
+           d->vt->temporal_scaler_destroy && d->vt->cmd_temporal_scale &&
+           d->vt->temporal_scaler_supported(d);
+}
+
+de_result de_gpu_temporal_scaler_create(de_gpu_device *d, const de_gpu_temporal_scaler_desc *desc,
+                                        de_gpu_temporal_scaler **out) {
+    if (out)
+        *out = NULL;
+    if (!d || !desc || !out || !desc->input_width || !desc->input_height || !desc->output_width ||
+        !desc->output_height)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_gpu_temporal_scaler_create: bad arguments");
+    if (!de_gpu_temporal_scaler_supported(d))
+        return de__gpu_fail(d, DE_ERR_UNSUPPORTED, "de_gpu_temporal_scaler_create: unsupported");
+    return d->vt->temporal_scaler_create(d, desc, out);
+}
+
+void de_gpu_temporal_scaler_destroy(de_gpu_device *d, de_gpu_temporal_scaler *s) {
+    if (!d || !s || !d->vt->temporal_scaler_destroy)
+        return;
+    de_gpu_wait_idle(d);
+    d->vt->temporal_scaler_destroy(d, s);
+}
+
+void de_gpu_cmd_temporal_scale(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
+                               const de_gpu_temporal_scale_args *args) {
+    static const char F[] = "de_gpu_cmd_temporal_scale";
+    CMD_ENTER(F);
+    CHECK(s && args, "%s(\"%s\"): NULL scaler or args", F, c->name);
+    CHECK(!c->in_render, "%s(\"%s\"): inside a render pass", F, c->name);
+    if (!s || !args || !c->device->vt->cmd_temporal_scale)
+        return;
+    CMD_RESOLVE(color, de__gpu_texture, DE__GPU_TEXTURE, args->color.id, F);
+    CMD_RESOLVE(depth, de__gpu_texture, DE__GPU_TEXTURE, args->depth.id, F);
+    CMD_RESOLVE(motion, de__gpu_texture, DE__GPU_TEXTURE, args->motion.id, F);
+    CMD_RESOLVE(output, de__gpu_texture, DE__GPU_TEXTURE, args->output.id, F);
+    CHECK((color->usage & DE_USAGE_SAMPLED) && (depth->usage & DE_USAGE_SAMPLED) &&
+              (motion->usage & DE_USAGE_SAMPLED),
+          "%s(\"%s\"): inputs need DE_USAGE_SAMPLED", F, c->name);
+    CHECK(output->usage & DE_USAGE_STORAGE, "%s(\"%s\"): \"%s\" lacks DE_USAGE_STORAGE", F,
+          c->name, output->name);
+    CHECK(args->content_width <= color->width && args->content_height <= color->height,
+          "%s(\"%s\"): content is larger than the input", F, c->name);
+    c->device->vt->cmd_temporal_scale(c, s, args);
+}
+
 void de_gpu_cmd_marker_push(de_gpu_cmd *c, const char *name, u32 color) {
     CMD_ENTER("de_gpu_cmd_marker_push");
     ++c->marker_depth;

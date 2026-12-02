@@ -24,6 +24,7 @@ de_add_module(
         post/smaa.h
         post/smaa.c
         upscale/upscaler.c
+        upscale/metalfx.c
     DEPS gpu asset ecs task
 )
 
