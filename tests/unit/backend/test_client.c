@@ -533,6 +533,95 @@ TEST(backend_client, moderation_account_get) {
     cenv_close(&e);
 }
 
+/* DENG-1264: a signed-out client fetches the device challenge and the Apple nonce without a
+ * token; every other call still needs one, de_backend_client_call included on these paths. */
+TEST(backend_client, auth_challenge_and_nonce_signed_out) {
+    cenv e;
+    cenv_open(&e, false);
+    ASSERT_FALSE(de_backend_client_signed_in(e.c));
+    const ft_reply r[] = {
+        {DE_BACKEND_TRANSPORT_OK, 200, "{\"challenge\":\"CH1\",\"expires_in\":300}"},
+        {DE_BACKEND_TRANSPORT_OK, 200, "{\"nonce\":\"N1\",\"expires_in\":300}"}};
+    script(&e, r, 2);
+    de_backend_call *call = NULL;
+    ASSERT_EQ(de_backend_auth_challenge_get(e.c, &call), DE_OK);
+    de_backend_call_result res = run(&e, call);
+    EXPECT_EQ(res.error, DE_BACKEND_CLIENT_OK);
+    EXPECT_EQ(res.status, 200);
+    char got[128] = {0};
+    snprintf(got, sizeof got, "%.*s", (int)res.body.len, res.body.ptr ? res.body.ptr : "");
+    EXPECT_STREQ(got, "{\"challenge\":\"CH1\",\"expires_in\":300}");
+    de_backend_call_release(call);
+    ASSERT_EQ(de_backend_auth_apple_nonce_get(e.c, &call), DE_OK);
+    res = run(&e, call);
+    EXPECT_EQ(res.error, DE_BACKEND_CLIENT_OK);
+    de_backend_call_release(call);
+    EXPECT_EQ(e.f.calls, 2u);
+    EXPECT_STREQ(e.f.seen[0].method, "POST");
+    EXPECT_STREQ(e.f.seen[0].url, "https://api.example.test/v1/cards/auth/device/challenge");
+    EXPECT_STREQ(e.f.seen[0].auth, "");
+    EXPECT_STREQ(e.f.seen[0].body, "");
+    EXPECT_STREQ(e.f.seen[1].method, "POST");
+    EXPECT_STREQ(e.f.seen[1].url, "https://api.example.test/v1/cards/auth/apple/nonce");
+    EXPECT_STREQ(e.f.seen[1].auth, "");
+    EXPECT_FALSE(de_backend_client_signed_in(e.c)); /* the reply is not a token pair */
+
+    /* Signed out, de_backend_client_call sends nothing, whatever the path. */
+    script(&e, r, 0);
+    static const char *const paths[][2] = {{"GET", "items"},
+                                           {"POST", "auth/device/challenge"},
+                                           {"POST", "auth/apple/nonce"},
+                                           {"POST", "auth/device/challenge?x=1"},
+                                           {"POST", "auth/logout"},
+                                           {"GET", "moderation/accounts/7"}};
+    for (u32 i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        ASSERT_EQ(de_backend_client_call(e.c, paths[i][0], paths[i][1], (de_str){NULL, 0},
+                                         &call),
+                  DE_OK);
+        EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_SIGNED_OUT);
+        de_backend_call_release(call);
+    }
+    ASSERT_EQ(de_backend_moderation_account_get(e.c, 7, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_SIGNED_OUT);
+    de_backend_call_release(call);
+    EXPECT_EQ(e.f.calls, 0u);
+
+    /* A disabled provider is a typed error; a 401 is not refreshed (there is no token). */
+    const ft_reply r2[] = {
+        {DE_BACKEND_TRANSPORT_OK, 403, "{\"error\":{\"code\":\"provider_disabled\"}}"},
+        {DE_BACKEND_TRANSPORT_OK, 401, "{\"error\":{\"code\":\"token_expired\"}}"}};
+    script(&e, r2, 2);
+    ASSERT_EQ(de_backend_auth_apple_nonce_get(e.c, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_E_PROVIDER_DISABLED);
+    de_backend_call_release(call);
+    ASSERT_EQ(de_backend_auth_challenge_get(e.c, &call), DE_OK);
+    res = run(&e, call);
+    EXPECT_EQ(res.error, DE_BACKEND_E_TOKEN_EXPIRED);
+    EXPECT_EQ(res.attempts, 1u);
+    de_backend_call_release(call);
+    EXPECT_EQ(e.f.calls, 2u);
+
+    /* Signed in, the challenge still goes without the token and leaves the tokens alone. */
+    sign_in(&e);
+    script(&e, r, 1);
+    ASSERT_EQ(de_backend_auth_challenge_get(e.c, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_OK);
+    de_backend_call_release(call);
+    EXPECT_STREQ(e.f.seen[0].auth, "");
+    script(&e, r, 0);
+    ASSERT_EQ(de_backend_client_call(e.c, "GET", "items", (de_str){NULL, 0}, &call), DE_OK);
+    EXPECT_EQ(run(&e, call).error, DE_BACKEND_CLIENT_OK);
+    de_backend_call_release(call);
+    EXPECT_STREQ(e.f.seen[0].auth, "Bearer A1");
+
+    EXPECT_NE(de_backend_auth_challenge_get(e.c, NULL), DE_OK);
+    de_error_clear();
+    EXPECT_NE(de_backend_auth_apple_nonce_get(NULL, &call), DE_OK);
+    EXPECT_TRUE(call == NULL);
+    de_error_clear();
+    cenv_close(&e);
+}
+
 /* Offline detection: connection failures are retried, then reported, and online() follows. */
 TEST(backend_client, offline_detected) {
     cenv e;
@@ -727,6 +816,41 @@ TEST(backend_client, builtin_transport_against_dev_server) {
     EXPECT_NE(res.error, DE_BACKEND_CLIENT_UNKNOWN_API_ERROR);
     EXPECT_NE(res.error, DE_BACKEND_CLIENT_PROTOCOL);
     de_backend_call_release(call);
+    de_backend_client_destroy(c);
+    live_close(&l);
+}
+
+/* DENG-1264 end to end: a signed-out client gets a device challenge from dev mode without a
+ * token; the Apple nonce route answers provider_disabled (not enabled here). */
+TEST(backend_client, builtin_transport_challenge_signed_out) {
+    live l;
+    live_open(&l);
+    de_backend_client_desc d = {0};
+    d.tasks = l.ts;
+    d.base_url = l.base;
+    d.tenant = "cards";
+    de_backend_client *c = NULL;
+    ASSERT_EQ(de_backend_client_create(&d, &c), DE_OK);
+    de_backend_call *call = NULL;
+    ASSERT_EQ(de_backend_auth_challenge_get(c, &call), DE_OK);
+    de_backend_call_result res = live_run(call);
+    EXPECT_EQ(res.error, DE_BACKEND_CLIENT_OK);
+    EXPECT_EQ(res.status, 200);
+    char body[256] = {0};
+    snprintf(body, sizeof body, "%.*s", (int)res.body.len, res.body.ptr ? res.body.ptr : "");
+    EXPECT_TRUE(strstr(body, "\"challenge\":\"") != NULL);
+    de_backend_call_release(call);
+    ASSERT_EQ(de_backend_auth_apple_nonce_get(c, &call), DE_OK);
+    res = live_run(call);
+    EXPECT_EQ(res.status, 403);
+    EXPECT_EQ(res.error, DE_BACKEND_E_PROVIDER_DISABLED);
+    de_backend_call_release(call);
+    ASSERT_EQ(de_backend_client_call(c, "GET", "items", (de_str){NULL, 0}, &call), DE_OK);
+    res = live_run(call);
+    EXPECT_EQ(res.error, DE_BACKEND_CLIENT_SIGNED_OUT);
+    EXPECT_EQ(res.attempts, 0u);
+    de_backend_call_release(call);
+    EXPECT_FALSE(de_backend_client_signed_in(c));
     de_backend_client_destroy(c);
     live_close(&l);
 }
