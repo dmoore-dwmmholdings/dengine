@@ -78,7 +78,11 @@ typedef struct de_render_settings {
     /** (DENG-1280) GPU frame-time target in ms for the per-view dynamic-resolution controller;
      * 0 = off (the view renders at exactly `render_scale`). When above 0 the controller moves the
      * view's internal scale in steps of 1/32 between `dynamic_res_min_scale` and `render_scale`
-     * from the measured GPU time of the view's graph. A view's own settings keep their value. */
+     * from the measured GPU time of the view's graph. A view's own settings keep their value.
+     * (DENG-1288) The measurement needs the render graph's GPU timers: while any live view or the
+     * renderer has a target above 0, the renderer turns `r.rg_gpu_timers` on (so the controller
+     * gets a sample every frame) and turns it off again when no target is set, unless the game
+     * set the cvar itself. The timers cost about 1 ms of GPU time per frame on Metal. */
     f32 dynamic_res_target_ms;
     /** (DENG-1280) The lowest scale the controller chooses: 0.33..1 (default 0.5; NaN: 0.5). Never
      * above `render_scale`. Ignored while `dynamic_res_target_ms` is 0. */

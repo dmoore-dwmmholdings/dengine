@@ -1570,3 +1570,50 @@ TEST_F(views, post_settings_copy_reset_generation_and_frame_snapshot, vfx) {
     EXPECT_FLOAT_EQ(de_view_get_post(NULL, main).bloom_intensity, 0.04f, 0);
     stop(f);
 }
+
+/* ---- DENG-1288: a dynamic-resolution target keeps the render-graph GPU timers on ----------------- */
+
+static u32 timed_frames(vfx *f, u32 warm, u32 count) {
+    u32 timed = 0;
+    for (u32 i = 0; i < warm + count; ++i) {
+        EXPECT_EQ(frame(f), DE_OK);
+        if (i >= warm && de_renderer_stats(f->r)->gpu_ms > 0.0f)
+            ++timed;
+    }
+    return timed;
+}
+
+TEST_F(views, dynres_target_keeps_gpu_timers_on_metal, vfx) {
+    start(f, DE_GPU_METAL);
+    const de_view mv = de_renderer_main_view(f->r);
+    (void)camera(f, (de_view){0}, 0.0);
+    for (u32 i = 0; i < 2; ++i)
+        ASSERT_EQ(frame(f), DE_OK); /* the graph registers r.rg_gpu_timers */
+    const de_cvar timers = de_cvar_find("r.rg_gpu_timers");
+    ASSERT_TRUE(DE_HANDLE_VALID(timers));
+    set_cvar("r.rg_gpu_timers", "0");
+    /* No target: no samples, the timers stay off (output as before). */
+    EXPECT_EQ(timed_frames(f, 4, 8), 0u);
+    EXPECT_FALSE(de_cvar_bool(timers));
+    /* A target: a sample in every frame although the cvar said off. */
+    de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    s.dynamic_res_target_ms = 16.6f;
+    de_view_set_settings(f->r, mv, &s);
+    EXPECT_EQ(timed_frames(f, 4, 8), 8u);
+    EXPECT_TRUE(de_cvar_bool(timers));
+    /* Target 0 again: the timers go back to what the game had. */
+    s.dynamic_res_target_ms = 0.0f;
+    de_view_set_settings(f->r, mv, &s);
+    EXPECT_EQ(timed_frames(f, 4, 8), 0u);
+    EXPECT_FALSE(de_cvar_bool(timers));
+    /* A game that turned them on itself keeps them on. */
+    set_cvar("r.rg_gpu_timers", "1");
+    s.dynamic_res_target_ms = 16.6f;
+    de_view_set_settings(f->r, mv, &s);
+    EXPECT_EQ(timed_frames(f, 4, 4), 4u);
+    s.dynamic_res_target_ms = 0.0f;
+    de_view_set_settings(f->r, mv, &s);
+    EXPECT_EQ(timed_frames(f, 4, 4), 4u);
+    EXPECT_TRUE(de_cvar_bool(timers));
+    set_cvar("r.rg_gpu_timers", "1");
+}
