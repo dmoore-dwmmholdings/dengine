@@ -1052,6 +1052,38 @@ if(TARGET test_render_gtao)
     endif()
 endif()
 
+# DENG-1268, DENG-1269: renderer-level regressions from Playfoil: GTAO on a flat lit plane keeps the
+# direct light; a DeDecal over a plane changes the G-buffer.
+de_add_test(NAME render_flat_ao
+    SOURCES test_flat_ao.c render_d3d12_test.c
+    LIBS ${_de_vis_libs}
+    LABELS unit gpu render
+    TIMEOUT 300)
+if(TARGET test_render_flat_ao)
+    target_include_directories(test_render_flat_ao PRIVATE "${DE_ROOT_DIR}/src")
+    if(DE_HAS_GPU_D3D12)
+        target_link_libraries(test_render_flat_ao PRIVATE version)
+        de_d3d12_agility_deploy(test_render_flat_ao)
+        if(DE_D3D12_WARP_DLL)
+            de_d3d12_warp_deploy(test_render_flat_ao)
+        endif()
+    endif()
+endif()
+
+# DENG-1268: the DeDecal pass in the real renderer (Metal): a decal-only material instance changes GB0.
+de_add_test(NAME render_decal_scene SOURCES test_decal_render.c LIBS ${_de_vis_libs}
+    LABELS unit gpu render TIMEOUT 300)
+if(TARGET test_render_decal_scene)
+    target_include_directories(test_render_decal_scene PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+if(TARGET test_render_decal_scene AND DE_BUILD_TOOLS)
+    target_link_libraries(test_render_decal_scene PRIVATE de_pack_lib)
+    target_include_directories(test_render_decal_scene PRIVATE "${DE_ROOT_DIR}/tools")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/decal_tmp")
+    target_compile_definitions(test_render_decal_scene PRIVATE DE_DECAL_SCENE_TEST=1
+        "DE_DECAL_TMP=\"${CMAKE_CURRENT_BINARY_DIR}/decal_tmp\"")
+endif()
+
 # DENG-342: independent physical refraction and current-frame Gaussian-pyramid acceptance.
 de_add_test(NAME render_ss_refraction
     SOURCES test_ss_refraction.c render_d3d12_test.c
