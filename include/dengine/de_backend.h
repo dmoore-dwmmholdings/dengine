@@ -1633,7 +1633,8 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   POST  items/{id}/share-code/rotate  owner only: no body; a new random share code, the old one
  *                                       stops resolving at once, the state is unchanged, audited
  *                                       "rotate_share_code". 200 the item with the new
- *                                       "share_code"; 403 not_owner (DENG-1254)
+ *                                       "share_code"; 403 not_owner (DENG-1254); 409
+ *                                       not_link_shared in any other state (DENG-1259)
  *   PUT   items/{id}/rating             {"stars":1..5,"review"?}  one per account per item
  *   DELETE items/{id}/rating            204
  *   GET   items/{id}/ratings            {"average","count","ratings":[...]}
@@ -1768,8 +1769,9 @@ typedef struct de_backend_content_ctx {
  * asked type are found; an item of another tenant or another type answers NOT_FOUND, the same as
  * an id that does not exist. For an item that is the caller's own (ctx->account_id) or public,
  * the answer gives the owner, the listed version and whether the asked version can be used. For
- * any other item (someone else's draft, private, link_shared, pending_review or taken_down
- * item), the answer gives only that it exists and its listing state: no owner, no versions.
+ * a link_shared item of someone else, it also gives version_exists (DENG-1258), no more. For
+ * any other item (someone else's draft, private, pending_review or taken_down item), the answer
+ * gives only that it exists and its listing state: no owner, no versions.
  */
 
 /** Distinct refs one hook call can look up. */
@@ -1797,6 +1799,12 @@ typedef struct de_backend_item_info {
      *  version the caller can use. Owned item: the version is stored and its bytes are kept.
      *  Public item of someone else: it is the listed version. Any other item: false. */
     bool version_ok;
+    /** The asked version exists (DENG-1258): stored with its bytes kept, so a hook can check a
+     *  ref to a link-shared item it cannot use. Version 0 asks for any. Set for the caller's own
+     *  items and for someone else's link_shared item (this flag only: no owner, no listed
+     *  version, no content). Public item of someone else: same as version_ok. Private, draft,
+     *  pending_review and taken_down items of others: false, as for a missing item. */
+    bool version_exists;
 } de_backend_item_info;
 
 /**

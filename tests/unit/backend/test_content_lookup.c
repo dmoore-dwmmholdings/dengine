@@ -91,9 +91,10 @@ static void lk_report_refs(const de_backend_content_ctx *x, de_backend_hook_reas
         const de_backend_item_found f = de_backend_content_lookup(x, type, id, version, &info);
         char line[200];
         snprintf(line, sizeof line,
-                 "%s %lld %lld: found=%d state=%s owned=%d owner=%lld listed=%lld ok=%d", type, id,
+                 "%s %lld %lld: found=%d state=%s owned=%d owner=%lld listed=%lld ok=%d exists=%d", type, id,
                  version, (int)f, de_backend_listing_name(info.state), info.owned ? 1 : 0,
-                 (long long)info.owner, (long long)info.listed_version, info.version_ok ? 1 : 0);
+                 (long long)info.owner, (long long)info.listed_version, info.version_ok ? 1 : 0,
+                 info.version_exists ? 1 : 0);
         de_backend_hook_reason(r, line);
     }
 }
@@ -396,6 +397,39 @@ TEST(backend_content_lookup, pending_version_lookup_is_owner_only) {
                        (long long)other, p));
     EXPECT_TRUE(LK_HAS(&e, "pf.deck %lld 1: found=1 state=public owned=0 owner=%lld listed=1 ok=1",
                        (long long)other, p));
+    lk_close(&e);
+}
+
+/* DENG-1258: for someone else's link-shared item a lookup reports whether the version exists,
+ * and nothing else about the versions; a private item stays "exists, state only". */
+TEST(backend_content_lookup, link_shared_lookup_reports_version_existence) {
+    lk_env e;
+    lk_open(&e, DE_BACKEND_HOOK_ISOLATION_IN_PROCESS);
+    const i64 shared = lk_item(&e, "alpha", e.player, "pf.deck", 2, "link_shared");
+    const i64 hidden = lk_item(&e, "alpha", e.player, "pf.deck", 2, "private");
+    const i64 game = lk_game(&e);
+    char refs[256];
+    snprintf(refs, sizeof refs, "pf.deck %lld 2,pf.deck %lld 9,pf.deck %lld 0,pf.deck %lld 2",
+             (long long)shared, (long long)shared, (long long)shared, (long long)hidden);
+    ASSERT_EQ(lk_post_refs(&e, game, refs), 422);
+    /* Existing version: exists, but not usable and no owner or listed version. */
+    EXPECT_TRUE(LK_HAS(&e,
+                       "pf.deck %lld 2: found=1 state=link_shared owned=0 owner=0 listed=0 ok=0"
+                       " exists=1",
+                       (long long)shared));
+    EXPECT_TRUE(LK_HAS(&e,
+                       "pf.deck %lld 9: found=1 state=link_shared owned=0 owner=0 listed=0 ok=0"
+                       " exists=0",
+                       (long long)shared));
+    EXPECT_TRUE(LK_HAS(&e,
+                       "pf.deck %lld 0: found=1 state=link_shared owned=0 owner=0 listed=0 ok=0"
+                       " exists=1",
+                       (long long)shared));
+    /* Private item of another player: state only, existence of a version is not shown. */
+    EXPECT_TRUE(LK_HAS(&e,
+                       "pf.deck %lld 2: found=1 state=private owned=0 owner=0 listed=0 ok=0"
+                       " exists=0",
+                       (long long)hidden));
     lk_close(&e);
 }
 
