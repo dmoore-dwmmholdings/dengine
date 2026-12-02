@@ -14,7 +14,14 @@
  *
  * DENG-954 adds item metadata checked against a schema derived from a reflected struct
  * (DBE-R24), browse filters from its searchable and filter fields, and per-tenant hook limits and
- * the default publish policy (the "hooks" config section, DBE-R25). */
+ * the default publish policy (the "hooks" config section, DBE-R25).
+ *
+ * DENG-1261: publishing a new version of a public item that has a listed version, when the
+ * publish needs review, does not move the item to pending_review. The item stays public and
+ * keeps serving its listed version; the new version is the item's pending_version and an open
+ * listing queue entry names it. Approve makes it the listed version, reject or withdraw drops
+ * it, and a takedown or unlist drops it too. One pending version at a time: another publish
+ * while one is pending is 409 version_pending. */
 #include "backend_internal.h"
 
 #include <dengine/de_platform.h>
@@ -200,6 +207,10 @@ static const de_backend_migration k_content_migrations[] = {
         " at INTEGER NOT NULL) STRICT;"
         "CREATE INDEX moderation_warning_account ON moderation_warning(tenant, account_id, id);"
         "ALTER TABLE moderation_audit ADD COLUMN owner INTEGER;"},
+    /* DENG-1261: a public item's new version waits in review while the approved one stays
+     * listed (0 = none pending); an audit row names the version it acted on (NULL = none). */
+    {8, "ALTER TABLE content_item ADD COLUMN pending_version INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE moderation_audit ADD COLUMN version INTEGER;"},
 };
 
 static const char *const k_listing_names[] = {"draft",          "private", "link_shared",
@@ -427,21 +438,33 @@ static de_result q(de_backend_db *db, const char *sql, const arg *args, u32 n) {
 }
 
 /* Writes a moderation_audit row and the same event to the hash-chained audit log. `owner` > 0
- * names the owner of an item target (DENG-1245); 0 leaves the owner column NULL. */
-static de_result mod_audit_owner(de_backend_content *c, de_str tenant, i64 actor,
-                                 const char *action, const char *target_kind, i64 target,
-                                 i64 owner, de_str reason) {
-    const arg args[] = {AI(now_s(c)), AI(actor),  AC(action), AC(target_kind), AI(target),
-                        AS(reason),   owner > 0 ? AI(owner) : ANULL};
+ * names the owner of an item target (DENG-1245); `version` > 0 the content version the action
+ * was about (DENG-1261). 0 leaves that column NULL. */
+static de_result mod_audit_v(de_backend_content *c, de_str tenant, i64 actor, const char *action,
+                             const char *target_kind, i64 target, i64 owner, i64 version,
+                             de_str reason) {
+    const arg args[] = {AI(now_s(c)),
+                        AI(actor),
+                        AC(action),
+                        AC(target_kind),
+                        AI(target),
+                        AS(reason),
+                        owner > 0 ? AI(owner) : ANULL,
+                        version > 0 ? AI(version) : ANULL};
     DE_TRY(tq(c->db,
               "INSERT INTO moderation_audit(tenant, at, actor, action, target_kind, target, reason,"
-              " owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-              tenant, args, 7, NULL, NULL));
+              " owner, version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+              tenant, args, 8, NULL, NULL));
     /* The hash-chained audit log (DBE-R37) keeps the same event. */
-    char tgt[64], act[64], det[48] = "";
+    char tgt[64], act[64], det[64] = "";
     (void)snprintf(tgt, sizeof tgt, "%s:%lld", target_kind, (long long)target);
-    if (owner > 0)
+    if (owner > 0 && version > 0)
+        (void)snprintf(det, sizeof det, "owner:%lld version:%lld", (long long)owner,
+                       (long long)version);
+    else if (owner > 0)
         (void)snprintf(det, sizeof det, "owner:%lld", (long long)owner);
+    else if (version > 0)
+        (void)snprintf(det, sizeof det, "version:%lld", (long long)version);
     (void)snprintf(act, sizeof act, "moderation:%s", action);
     de_str why = reason;
     if (why.len > 2048) { /* the audit log's field cap; cut on a UTF-8 boundary */
@@ -460,9 +483,15 @@ static de_result mod_audit_owner(de_backend_content *c, de_str tenant, i64 actor
     return de_backend_auditlog_append(c->db, &e);
 }
 
+static de_result mod_audit_owner(de_backend_content *c, de_str tenant, i64 actor,
+                                 const char *action, const char *target_kind, i64 target,
+                                 i64 owner, de_str reason) {
+    return mod_audit_v(c, tenant, actor, action, target_kind, target, owner, 0, reason);
+}
+
 static de_result mod_audit(de_backend_content *c, de_str tenant, i64 actor, const char *action,
                            const char *target_kind, i64 target, de_str reason) {
-    return mod_audit_owner(c, tenant, actor, action, target_kind, target, 0, reason);
+    return mod_audit_v(c, tenant, actor, action, target_kind, target, 0, 0, reason);
 }
 
 static de_result notice(de_backend_content *c, de_str tenant, i64 account, i64 item,
@@ -1331,11 +1360,11 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
     static const table_dump tables[] = {
         {"items",
          "SELECT id, type, owner, title, description, tags, state, prev_state, latest,"
-         " listed_version, created_at, updated_at, metadata FROM content_item WHERE tenant = ?1"
-         " ORDER BY id",
+         " listed_version, created_at, updated_at, metadata, pending_version FROM content_item"
+         " WHERE tenant = ?1 ORDER BY id",
          "id,type,owner,title,description,tags,state,prev_state,latest,listed_version,created_at,"
-         "updated_at,metadata",
-         "ititttiiiiiit"},
+         "updated_at,metadata,pending_version",
+         "ititttiiiiiiti"},
         {"versions",
          "SELECT item_id, version, hash, size, changelog, published, created_at, collected_at,"
          " CASE WHEN blob = 1 THEN (SELECT b.data FROM content_blob b WHERE b.tenant ="
@@ -1359,9 +1388,9 @@ static de_result data_export(de_backend_db *db, const char *tenant, de_backend_j
          " ORDER BY account_id",
          "account_id,reason,banned_by,at,expires_at", "itiii"},
         {"moderation_audit",
-         "SELECT id, at, actor, action, target_kind, target, reason, owner FROM moderation_audit"
-         " WHERE tenant = ?1 ORDER BY id",
-         "id,at,actor,action,target_kind,target,reason,owner", "iiittiti"},
+         "SELECT id, at, actor, action, target_kind, target, reason, owner, version"
+         " FROM moderation_audit WHERE tenant = ?1 ORDER BY id",
+         "id,at,actor,action,target_kind,target,reason,owner,version", "iiittitii"},
         {"warnings",
          "SELECT id, account_id, reason, warned_by, at FROM moderation_warning WHERE tenant = ?1"
          " ORDER BY id",
@@ -1412,10 +1441,11 @@ static de_result account_export(de_backend_db *db, const char *tenant, i64 accou
     static const table_dump tables[] = {
         {"items",
          "SELECT id, type, title, description, tags, state, latest, listed_version, created_at,"
-         " updated_at, metadata FROM content_item WHERE tenant = ?1 AND owner = ?2 ORDER BY id",
+         " updated_at, metadata, pending_version FROM content_item WHERE tenant = ?1"
+         " AND owner = ?2 ORDER BY id",
          "id,type,title,description,tags,state,latest,listed_version,created_at,updated_at,"
-         "metadata",
-         "ittttiiiiit"},
+         "metadata,pending_version",
+         "ittttiiiiiti"},
         {"versions",
          "SELECT v.item_id, v.version, v.hash, v.size, v.changelog, v.published, v.created_at,"
          " CASE WHEN v.blob = 1 THEN (SELECT b.data FROM content_blob b WHERE b.tenant = v.tenant"
@@ -2260,7 +2290,7 @@ typedef struct reqctx {
 } reqctx;
 
 typedef struct item {
-    i64 id, owner, latest, listed;
+    i64 id, owner, latest, listed, pending; /* pending: a version in review, 0 = none */
     de_backend_listing state, prev_state;
     char type[TYPE_ID_MAX + 1];
     char share[32];
@@ -2287,7 +2317,8 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
     const arg args[] = {AI(id)};
     if (tstmt(rc->c->db,
               "SELECT id, owner, latest, listed_version, state, prev_state, type, share_code,"
-              " metadata, title, description FROM content_item WHERE tenant = ?1 AND id = ?2",
+              " metadata, title, description, pending_version FROM content_item"
+              " WHERE tenant = ?1 AND id = ?2",
               rc->tenant, args, 1, &st) != DE_OK) {
         fail_db(rc->c, resp, false);
         return 1;
@@ -2307,6 +2338,7 @@ static int load_item_id(reqctx *rc, de_backend_response *resp, i64 id, item *it)
             snprintf(it->metadata, sizeof it->metadata, "{}");
         (void)to_cstr(de_backend_stmt_column_text(st, 9), it->title, sizeof it->title);
         (void)to_cstr(de_backend_stmt_column_text(st, 10), it->description, sizeof it->description);
+        it->pending = de_backend_stmt_column_i64(st, 11);
     }
     de_backend_stmt_finalize(st);
     if (r != DE_OK) {
@@ -2358,7 +2390,8 @@ static bool visible(reqctx *rc, de_backend_request *req, de_backend_response *re
     "SELECT i.id, i.type, i.owner, i.title, i.description, i.tags, i.state, i.latest,"           \
     " i.listed_version, i.share_code, i.created_at, i.updated_at,"                               \
     " coalesce((SELECT avg(r.stars) FROM content_rating r WHERE r.item_id = i.id), 0),"          \
-    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id), i.metadata"
+    " (SELECT count(*) FROM content_rating r WHERE r.item_id = i.id), i.metadata,"               \
+    " i.pending_version"
 #define ITEM_SELECT ITEM_COLUMNS " FROM content_item i"
 /* sort=top orders by an integer score (the average in millionths), then the rating count, then
  * the id, all descending; the cursor holds those three keys (DBE-R28.AC1). */
@@ -2407,6 +2440,9 @@ static void write_item(de_backend_jw *jw, de_backend_stmt *st, i64 caller,
         de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 7));
         de_backend_jw_key(jw, DE_STR("share_code"));
         de_backend_jw_string(jw, de_backend_stmt_column_text(st, 9));
+        /* The version waiting in review while "version" stays listed; 0 = none (DENG-1261). */
+        de_backend_jw_key(jw, DE_STR("pending_version"));
+        de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 15));
     }
     de_backend_jw_key(jw, DE_STR("created_at"));
     de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 10));
@@ -2453,7 +2489,7 @@ static void respond_item(reqctx *rc, de_backend_response *resp, u16 status, i64 
 }
 
 /* Writes up to `limit` rows of `st` (ITEM_SELECT, with LIMIT limit + 1) as {"items": [...],
- * "next_cursor"}. `top`: column 15 is RATING_SCORE and the cursor has three keys. */
+ * "next_cursor"}. `top`: column 16 is RATING_SCORE and the cursor has three keys. */
 static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt *st, u32 limit,
                           bool top) {
     de_backend_jw *jw = de_backend_respond_writer(resp, 200);
@@ -2478,7 +2514,7 @@ static void respond_items(reqctx *rc, de_backend_response *resp, de_backend_stmt
         }
         ++n;
         if (top) {
-            last[0] = de_backend_stmt_column_i64(st, 15);
+            last[0] = de_backend_stmt_column_i64(st, 16);
             last[1] = de_backend_stmt_column_i64(st, 13);
             last[2] = de_backend_stmt_column_i64(st, 0);
         } else {
@@ -3636,6 +3672,30 @@ static void respond_state(de_backend_response *resp, u16 status, de_backend_list
     de_backend_jw_object_end(jw);
 }
 
+/* 202 for a new version of a public item held in review (DENG-1261): the item's state (still
+ * public), the submitted version, the queue entry, and the listed and pending versions. */
+static void respond_pending(de_backend_response *resp, de_backend_listing state, i64 version,
+                            i64 entry, i64 listed) {
+    de_backend_jw *jw = de_backend_respond_writer(resp, 202);
+    de_backend_jw_object_begin(jw);
+    de_backend_jw_key(jw, DE_STR("state"));
+    de_backend_jw_cstr(jw, de_backend_listing_name(state));
+    de_backend_jw_key(jw, DE_STR("version"));
+    de_backend_jw_i64(jw, version);
+    de_backend_jw_key(jw, DE_STR("queue_entry"));
+    de_backend_jw_i64(jw, entry);
+    de_backend_jw_key(jw, DE_STR("listed_version"));
+    de_backend_jw_i64(jw, listed);
+    de_backend_jw_key(jw, DE_STR("pending_version"));
+    de_backend_jw_i64(jw, version);
+    de_backend_jw_object_end(jw);
+}
+
+static void fail_version_pending(de_backend_response *resp) {
+    fail(resp, 409, "version_pending",
+         "a new version is already in review; withdraw it or wait for the moderator");
+}
+
 static void h_publish(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     item it;
@@ -3651,6 +3711,12 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
     }
     if (it.state == DE_BACKEND_LISTING_PENDING_REVIEW) {
         fail(resp, 409, "pending_review", "a moderator is reviewing this item");
+        return;
+    }
+    /* One pending version at a time; every publish waits until it is decided or withdrawn
+     * (DENG-1261), so the queue entry always names the version the moderator will list. */
+    if (it.pending > 0) {
+        fail_version_pending(resp);
         return;
     }
     const de_backend_json *body = NULL;
@@ -3751,14 +3817,43 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
     }
     bool ok = true;
     i64 entry = 0;
-    if (review) {
+    /* A public item with a listed version, published to public again, stays public while the
+     * new version waits (DENG-1261); a first publish, or a move to another state, still holds
+     * the whole item in pending_review. */
+    const bool keep_listed = review && target == DE_BACKEND_LISTING_PUBLIC &&
+                             it.state == DE_BACKEND_LISTING_PUBLIC && it.listed > 0;
+    if (keep_listed) {
+        /* Guarded: a concurrent publish, takedown or unlist since load_item wins with 409. */
+        const arg a_item[] = {AI(it.id), AI(v), AI(now), AI(DE_BACKEND_LISTING_PUBLIC)};
+        ok = tq(rc.c->db,
+                "UPDATE content_item SET pending_version = ?3, updated_at = ?4"
+                " WHERE tenant = ?1 AND id = ?2 AND state = ?5 AND pending_version = 0",
+                rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+        if (ok && de_backend_db_changes(rc.c->db) != 1) {
+            (void)de_backend_db_rollback(rc.c->db);
+            fail_version_pending(resp);
+            return;
+        }
+        const arg a_q[] = {AI(it.id), AI(v), AI(target), AI(rc.caller), AI(now)};
+        ok = ok && tq(rc.c->db,
+                      "INSERT INTO moderation_queue(tenant, kind, item_id, version, target_state,"
+                      " reporter, reason, note, created_at)"
+                      " VALUES(?1,'listing',?2,?3,?4,?5,'version_review','',?6)",
+                      rc.tenant, a_q, 5, NULL, NULL) == DE_OK;
+        entry = de_backend_db_last_insert_id(rc.c->db);
+    } else if (review) {
         /* Pending review, never public, until a moderator approves (DBE-R6.AC2). */
         const arg a_item[] = {AI(it.id), AI(DE_BACKEND_LISTING_PENDING_REVIEW), AI(it.state),
                               AI(now)};
         ok = tq(rc.c->db,
                 "UPDATE content_item SET state = ?3, prev_state = ?4, updated_at = ?5"
-                " WHERE tenant = ?1 AND id = ?2",
+                " WHERE tenant = ?1 AND id = ?2 AND pending_version = 0",
                 rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+        if (ok && de_backend_db_changes(rc.c->db) != 1) {
+            (void)de_backend_db_rollback(rc.c->db);
+            fail_version_pending(resp);
+            return;
+        }
         const arg a_q[] = {AI(it.id), AI(v), AI(target), AI(rc.caller), AI(now)};
         ok = ok && tq(rc.c->db,
                       "INSERT INTO moderation_queue(tenant, kind, item_id, version, target_state,"
@@ -3770,8 +3865,13 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
         const arg a_item[] = {AI(it.id), AI(target), AI(v), AI(now)};
         ok = tq(rc.c->db,
                 "UPDATE content_item SET state = ?3, listed_version = ?4, prev_state = 0,"
-                " updated_at = ?5 WHERE tenant = ?1 AND id = ?2",
+                " updated_at = ?5 WHERE tenant = ?1 AND id = ?2 AND pending_version = 0",
                 rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+        if (ok && de_backend_db_changes(rc.c->db) != 1) {
+            (void)de_backend_db_rollback(rc.c->db);
+            fail_version_pending(resp);
+            return;
+        }
         if (target != DE_BACKEND_LISTING_PRIVATE) {
             const arg a_pub[] = {AI(it.id), AI(v)};
             ok = ok && tq(rc.c->db,
@@ -3785,7 +3885,9 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
         fail_db(rc.c, resp, true);
         return;
     }
-    if (review)
+    if (keep_listed)
+        respond_pending(resp, it.state, v, entry, it.listed);
+    else if (review)
         respond_state(resp, 202, DE_BACKEND_LISTING_PENDING_REVIEW, v, entry);
     else
         respond_state(resp, 200, target, v, 0);
@@ -3796,7 +3898,11 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
  * and the action is audited with the owner; an admin's withdraw also notifies the owner. Open
  * player reports stay open: a withdraw must not clear reports against the owner's own item.
  * Moderators without admin are refused, as is every other player. 200 the item; 409
- * not_pending_review in any other state (so a repeated withdraw is 409, not a no-op). */
+ * not_pending_review in any other state (so a repeated withdraw is 409, not a no-op).
+ *
+ * DENG-1261: on a public item with a pending version, withdraw drops only that version: the item
+ * stays public with its listed version, and the entry is resolved "withdrawn". Both audit rows
+ * name the version withdrawn. */
 static void h_withdraw(de_backend_request *req, de_backend_response *resp, void *user) {
     reqctx rc;
     item it;
@@ -3815,7 +3921,8 @@ static void h_withdraw(de_backend_request *req, de_backend_response *resp, void 
             return;
         }
     }
-    if (it.state != DE_BACKEND_LISTING_PENDING_REVIEW) {
+    const bool held = it.state == DE_BACKEND_LISTING_PENDING_REVIEW;
+    if (!held && it.pending <= 0) {
         fail(resp, 409, "not_pending_review", "only an item in review can be withdrawn");
         return;
     }
@@ -3826,13 +3933,44 @@ static void h_withdraw(de_backend_request *req, de_backend_response *resp, void 
         fail_db(rc.c, resp, false);
         return;
     }
-    /* The state guard makes a concurrent approve or takedown win cleanly: no row, 409. */
-    const arg a_item[] = {AI(it.id), AI(DE_BACKEND_LISTING_PRIVATE), AI(now),
-                          AI(DE_BACKEND_LISTING_PENDING_REVIEW)};
-    bool ok = tq(rc.c->db,
-                 "UPDATE content_item SET state = ?3, prev_state = 0, updated_at = ?4"
-                 " WHERE tenant = ?1 AND id = ?2 AND state = ?5",
-                 rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+    /* The version the open listing entry names, for the audit row. */
+    i64 version = it.pending;
+    if (held) {
+        de_backend_stmt *st = NULL;
+        const arg a_e[] = {AI(it.id)};
+        if (tstmt(rc.c->db,
+                  "SELECT version FROM moderation_queue WHERE tenant = ?1 AND item_id = ?2"
+                  " AND kind = 'listing' AND status = 'open' ORDER BY id DESC LIMIT 1",
+                  rc.tenant, a_e, 1, &st) != DE_OK) {
+            fail_db(rc.c, resp, true);
+            return;
+        }
+        bool row = false;
+        const de_result r = de_backend_stmt_step(st, &row);
+        version = r == DE_OK && row ? de_backend_stmt_column_i64(st, 0) : 0;
+        de_backend_stmt_finalize(st);
+        if (r != DE_OK) {
+            fail_db(rc.c, resp, true);
+            return;
+        }
+    }
+    /* The state and version guards make a concurrent approve, reject or takedown win cleanly:
+     * no row, 409. */
+    bool ok;
+    if (held) {
+        const arg a_item[] = {AI(it.id), AI(DE_BACKEND_LISTING_PRIVATE), AI(now),
+                              AI(DE_BACKEND_LISTING_PENDING_REVIEW)};
+        ok = tq(rc.c->db,
+                "UPDATE content_item SET state = ?3, prev_state = 0, updated_at = ?4"
+                " WHERE tenant = ?1 AND id = ?2 AND state = ?5",
+                rc.tenant, a_item, 4, NULL, NULL) == DE_OK;
+    } else {
+        const arg a_item[] = {AI(it.id), AI(now), AI(it.pending)};
+        ok = tq(rc.c->db,
+                "UPDATE content_item SET pending_version = 0, updated_at = ?3"
+                " WHERE tenant = ?1 AND id = ?2 AND pending_version = ?4",
+                rc.tenant, a_item, 3, NULL, NULL) == DE_OK;
+    }
     if (ok && de_backend_db_changes(rc.c->db) != 1) {
         (void)de_backend_db_rollback(rc.c->db);
         fail(resp, 409, "not_pending_review", "only an item in review can be withdrawn");
@@ -3845,8 +3983,8 @@ static void h_withdraw(de_backend_request *req, de_backend_response *resp, void 
                   " WHERE tenant = ?1 AND item_id = ?2 AND kind = 'listing' AND status = 'open'",
                   rc.tenant, a_q, 3, NULL, NULL) == DE_OK;
     ok = ok && (owner || notice(rc.c, rc.tenant, it.owner, it.id, "withdrawn", reason) == DE_OK);
-    ok = ok && mod_audit_owner(rc.c, rc.tenant, rc.caller, "withdraw", "item", it.id, it.owner,
-                               reason) == DE_OK;
+    ok = ok && mod_audit_v(rc.c, rc.tenant, rc.caller, "withdraw", "item", it.id, it.owner,
+                           version, reason) == DE_OK;
     ok = ok && de_backend_db_commit(rc.c->db) == DE_OK;
     if (!ok) {
         fail_db(rc.c, resp, true);
@@ -4251,6 +4389,10 @@ static void write_queue_row(de_backend_jw *jw, de_backend_stmt *st) {
         de_backend_jw_i64(jw, owner);
     else
         de_backend_jw_null(jw);
+    /* DENG-1261: the version players see now, so a moderator can compare it with the entry's
+     * version (the one in review); 0 when nothing is listed yet. */
+    de_backend_jw_key(jw, DE_STR("listed_version"));
+    de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 15));
     de_backend_jw_object_end(jw);
 }
 
@@ -4273,7 +4415,8 @@ static void h_queue(de_backend_request *req, de_backend_response *resp, void *us
     if (tstmt(rc.c->db,
               "SELECT q.id, q.kind, q.item_id, q.version, q.target_state, q.reporter, q.reason,"
               " q.note, q.status, q.resolution, q.created_at, i.title, i.type, i.state,"
-              " i.owner FROM moderation_queue q JOIN content_item i ON i.id = q.item_id"
+              " i.owner, i.listed_version FROM moderation_queue q"
+              " JOIN content_item i ON i.id = q.item_id"
               " WHERE q.tenant = ?1 AND q.status = ?2 AND q.id < ?3 ORDER BY q.id DESC LIMIT ?4",
               rc.tenant, args, 3, &st) != DE_OK) {
         fail_db(rc.c, resp, false);
@@ -4318,8 +4461,8 @@ static bool take_down(reqctx *rc, const item *it, de_str reason) {
     const arg a_item[] = {AI(it->id), AI(DE_BACKEND_LISTING_TAKEN_DOWN), AI(prev), AI(now)};
     const arg a_q[] = {AI(it->id), AI(rc->caller), AI(now)};
     return tq(rc->c->db,
-              "UPDATE content_item SET state = ?3, prev_state = ?4, updated_at = ?5"
-              " WHERE tenant = ?1 AND id = ?2",
+              "UPDATE content_item SET state = ?3, prev_state = ?4, pending_version = 0,"
+              " updated_at = ?5 WHERE tenant = ?1 AND id = ?2",
               rc->tenant, a_item, 4, NULL, NULL) == DE_OK &&
            tq(rc->c->db,
               "UPDATE moderation_queue SET status = 'resolved', resolution = 'takedown',"
@@ -4357,8 +4500,8 @@ static bool unlist(reqctx *rc, const item *it, de_str reason) {
     const arg a_item[] = {AI(it->id), AI(DE_BACKEND_LISTING_PRIVATE), AI(now)};
     const arg a_q[] = {AI(it->id), AI(rc->caller), AI(now)};
     return tq(rc->c->db,
-              "UPDATE content_item SET state = ?3, prev_state = 0, updated_at = ?4"
-              " WHERE tenant = ?1 AND id = ?2",
+              "UPDATE content_item SET state = ?3, prev_state = 0, pending_version = 0,"
+              " updated_at = ?4 WHERE tenant = ?1 AND id = ?2",
               rc->tenant, a_item, 3, NULL, NULL) == DE_OK &&
            tq(rc->c->db,
               "UPDATE moderation_queue SET status = 'resolved', resolution = 'unlisted',"
@@ -4454,7 +4597,33 @@ static void h_queue_action(de_backend_request *req, de_backend_response *resp, v
         }
     } else {
         resolution = approve ? "approved" : reject ? "rejected" : "dismissed";
-        if (approve && it.state == DE_BACKEND_LISTING_PENDING_REVIEW) {
+        /* DENG-1261: a new version of a public item. Approve makes it the listed version;
+         * reject drops it. Either way the item stays public. The version guard makes a
+         * concurrent withdraw win cleanly. */
+        const bool pending = listing && it.pending > 0 && it.pending == version &&
+                             it.state != DE_BACKEND_LISTING_TAKEN_DOWN;
+        if (pending && approve) {
+            const arg a_i[] = {AI(it.id), AI(version), AI(now)};
+            const arg a_v[] = {AI(it.id), AI(version)};
+            ok = tq(rc.c->db,
+                    "UPDATE content_item SET listed_version = ?3, pending_version = 0,"
+                    " updated_at = ?4 WHERE tenant = ?1 AND id = ?2 AND pending_version = ?3",
+                    rc.tenant, a_i, 3, NULL, NULL) == DE_OK &&
+                 de_backend_db_changes(rc.c->db) == 1 &&
+                 tq(rc.c->db,
+                    "UPDATE content_version SET published = 1"
+                    " WHERE tenant = ?1 AND item_id = ?2 AND version = ?3",
+                    rc.tenant, a_v, 2, NULL, NULL) == DE_OK &&
+                 notice(rc.c, rc.tenant, it.owner, it.id, "version_approved", reason) == DE_OK;
+        } else if (pending && reject) {
+            const arg a_i[] = {AI(it.id), AI(version), AI(now)};
+            ok = tq(rc.c->db,
+                    "UPDATE content_item SET pending_version = 0, updated_at = ?4"
+                    " WHERE tenant = ?1 AND id = ?2 AND pending_version = ?3",
+                    rc.tenant, a_i, 3, NULL, NULL) == DE_OK &&
+                 de_backend_db_changes(rc.c->db) == 1 &&
+                 notice(rc.c, rc.tenant, it.owner, it.id, "version_rejected", reason) == DE_OK;
+        } else if (approve && it.state == DE_BACKEND_LISTING_PENDING_REVIEW) {
             const arg a_i[] = {AI(it.id), AI(target), AI(version), AI(now)};
             const arg a_v[] = {AI(it.id), AI(version)};
             ok = tq(rc.c->db,
@@ -4483,9 +4652,9 @@ static void h_queue_action(de_backend_request *req, de_backend_response *resp, v
                 "UPDATE moderation_queue SET status = 'resolved', resolution = ?3,"
                 " resolved_by = ?4, resolved_at = ?5 WHERE tenant = ?1 AND id = ?2",
                 rc.tenant, a_r, 4, NULL, NULL) == DE_OK &&
-             mod_audit(rc.c, rc.tenant, rc.caller,
-                       approve ? "approve" : reject ? "reject" : "dismiss", "queue_entry", entry,
-                       reason) == DE_OK;
+             mod_audit_v(rc.c, rc.tenant, rc.caller,
+                         approve ? "approve" : reject ? "reject" : "dismiss", "queue_entry",
+                         entry, 0, version, reason) == DE_OK;
     }
     ok = ok && de_backend_db_commit(rc.c->db) == DE_OK;
     if (!ok) {
@@ -4831,7 +5000,7 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
     const arg args[] = {AI(pg.keys[0]), AI(f_item), AI(f_account), AI((i64)pg.limit + 1)};
     de_backend_stmt *st = NULL;
     if (tstmt(rc.c->db,
-              "SELECT id, at, actor, action, target_kind, target, reason, owner"
+              "SELECT id, at, actor, action, target_kind, target, reason, owner, version"
               " FROM moderation_audit WHERE tenant = ?1 AND id < ?2"
               " AND (?3 = 0 OR (target_kind = 'item' AND target = ?3))"
               " AND (?4 = 0 OR actor = ?4 OR (target_kind = 'account' AND target = ?4)"
@@ -4883,6 +5052,12 @@ static void h_audit(de_backend_request *req, de_backend_response *resp, void *us
             de_backend_jw_null(jw);
         else
             de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 7));
+        /* DENG-1261: the version a listing action concerned, else null. */
+        de_backend_jw_key(jw, DE_STR("version"));
+        if (de_backend_stmt_column_is_null(st, 8))
+            de_backend_jw_null(jw);
+        else
+            de_backend_jw_i64(jw, de_backend_stmt_column_i64(st, 8));
         de_backend_jw_object_end(jw);
     }
     de_backend_stmt_finalize(st);
@@ -5010,7 +5185,8 @@ de_result de_backend_content_collect(de_backend_content *c, u32 *removed) {
              " WHERE (data IS NOT NULL OR blob = 1)"
              " AND EXISTS (SELECT 1 FROM content_item i WHERE i.id = content_version.item_id"
              " AND i.latest <> content_version.version"
-             " AND i.listed_version <> content_version.version AND i.state <> ?2)"
+             " AND i.listed_version <> content_version.version"
+             " AND i.pending_version <> content_version.version AND i.state <> ?2)"
              " AND NOT EXISTS (SELECT 1 FROM content_pin p WHERE p.item_id ="
              " content_version.item_id AND p.version = content_version.version)"
              " AND NOT EXISTS (SELECT 1 FROM moderation_queue m WHERE m.item_id ="

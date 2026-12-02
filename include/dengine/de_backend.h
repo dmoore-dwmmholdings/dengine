@@ -1578,6 +1578,15 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * tenant config marks for review, puts the item in pending_review and in the moderation queue.
  * Other players see only the listed version (the one that was published or approved).
  *
+ * Pending versions (DENG-1261): a publish to public of an item that is already public with a
+ * listed version, when the result is review, does not leave public. The new version becomes the
+ * item's "pending_version" and gets a "version_review" queue entry; browse, GET, version reads
+ * and lookups keep serving the listed version to other players until a moderator approves it.
+ * Approve makes it the listed version (notice "version_approved"); reject drops it and keeps the
+ * listed version public (notice "version_rejected"). A takedown or unlist drops it too. While a
+ * version is pending every publish answers 409 version_pending: withdraw it or wait. A first
+ * publish, or one from another state, keeps the pending_review behaviour.
+ *
  * Routes (tenant scope, all need a token; ids are per deployment but every query is scoped to the
  * request's tenant, so another tenant's id is 404):
  *   POST  items                         {"type","title","description"?,"tags"?:[...],
@@ -1586,7 +1595,8 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   GET   content-types/{type}          {"type","version","schema":<JSON Schema>,"filters":[...],
  *                                       "limits":{...}}
  *   GET   items/mine                    the caller's items in every state
- *   GET   items/{id}[?share=<code>]     the item (owner: also "share_code" and "latest")
+ *   GET   items/{id}[?share=<code>]     the item (owner: also "share_code", "latest" and
+ *                                       "pending_version", 0 when none)
  *   PATCH items/{id}                    owner: {"title"?,"description"?,"tags"?,"metadata"?}
  *   POST  items/{id}/versions           owner: {"changelog","data":<base64url>,"metadata"?}
  *                                       201 {"version",
@@ -1607,14 +1617,19 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *                                       410 version_collected
  *   POST  items/{id}/publish            owner: {"state":"private"|"link_shared"|"public",
  *                                       "version"?}  200 {"state","version"} or 202 pending_review;
+ *                                       a pending version: 202 {"state":"public","version",
+ *                                       "queue_entry","listed_version","pending_version"};
  *                                       422 publish_denied / invalid_content {"reasons":[...]},
- *                                       422 state_not_allowed, 409 taken_down
+ *                                       422 state_not_allowed, 409 taken_down,
+ *                                       409 version_pending (DENG-1261)
  *   POST  items/{id}/withdraw           owner or tenant admin (not a moderator alone): no body;
  *                                       pending_review -> private, the open listing review entry
  *                                       resolved "withdrawn" (player reports stay open), audited
  *                                       "withdraw"; an admin's withdraw sends the owner a
  *                                       "withdrawn" notice. 200 the item; 403 not_owner,
- *                                       409 not_pending_review in any other state (DENG-1253)
+ *                                       409 not_pending_review in any other state (DENG-1253).
+ *                                       A public item's pending version: only that version is
+ *                                       dropped, the item stays public (DENG-1261)
  *   POST  items/{id}/share-code/rotate  owner only: no body; a new random share code, the old one
  *                                       stops resolving at once, the state is unchanged, audited
  *                                       "rotate_share_code". 200 the item with the new
@@ -1626,7 +1641,9 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *   GET   notices                       the caller's moderation notices (takedowns, rejections)
  * Moderator routes (moderator or admin role in the tenant; 403 role_required otherwise):
  *   GET   moderation/queue[?status=open|resolved]   entries carry "owner": the reported item's
- *                                       owner account id, null for a deleted owner (DENG-1246)
+ *                                       owner account id, null for a deleted owner (DENG-1246);
+ *                                       "version" is the version in review and "listed_version"
+ *                                       the one players see now, 0 for none (DENG-1261)
  *   GET   moderation/items/{id}         the item in any state (held, private, taken down) as
  *                                       GET items/{id} answers it; 404 item_not_found in another
  *                                       tenant or for a bad id (DENG-1247)
@@ -1651,7 +1668,9 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  *                                       (item null); 409 own_account (DENG-1244)
  *   GET   moderation/audit[?item=<id>][&account=<id>][&before=|cursor=&limit=]
  *                                       actor, action, target, reason and time of every action;
- *                                       "owner" names an item target's owner, else null. "item":
+ *                                       "owner" names an item target's owner, else null;
+ *                                       "version" the version a listing action concerned, else
+ *                                       null (DENG-1261). "item":
  *                                       rows targeting that item. "account": rows where it is the
  *                                       actor, the account target, or the item target's owner;
  *                                       both together must match. 400 invalid_filter (DENG-1248)
