@@ -20,7 +20,8 @@ struct GtaoParams {
   public
     float radius, falloff, thickness, history_weight;
     // DENG-1282 (r.gtao_prefilter): the view-depth mip chain the cs_gtao_fast taps read.
-    uint lin, lin_mips, pad0, pad1;
+  public
+    uint lin, lin_mips, fast_up, pad1; // fast_up: DENG-1298 depth-aware bilateral upsample
 };
 public
 uint2 gtao_pixel(GtaoParams pc, uint2 p) {
@@ -221,6 +222,7 @@ groupshared float g_gtao_l3[2][2];
     }
 }
 // View-space position of pixel-centre `uv` at linear depth `lin` (the camera looks down -z).
+public
 float3 gtao_view_position(DeSceneConstants sc, float2 uv, float lin) {
     float nx = uv.x * 2.0 - 1.0, ny = 1.0 - uv.y * 2.0, z = -lin;
     if (sc.proj[3].w > 0.5)
