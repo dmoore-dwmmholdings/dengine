@@ -7,17 +7,19 @@ public struct ContactLightRecord
     public uint channel;
     public float4 position_range;
     public float4 direction_radius;
+    public float4 limits; // DENG-1270: x ray length, y thickness (0 = global), z opted in
 };
 public ContactLightRecord de_contact_record(uint metadata, uint index)
 {
-    // Header16 + record48; raw bytes avoid adding padding to the fixed 256-byte contract.
+    // Header16 + record64 (DENG-1270 grew the record from 48 bytes); raw bytes avoid padding.
     DeBytes b = de_bytes(metadata);
-    uint o = 16u + index * 48u;
+    uint o = 16u + index * 64u;
     ContactLightRecord r;
     uint4 identity = b.load4(o);
     r.entity = identity.xy; r.kind = identity.z; r.channel = identity.w;
     r.position_range = asfloat(b.load4(o + 16u));
     r.direction_radius = asfloat(b.load4(o + 32u));
+    r.limits = asfloat(b.load4(o + 48u));
     return r;
 }
 public uint de_contact_find(uint metadata, uint2 entity)

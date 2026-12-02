@@ -74,6 +74,10 @@ typedef struct de__shadow_map_ref {
     u32 filter_state[4];     /* projection: 1 ortho / 2 perspective, quality, frame, blocker taps */
 } de__shadow_map_ref;
 de_cvar de__shadow_pcss_register(void);
+/* DENG-1270: per-light bias scales of a local light, two half floats in `uv_projection[3]`
+ * (low 16 bits depth, high 16 bits normal; a 0 half = the default scale 1). Invalid, zero or
+ * negative scales pack as the default, so default lights keep a 0.0f word. */
+f32 de__shadow_bias_pack(f32 depth_scale, f32 normal_scale);
 typedef struct de__csm_gpu {
     f32 matrix[4][4], sphere[4], light[4], params[4];
     u32 identity[4];

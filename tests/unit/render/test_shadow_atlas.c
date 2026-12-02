@@ -118,6 +118,35 @@ TEST(shadow_atlas, atlas_alloc_bounds_and_handles) {
     ASSERT_TRUE(de__atlas_alloc_free(&a, t));
     de__atlas_alloc_destroy(&a);
 }
+static f32 bias_half_to_f32(u32 h) {
+    return ldexpf((f32)((h & 0x3ffu) | 0x400u), (int)((h >> 10) & 31u) - 25);
+}
+/* DENG-1270: per-light bias scales of local lights, packed in one float. */
+TEST(shadow_atlas, per_light_bias_pack) {
+    u32 bits;
+    f32 packed = de__shadow_bias_pack(0.f, 0.f);
+    EXPECT_EQ(memcmp(&packed, &(f32){0.f}, 4), 0); /* defaults keep a +0.0f word */
+    packed = de__shadow_bias_pack(1.f, 1.f);
+    EXPECT_EQ(memcmp(&packed, &(f32){0.f}, 4), 0);
+    packed = de__shadow_bias_pack(-3.f, NAN);
+    EXPECT_EQ(memcmp(&packed, &(f32){0.f}, 4), 0);
+    packed = de__shadow_bias_pack(2.5f, .25f);
+    memcpy(&bits, &packed, 4);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits & 0xffffu), 2.5, 0);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits >> 16), .25, 0);
+    EXPECT_TRUE(isnormal(packed));
+    /* One scale alone leaves the other at 1, and the high half stays non-zero. */
+    packed = de__shadow_bias_pack(3.f, 0.f);
+    memcpy(&bits, &packed, 4);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits & 0xffffu), 3.0, 0);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits >> 16), 1.0, 0);
+    EXPECT_TRUE(isnormal(packed));
+    /* Out-of-range scales clamp to [1/64, 64]. */
+    packed = de__shadow_bias_pack(1e9f, 1e-9f);
+    memcpy(&bits, &packed, 4);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits & 0xffffu), 64.0, 0);
+    EXPECT_FLOAT_EQ(bias_half_to_f32(bits >> 16), 1.0 / 64.0, 0);
+}
 TEST(shadow_atlas, derived_range_matches_physical_light_units) {
     DeLight l = {.color = {.25f, .5f, 1}, .intensity = 100, .spot_outer = .6f, .area_size = {4, 7}};
     for (u32 kind = DE_LIGHT_POINT; kind <= DE_LIGHT_DISK; ++kind) {

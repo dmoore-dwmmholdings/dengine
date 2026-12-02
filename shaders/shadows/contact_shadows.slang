@@ -27,7 +27,9 @@ float contact_visibility(ContactParams pc, DeSceneConstants sc, uint2 pixel, flo
     float3 wi = light.kind == 0u ? -light.direction_radius.xyz : delta / max(distance, 1e-8);
     if (dot(normal, wi) <= 0.02 ||
         (light.kind != 0u && distance > light.position_range.w)) return 1.0;
-    float limit = light.kind == 0u ? pc.length : min(pc.length, max(distance - pc.normal_bias, 0.0));
+    float ray_length = light.limits.x > 0.0 ? light.limits.x : pc.length;
+    float thickness = light.limits.y > 0.0 ? light.limits.y : pc.thickness;
+    float limit = light.kind == 0u ? ray_length : min(ray_length, max(distance - pc.normal_bias, 0.0));
     float jitter = de_shadow_noise(float2(pixel), pc.frame);
     float3 origin = p + normal * pc.normal_bias;
     for (uint i = 0u; i < pc.steps; ++i)
@@ -48,7 +50,7 @@ float contact_visibility(ContactParams pc, DeSceneConstants sc, uint2 pixel, flo
         float2 center = (float2(sample_pixel) + 0.5) / float2(pc.width, pc.height);
         float3 hit = contact_position(sc, center, z);
         float separation = -dot(sc.view[2], h) + dot(sc.view[2], float4(hit, 1.0));
-        if (separation > pc.normal_bias && separation < pc.thickness) return 0.0;
+        if (separation > pc.normal_bias && separation < thickness) return 0.0;
     }
     return 1.0;
 }

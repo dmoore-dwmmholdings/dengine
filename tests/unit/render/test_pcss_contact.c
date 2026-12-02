@@ -484,6 +484,137 @@ static void contact_scene(lx *f, de_gpu_backend backend, u32 mode) {
     }
     free(baseline);
 }
+/* DENG-1270: counts floor pixels under the blocker that a contact pass darkens against `base`. */
+static u32 darkened(lx *f, const f32 *base) {
+    u32 dark = 0u;
+    for (u32 i = 0; i < f->width * f->height; ++i) {
+        const f32 *p = f->res.pos + i * 4u;
+        if (p[3] < .5f || fabsf(p[2]) > .001f || fabsf(p[0]) > .9f || fabsf(p[1]) > .9f)
+            continue;
+        dark += f->res.lighting[i * 4u] < base[i * 4u] * .5f;
+    }
+    return dark;
+}
+/* A sheet .35 m above the floor is out of reach of the global contact ray (.3 m long, so .24 m
+ * high for this sun). Opting the light in with a longer ray and a thicker occluder (the steps
+ * are then wider than the global .025 m thickness) catches it, also while the global contact
+ * length is 0. Defaults leave the frame untouched. */
+static void thin_object_scene(lx *f, de_gpu_backend backend) {
+    lx_open(f, backend);
+    f->width = 320u;
+    f->height = 192u;
+    f->ortho_height = 2.5f;
+    f->eye = (de_vec3){0.f, 0.f, 4.f};
+    f->shadow_quality = DE_QUALITY_LOW;
+    ASSERT_EQ(de__csm_create_ex(f->dev, &f->alloc, &f->csm), DE_OK);
+    ASSERT_EQ(de__contact_create_ex(f->dev, &f->alloc, f->vis, &f->contact), DE_OK);
+    const u32 mat = material_add(.5f, .8f, 0.f, .5f);
+    world_set(&f->w, 0u, lx_mesh_plane(f, 1u, 1u, 6.f), at(0.f, 0.f, 0.f), mat);
+    f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
+    world_set(&f->w, 1u, lx_mesh_plane(f, 1u, 1u, .5f), at(0.f, 0.f, .35f), mat);
+    f->w.f.instances.flags[1] |= DE__RW_INST_CAST_SHADOWS;
+    DeLight sun = {.kind = DE_LIGHT_DIRECTIONAL,
+                   .color = {1.f, 1.f, 1.f},
+                   .intensity = 2.f,
+                   .cast_shadows = true};
+    de_affine transform = at(0.f, 0.f, 0.f);
+    transform.m[0] = .6f;
+    transform.m[2] = .8f;
+    transform.m[6] = -.8f;
+    transform.m[8] = .6f;
+    world_light(&f->w, 0u, &sun, transform);
+    de__ibl_environment environment = {.intensity = 1.f};
+    environment.sh9[0][0] = environment.sh9[0][1] = environment.sh9[0][2] = .7f;
+    de__lighting_set_environment(f->lt, &environment);
+    const u32 pixels = f->width * f->height;
+    f32 *baseline = zalloc((size_t)pixels * 16u);
+    de__contact_config cfg = {
+        .length = 0.f, .thickness = .025f, .normal_bias = .001f, .steps = 16u, .max_locals = 4u};
+    f->contact_config = &cfg;
+    ASSERT_TRUE(lx_frame(f));
+    memcpy(baseline, f->res.lighting, (size_t)pixels * 16u);
+    /* Global contact shadows on, light not opted in: the thin sheet is missed. */
+    cfg.length = .3f;
+    ASSERT_TRUE(lx_frame(f));
+    const u32 missed = darkened(f, baseline);
+    /* Opted in with a thicker occluder: the sheet casts a contact shadow. */
+    sun.contact_shadows = true;
+    sun.contact_shadow_length = .8f;
+    sun.contact_shadow_thickness = .15f;
+    world_light(&f->w, 0u, &sun, transform);
+    ASSERT_TRUE(lx_frame(f));
+    de__contact_info info;
+    ASSERT_TRUE(de__contact_get(f->contact, (de_view){.id = 1u}, &info));
+    EXPECT_EQ(info.metadata.header[3], 1u);
+    EXPECT_FLOAT_EQ(info.metadata.light[0].length, .8f, 1e-6);
+    EXPECT_FLOAT_EQ(info.metadata.light[0].thickness, .15f, 1e-6);
+    EXPECT_FLOAT_EQ(info.metadata.light[0].enabled, 1.f, 0);
+    const u32 caught = darkened(f, baseline);
+    /* Global length 0 (contact shadows off): the opted-in light still gets them. */
+    cfg.length = 0.f;
+    ASSERT_TRUE(lx_frame(f));
+    const u32 forced = darkened(f, baseline);
+    /* Back to defaults: bit-identical to the first frame. */
+    sun.contact_shadows = false;
+    sun.contact_shadow_length = 0.f;
+    sun.contact_shadow_thickness = 0.f;
+    world_light(&f->w, 0u, &sun, transform);
+    ASSERT_TRUE(lx_frame(f));
+    EXPECT_EQ(memcmp(baseline, f->res.lighting, (size_t)pixels * 16u), 0);
+    printf("contact thin: missed%u caught%u forced%u\n", missed, caught, forced);
+    EXPECT_EQ(missed, 0u);
+    EXPECT_GT(caught, 10u);
+    EXPECT_GT(forced, 10u);
+    free(baseline);
+}
+TEST(pcss_contact, contact_light_opt_in_selection_and_records) {
+    u64 ids[] = {10, 20, 30};
+    de_affine transforms[] = {at(0, 0, 4), at(1, 0, 4), at(2, 0, 4)};
+    DeLight lights[] = {{.kind = DE_LIGHT_DIRECTIONAL,
+                         .intensity = 100,
+                         .color = {1, 1, 1},
+                         .cast_shadows = true},
+                        {.kind = DE_LIGHT_POINT,
+                         .intensity = 5000,
+                         .color = {1, 1, 1},
+                         .cast_shadows = true},
+                        {.kind = DE_LIGHT_POINT,
+                         .intensity = 100,
+                         .color = {1, 1, 1},
+                         .cast_shadows = true,
+                         .contact_shadows = true,
+                         .contact_shadow_length = .8f,
+                         .contact_shadow_thickness = .2f}};
+    de__rw_lights world = {.count = 3, .live = 3, .entity = ids, .transform = transforms,
+                           .light = lights};
+    de__contact_metadata m;
+    /* Defaults: the brighter light wins the single slot, and nothing is overridden. */
+    lights[2].contact_shadows = false;
+    de__contact_select_view(&world, 10, 1, .05f, 0, NULL, &m);
+    EXPECT_EQ(m.header[2], 1u);
+    EXPECT_EQ(m.light[1].entity[0], 20u);
+    EXPECT_FLOAT_EQ(m.light[1].length, 0.f, 0);
+    EXPECT_FLOAT_EQ(m.light[1].enabled, 0.f, 0);
+    /* Opted in: the dimmer light takes the slot and carries its overrides. */
+    lights[2].contact_shadows = true;
+    de__contact_select_view(&world, 10, 1, .05f, 0, NULL, &m);
+    EXPECT_EQ(m.light[1].entity[0], 30u);
+    EXPECT_FLOAT_EQ(m.light[1].length, .8f, 1e-6);
+    EXPECT_FLOAT_EQ(m.light[1].thickness, .2f, 1e-6);
+    EXPECT_FLOAT_EQ(m.light[1].enabled, 1.f, 0);
+    /* only_enabled skips every light that did not opt in, the directional one included. */
+    de__contact_select_ex(&world, 10, 4, .05f, 0, NULL, true, &m);
+    EXPECT_EQ(m.header[2], 1u);
+    EXPECT_EQ(m.header[3], 0u);
+    EXPECT_EQ(m.light[1].entity[0], 30u);
+    /* Overrides are ignored on lights that did not opt in. */
+    lights[2].contact_shadows = false;
+    de__contact_select_view(&world, 10, 4, .05f, 0, NULL, &m);
+    EXPECT_EQ(m.header[2], 2u);
+    EXPECT_EQ(m.light[2].entity[0], 30u);
+    EXPECT_FLOAT_EQ(m.light[2].length, 0.f, 0);
+    EXPECT_FLOAT_EQ(m.light[2].thickness, 0.f, 0);
+}
 TEST(pcss_contact, contact_view_selection_precedes_the_local_budget) {
     u64 ids[] = {10, 20, 30};
     de_affine transforms[] = {at(0, 0, 4), at(0, 0, 4), at(0, 0, 4)};
@@ -568,6 +699,9 @@ TEST(pcss_contact, contact_physical_selection_and_identity) {
     }                                                                                              \
     TEST_F(pcss_contact, pcss_frame_deterministic_##tag, lx) {                                     \
         deterministic(f, backend);                                                                 \
+    }                                                                                              \
+    TEST_F(pcss_contact, contact_thin_object_per_light_##tag, lx) {                                \
+        thin_object_scene(f, backend);                                                             \
     }                                                                                              \
     TEST_F(pcss_contact, contact_shadows_gap_golden_##tag, lx) {                                   \
         contact_scene(f, backend, 1u);                                                             \

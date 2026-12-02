@@ -6,19 +6,23 @@ public struct CsmCascade
     public float4 matrix[4];
     public float4 sphere;
     public float4 light; // xyz direction towards scene, w world texel size
-    public float4 params; // x inverse depth range, y source angular radius, z fade fraction
-    public uint4 identity; // entity low/high, cascade count, reserved
+    public float4 params; // x inverse depth range, y source angular radius, z fade fraction,
+                          // w DENG-1270 depth bias scale (0 = 1)
+    public uint4 identity; // entity low/high, DENG-1270 normal bias scale (float bits, 0 = 1),
+                           // per-light distance limit (float bits, 0 = none)
     public ShadowMapRef map;
 };
 float csm_one(CsmCascade c, float3 p, float3 n)
 {
     float ndl = saturate(dot(n, -c.light.xyz));
     float slope = sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.1);
-    float3 q = p + n * (c.light.w * 0.5);
+    float normal_scale = asfloat(c.identity.z);
+    float depth_scale = c.params.w;
+    float3 q = p + n * (c.light.w * 0.5 * (normal_scale > 0.0 ? normal_scale : 1.0));
     float4 h = float4(q, 1.0);
     float3 uvz = float3(dot(c.matrix[0], h), dot(c.matrix[1], h), dot(c.matrix[2], h));
     uvz.xy = uvz.xy * float2(0.5, -0.5) + 0.5;
-    uvz.z += c.light.w * c.params.x * (0.5 + min(slope, 4.0));
+    uvz.z += c.light.w * c.params.x * (0.5 + min(slope, 4.0)) * (depth_scale > 0.0 ? depth_scale : 1.0);
     // Keep resource access outside lane-dependent early returns. The filter clamps its loads;
     // receivers outside this projection still return the same unshadowed fallback.
     bool covered = all(uvz.xy >= 0.0) && all(uvz.xy <= 1.0) && uvz.z >= 0.0;
@@ -46,7 +50,9 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
         {
             CsmCascade c = de_robuffer<CsmCascade>(metadata)[base + i];
             float radius = length(p - c.sphere.xyz) / c.sphere.w;
-            if (!found && all(first.identity.xy == identity) && radius <= 1.0)
+            float limit = asfloat(first.identity.w);
+            if (!found && all(first.identity.xy == identity) && radius <= 1.0 &&
+                (!(limit > 0.0) || distance <= limit))
             {
                 selected = following = base + i;
                 found = true;
