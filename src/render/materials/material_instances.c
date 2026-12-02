@@ -55,6 +55,9 @@ static const de__material_layout_const k_consts[] = {
     {"DE_GPU_MATERIAL_TEXTURES", DE__MATERIAL_TEXTURES},
     {"DE_GPU_MATERIAL_TEXTURE_UV1", DE__MATERIAL_TEXTURE_UV1},
     {"DE_GPU_MATERIAL_TEXTURE_POINT", DE__MATERIAL_TEXTURE_POINT},
+    {"DE_GPU_MATERIAL_TEXTURE_CHANNEL_SHIFT", DE__MATERIAL_TEXTURE_CHANNEL_SHIFT},
+    {"DE_GPU_MATERIAL_TEXTURE_CHANNEL_MASK", DE__MATERIAL_TEXTURE_CHANNEL_MASK},
+    {"DE_GPU_MATERIAL_TEXTURE_INDEX_MASK", DE__MATERIAL_TEXTURE_INDEX_MASK},
 };
 
 const de__material_layout_const *de__material_params_consts(u32 *count) {
@@ -253,9 +256,13 @@ void de__material_pack(const de_render_material *m, const de__material_models *m
             b = m->gpu_bindless[t];
         } else if (DE_HANDLE_VALID(m->textures[t]) && texture != NULL) {
             b = texture(texture_user, m->textures[t]);
-            if (b == DE_GPU_BINDLESS_INVALID || (b & DE__MATERIAL_TEXTURE_UV1) != 0u)
-                b = 0u; /* not loaded: the shader's fallback */
+            if (b == DE_GPU_BINDLESS_INVALID ||
+                (b & (DE__MATERIAL_TEXTURE_UV1 | DE__MATERIAL_TEXTURE_CHANNEL_MASK)) != 0u)
+                b = 0u; /* not loaded (or out of the index bits): the shader's fallback */
         }
+        if (b != 0u) /* DENG-1251: the channel code; none without a texture (the fallback) */
+            b |= ((u32)m->channels[t] << DE__MATERIAL_TEXTURE_CHANNEL_SHIFT) &
+                 DE__MATERIAL_TEXTURE_CHANNEL_MASK;
         o->textures[t / 4u].v[t % 4u] = b | (m->texcoord[t] != 0 ? DE__MATERIAL_TEXTURE_UV1 : 0u);
     }
     o->textures[DE__MATERIAL_DT_COLOR_WORD / 4u].v[DE__MATERIAL_DT_COLOR_WORD % 4u] =
@@ -543,6 +550,7 @@ static void layered_textures_put(de_render_material *rec, const de_layered_mater
         rec->textures[t] = h;
         rec->texture_ids[t] = (de_asset_id){0};
         rec->texcoord[t] = 0;
+        rec->channels[t] = 0;
     }
 }
 
@@ -649,7 +657,8 @@ de_result de_material_set_gpu_texture(de_renderer *r, de_material m, de_material
                            "GPU material texture: sampled 2D colour required");
         }
         sampled = de_gpu_texture_bindless(r->dev, texture, 0, false);
-        if (sampled == DE_GPU_BINDLESS_INVALID || (sampled & DE__MATERIAL_TEXTURE_UV1)) {
+        if (sampled == DE_GPU_BINDLESS_INVALID ||
+            (sampled & (DE__MATERIAL_TEXTURE_UV1 | DE__MATERIAL_TEXTURE_CHANNEL_MASK))) {
             de__gpu_texture_unpin(r->dev, texture);
             return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "GPU material texture: no sampled descriptor");
         }

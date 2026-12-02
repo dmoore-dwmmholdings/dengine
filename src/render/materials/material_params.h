@@ -16,7 +16,8 @@
  *           12  uint   alpha_mode  de_cooked_alpha_mode
  *           16  float4 x 10        the Standard parameters (de_standard_material, rows as named)
  *          176  uint4 x 5          per de_cooked_tex_slot (19 words): its sampled bindless index
- *                                  (0 = none) | DE__MATERIAL_TEXTURE_UV1 when it samples UV1; the
+ *                                  (0 = none) | DE__MATERIAL_TEXTURE_UV1 when it samples UV1 |
+ *                                  the channel code << 22 (DENG-1251); the
  *                                  20th word (textures[4].v[3]) the diffuse transmission colour as
  *                                  1 - colour in unorm 10:10:10 (r in bits 0-9), so a zeroed block
  *                                  has the KHR default, white
@@ -67,6 +68,12 @@ enum {
 /** The bit of a texture word set when the slot samples UV1 (DE_GPU_MATERIAL_TEXTURE_UV1). */
 #define DE__MATERIAL_TEXTURE_UV1   0x80000000u
 #define DE__MATERIAL_TEXTURE_POINT 0x40000000u
+/** DENG-1251: bits 22-29 of a texture word hold the slot's channel code (de_cooked_material.h,
+ * 0 = the slot's own channels); bits 0-21 the bindless index (every backend's sampled table is
+ * smaller than 1 << 22). */
+#define DE__MATERIAL_TEXTURE_CHANNEL_SHIFT 22u
+#define DE__MATERIAL_TEXTURE_CHANNEL_MASK  0x3FC00000u
+#define DE__MATERIAL_TEXTURE_INDEX_MASK    0x003FFFFFu
 /** The word of `textures` that holds the diffuse transmission colour (1 - colour, unorm 10:10:10).
  */
 #define DE__MATERIAL_DT_COLOR_WORD 19u
@@ -114,7 +121,7 @@ DE_STATIC_ASSERT(DE__MATERIAL_DT_COLOR_WORD < 20u &&
 
 /** The bindless index of texture slot `s` of `p` (0 = none). */
 static inline u32 de__material_params_texture(const de__material_params *p, u32 s) {
-    return p->textures[s / 4u].v[s % 4u] & ~(DE__MATERIAL_TEXTURE_UV1 | DE__MATERIAL_TEXTURE_POINT);
+    return p->textures[s / 4u].v[s % 4u] & DE__MATERIAL_TEXTURE_INDEX_MASK;
 }
 /** The UV set (0 or 1) texture slot `s` of `p` samples. */
 static inline u32 de__material_params_texcoord(const de__material_params *p, u32 s) {

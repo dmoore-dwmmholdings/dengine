@@ -151,9 +151,10 @@ public float4 de_resolve_sample(DeGpuMaterial m, uint s, VertexAttribs v, Textur
         uint w,h;de_tex2d(t).GetDimensions(w,h);
         float2 uv = set != 0u ? v.uv[1] : v.uv[0]; // DENG-1216: no runtime array index
         int2 pixel=clamp(int2(floor(uv*float2(w,h))),int2(0),int2(w,h)-1);
-        return de_tex2d(t).Load(int3(pixel,0));
+        return de_material_channels(m, s, de_tex2d(t).Load(int3(pixel,0)));
     }
-    return de_material_sample(lod, v, t, set, fallback);
+    // DENG-1251: the slot's channel key (a slot without a texture has code 0: the fallback as is)
+    return de_material_channels(m, s, de_material_sample(lod, v, t, set, fallback));
 }
 
 /// DENG-1182: the texture-streaming feedback de_resolve_sample would record for slot `s` of `m`,

@@ -146,6 +146,7 @@ static void fake_assets_init(void) {
             if ((t + id) % 3u == 0)
                 m->textures[t].id = id * 32u + t + 1u;
             m->texcoord[t] = (u8)((t + id) % 4u == 0);
+            m->channels[t] = (u8)((t + id) % 5u == 0 ? 0x1Bu : 0u); /* DENG-1251: "abgr" */
         }
         g_mat_ready[id] = true;
     }
@@ -564,6 +565,11 @@ static bool check_material(u32 id, u32 slot, const de__gs_material *e) {
         const u32 want = DE_HANDLE_VALID(m->textures[t]) ? fake_texture(NULL, m->textures[t]) : 0u;
         CHK(de__material_params_texture(e, t) == want, "textures");
         CHK(de__material_params_texcoord(e, t) == (m->texcoord[t] != 0 ? 1u : 0u), "texcoord");
+        /* DENG-1251: the channel code rides with a texture only (the fallback reads no channels) */
+        const u32 word = e->textures[t / 4u].v[t % 4u];
+        CHK((word & DE__MATERIAL_TEXTURE_CHANNEL_MASK) >> DE__MATERIAL_TEXTURE_CHANNEL_SHIFT ==
+                (want != 0u ? (u32)m->channels[t] : 0u),
+            "channels");
     }
     return ok;
 }

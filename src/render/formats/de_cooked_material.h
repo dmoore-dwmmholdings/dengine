@@ -30,8 +30,11 @@
  *   parameters  P bytes: the f32 fields of de_cooked_material_params, in declaration order
  *               (version 1: the first DE_COOKED_MATERIAL_PARAM_FLOATS_V1 of them; the parser fills
  *               the rest with their defaults).
- *   textures    T x 16: u32 slot (de_cooked_tex_slot), u32 texcoord set (0 or 1), u64 texture
- *               asset ID (never 0). Sorted by slot, each slot once.
+ *   textures    T x 16: u32 slot (de_cooked_tex_slot), u32 texcoord word, u64 texture
+ *               asset ID (never 0). Sorted by slot, each slot once. The texcoord word: bits 0-7
+ *               the texcoord set (0 or 1); versions 2 and 3, bits 8-15 the channel code
+ *               (DENG-1251, de_cooked_material_channels_*: 0 = the slot's own channels, so a
+ *               material without a remap keeps its bytes); bits 16-31 zero.
  *
  *   layers      version 3 with DE_COOKED_MAT_LAYERED only (DENG-935):
  *               DE_COOKED_MATERIAL_LAYERED_SIZE (272) bytes after the textures:
@@ -376,11 +379,59 @@ static inline void de_cooked_material_layered_get(const u8 *p, de_cooked_materia
     }
 }
 
+/* ---- Channel keys (DENG-1251) -------------------------------------------------------------- */
+
+/*
+ * A texture slot's channel key: which channels of the texture the slot reads. Output channel i
+ * (r, g, b, a) takes source channel (swizzle >> 2i) & 3. The cooked code is that swizzle XOR the
+ * identity (0xE4, "rgba"), so code 0 is "the channels the slot always read" and a material
+ * without a key cooks byte-identical. The GPU material block keeps the code in bits 22-29 of the
+ * slot's texture word (DE__MATERIAL_TEXTURE_CHANNEL_SHIFT).
+ *
+ * Source spelling (`<slot>_channel` in a .mat.toml): one letter of "rgba" (that channel in every
+ * output channel, e.g. "g" for an occlusion stored in green), or four (a swizzle, e.g. "bgra").
+ */
+#define DE_COOKED_CHANNELS_IDENTITY 0xE4u /**< the swizzle "rgba" */
+#define DE_COOKED_CHANNELS_SHIFT    8u    /**< of the code in the texcoord word */
+#define DE_COOKED_TEXCOORD_MASK     0xFFu
+
+/** The code of channel key `key` ("r", "g", "b", "a" or four of them); false for anything else.
+ * Pure. */
+static inline bool de_cooked_material_channels_parse(const char *key, u32 *code) {
+    if (key == NULL)
+        return false;
+    const size_t n = strlen(key);
+    if (n != 1 && n != 4)
+        return false;
+    u32 swz = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        const char c = key[n == 1 ? 0 : i];
+        const char *at = c != 0 ? strchr("rgba", c) : NULL;
+        if (at == NULL)
+            return false;
+        swz |= (u32)(at - "rgba") << (2u * i);
+    }
+    *code = swz ^ DE_COOKED_CHANNELS_IDENTITY;
+    return true;
+}
+
+/** The key of `code` (< 256): four letters, or one when every channel is the same. `out` holds 5
+ * bytes. Pure. */
+static inline void de_cooked_material_channels_name(u32 code, char out[5]) {
+    const u32 swz = (code & 0xFFu) ^ DE_COOKED_CHANNELS_IDENTITY;
+    for (u32 i = 0; i < 4; ++i)
+        out[i] = "rgba"[(swz >> (2u * i)) & 3u];
+    out[4] = 0;
+    if (out[0] == out[1] && out[0] == out[2] && out[0] == out[3])
+        out[1] = 0;
+}
+
 /** One texture reference of a material. */
 typedef struct de_cooked_material_tex {
     u32 slot;     /**< de_cooked_tex_slot */
     u32 texcoord; /**< 0 or 1 */
     u64 asset_id;
+    u32 channels; /**< the channel code (DENG-1251), 0 = the slot's own channels */
 } de_cooked_material_tex;
 
 /** A checked, decoded DMAT blob. */
@@ -399,8 +450,8 @@ typedef struct de_cooked_material_view {
 
 /**
  * Checks and decodes a DMAT blob: magic, version, sizes, alpha mode, texture slots (known,
- * sorted, unique), texcoord sets, IDs, the layer section (de_cooked_material_layered_check).
- * Allocation-free. False on any error, with a short reason in
+ * sorted, unique), texcoord sets and channel codes, IDs, the layer section
+ * (de_cooked_material_layered_check). Allocation-free. False on any error, with a short reason in
  * `*why` (nullable).
  */
 static inline bool de_cooked_material_parse(const void *data, u64 size,
@@ -470,10 +521,13 @@ static inline bool de_cooked_material_parse(const void *data, u64 size,
     for (u32 i = 0; i < out->texture_count; ++i, t += DE_COOKED_MATERIAL_TEX_SIZE) {
         de_cooked_material_tex *x = &out->textures[i];
         x->slot = de_cooked_get_u32(t);
-        x->texcoord = de_cooked_get_u32(t + 4);
+        const u32 word = de_cooked_get_u32(t + 4);
+        x->texcoord = word & DE_COOKED_TEXCOORD_MASK;
+        x->channels = (word >> DE_COOKED_CHANNELS_SHIFT) & 0xFFu;
         x->asset_id = de_cooked_get_u64(t + 8);
         if (x->slot >= DE_COOKED_TEX_COUNT || (i > 0 && x->slot <= out->textures[i - 1].slot) ||
-            x->texcoord > 1u || x->asset_id == 0) {
+            x->texcoord > 1u || (word >> 16) != 0u || (out->version == 1u && x->channels != 0u) ||
+            x->asset_id == 0) {
             w = "bad texture record";
             goto fail;
         }

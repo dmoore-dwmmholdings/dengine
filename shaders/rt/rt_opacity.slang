@@ -74,8 +74,8 @@ public bool de_rt_material_opacity(DeResolvePoint r,DeGpuMaterial m,uint sampler
         if((m.textures[0].x&DE_GPU_MATERIAL_TEXTURE_POINT)!=0) {
             uint w,h;de_tex2d(tex).GetDimensions(w,h);
             int2 pixel=clamp(int2(floor(uv*float2(w,h))),int2(0),int2(w,h)-1);
-            a*=de_tex2d(tex).Load(int3(pixel,0)).a;
-        }else a*=de_tex2d(tex).SampleLevel(de_sampler(sampler),uv,0).a;
+            a*=de_material_channels(m,0,de_tex2d(tex).Load(int3(pixel,0))).a;
+        }else a*=de_material_channels(m,0,de_tex2d(tex).SampleLevel(de_sampler(sampler),uv,0)).a;
     }
     return a>=m.pbr.w;
 }

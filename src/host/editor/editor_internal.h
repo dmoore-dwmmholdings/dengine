@@ -37,7 +37,7 @@ typedef bool (*de__ed_op_fn)(de__editor *ed, de_ep_arena *a, const de_ep_edit_op
                              de_ep_edit_op *inv, de_ep_error *code, char *msg, size_t cap);
 
 #define DE__ED_MAX_TICKS 24u
-#define DE__ED_MAX_CAPS  32u
+#define DE__ED_MAX_CAPS  48u /* DENG-1251: a full build offered 35 (32 dropped the last) */
 
 struct de__editor {
     struct de__host *h;

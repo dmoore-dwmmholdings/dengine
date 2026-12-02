@@ -118,8 +118,8 @@ public float3 di_emission(DiSource source,float2 uv,DiParams p) {
         if((m.textures[slot>>2][slot&3]&DE_GPU_MATERIAL_TEXTURE_POINT)!=0) {
             uint w,h;de_tex2d(tex).GetDimensions(w,h);
             int2 pixel=clamp(int2(floor(at*float2(w,h))),int2(0),int2(w,h)-1);
-            le*=de_tex2d(tex).Load(int3(pixel,0)).rgb;
-        } else le*=de_tex2d(tex).SampleLevel(de_sampler(p.sampler),at,0).rgb;
+            le*=de_material_channels(m,slot,de_tex2d(tex).Load(int3(pixel,0))).rgb;
+        } else le*=de_material_channels(m,slot,de_tex2d(tex).SampleLevel(de_sampler(p.sampler),at,0)).rgb;
     }
     return le;
 }

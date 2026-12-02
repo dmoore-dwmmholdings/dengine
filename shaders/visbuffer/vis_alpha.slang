@@ -67,8 +67,8 @@ bool alpha_test(DeSceneConstants sc, uint material, float2 uv, uint sampler)
         if((m.textures[0].x&DE_GPU_MATERIAL_TEXTURE_POINT)!=0) {
             uint w,h;de_tex2d(tex).GetDimensions(w,h);
             int2 pixel=clamp(int2(floor(uv*float2(w,h))),int2(0),int2(w,h)-1);
-            a*=de_tex2d(tex).Load(int3(pixel,0)).a;
-        }else a *= de_tex2d(tex).Sample(de_sampler(sampler), uv).a;
+            a*=de_material_channels(m,0,de_tex2d(tex).Load(int3(pixel,0))).a;
+        }else a *= de_material_channels(m, 0, de_tex2d(tex).Sample(de_sampler(sampler), uv)).a;
     }
     return a >= m.pbr.w; // alpha_cutoff
 }

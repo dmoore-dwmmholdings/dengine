@@ -283,6 +283,9 @@ typedef struct de_render_material {
     u32 gpu_bindless[DE_COOKED_TEX_COUNT];
     de_asset_id texture_ids[DE_COOKED_TEX_COUNT];
     u8 texcoord[DE_COOKED_TEX_COUNT];
+    /** DENG-1251: the channel code of each slot (de_cooked_material_channels_parse), 0 = the
+     * slot's own channels. */
+    u8 channels[DE_COOKED_TEX_COUNT];
     de__render_retire retire_; /**< internal: the retire list (DENG-422) */
     /** DENG-298: the material model id (de_material_model_id) when it is a game model's (5..31);
      * 0 = the built-in the parameters select (Unlit when `standard.unlit`, else Standard). */

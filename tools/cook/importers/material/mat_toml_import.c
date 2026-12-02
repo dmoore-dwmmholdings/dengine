@@ -105,6 +105,7 @@ typedef struct mt_state {
     bool unlit_key, unlit;
     const char *tex[DE_COOKED_TEX_COUNT];
     u32 texcoord[DE_COOKED_TEX_COUNT];
+    u32 channels[DE_COOKED_TEX_COUNT]; /* DENG-1251: the channel codes, 0 = the slot's own */
     /* DENG-935: which slots a layer key (`mask_tex`, `layer<i>_tex`, `pattern<i>_tex`) or a
      * Standard key set, and the layer section (`[[layers]]`, `tilt`, `view_weight`). */
     bool tex_layer[DE_COOKED_TEX_COUNT], tex_standard[DE_COOKED_TEX_COUNT];
@@ -168,10 +169,11 @@ static const char *const k_layer_slots[DE_COOKED_TEX_LAYER_PATTERN0 + DE_COOKED_
     "mask",   "layer0",   "layer1",   "layer2",  "layer3",
     "pattern0", "pattern1", "pattern2", "pattern3"};
 
-/* `rest` of a texture key of slot `s`; false when it is neither `_tex` nor `_texcoord`. */
+/* `rest` of a texture key of slot `s`; false when it is not `_tex`, `_texcoord` or `_channel`. */
 static bool texture_rest(mt_state *m, const char *key, u32 s, const char *rest, bool layer,
                          const toml_datum_t *v, de_result *r) {
-    if (strcmp(rest, "_tex") != 0 && strcmp(rest, "_texcoord") != 0)
+    if (strcmp(rest, "_tex") != 0 && strcmp(rest, "_texcoord") != 0 &&
+        strcmp(rest, "_channel") != 0)
         return false;
     if (layer)
         m->tex_layer[s] = true;
@@ -200,10 +202,19 @@ static bool texture_rest(mt_state *m, const char *key, u32 s, const char *rest, 
         m->texcoord[s] = (u32)v->u.int64;
         return true;
     }
+    if (strcmp(rest, "_channel") == 0) { /* DENG-1251 */
+        if (v->type != TOML_STRING || !de_cooked_material_channels_parse(v->u.s, &m->channels[s])) {
+            *r = bad_value(m, key, v->lineno,
+                           "\"r\", \"g\", \"b\", \"a\" or a swizzle of four of them (\"bgra\")");
+            return true;
+        }
+        return true;
+    }
     return false;
 }
 
-/* A texture key (`<slot>_tex`, `<slot>_texcoord`, or a layer one); false when `key` is not one. */
+/* A texture key (`<slot>_tex`, `<slot>_texcoord`, `<slot>_channel`, or a layer one); false when
+ * `key` is not one. */
 static bool texture_key(mt_state *m, const char *key, const toml_datum_t *v, de_result *r) {
     const size_t n = strlen(key);
     for (u32 i = 0; i < sizeof k_layer_slots / sizeof k_layer_slots[0]; ++i) {
@@ -421,10 +432,12 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
         m.unknown_count++;
     }
     if (r == DE_OK && m.unknown_count != 0)
-        r = de_asset_import_fail(ctx, DE_ERR_PARSE,
-                                 "%s: unknown key%s %s (keys are the de_standard_material fields, "
-                                 "`model`, `<slot>_tex`, `<slot>_texcoord` and the layer keys)",
-                                 m.source, m.unknown_count == 1 ? "" : "s", m.unknown);
+        r = de_asset_import_fail(
+            ctx, DE_ERR_PARSE,
+            "%s: unknown key%s %s (keys are the de_standard_material fields, "
+            "`model`, `<slot>_tex`, `<slot>_texcoord`, `<slot>_channel` and the "
+            "layer keys)",
+            m.source, m.unknown_count == 1 ? "" : "s", m.unknown);
 
     /* DENG-935: a layered material is the "layered" model; slots 5 to 13 are its textures. */
     if (r == DE_OK && m.layered) {
@@ -514,7 +527,7 @@ de_result de_mat_toml_import(de_asset_import_ctx *ctx) {
                 continue;
             u8 t[DE_COOKED_MATERIAL_TEX_SIZE];
             put_u32(t, s);
-            put_u32(t + 4, m.texcoord[s]);
+            put_u32(t + 4, m.texcoord[s] | m.channels[s] << DE_COOKED_CHANNELS_SHIFT);
             de_cooked_put_u64(t + 8, de_asset_id_from(m.tex[s]).hash);
             r = de_asset_import_write(ctx, t, sizeof t);
         }

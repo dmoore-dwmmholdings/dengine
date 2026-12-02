@@ -142,6 +142,14 @@ TEST_F(editor_asset_list_platform, advertises_the_capability, list_fx) {
     EXPECT_TRUE(found);
 }
 
+/* DENG-1251: the engine offers per-slot texture channel keys in `.mat.toml` (DIDE-435). */
+TEST_F(editor_asset_list_platform, advertises_material_texture_channels, list_fx) {
+    bool found = false;
+    for (u32 i = 0; i < f->editor.cap_count; ++i)
+        found = found || strcmp(f->editor.caps[i], "assets.materialTextureChannels") == 0;
+    EXPECT_TRUE(found);
+}
+
 TEST_F(editor_asset_list_platform, platform_reports_cooked_bytes_of_loaded_assets, list_fx) {
     char response[8192];
     mpack_tree_t tree;
