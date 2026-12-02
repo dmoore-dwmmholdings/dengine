@@ -45,6 +45,8 @@ const de__upscaler_backend *de__taa_backend(void);
 /** DENG-1281: MetalFX. Registered when the RHI reports a native scaler, and eligible only for an
  * explicit `r.upscaler metalfx`, never for AUTO. A later de__upscalers_register replaces it. */
 const de__upscaler_backend *de__metalfx_backend(void);
+/** Test hook (DENG-1289): per-axis multiplier on the jitter sent to MetalFX; (1, 1) is the default. */
+void de__metalfx_set_jitter_sign(f32 x, f32 y);
 
 struct de__view_frame;
 typedef struct de__upscalers de__upscalers;

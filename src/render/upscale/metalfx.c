@@ -93,6 +93,11 @@ static de_result resize(void *state, de__upscale_size size, de__upscale_history 
     s->size = size;
     return DE_OK;
 }
+/* Test hook: scales the jitter sent to MetalFX per axis (default 1, 1) so a test can compare signs. */
+static de_vec2 g_jitter_sign = {1.f, 1.f};
+void de__metalfx_set_jitter_sign(f32 x, f32 y) {
+    g_jitter_sign = (de_vec2){x, y};
+}
 static void dispatch(void *state, de_gpu_cmd *cmd, const de__upscale_inputs *in,
                      const de__upscale_outputs *out) {
     mfx_state *s = state;
@@ -101,8 +106,11 @@ static void dispatch(void *state, de_gpu_cmd *cmd, const de__upscale_inputs *in,
     if (!e)
         return;
     /* Jitter: the engine's offset of the sample point inside the pixel, in input pixels, positive
-     * y down; that is MetalFX's jitterOffset definition. Canonical motion is the unjittered current-minus-previous NDC delta; MetalFX wants previous
-     * minus current in input pixels (x right, y down). */
+     * y down. DENG-1289: MetalFX wants the opposite, the shift applied to the projection, so both
+     * axes are negated. Measured against the 16x reference (FLIP mean, rotated quad): static scene
+     * x as-is 0.0288, x negated 0.0244; moving scene (x, y) as-is 0.047, x negated 0.037, both
+     * negated 0.030 (best), zero 0.032 (test rendered_metalfx_jitter_sign_on_moving_scene). Canonical motion is the unjittered current-minus-previous
+     * NDC delta; MetalFX wants previous minus current in input pixels (x right, y down). */
     de_gpu_cmd_temporal_scale(cmd, e->scaler,
                               &(de_gpu_temporal_scale_args){
                                   .color = in->color,
@@ -112,8 +120,8 @@ static void dispatch(void *state, de_gpu_cmd *cmd, const de__upscale_inputs *in,
                                   .output = out->color,
                                   .content_width = in->size.input_width,
                                   .content_height = in->size.input_height,
-                                  .jitter_x = in->jitter.x,
-                                  .jitter_y = in->jitter.y,
+                                  .jitter_x = -in->jitter.x * g_jitter_sign.x,
+                                  .jitter_y = -in->jitter.y * g_jitter_sign.y,
                                   .motion_scale_x = -.5f * (f32)in->size.input_width,
                                   .motion_scale_y = .5f * (f32)in->size.input_height,
                                   .pre_exposure = in->pre_exposure,
