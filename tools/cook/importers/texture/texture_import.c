@@ -25,6 +25,7 @@
 
 #include "cook/lib/de_cooker.h"
 
+#include <math.h>
 #include <string.h>
 
 const char *const de_texture_import_extensions[DE_TEXTURE_IMPORT_EXTENSION_COUNT] = {
@@ -65,6 +66,20 @@ static de_result read_settings(de_asset_import_ctx *ctx, de_tex_settings *s) {
     s->srgb = de_asset_import_setting_bool(ctx, "srgb", false);
     s->mips = de_asset_import_setting_bool(ctx, "mips", true);
     s->pixel_art = de_asset_import_setting_bool(ctx, "pixel_art", false);
+    if (de_asset_import_setting_has(ctx, "max_anisotropy")) { /* DENG-1266 */
+        i64 a = de_asset_import_setting_int(ctx, "max_anisotropy", -1);
+        if (a < 0 || a > 16)
+            return de_asset_import_fail(ctx, DE_ERR_INVALID_ARGUMENT,
+                                        "texture: max_anisotropy must be an integer from 0 to 16");
+        s->max_aniso = (u32)a;
+    }
+    if (de_asset_import_setting_has(ctx, "mip_bias")) {
+        f64 b = de_asset_import_setting_float(ctx, "mip_bias", 99.0);
+        if (!(b >= -2.0 && b <= 2.0))
+            return de_asset_import_fail(ctx, DE_ERR_INVALID_ARGUMENT,
+                                        "texture: mip_bias must be a number from -2 to 2");
+        s->mip_bias_units = (i32)lrint(b * DE_COOKED_TEXTURE_BIAS_SCALE);
+    }
     s->compression = de_asset_import_setting_string(ctx, "compression", "auto");
     if (de_asset_import_setting_has(ctx, "alpha_coverage")) {
         f64 c = de_asset_import_setting_float(ctx, "alpha_coverage", -1.0);
@@ -295,6 +310,7 @@ static de_result cook_image(de_asset_import_ctx *ctx, const de_allocator *a, de_
     d.layers = img->layers;
     d.mip_count = chain.mip_count;
     d.usage = s->usage;
+    d.sampler_word = de_cooked_texture_sampler_word(s->max_aniso, s->mip_bias_units);
     d.flags = (s->pixel_art ? DE_COOKED_TEXTURE_PIXEL_ART : 0u) |
               (has_alpha ? DE_COOKED_TEXTURE_HAS_ALPHA : 0u);
     d.encode.quality = s->quality;
@@ -411,6 +427,7 @@ static de_result cook_blocks(de_asset_import_ctx *ctx, const de_allocator *a,
     d.layers = b->layers;
     d.mip_count = count;
     d.usage = s->usage;
+    d.sampler_word = de_cooked_texture_sampler_word(s->max_aniso, s->mip_bias_units);
     d.flags = (s->pixel_art ? DE_COOKED_TEXTURE_PIXEL_ART : 0u) |
               (b->has_alpha ? DE_COOKED_TEXTURE_HAS_ALPHA : 0u);
     de_tex_dtex t;

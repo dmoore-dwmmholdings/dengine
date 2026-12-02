@@ -63,6 +63,8 @@ typedef struct de_texture_info {
     u32 mip_count;   /**< 1 .. the full chain */
     u32 flags;       /**< DE_TEXTURE_FLAG_* */
     de_texture_usage usage;
+    u32 max_aniso;   /**< sampler override (DENG-1266): 0 = inherit the renderer's, else 1..16 */
+    f32 mip_bias;    /**< sampler mip LOD bias (DENG-1266): -2..2, 0 = none */
     u32 block_width, block_height; /**< texels per block: 1 x 1 unless block-compressed */
     u32 block_bytes;               /**< bytes per block (or per texel) */
     u64 size;                      /**< the blob size in bytes */
@@ -109,6 +111,16 @@ DE_API u64 de_texture_upload_size(const de_texture_info *t);
  */
 DE_API void de_texture_gpu_desc(const de_texture_info *t, u32 usage, const char *name,
                                 de_gpu_texture_desc *out);
+
+/**
+ * Fills `out` for de_gpu_sampler_create with the texture's sampler settings (DENG-1266): linear
+ * filters (nearest for DE_TEXTURE_FLAG_PIXEL_ART), wrap, `mip_bias` clamped to +-2, and
+ * `max_aniso` = the texture's override clamped to `renderer_max_aniso`, or `renderer_max_aniso`
+ * when the texture has none (0). `renderer_max_aniso` is clamped to 1..16 (NaN: 1); the device
+ * limit is applied by the backend. Does nothing when `t` or `out` is NULL.
+ */
+DE_API void de_texture_sampler_desc(const de_texture_info *t, f32 renderer_max_aniso,
+                                    de_gpu_sampler_desc *out);
 
 DE_EXTERN_C_END
 #endif /* DE_TEXTURE_H */

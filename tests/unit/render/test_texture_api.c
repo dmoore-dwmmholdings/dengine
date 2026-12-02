@@ -140,3 +140,45 @@ TEST(texture_api, gpu_desc_creates_on_null_backend) {
     de_gpu_device_destroy(d);
     lt_free(&b);
 }
+
+/* DENG-1266: the per-texture sampler override: inheritance, clamping, bad words. */
+TEST(texture_api, sampler_override_inherits_and_clamps) {
+    lt_blob b = lt_dtex(DE_TEX_2D, DE_FMT_RGBA8_UNORM, 16, 16, 1, 1, DE_COOKED_TEXTURE_USAGE_COLOR,
+                        1, false);
+    ASSERT_TRUE(b.data != NULL);
+    de_texture_info t;
+    ASSERT_EQ(de_texture_parse(b.data, b.size, &t), DE_OK);
+    EXPECT_EQ(t.max_aniso, 0u); /* default: inherit, no bias */
+    EXPECT_FLOAT_EQ(t.mip_bias, 0.0f, 0.0);
+    de_gpu_sampler_desc s;
+    de_texture_sampler_desc(&t, 8.0f, &s);
+    EXPECT_FLOAT_EQ(s.max_aniso, 8.0f, 0.0); /* inherits the renderer's */
+    EXPECT_FLOAT_EQ(s.mip_bias, 0.0f, 0.0);
+    EXPECT_EQ(s.min, DE_FILTER_LINEAR);
+
+    /* aniso 4, bias -0.5 (-16 / 32). */
+    de_cooked_put_u32(b.data + 44, de_cooked_texture_sampler_word(4, -16));
+    ASSERT_EQ(de_texture_parse(b.data, b.size, &t), DE_OK);
+    EXPECT_EQ(t.max_aniso, 4u);
+    EXPECT_FLOAT_EQ(t.mip_bias, -0.5f, 0.0);
+    de_texture_sampler_desc(&t, 16.0f, &s);
+    EXPECT_FLOAT_EQ(s.max_aniso, 4.0f, 0.0);
+    EXPECT_FLOAT_EQ(s.mip_bias, -0.5f, 0.0);
+    de_texture_sampler_desc(&t, 2.0f, &s); /* clamped to the renderer maximum */
+    EXPECT_FLOAT_EQ(s.max_aniso, 2.0f, 0.0);
+    de_texture_sampler_desc(&t, NAN, &s); /* a bad renderer value: 1 */
+    EXPECT_FLOAT_EQ(s.max_aniso, 1.0f, 0.0);
+
+    /* The writer clamps; the parser rejects what the writer cannot make. */
+    de_cooked_put_u32(b.data + 44, de_cooked_texture_sampler_word(99, 1000));
+    ASSERT_EQ(de_texture_parse(b.data, b.size, &t), DE_OK);
+    EXPECT_EQ(t.max_aniso, 16u);
+    EXPECT_FLOAT_EQ(t.mip_bias, 2.0f, 0.0);
+    de_cooked_put_u32(b.data + 44, 17u);
+    EXPECT_EQ(de_texture_parse(b.data, b.size, &t), DE_ERR_PARSE);
+    de_cooked_put_u32(b.data + 44, 0x10000u);
+    EXPECT_EQ(de_texture_parse(b.data, b.size, &t), DE_ERR_PARSE);
+    de_cooked_put_u32(b.data + 44, 100u << 8); /* bias +100 units: over +2.0 */
+    EXPECT_EQ(de_texture_parse(b.data, b.size, &t), DE_ERR_PARSE);
+    lt_free(&b);
+}

@@ -276,6 +276,7 @@ de_result de_tex_dtex_begin(const de_allocator *a, const de_tex_dtex_desc *d, de
     de_cooked_put_u32(p + 32, flags);
     de_cooked_put_u32(p + 36, (u32)d->usage);
     de_cooked_put_u32(p + 40, count);
+    de_cooked_put_u32(p + 44, d->sampler_word);
     de_cooked_put_u64(p + 48, pos);
     for (u32 i = 0; i < count; ++i) {
         u8 *e = p + DE_COOKED_TEXTURE_HEADER_SIZE + (u64)i * DE_COOKED_TEXTURE_SUBRESOURCE_SIZE;

@@ -458,6 +458,11 @@ de_result de__vk_sampler_create(de_gpu_device *d, de__gpu_sampler *s,
         si.compareEnable = VK_TRUE;
         si.compareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
     }
+    if (desc->mip_bias == desc->mip_bias) { /* not NaN */
+        const float lim = vk->phys.props.properties.limits.maxSamplerLodBias;
+        const float cap = lim < 2.0f ? lim : 2.0f;
+        si.mipLodBias = desc->mip_bias > cap ? cap : (desc->mip_bias < -cap ? -cap : desc->mip_bias);
+    }
     si.minLod = 0.0f;
     si.maxLod = VK_LOD_CLAMP_NONE;
     si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;

@@ -26,7 +26,10 @@
  *                   32  u32   flags (DE_COOKED_TEXTURE_SRGB, _CUBE, _PIXEL_ART, _HAS_ALPHA)
  *                   36  u32   usage (de_cooked_texture_usage)
  *                   40  u32   subresource count S = depth_or_layers x mip_count
- *                   44  u32   reserved, 0
+ *                   44  u32   sampler override (DENG-1266): bits 0-7 max anisotropy (0 = inherit
+ *                             the renderer's, else 1..16), bits 8-15 mip LOD bias as a signed
+ *                             byte in 1/32 units (range +-64 = +-2.0), bits 16-31 reserved, 0.
+ *                             0 = no override, so a cook without the settings is unchanged
  *                   48  u64   total size of the blob in bytes
  *                   56  u64   reserved, 0
  *   subresources  S x DE_COOKED_TEXTURE_SUBRESOURCE_SIZE (24) bytes, in storage order: for each
@@ -75,6 +78,19 @@ enum {
     DE_COOKED_TEXTURE_HAS_ALPHA = 1u << 3  /**< some texel of mip 0 has alpha below 1 */
 };
 #define DE_COOKED_TEXTURE_FLAGS_KNOWN 0xFu
+
+/** Sampler override word (header offset 44; DENG-1266). */
+#define DE_COOKED_TEXTURE_BIAS_SCALE 32 /**< bias units per 1.0 */
+#define DE_COOKED_TEXTURE_BIAS_MAX   64 /**< 2.0 */
+static inline u32 de_cooked_texture_sampler_word(u32 max_aniso, i32 bias_units) {
+    if (max_aniso > 16u)
+        max_aniso = 16u;
+    if (bias_units > DE_COOKED_TEXTURE_BIAS_MAX)
+        bias_units = DE_COOKED_TEXTURE_BIAS_MAX;
+    if (bias_units < -DE_COOKED_TEXTURE_BIAS_MAX)
+        bias_units = -DE_COOKED_TEXTURE_BIAS_MAX;
+    return max_aniso | ((u32)(bias_units & 0xFF) << 8);
+}
 
 /** What the texture holds (the importer's `usage` setting). */
 typedef enum de_cooked_texture_usage {
@@ -219,6 +235,8 @@ typedef struct de_cooked_texture_view {
     u32 flags;
     u32 usage; /**< de_cooked_texture_usage */
     u32 subresource_count;
+    u32 max_aniso; /**< DENG-1266: 0 = inherit, else 1..16 */
+    f32 mip_bias;  /**< DENG-1266: -2..2, 0 = none */
     de_cooked_texture_block block;
     u64 size; /**< the blob size */
     const u8 *blob;
@@ -264,8 +282,13 @@ static inline const char *de__cooked_texture_check(const u8 *p, u64 size,
     out->usage = de_cooked_get_u32(p + 36);
     out->subresource_count = de_cooked_get_u32(p + 40);
     const u64 total = de_cooked_get_u64(p + 48);
-    if (de_cooked_get_u32(p + 44) != 0u || de_cooked_get_u64(p + 56) != 0u)
+    const u32 sw = de_cooked_get_u32(p + 44);
+    const int bias = (int)(signed char)((sw >> 8) & 0xFFu);
+    if ((sw >> 16) != 0u || (sw & 0xFFu) > 16u || bias > DE_COOKED_TEXTURE_BIAS_MAX ||
+        bias < -DE_COOKED_TEXTURE_BIAS_MAX || de_cooked_get_u64(p + 56) != 0u)
         return "reserved header fields are not 0";
+    out->max_aniso = sw & 0xFFu;
+    out->mip_bias = (float)bias / (float)DE_COOKED_TEXTURE_BIAS_SCALE;
     if (!de_cooked_texture_format_block(out->format, &out->block))
         return "unknown pixel format";
     if (out->width == 0u || out->height == 0u || out->width > DE_COOKED_TEXTURE_MAX_SIZE ||
