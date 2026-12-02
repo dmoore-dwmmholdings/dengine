@@ -134,6 +134,7 @@ typedef struct de__views {
     seq_entry hooks[DE__VIEW_MAX_HOOKS];
     u32 hook_count;
     u32 version; /**< bumped on every stage or hook change */
+    bool dr_timers_forced; /**< DENG-1288: this system turned r.rg_gpu_timers on (render side) */
     de_view main_view;
     /* ---- render side ---- */
     view_rs rs[DE__VIEW_MAX];
@@ -1673,6 +1674,28 @@ static void dynres_feed(de_renderer *r, de__views *vs, const view_rs *s, u32 slo
     de_mutex_unlock(&vs->lock);
 }
 
+/* DENG-1288: the controller reads the graph's GPU time, which exists only while r.rg_gpu_timers is
+ * on. While a live view runs the controller the timers are forced on; once none does, they go back
+ * off if this system turned them on (a game that set the cvar itself keeps what it set). */
+static void dynres_timers(de__views *vs) {
+    de_cvar cv = de_cvar_find("r.rg_gpu_timers");
+    if (!DE_HANDLE_VALID(cv))
+        return;
+    bool want = false;
+    de_mutex_lock(&vs->lock);
+    for (u32 i = 0; i < DE__VIEW_MAX && !want; ++i)
+        want = vs->main[i].alive && vs->main[i].dr_on;
+    de_mutex_unlock(&vs->lock);
+    if (want && !de_cvar_bool(cv)) {
+        if (de_cvar_set(cv, "1") == DE_OK)
+            vs->dr_timers_forced = true;
+    } else if (!want && vs->dr_timers_forced) {
+        vs->dr_timers_forced = false;
+        if (de_cvar_bool(cv))
+            (void)de_cvar_set(cv, "0");
+    }
+}
+
 /* DENG-1167: the GPU spans of the graphs in the frame's stats, to find the idle between them. */
 typedef struct stat_spans {
     u32 n;
@@ -1813,6 +1836,7 @@ de_result de__views_render(de_renderer *r, de_arena *arena, de_gpu_texture targe
         if (vs->rs[i].live && vs->rs[i].copy.capture)
             vs->rs[i].active = true;
     sort_views(vs);
+    dynres_timers(vs);
 
     /* Light-space maps are shared by caster mask. Register all receivers before any graph so
      * capture faces cannot multiply the global update budget or change group quality mid-frame. */
