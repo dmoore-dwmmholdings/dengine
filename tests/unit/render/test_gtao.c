@@ -146,6 +146,8 @@ static int compare_double(const void *a, const void *b) {
     double aa = *(const double *)a, bb = *(const double *)b;
     return (aa > bb) - (aa < bb);
 }
+/* DENG-1282: r.gtao_prefilter mode the filtered tests build with (0 off, 1 prefilter, 2 + half). */
+static u32 g_prefilter;
 static float *filtered_geometry(lx *f, de__gtao *s, de_gpu_buffer scene, de_gpu_texture depth,
                                 de_gpu_texture normal, u32 w, u32 h, const de_mat4 *vp,
                                 de_quality quality) {
@@ -185,7 +187,8 @@ static float *filtered_geometry(lx *f, de__gtao *s, de_gpu_buffer scene, de_gpu_
                         [DE__GB_MOTION] =
                             de_rg_import_texture(f->g, motion, DE_ACCESS_SHADER_READ)}};
         de__lighting_inputs inputs = {0};
-        de__gtao_config config = {.radius = 1, .falloff = .8f, .thickness = .2f, .bent = true};
+        de__gtao_config config = {.radius = 1, .falloff = .8f, .thickness = .2f, .bent = true,
+                                  .prefilter = g_prefilter};
         ASSERT_EQ(de__gtao_build(s, &vf, &vc, &config, &inputs), DE_OK);
         de__gtao_info info;
         ASSERT_TRUE(de__gtao_get(s, vf.view, &info));
@@ -233,7 +236,7 @@ static float *filtered_geometry(lx *f, de__gtao *s, de_gpu_buffer scene, de_gpu_
                 }
             }
         ASSERT_TRUE(de__gtao_get(s, vf.view, &info));
-        EXPECT_EQ(info.dispatches, 4u);
+        EXPECT_EQ(info.dispatches, g_prefilter ? 5u : 4u);
     }
     double variance = 0;
     u32 worst = 0;
@@ -496,6 +499,26 @@ static void raw_geometry(lx *f, de_gpu_backend backend, bool corner, de_quality 
     }                                                                                              \
     TEST_F(gtao, filtered_flat_high_##tag, lx) {                                                   \
         raw_geometry(f, backend, false, DE_QUALITY_HIGH);                                          \
+    }                                                                                              \
+    TEST_F(gtao, prefilter_corner_high_##tag, lx) {                                                \
+        g_prefilter = 1;                                                                           \
+        raw_geometry(f, backend, true, DE_QUALITY_HIGH);                                           \
+        g_prefilter = 0;                                                                           \
+    }                                                                                              \
+    TEST_F(gtao, prefilter_flat_high_##tag, lx) {                                                  \
+        g_prefilter = 1;                                                                           \
+        raw_geometry(f, backend, false, DE_QUALITY_HIGH);                                          \
+        g_prefilter = 0;                                                                           \
+    }                                                                                              \
+    TEST_F(gtao, prefilter_half_corner_high_##tag, lx) {                                           \
+        g_prefilter = 2;                                                                           \
+        raw_geometry(f, backend, true, DE_QUALITY_HIGH);                                           \
+        g_prefilter = 0;                                                                           \
+    }                                                                                              \
+    TEST_F(gtao, prefilter_half_flat_high_##tag, lx) {                                             \
+        g_prefilter = 2;                                                                           \
+        raw_geometry(f, backend, false, DE_QUALITY_HIGH);                                          \
+        g_prefilter = 0;                                                                           \
     }
 RAW_TESTS(metal, DE_GPU_METAL)
 RAW_TESTS(vulkan, DE_GPU_VULKAN)
