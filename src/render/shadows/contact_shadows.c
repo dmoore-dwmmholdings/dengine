@@ -2,6 +2,7 @@
 #include "render/renderer_internal.h"
 #include "render/graph/rg_internal.h"
 #include "render/passes/vis/gbuffer.h"
+#include "render/view_hidden.h"
 #include <math.h>
 #include <string.h>
 
@@ -104,6 +105,21 @@ void de__contact_select_ex(const de__rw_lights *w, u64 directional, u32 max_loca
         out->light[i + 1u] = record(w, selected[i], i, cutoff);
 }
 
+/* DENG-1284: everything the trace depends on besides the scene's instances. Zero-filled before it
+ * is set, so a memcmp compares it. */
+typedef struct contact_key {
+    de_mat4 view, proj, view_proj;
+    de_vec2 jitter;
+    u32 width, height, steps, layer_mask, excluded_light_mask, hidden_count;
+    f32 length, thickness, normal_bias, reserved;
+    u64 hidden_hash;
+    de__contact_metadata lights; /* header[0..1] (texture ids) cleared */
+} contact_key;
+#define CONTACT_RETIRED 8u
+/* DENG-1284: identical frames traced (each with its own noise phase, so TAA accumulates them)
+ * before the result is frozen and reused (2 s at 60 fps; the 96-frame golden scenes stay
+ * unchanged). */
+#define CONTACT_SETTLE 120u
 typedef struct contact_view {
     de_view view;
     de_gpu_buffer buffer[DE__VIS_FRAME_RING];
@@ -112,6 +128,16 @@ typedef struct contact_view {
     bool live[DE__VIS_FRAME_RING];
     const de_rg *pending;
     de__contact_info info;
+    /* DENG-1284: the persistent result (replaces per-frame transients) and the inputs it was traced
+     * with. `valid` is set by complete() only after a frame that built the result ran. */
+    de_gpu_texture directional, local;
+    u32 tex_width, tex_height, access;
+    bool valid, pending_reuse;
+    u32 stable, pending_stable;
+    u64 key_frame, key_world_frame, pending_world_frame;
+    contact_key key, pending_key;
+    de_gpu_texture retired[CONTACT_RETIRED];
+    u64 retired_frame[CONTACT_RETIRED];
 } contact_view;
 struct de__contact {
     de_gpu_device *dev;
@@ -138,14 +164,6 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         de_gpu_buffer b = de_rg_buffer(pass, p->packed);
         de_gpu_cmd_copy_buffer_to_texture(cmd, d, 0, 0, b, 0, pc.pitch);
         de_gpu_cmd_copy_buffer_to_texture(cmd, l, 0, 0, b, pc.local_offset, pc.pitch);
-        // IDs were fixed before cs_light_prep was built. Only these resource indices resolve
-        // during recording; every recorded list completes before GPU submission begins.
-        p->v->mapped[p->ring]->header[0] = de_gpu_texture_bindless(p->s->dev, d, 0, false);
-        p->v->mapped[p->ring]->header[1] = de_gpu_texture_bindless(p->s->dev, l, 0, false);
-        p->v->info.metadata.header[0] = p->v->mapped[p->ring]->header[0];
-        p->v->info.metadata.header[1] = p->v->mapped[p->ring]->header[1];
-        p->v->info.directional = d;
-        p->v->info.local = l;
         return;
     }
     pc.depth = de_gpu_texture_bindless(p->s->dev, de_rg_texture(pass, p->depth), 0, false);
@@ -159,7 +177,62 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
 static void release(de__contact *s, contact_view *v) {
     for (u32 i = 0; i < DE__VIS_FRAME_RING; ++i)
         de_gpu_buffer_destroy(s->dev, v->buffer[i]);
+    de_gpu_texture_destroy(s->dev, v->directional);
+    de_gpu_texture_destroy(s->dev, v->local);
+    for (u32 i = 0; i < CONTACT_RETIRED; ++i)
+        de_gpu_texture_destroy(s->dev, v->retired[i]);
     memset(v, 0, sizeof *v);
+}
+static void retire(de__contact *s, contact_view *v, de_gpu_texture t, u64 frame) {
+    if (!t.id)
+        return;
+    u32 oldest = 0;
+    for (u32 i = 0; i < CONTACT_RETIRED; ++i) {
+        if (!v->retired[i].id) {
+            v->retired[i] = t;
+            v->retired_frame[i] = frame;
+            return;
+        }
+        if (v->retired_frame[i] < v->retired_frame[oldest])
+            oldest = i;
+    }
+    de_gpu_texture_destroy(s->dev, v->retired[oldest]);
+    v->retired[oldest] = t;
+    v->retired_frame[oldest] = frame;
+}
+/* The persistent result textures for `width` x `height`; the old ones are retired until the GPU is
+ * done with the frames that may use them. */
+static bool reserve(de__contact *s, contact_view *v, u32 width, u32 height, u64 frame,
+                    u64 completed) {
+    for (u32 i = 0; i < CONTACT_RETIRED; ++i)
+        if (v->retired[i].id && v->retired_frame[i] <= completed) {
+            de_gpu_texture_destroy(s->dev, v->retired[i]);
+            v->retired[i] = (de_gpu_texture){0};
+        }
+    if (v->directional.id && v->tex_width == width && v->tex_height == height)
+        return true;
+    de_gpu_texture_desc td = {.width = width,
+                              .height = height,
+                              .format = DE_FMT_RGBA16_FLOAT,
+                              .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_DST | DE_USAGE_COPY_SRC,
+                              .name = "contact.directional"};
+    de_gpu_texture d = de_gpu_texture_create(s->dev, &td);
+    td.name = "contact.local";
+    de_gpu_texture l = de_gpu_texture_create(s->dev, &td);
+    if (!d.id || !l.id) {
+        de_gpu_texture_destroy(s->dev, d);
+        de_gpu_texture_destroy(s->dev, l);
+        return false;
+    }
+    retire(s, v, v->directional, frame);
+    retire(s, v, v->local, frame);
+    v->directional = d;
+    v->local = l;
+    v->tex_width = width;
+    v->tex_height = height;
+    v->access = DE_ACCESS_NONE;
+    v->valid = false;
+    return true;
 }
 de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__vis_context *vc,
                             const de__contact_config *config, u64 directional,
@@ -175,6 +248,9 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
     if (v->view.id && v->view.id != vf->view.id)
         release(s, v);
     v->view = vf->view;
+    const bool was_valid = v->valid;
+    v->valid = false; /* complete() sets it again after a frame that built the result */
+    v->pending_reuse = false;
     memset(&v->info, 0, sizeof v->info);
     de__contact_config cfg = config ? *config
                                     : (de__contact_config){.length = .3f,
@@ -230,12 +306,67 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
             return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "contact metadata");
         }
     }
+    if (!reserve(s, v, vf->width, vf->height, vf->frame_index, vc->frames_completed))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "contact result textures");
+    /* DENG-1284: reuse last frame's result when nothing the trace reads changed. The noise phase
+     * of that frame stays fixed, so a static image is stable. Any change, a skipped frame, a
+     * rebase, skinned or faded instances (they can move without a dirty slot), or a failed frame
+     * traces again; a traced frame is the same as before this cache. */
+    contact_key key;
+    memset(&key, 0, sizeof key);
+    key.view = vf->view_matrix;
+    key.proj = vf->proj;
+    key.view_proj = vf->view_proj;
+    key.jitter = vf->jitter;
+    key.width = vf->width;
+    key.height = vf->height;
+    key.steps = cfg.steps;
+    key.layer_mask = vf->layer_mask;
+    key.excluded_light_mask = vf->excluded_light_mask;
+    key.length = cfg.length;
+    key.thickness = cfg.thickness;
+    key.normal_bias = cfg.normal_bias;
+    if (vf->hidden) {
+        key.hidden_count = de__view_hidden_count(vf->hidden);
+        key.hidden_hash = de__view_hidden_hash(vf->hidden);
+    }
+    key.lights = data;
+    key.lights.header[0] = key.lights.header[1] = 0;
+    const de__render_world_frame *wf = vf->world;
+    const bool scene_static = !wf->origin_changed && wf->dirty_instance_count == 0 &&
+                              wf->removed_instance_count == 0 && wf->skin_count == 0 &&
+                              wf->instances.faded == 0;
+    const bool same = was_valid && scene_static && v->access == DE_ACCESS_SHADER_READ &&
+                       v->key_frame + 1u == vf->frame_index &&
+                       v->key_world_frame + 1u == wf->frame &&
+                       memcmp(&key, &v->key, sizeof key) == 0;
+    const bool reuse = same && v->stable >= CONTACT_SETTLE;
+    v->pending_stable = same ? (v->stable < CONTACT_SETTLE ? v->stable + 1u : v->stable) : 0u;
+    v->pending_key = key;
+    v->pending_world_frame = wf->frame;
+    v->pending_reuse = reuse;
+    data.header[0] = de_gpu_texture_bindless(s->dev, v->directional, 0, false);
+    data.header[1] = de_gpu_texture_bindless(s->dev, v->local, 0, false);
     memcpy(v->mapped[ring], &data, sizeof data);
     v->info.metadata = data;
     v->info.steps = cfg.steps;
+    v->info.directional = v->directional;
+    v->info.local = v->local;
+    v->info.reused = reuse;
     v->pending = vf->graph;
     v->pending_frame = vf->frame_index;
     de_rg *g = vf->graph;
+    if (reuse) {
+        de_rg_resource records = de_rg_import_buffer(g, v->buffer[ring], DE_ACCESS_SHADER_READ);
+        de_rg_resource d = de_rg_import_texture(g, v->directional, DE_ACCESS_SHADER_READ);
+        de_rg_resource l = de_rg_import_texture(g, v->local, DE_ACCESS_SHADER_READ);
+        if (!d.id || !l.id || !records.id)
+            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "contact graph resources");
+        inputs->contact_records = records;
+        inputs->contact_shadows = d;
+        inputs->contact_local = l;
+        return DE_OK;
+    }
     const u64 pitch = ((u64)vf->width * 8u + 255u) & ~(u64)255u;
     const u64 offset = (pitch * vf->height + 511u) & ~(u64)511u;
     if (pitch > UINT32_MAX || offset > UINT32_MAX || offset + pitch * vf->height > UINT32_MAX)
@@ -243,14 +374,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
     contact_pass *p = de_arena_push_zero(g->arena, 2 * sizeof *p, 16);
     if (!p)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "contact graph parameters");
-    de_gpu_texture_desc td = {.width = vf->width,
-                              .height = vf->height,
-                              .format = DE_FMT_RGBA16_FLOAT,
-                              .usage = DE_USAGE_SAMPLED | DE_USAGE_COPY_DST | DE_USAGE_COPY_SRC,
-                              .name = "contact.directional"};
-    de_rg_resource d = de_rg_create_texture(g, &td);
-    td.name = "contact.local";
-    de_rg_resource l = de_rg_create_texture(g, &td);
+    de_rg_resource d = de_rg_import_texture(g, v->directional, v->access);
+    de_rg_resource l = de_rg_import_texture(g, v->local, v->access);
     de_rg_resource packed =
         de_rg_create_buffer(g, &(de_gpu_buffer_desc){.size = offset + pitch * vf->height,
                                                      .stride = 4,
@@ -296,6 +421,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
     de_rg_read(pass, packed, DE_ACCESS_COPY_SRC);
     de_rg_write(pass, d, DE_ACCESS_COPY_DST);
     de_rg_write(pass, l, DE_ACCESS_COPY_DST);
+    de_rg_export(g, d, DE_ACCESS_SHADER_READ);
+    de_rg_export(g, l, DE_ACCESS_SHADER_READ);
     inputs->contact_records = records;
     inputs->contact_shadows = d;
     inputs->contact_local = l;
@@ -393,6 +520,15 @@ void de__contact_complete(de__contact *s, de_view view, const de_rg *graph, bool
         u32 ring = (u32)(v->pending_frame % DE__VIS_FRAME_RING);
         v->live[ring] = true;
         v->frame[ring] = v->pending_frame;
+        v->access = DE_ACCESS_SHADER_READ;
+        v->valid = true;
+        v->stable = v->pending_stable;
+        v->key = v->pending_key;
+        v->key_frame = v->pending_frame;
+        v->key_world_frame = v->pending_world_frame;
+    } else {
+        v->access = DE_ACCESS_NONE;
+        v->valid = false;
     }
     v->pending = NULL;
 }

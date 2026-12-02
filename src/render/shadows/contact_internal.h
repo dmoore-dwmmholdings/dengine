@@ -53,6 +53,7 @@ typedef struct de__contact_info {
     de__contact_metadata metadata;
     de_gpu_texture directional, local;
     u32 steps;
+    bool reused; /**< DENG-1284: last frame's result was kept, contact.trace did not run */
 } de__contact_info;
 bool de__contact_get(const de__contact *s, de_view view, de__contact_info *out);
 DE_EXTERN_C_END

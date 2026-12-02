@@ -485,6 +485,97 @@ static void contact_scene(lx *f, de_gpu_backend backend, u32 mode) {
     free(baseline);
 }
 /* DENG-1270: counts floor pixels under the blocker that a contact pass darkens against `base`. */
+/* DENG-1284: contact.trace is skipped while the camera, scene, lights and size are static. */
+static bool cache_frame(lx *f, bool *reused, f32 *light, u32 pixels) {
+    if (!lx_frame(f))
+        return false;
+    de__contact_info info;
+    if (!de__contact_get(f->contact, (de_view){.id = 1u}, &info))
+        return false;
+    *reused = info.reused;
+    memcpy(light, f->res.lighting, (size_t)pixels * 16u);
+    return true;
+}
+static void settle(lx *f, f32 *light, u32 pixels) {
+    bool reused = false;
+    for (u32 i = 0; i < 130u && !reused; ++i)
+        ASSERT_TRUE(cache_frame(f, &reused, light, pixels));
+    EXPECT_TRUE(reused);
+}
+static void contact_cache(lx *f, de_gpu_backend backend) {
+    lx_open(f, backend);
+    f->width = 320u;
+    f->height = 192u;
+    f->ortho_height = 2.5f;
+    f->eye = (de_vec3){0.f, 0.f, 4.f};
+    f->shadow_quality = DE_QUALITY_LOW;
+    ASSERT_EQ(de__csm_create_ex(f->dev, &f->alloc, &f->csm), DE_OK);
+    ASSERT_EQ(de__contact_create_ex(f->dev, &f->alloc, f->vis, &f->contact), DE_OK);
+    const u32 mat = material_add(.5f, .8f, 0.f, .5f);
+    const u32 floor = lx_mesh_plane(f, 1u, 1u, 6.f);
+    const u32 blocker = lx_mesh_plane(f, 1u, 1u, .5f);
+    world_set(&f->w, 0u, floor, at(0.f, 0.f, 0.f), mat);
+    f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
+    world_set(&f->w, 1u, blocker, at(0.f, 0.f, .03f), mat);
+    f->w.f.instances.flags[1] |= DE__RW_INST_CAST_SHADOWS;
+    DeLight sun = {.kind = DE_LIGHT_DIRECTIONAL,
+                   .color = {1.f, 1.f, 1.f},
+                   .intensity = 2.f,
+                   .cast_shadows = true};
+    de_affine transform = at(0.f, 0.f, 0.f);
+    transform.m[0] = .6f;
+    transform.m[2] = .8f;
+    transform.m[6] = -.8f;
+    transform.m[8] = .6f;
+    world_light(&f->w, 0u, &sun, transform);
+    de__contact_config cfg = {
+        .length = .3f, .thickness = .025f, .normal_bias = .001f, .steps = 16u, .max_locals = 4u};
+    f->contact_config = &cfg;
+    const u32 pixels = f->width * f->height;
+    f32 *a = zalloc((size_t)pixels * 16u), *b = zalloc((size_t)pixels * 16u);
+    bool reused = true;
+    ASSERT_TRUE(cache_frame(f, &reused, a, pixels));
+    EXPECT_FALSE(reused); /* first frame traces */
+    settle(f, b, pixels);
+    memcpy(a, b, (size_t)pixels * 16u);
+    ASSERT_TRUE(cache_frame(f, &reused, b, pixels));
+    EXPECT_TRUE(reused); /* static: the same image, bit for bit */
+    EXPECT_TRUE(memcmp(a, b, (size_t)pixels * 16u) == 0);
+    /* camera */
+    f->eye.x = .2f;
+    ASSERT_TRUE(cache_frame(f, &reused, b, pixels));
+    EXPECT_FALSE(reused);
+    settle(f, b, pixels);
+    /* a shadow-casting instance moves (then its prev-transform catch-up frame traces too) */
+    world_set(&f->w, 1u, blocker, at(0.f, .1f, .03f), mat);
+    f->w.f.instances.flags[1] |= DE__RW_INST_CAST_SHADOWS;
+    ASSERT_TRUE(cache_frame(f, &reused, b, pixels));
+    EXPECT_FALSE(reused);
+    settle(f, b, pixels);
+    /* light direction */
+    transform.m[0] = .8f;
+    transform.m[2] = .6f;
+    transform.m[6] = -.6f;
+    transform.m[8] = .8f;
+    world_light(&f->w, 0u, &sun, transform);
+    ASSERT_TRUE(cache_frame(f, &reused, b, pixels));
+    EXPECT_FALSE(reused);
+    settle(f, b, pixels);
+    /* contact settings */
+    cfg.length = .25f;
+    ASSERT_TRUE(cache_frame(f, &reused, b, pixels));
+    EXPECT_FALSE(reused);
+    settle(f, b, pixels);
+    /* internal resolution */
+    f->width = 256u;
+    f->height = 160u;
+    ASSERT_TRUE(cache_frame(f, &reused, b, (256u * 160u)));
+    EXPECT_FALSE(reused);
+    settle(f, b, 256u * 160u);
+    free(a);
+    free(b);
+}
+
 static u32 darkened(lx *f, const f32 *base) {
     u32 dark = 0u;
     for (u32 i = 0; i < f->width * f->height; ++i) {
@@ -714,6 +805,9 @@ TEST(pcss_contact, contact_physical_selection_and_identity) {
     }                                                                                              \
     TEST_F(pcss_contact, contact_forward_neutral_##tag, lx) {                                      \
         contact_scene(f, backend, 3u);                                                             \
+    }                                                                                              \
+    TEST_F(pcss_contact, contact_cache_##tag, lx) {                                                \
+        contact_cache(f, backend);                                                                 \
     }
 PCSS_TESTS(metal, DE_GPU_METAL)
 PCSS_TESTS(vulkan, DE_GPU_VULKAN)
