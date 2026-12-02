@@ -96,6 +96,7 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.upscaler = DE_UPSCALE_AUTO;
     s.render_scale = p->render_scale;
     s.dynamic_res_target_ms = 0.0f;
+    s.dynamic_res_min_scale = 0.5f;
     s.path_tracer = false;
     s.path_max_bounces = PRESET_PATH_BOUNCES;
     s.aa = DE_AA_NONE;
@@ -124,6 +125,7 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->rt_refraction == b->rt_refraction && a->upscaler == b->upscaler &&
            a->render_scale == b->render_scale &&
            a->dynamic_res_target_ms == b->dynamic_res_target_ms &&
+           a->dynamic_res_min_scale == b->dynamic_res_min_scale &&
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
            a->gi_mode == b->gi_mode && a->aa == b->aa &&
            a->max_anisotropy == b->max_anisotropy &&
@@ -203,6 +205,12 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
     s->disabled_passes &= (u32)DE_RENDER_PASS_OFF_ALL;
     if (isnan(s->dynamic_res_target_ms) || s->dynamic_res_target_ms < 0.0f)
         s->dynamic_res_target_ms = 0.0f;
+    if (isnan(s->dynamic_res_min_scale))
+        s->dynamic_res_min_scale = 0.5f;
+    if (s->dynamic_res_min_scale < 0.33f)
+        s->dynamic_res_min_scale = 0.33f;
+    if (s->dynamic_res_min_scale > 1.0f)
+        s->dynamic_res_min_scale = 1.0f;
     if (s->path_max_bounces < 1u)
         s->path_max_bounces = 1u;
     if (s->path_max_bounces > 64u)
@@ -398,6 +406,10 @@ void de__render_cvars_init(de_renderer *r) {
         "r.disabled_passes",
         "Passes switched off for a simple scene: bit 0 contact shadows, bit 1 ReSTIR DI",
         DE_CVAR_INT, 0.0, 0.0, (f64)DE_RENDER_PASS_OFF_ALL);
+    h[DE__RCV_DYN_RES_MIN] =
+        reg_number("r.dynamic_res_min_scale",
+                   "Dynamic resolution: the lowest render scale it may choose, 0.33 to 1",
+                   DE_CVAR_FLOAT, 0.5, 0.33, 1.0);
     void *expected = NULL;
     r->cvars.owner =
         de_atomic_cas_ptr(&g_cvar_owner, &expected, r, DE_ATOMIC_ACQ_REL, DE_ATOMIC_ACQUIRE);
@@ -423,6 +435,7 @@ static f64 cvar_number(de_cvar cv, de__render_cvar_id id) {
     case DE__RCV_RENDER_SCALE:
     case DE__RCV_ANISOTROPY:
     case DE__RCV_DYN_RES_MS:
+    case DE__RCV_DYN_RES_MIN:
         return de_cvar_float(cv);
     default:
         return (f64)de_cvar_int(cv); /* enums: the index; ints */
@@ -477,6 +490,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.upscaler = (de_upscaler)(int)s->v[DE__RCV_UPSCALER];
     o.render_scale = (f32)s->v[DE__RCV_RENDER_SCALE];
     o.dynamic_res_target_ms = (f32)s->v[DE__RCV_DYN_RES_MS];
+    o.dynamic_res_min_scale = (f32)s->v[DE__RCV_DYN_RES_MIN];
     o.path_tracer = s->v[DE__RCV_PATH_TRACER] != 0.0;
     o.path_max_bounces = (u32)s->v[DE__RCV_PATH_BOUNCES];
     o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
@@ -585,6 +599,7 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     put(r, DE__RCV_UPSCALER, (f64)up, k_upscaler_names[up]);
     put_float(r, DE__RCV_RENDER_SCALE, s->render_scale);
     put_float(r, DE__RCV_DYN_RES_MS, s->dynamic_res_target_ms);
+    put_float(r, DE__RCV_DYN_RES_MIN, s->dynamic_res_min_scale);
     put_bool(r, DE__RCV_PATH_TRACER, s->path_tracer);
     char bounces[16];
     snprintf(bounces, sizeof bounces, "%u", s->path_max_bounces);

@@ -75,7 +75,14 @@ typedef struct de_render_settings {
      * viewport, and the internal size is limited to a pixel budget (smaller on devices with
      * less than 8 GiB of GPU memory) and to 16384 per side, keeping the aspect ratio. */
     f32 render_scale;
-    f32 dynamic_res_target_ms; /**< 0 = off */
+    /** (DENG-1280) GPU frame-time target in ms for the per-view dynamic-resolution controller;
+     * 0 = off (the view renders at exactly `render_scale`). When above 0 the controller moves the
+     * view's internal scale in steps of 1/32 between `dynamic_res_min_scale` and `render_scale`
+     * from the measured GPU time of the view's graph. A view's own settings keep their value. */
+    f32 dynamic_res_target_ms;
+    /** (DENG-1280) The lowest scale the controller chooses: 0.33..1 (default 0.5; NaN: 0.5). Never
+     * above `render_scale`. Ignored while `dynamic_res_target_ms` is 0. */
+    f32 dynamic_res_min_scale;
     bool path_tracer;          /**< reference mode; requires the RT tier */
     u32 path_max_bounces;      /**< 1..64 */
     de_gi_mode gi_mode;        /**< Static volumes, screen-space plus volumes, or reserved RT. */
@@ -1891,6 +1898,9 @@ typedef struct de_render_stats {
      * GPU ran none of them, and gpu_frame_ms = gpu_ms + gpu_idle_ms is the first graph's start to
      * the last graph's end. Both are 0 when the graphs' timings are of different frames. */
     f32 gpu_gap_ms, gpu_idle_ms, gpu_frame_ms;
+    /** (DENG-1280) The lowest render scale among the views the dynamic-resolution controller drives
+     * this frame (de_render_settings.dynamic_res_target_ms > 0); 0 when none. */
+    f32 dynamic_res_scale;
 } de_render_stats;
 DE_API const de_render_stats *de_renderer_stats(const de_renderer *r);
 

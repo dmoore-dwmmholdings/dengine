@@ -61,6 +61,8 @@ if(TARGET de_render)
     target_sources(de_render PRIVATE
         renderer_internal.h
         renderer.c
+        dynres.h
+        dynres.c
         settings.c)
 endif()
 
