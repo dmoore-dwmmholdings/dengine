@@ -324,7 +324,7 @@ static void ccx_teardown(ccx *f) {
         EXPECT_EQ(de_tracking_allocator_stats(&f->track).blocks_live, 0);
     const de_cvar cv = de_cvar_find("r.classify_tile");
     if (DE_HANDLE_VALID(cv))
-        (void)de_cvar_set(cv, "8");
+        (void)de_cvar_set(cv, "16");
 }
 
 static bool backend_built(de_gpu_backend b) {
@@ -769,7 +769,7 @@ static void tiles_match_cpu(ccx *f, de_gpu_backend b) {
         f->alpha_first = f->sc.visible_count * 2u / 3u;
         ccx_upload(f);
         ASSERT_TRUE(ccx_run(f));
-        EXPECT_EQ(f->tile, 8u);
+        EXPECT_EQ(f->tile, 16u); /* DENG-1290: the default */
         expect_matches(f, "random");
     }
 }
@@ -778,6 +778,10 @@ static void tiles_match_cpu(ccx *f, de_gpu_backend b) {
  * model and background in that model's list and the background list. */
 static void mixed_tile(ccx *f, de_gpu_backend b) {
     ccx_open(f, b);
+    /* The layout below is of 8 x 8 tiles (the default is 16, DENG-1290); the teardown restores it. */
+    const de_cvar cv8 = de_cvar_find("r.classify_tile");
+    ASSERT_TRUE(DE_HANDLE_VALID(cv8));
+    ASSERT_EQ(de_cvar_set(cv8, "8"), DE_OK);
     scene *sc = &f->sc;
     memset(sc, 0, sizeof *sc);
     scene_material(sc, 0, 5u, true);
@@ -845,6 +849,20 @@ static void background_list(ccx *f, de_gpu_backend b) {
         }
 }
 
+/* classify_tile_size_8: r.classify_tile 8 bins 8 x 8 tiles (the default is 16, DENG-1290). */
+static void tile_size_8(ccx *f, de_gpu_backend b) {
+    ccx_open(f, b);
+    ASSERT_TRUE(cvar_set("r.classify_tile", "8"));
+    scene_random(&f->sc, &f->r);
+    ccx_random_image(f, 1000, 563, 80u);
+    ccx_upload(f);
+    ASSERT_TRUE(ccx_run(f));
+    EXPECT_EQ(f->tile, 8u);
+    EXPECT_EQ(f->tiles_x, 125u);
+    EXPECT_EQ(f->tiles_y, 71u);
+    expect_matches(f, "tile 8");
+}
+
 /* classify_tile_size_16: r.classify_tile 16 bins 16 x 16 tiles. */
 static void tile_size_16(ccx *f, de_gpu_backend b) {
     ccx_open(f, b);
@@ -889,6 +907,9 @@ static void args_equal_counts(ccx *f, de_gpu_backend b) {
     }                                                                                              \
     TEST_F(classify, tile_size_16_##sfx, ccx) {                                                    \
         tile_size_16(f, backend);                                                                  \
+    }                                                                                              \
+    TEST_F(classify, tile_size_8_##sfx, ccx) {                                                     \
+        tile_size_8(f, backend);                                                                   \
     }                                                                                              \
     TEST_F(classify, args_equal_counts_##sfx, ccx) {                                               \
         args_equal_counts(f, backend);                                                             \
