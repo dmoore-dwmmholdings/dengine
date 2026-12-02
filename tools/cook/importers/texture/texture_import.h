@@ -26,6 +26,11 @@
  *   - `mips` (bool, default true): the full chain down to 1x1.
  *   - `pixel_art` (bool, default false): no mips, and the DTEX flag that asks for nearest
  *     sampling (SPEC §12.12).
+ *   - `max_anisotropy` (integer 0 to 16, default 0 = inherit the renderer's; DENG-1266): a
+ *     per-texture sampler override stored in the DTEX header. The runtime clamps it to the
+ *     renderer-wide maximum and the device limit (de_texture_sampler_desc).
+ *   - `mip_bias` (float -2 to 2, default 0; DENG-1266): a mip LOD bias, negative = sharper.
+ *     Stored in 1/32 steps.
  *   - `alpha_coverage` (float in (0, 1), optional): an alpha-test cutoff; every mip keeps mip 0's
  *     share of texels at or above it.
  *   - `max_size` (integer 1 to 16384, optional): the longest edge is scaled down to it.

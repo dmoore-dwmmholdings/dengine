@@ -50,6 +50,8 @@ de_result de_texture_parse(const void *data, u64 size, de_texture_info *out) {
     out->mip_count = v.mip_count;
     out->flags = v.flags;
     out->usage = (de_texture_usage)v.usage;
+    out->max_aniso = v.max_aniso;
+    out->mip_bias = v.mip_bias;
     out->block_width = v.block.width;
     out->block_height = v.block.height;
     out->block_bytes = v.block.bytes;
@@ -111,4 +113,27 @@ void de_texture_gpu_desc(const de_texture_info *t, u32 usage, const char *name,
     out->sample_count = 1;
     out->usage = usage;
     out->name = name;
+}
+
+void de_texture_sampler_desc(const de_texture_info *t, f32 renderer_max_aniso,
+                             de_gpu_sampler_desc *out) {
+    if (t == NULL || out == NULL)
+        return;
+    f32 renderer = renderer_max_aniso >= 1.0f ? (renderer_max_aniso < 16.0f ? renderer_max_aniso : 16.0f)
+                                              : 1.0f; /* also NaN */
+    f32 aniso = renderer;
+    if (t->max_aniso != 0u) {
+        const f32 want = t->max_aniso > 16u ? 16.0f : (f32)t->max_aniso;
+        aniso = want < renderer ? want : renderer;
+    }
+    f32 bias = t->mip_bias;
+    if (!(bias == bias))
+        bias = 0.0f;
+    bias = bias > 2.0f ? 2.0f : (bias < -2.0f ? -2.0f : bias);
+    const de_gpu_filter f = (t->flags & DE_TEXTURE_FLAG_PIXEL_ART) != 0u ? DE_FILTER_NEAREST
+                                                                           : DE_FILTER_LINEAR;
+    memset(out, 0, sizeof *out);
+    out->min = out->mag = out->mip = f;
+    out->max_aniso = f == DE_FILTER_LINEAR ? aniso : 1.0f;
+    out->mip_bias = bias;
 }

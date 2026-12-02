@@ -54,6 +54,8 @@ typedef struct de_tex_settings {
     de_tex_quality quality;  /**< `quality`: "fast", "normal" (default) or "high" (DENG-99) */
     f32 rdo_quality;         /**< `rdo_quality`: lambda of the rate-distortion pass; 0 = off */
     bool pixel_art;          /**< no mips, nearest sampling flag */
+    u32 max_aniso;           /**< DENG-1266 `max_anisotropy`: 0 = inherit, else 1..16 */
+    i32 mip_bias_units;      /**< DENG-1266 `mip_bias` in 1/32 units, +-64; 0 = none */
     f32 alpha_coverage;      /**< alpha-test cutoff whose coverage the mips keep; 0 = off */
     u32 max_size;            /**< longest edge after import; 0 = no limit */
     de_tex_address address;
@@ -251,6 +253,7 @@ typedef struct de_tex_dtex_desc {
     de_gpu_format format;
     u32 width, height, layers, mip_count;
     u32 flags; /**< DE_COOKED_TEXTURE_*; SRGB and CUBE are set from format and dim */
+    u32 sampler_word; /**< DENG-1266: header word 44 (de_cooked_texture_sampler_word); 0 = none */
     de_cooked_texture_usage usage;
     de_tex_encode_opts encode; /**< DENG-99: encoder options (zero = defaults) */
 } de_tex_dtex_desc;

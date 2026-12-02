@@ -247,11 +247,16 @@ typedef enum de_gpu_address {
     DE_ADDR_MIRROR,
     DE_ADDR_BORDER
 } de_gpu_address;
-/** Sampler. `(de_gpu_sampler_desc){0}`: nearest, wrap, no anisotropy. `max_aniso` 0..16. */
+/**
+ * Sampler. `(de_gpu_sampler_desc){0}`: nearest, wrap, no anisotropy, no LOD bias. `max_aniso`
+ * 0..16. `mip_bias` (DENG-1266) is added to the mip LOD: negative sharpens, positive blurs; it is
+ * clamped to +-2 (and to the device limit). Metal has no sampler LOD bias: it ignores the field.
+ */
 typedef struct de_gpu_sampler_desc {
     de_gpu_filter min, mag, mip;
     de_gpu_address u, v, w;
     f32 max_aniso;
+    f32 mip_bias;
     bool compare_reverse_z;
 } de_gpu_sampler_desc;
 

@@ -94,6 +94,8 @@ void de__d3d12_sampler_desc(const de_gpu_sampler_desc *s, D3D12_SAMPLER_DESC *ou
     out->AddressV = addr[s->v];
     out->AddressW = addr[s->w];
     out->MaxAnisotropy = aniso;
+    if (s->mip_bias == s->mip_bias) /* not NaN; DENG-1266 */
+        out->MipLODBias = s->mip_bias > 2.0f ? 2.0f : (s->mip_bias < -2.0f ? -2.0f : s->mip_bias);
     /* Reverse-Z (Decision: Math conventions): a sample passes when it is nearer, i.e. greater. */
     out->ComparisonFunc =
         s->compare_reverse_z ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_NEVER;
