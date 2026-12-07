@@ -251,5 +251,60 @@ typedef enum de_anim_clip_kind {
 /** Clip asset kind (also available before loading); NONE for an invalid/wrong-type handle. */
 DE_API de_anim_clip_kind de_anim_clip_kind_get(de_anim_system *, de_anim_clip);
 
+/* ---------- Transform tween (DENG-1325) ----------
+ * DeTransformTween moves an entity's local DeTransform (position, rotation, scale) from one pose to
+ * another over a duration with a de_ease curve. Moves are short and interruptible: retargeting
+ * mid-flight starts a new tween from the current pose and keeps the current velocity (position,
+ * scale and angular), so nothing snaps. The pose is a function of the elapsed time alone, so it is
+ * the same at 60 and 120 Hz (within float rounding of the summed dt).
+ *
+ * Use it through de_tween_attach (a PostUpdate system that runs before transform propagation) or
+ * stand-alone with de_transform_tween_step. Main thread for attach; the functions on a tween
+ * value are pure.
+ *
+ * Reduce motion: one process-wide flag, de_tween_set_reduce_motion (a game forwards
+ * de_platform_reduce_motion() and DE_EV_REDUCE_MOTION to it, or sets it from its own option). While
+ * it is set every tween puts the entity at its target at once, and `fade` runs 0 -> 1 over the
+ * duration instead, for the game to apply as an opacity: moves become fades in this one place.
+ * Without it `fade` is 1. */
+typedef struct DeTransformTween {
+    de_dvec3 from_position, to_position, position_correction;
+    de_quat from_rotation, to_rotation;
+    de_vec3 rotation_correction; /**< rotation vector (axis * radians) of the velocity correction */
+    de_vec3 from_scale, to_scale, scale_correction;
+    f32 duration;  /**< seconds; 0 or less completes at once */
+    f32 elapsed;   /**< seconds since the start, clamped to duration */
+    f32 fade;      /**< 1, or 0 -> 1 under reduce motion; written by step */
+    u32 curve;     /**< de_ease_curve */
+    bool active;   /**< false once the target is reached */
+} DeTransformTween;
+
+/** A tween from `from` to `to`. A non-finite or negative `duration` counts as 0. */
+DE_API DeTransformTween de_transform_tween_make(const de_transform *from, const de_transform *to,
+                                                f32 duration, de_ease_curve curve);
+/** The pose at the tween's current elapsed time (a finished tween gives its target). */
+DE_API de_transform de_transform_tween_sample(const DeTransformTween *t);
+/** The current velocity: position (units/s), scale (units/s) and angular velocity (axis * rad/s,
+ * world frame). Zero for a finished tween. Any output may be NULL. */
+DE_API void de_transform_tween_velocity(const DeTransformTween *t, de_dvec3 *position, de_vec3 *scale,
+                                        de_vec3 *angular);
+/** Advances by `dt` seconds (negative counts as 0), updates `fade` and `active`, and writes the
+ * pose to `out` (may be NULL): the target under reduce motion. */
+DE_API void de_transform_tween_step(DeTransformTween *t, f32 dt, de_transform *out);
+/** Retargets mid-flight: continues from the current pose toward `to` over `duration` with the
+ * same curve, matching the current velocity so the motion has no snap. */
+DE_API void de_transform_tween_retarget(DeTransformTween *t, const de_transform *to, f32 duration);
+
+/** The single reduce-motion flag (see above). Main thread; takes effect on the next step. */
+DE_API void de_tween_set_reduce_motion(bool reduce);
+DE_API bool de_tween_reduce_motion(void);
+
+/** Registers the DeTransformTween component (reflected, serialized and in snapshots) and its
+ * system "de.anim.transform_tween" (DE_SCHEDULE_POST_UPDATE, before transform propagation), which
+ * steps every entity that has DeTransformTween and DeTransform and writes the DeTransform. Also
+ * registers the built-in transform components. Idempotent per world. Returns a zero component and
+ * sets the error context on failure. Main thread, between schedules. */
+DE_API de_component de_tween_attach(de_world *w);
+
 DE_EXTERN_C_END
 #endif
