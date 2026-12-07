@@ -46,3 +46,8 @@ if(TARGET de_ui)
  target_sources(de_ui PRIVATE binding/binding.c)
  target_compile_definitions(de_ui PRIVATE DE_UI_BINDING=1)
 endif()
+
+# DENG-1327 platform-neutral accessibility tree (VoiceOver bridge lives in src/platform).
+if(TARGET de_ui)
+ target_sources(de_ui PRIVATE a11y/a11y.c a11y/a11y_internal.h)
+endif()

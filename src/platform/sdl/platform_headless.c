@@ -183,6 +183,17 @@ de_native_window de_window_native(de_window w) {
     return n;
 }
 
+/* Accessibility bridge (DENG-1327): no windows, so no window bridge. */
+de_result de_platform_a11y_create(de_window w, de_a11y_action_fn action, void *user,
+                                  de_platform_a11y **out) {
+    (void)w;
+    (void)action;
+    (void)user;
+    if (out)
+        *out = NULL;
+    return DE_FAIL(DE_ERR_UNSUPPORTED, "accessibility bridge: headless build");
+}
+
 /* Graphics surfaces (DENG-250): no windows, so no surfaces and no Vulkan loader. */
 u32 de_window_vulkan_instance_extensions(const char **out, u32 max) {
     (void)out;

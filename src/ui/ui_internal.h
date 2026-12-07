@@ -68,6 +68,7 @@ struct de_ui {
     struct de_ui_focus *focus;
     struct de_ui_binding_system *binding;
     struct de_ui_advanced *advanced;
+    struct de_ui_a11y *a11y;
     void (*content_geometry)(de_ui *, de_entity, de_vec4 *);
 };
 typedef struct de_ui_resource {

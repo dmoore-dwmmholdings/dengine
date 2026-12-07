@@ -147,6 +147,25 @@ if(TARGET de_platform AND NOT DE_HEADLESS)
     endif()
 endif()
 
+# ---- Accessibility bridge (DENG-1327) ----
+# a11y_appkit.m (macOS): NSAccessibilityElement tree in a transparent view over the content view,
+# with ARC. Every other platform: a11y_stub.c (DE_ERR_UNSUPPORTED). The window variant is
+# sdl/a11y_sdl.c (headless builds: platform_headless.c).
+if(TARGET de_platform)
+    if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE a11y_internal.h a11y_appkit.m)
+        set_source_files_properties(a11y_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_a11y_frameworks "$<LINK_LIBRARY:FRAMEWORK,AppKit>")
+        target_link_libraries(de_platform PRIVATE ${_de_a11y_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_a11y_frameworks})
+    else()
+        target_sources(de_platform PRIVATE a11y_internal.h a11y_stub.c)
+    endif()
+    if(NOT DE_HEADLESS)
+        target_sources(de_platform PRIVATE sdl/a11y_sdl.c)
+    endif()
+endif()
+
 # ---- Local notifications (DENG-982) ----
 # notify_common.c (argument checks, permission cache, the opened-id queue the pump drains) on every
 # platform. The backend is notify_uikit.m (UNUserNotificationCenter) on iOS and iPadOS, and

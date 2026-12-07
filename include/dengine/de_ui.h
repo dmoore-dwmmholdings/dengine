@@ -1261,6 +1261,45 @@ DE_API bool de_ui_focus_visible(const de_ui *ui);
  * Main thread, outside parallel schedules. Focus/blur events are emitted on change. */
 DE_API void de_ui_set_focus(de_ui *ui, de_entity e);
 DE_API de_entity de_ui_focused(const de_ui *ui);
+/* ---------- Accessibility (DENG-1327) ----------
+ * de_ui keeps a platform-neutral accessibility tree (de_a11y_node, de_platform.h) for screen
+ * readers. Nodes are mapped by what they are: DeUiButton -> BUTTON, DeUiToggle -> CHECKBOX,
+ * DeUiSlider -> SLIDER, DeUiList -> LIST, DeUiText -> TEXT. A node with none of these is left
+ * out and its children go to the nearest node above that is in the tree, unless it has a
+ * DeUiAccessible with a label or a role. Labels, in order: DeUiAccessible.label; the node's own
+ * DeUiText (localised as drawn); for a button, checkbox or slider the first DeUiText below it.
+ * Text below a button, checkbox or slider that gave it its label is not a node of its own.
+ * Nodes with display none (or below one), and nodes with DeUiAccessible.hidden (and below it),
+ * are left out. Disabled state is inherited. The focused node (de_ui_focused) has
+ * DE_A11Y_FOCUSED, so the tree follows focus.
+ * The tree is rebuilt by de_ui_a11y_update(); when nothing changed it neither allocates nor
+ * calls the platform. Node ids are the entity bits. */
+/** Optional per-node override. role 0 (GROUP) = infer; any other de_a11y_role is forced. */
+typedef struct DeUiAccessible {
+    u32 role;        /**< de_a11y_role; zero infers the role from the widget */
+    bool hidden;     /**< leave the node and its subtree out of the tree */
+    char label[96];  /**< UTF-8; empty = take the node's text */
+} DeUiAccessible;
+/** Starts a PostUpdate system ("ui.a11y", after layout and focus) that keeps the tree and the
+ * bridge current. Needs an attached UI. Without it, call de_ui_a11y_update() yourself. */
+DE_API de_result de_ui_a11y_enable(de_ui *ui);
+/** enable, then a screen-reader bridge for `window`. DE_ERR_UNSUPPORTED (no backend, headless,
+ * not macOS) leaves the tree working without a bridge. */
+DE_API de_result de_ui_a11y_attach_window(de_ui *ui, de_window window);
+/** Gives the UI a bridge made with de_platform_a11y_create*() and de_ui_a11y_action as the
+ * action callback with `ui` as user. The UI owns it from now on and destroys it (also when it is
+ * replaced). `window` (may be zero) gives the pixel-to-point scale. NULL removes the bridge. */
+DE_API void de_ui_a11y_set_bridge(de_ui *ui, de_platform_a11y *bridge, de_window window);
+/** The de_a11y_action_fn for a bridge: presses a button or checkbox, steps a slider, as the
+ * screen reader asks. `user` is the de_ui. Moves focus to the node first when it can take it. */
+DE_API bool de_ui_a11y_action(void *user, u64 id, de_a11y_action action);
+/** Rebuilds the tree from the current layout and state; pushes it to the bridge when it changed.
+ * `*changed` (optional) tells whether it differs from the last call. Main thread. */
+DE_API de_result de_ui_a11y_update(de_ui *ui, bool *changed);
+/** The tree of the last update, in pre-order; valid until the next update. `*count` gets the
+ * node count. */
+DE_API const de_a11y_node *de_ui_a11y_nodes(const de_ui *ui, u32 *count);
+
 /** Animate a reflected f32 field; accepts de_ui_easing values. Replacing the same field
  * begins from its current value. Invalid arguments set the error context. Main thread. */
 DE_API void de_ui_tween(de_ui *ui, de_entity e, const char *property, f32 to, f32 seconds,
