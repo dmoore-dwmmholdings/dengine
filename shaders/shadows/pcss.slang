@@ -39,9 +39,8 @@ float2 de_shadow_disk(uint i, uint count, float rotation)
 }
 
 // DENG-1286: constant Vogel taps (radius * (cos, sin) of i * golden angle, rounded to float) for the
-// tap counts in use (4, 8, 16, 32), one table: the taps of count n start at n - 4. Used only when
-// filter_state.y carries a flag below; the folded offsets are NOT bit-identical to the run-time
-// ones.
+// tap counts in use (4, 8, 16, 32), one table: the taps of count n start at n - 4. DENG-1338: PCSS
+// uses them at every quality; the folded offsets are NOT bit-identical to de_shadow_disk.
 public static const uint DE_SHADOW_QUALITY_MASK = 255u;
 public static const uint DE_SHADOW_FLAG_MEDIUM_LITE = 0x200u; // r.shadow_medium_lite
 public static const uint DE_SHADOW_FLAG_LOW_DITHER = 0x400u; // r.shadow_low_dither
@@ -105,14 +104,13 @@ public float de_shadow_pcss(ShadowMapRef m, float3 uvz)
     float2 search = de_shadow_search_radius(m, receiver);
     uint count = clamp(m.filter_state.w, 1u, 32u);
     uint taps = clamp(m.taps, 1u, 32u);
-    // DENG-1286: the folded taps (Medium with r.shadow_medium_lite) share the loops below; the
-    // default path is the original arithmetic.
+    // DENG-1286: Medium with r.shadow_medium_lite searches with 8 taps. DENG-1338: every quality
+    // uses the folded Vogel taps (no sqrt/sin/cos per tap) when the count is in the table.
     bool lite = (m.filter_state.y & DE_SHADOW_FLAG_MEDIUM_LITE) != 0u &&
                 (m.filter_state.y & DE_SHADOW_QUALITY_MASK) == 2u;
-    bool folded = lite;
     if (lite) count = 8u;
-    bool fold_search = folded && de_vogel_count_ok(count);
-    bool fold_filter = folded && de_vogel_count_ok(taps);
+    bool fold_search = de_vogel_count_ok(count);
+    bool fold_filter = de_vogel_count_ok(taps);
     float2 sc = float2(0.0, 1.0);
     if (fold_search || fold_filter) sc = float2(sin(rotation), cos(rotation));
     float blocker_sum = 0.0;
@@ -130,6 +128,9 @@ public float de_shadow_pcss(ShadowMapRef m, float3 uvz)
     }
     if (blockers == 0u) return 1.0;
     float2 radius = de_shadow_penumbra_radius(m, receiver, blocker_sum / float(blockers));
+    // DENG-1338: a penumbra under two texels wide needs no more than 8 taps.
+    float span = max(radius.x, radius.y) * float(m.resolution);
+    if (fold_filter && span < 2.0) { taps = min(taps, 8u); }
     float lit = 0.0;
     for (uint i = 0u; i < taps; ++i)
     {
