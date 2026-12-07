@@ -1605,7 +1605,7 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
     for (u32 i = 0; i < TF_WARM; ++i)
         tf_frame(f);
     static char names[TFB_PASSES_MAX][64];
-    static f64 sum_ms[TFB_PASSES_MAX];
+    static f64 sum_ms[TFB_PASSES_MAX], min_ms[TFB_PASSES_MAX];
     u32 n = 0;
     static f64 gpu_ms[TF_FRAMES]; /* sorted for the p95 the DENG-1311 budget is stated in */
     f64 ms[TF_FRAMES], gpu = 0.0, total = 0.0, wait = 0.0, rec = 0.0, idle = 0.0, gap = 0.0;
@@ -1627,10 +1627,17 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
             u32 k = 0;
             while (k < n && strcmp(names[k], st->pass_names[p]) != 0)
                 ++k;
-            if (k == n && n < TFB_PASSES_MAX)
-                snprintf(names[n++], sizeof names[0], "%s", st->pass_names[p]);
-            if (k < n)
+            if (k == n && n < TFB_PASSES_MAX) {
+                snprintf(names[n], sizeof names[0], "%s", st->pass_names[p]);
+                sum_ms[n] = 0.0;
+                min_ms[n++] = 1e9;
+            }
+            if (k < n) {
                 sum_ms[k] += (f64)st->pass_gpu_ms[p];
+                /* DENG-1338: the minimum is the least contended sample when other apps share the GPU. */
+                if ((f64)st->pass_gpu_ms[p] < min_ms[k])
+                    min_ms[k] = (f64)st->pass_gpu_ms[p];
+            }
         }
     }
     qsort(ms, TF_FRAMES, sizeof ms[0], cmp_f64);
@@ -1638,15 +1645,15 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
     const u32 w = g_tfb.width, h = g_tfb.height;
     printf("BASELINE out=%ux%u scale=%.2f msaa_req=%u msaa_used=%u fif=%u pipelined=%u cards=%u "
            "lights=%u set=\"%s\" cvars=\"%s\" frame_p50=%.2f frame_mean=%.2f gpu_mean=%.2f "
-           "gpu_p95=%.2f gap=%.2f idle=%.2f wait=%.2f record=%.2f passes=%u\n",
+           "gpu_p95=%.2f gpu_min=%.2f gap=%.2f idle=%.2f wait=%.2f record=%.2f passes=%u\n",
            w, h, (double)g_tfb.scale, g_tfb.msaa, de_renderer_msaa_samples(f->r), g_tfb.fif,
            g_tfb.pipelined, g_tfb.cards, 1u + g_tfb.extra_lights,
            getenv("BENCH_SET") ? getenv("BENCH_SET") : "",
            getenv("BENCH_CVARS") ? getenv("BENCH_CVARS") : "", ms[TF_FRAMES / 2],
-           total / TF_FRAMES, gpu / TF_FRAMES, gpu_ms[(TF_FRAMES * 95u) / 100u],
+           total / TF_FRAMES, gpu / TF_FRAMES, gpu_ms[(TF_FRAMES * 95u) / 100u], gpu_ms[0],
            gap / TF_FRAMES, idle / TF_FRAMES, wait / TF_FRAMES, rec / TF_FRAMES, n);
     for (u32 k = 0; k < n; ++k)
-        printf("BASELINE.pass %-40s %.3f\n", names[k], sum_ms[k] / TF_FRAMES);
+        printf("BASELINE.pass %-40s %.3f min=%.3f\n", names[k], sum_ms[k] / TF_FRAMES, min_ms[k]);
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
 

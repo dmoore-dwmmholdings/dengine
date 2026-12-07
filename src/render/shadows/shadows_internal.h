@@ -79,6 +79,9 @@ de_cvar de__shadow_pcss_register(void);
  * bit-identical to the run-time ones) and r.shadow_low_dither (0x400: Low taps rotated per
  * shadow texel). Both default off, so the default `filter_state[1]` is the plain quality. */
 u32 de__shadow_filter_flags(void);
+/* PCSS blocker-search taps for `taps` filter taps (ShadowMapRef filter_state[3]). DENG-1338: 8 up to
+ * High (was 16); the search only estimates the mean blocker depth. Ultra keeps 32. */
+static inline u32 de__pcss_blocker_taps(u32 taps) { return taps <= 16u ? 8u : taps; }
 /* DENG-1270: per-light bias scales of a local light, two half floats in `uv_projection[3]`
  * (low 16 bits depth, high 16 bits normal; a 0 half = the default scale 1). Invalid, zero or
  * negative scales pack as the default, so default lights keep a 0.0f word. */

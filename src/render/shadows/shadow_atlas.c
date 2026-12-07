@@ -785,7 +785,7 @@ static de_result cache_build(de__shadow_atlas *s, const de__view_frame *vf,
                                                        l->shadow_normal_bias)},
                 .filter_state = {2u, (u32)vf->settings->shadows | de__shadow_filter_flags(),
                                  (u32)vf->frame_index,
-                                 taps < 16u ? 16u : taps}};
+                                 de__pcss_blocker_taps(taps)}};
         }
     }
     v->lights = count;
@@ -923,7 +923,7 @@ de_result de__shadow_atlas_build(de__shadow_atlas *s, const de__view_frame *vf,
         receiver->data[i].map.taps = taps;
         receiver->data[i].map.filter_state[1] = (u32)vf->settings->shadows | flags;
         receiver->data[i].map.filter_state[2] = (u32)vf->frame_index;
-        receiver->data[i].map.filter_state[3] = taps < 16u ? 16u : taps;
+        receiver->data[i].map.filter_state[3] = de__pcss_blocker_taps(taps);
         receiver->data[i].map.uv_projection[2] = (f32)de_cvar_float(s->cv_pcss);
     }
     memcpy(receiver->mapped[ring], receiver->data, sizeof receiver->data);
