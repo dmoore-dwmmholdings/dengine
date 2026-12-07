@@ -96,6 +96,9 @@ void *de__golden_rt_prepare(de_golden_ctx *ctx, de_renderer *r, de_view view, u3
     set("r.rg_gpu_timers", "0");
     set("r.ambient_fallback", "0.15");
     set("r.rt.restir_di", effect == DE__GOLDEN_RT_DI ? "1" : "0");
+    /* DENG-1335: the base proof needs the raster shadow fallback on every frame, so the
+     * settled-frame static CSM cache is off here. */
+    set("r.csm_static_cache", "0");
     de_render_settings s =
         de_render_settings_preset(base ? DE_TIER_BASE : DE_TIER_RT, DE_QUALITY_HIGH);
     s.upscaler = DE_UPSCALE_NONE; /* S17 locks each denoised signal, independently of S18 TAA. */
@@ -397,6 +400,7 @@ void de__golden_rt_finish(void *state) {
     }
     de__view_unregister_stage(r, proof_stage, p);
     set("r.rt.golden_sample", "-1");
+    set("r.csm_static_cache", "1");
     free(p);
 }
 #define RT_SCENE(name, kind)                                                                       \

@@ -710,3 +710,53 @@ TEST_F(gpu_validation, draw_commands, val_fx) {
         DE_OK);
 #endif
 }
+
+/* DENG-1336: a depth attachment's resolve target needs the cap, samples and a matching depth. */
+TEST_F(gpu_validation, depth_resolve, val_fx) {
+#if !DE__GPU_VALIDATE_COMMANDS
+    SKIP("command validation is compiled in Debug and Dev builds only");
+#else
+    const de_gpu_texture_desc ms_desc = {.format = DE_FMT_D32_FLOAT,
+                                         .width = 8,
+                                         .height = 8,
+                                         .sample_count = 4,
+                                         .usage = DE_USAGE_DEPTH,
+                                         .name = "ms"};
+    de_gpu_texture ms = de_gpu_texture_create(f->d, &ms_desc);
+    de_gpu_texture one = de_gpu_texture_create(
+        f->d, &(de_gpu_texture_desc){.format = DE_FMT_D32_FLOAT,
+                                     .width = 8,
+                                     .height = 8,
+                                     .usage = DE_USAGE_DEPTH | DE_USAGE_SAMPLED,
+                                     .name = "one"});
+    de_gpu_texture small = de_gpu_texture_create(
+        f->d, &(de_gpu_texture_desc){
+                  .format = DE_FMT_D32_FLOAT, .width = 4, .height = 4, .usage = DE_USAGE_DEPTH,
+                  .name = "small"});
+    ASSERT_TRUE(ms.id && one.id && small.id);
+    de_gpu_cmd *c = de_gpu_cmd_begin(f->d, DE_QUEUE_GRAPHICS, "resolve");
+    ASSERT_TRUE(c != NULL);
+    const bool had = f->d->caps.depth_resolve;
+    f->d->caps.depth_resolve = false;
+    de_gpu_attachment depth = {.texture = ms, .clear = true, .store = true, .resolve = one};
+    de_gpu_cmd_begin_render(c, NULL, 0, &depth);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "depth resolve without de_gpu_caps.depth_resolve");
+    f->d->caps.depth_resolve = true;
+    depth.texture = one;
+    de_gpu_cmd_begin_render(c, NULL, 0, &depth);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "(\"one\") has a resolve target but one sample");
+    depth.texture = ms;
+    depth.resolve = small;
+    de_gpu_cmd_begin_render(c, NULL, 0, &depth);
+    EXPECT_ERROR(DE_ERR_INVALID_ARGUMENT, "depth resolve target \"small\"", "same format and size");
+    depth.resolve = one;
+    de_error_clear();
+    de_gpu_cmd_begin_render(c, NULL, 0, &depth);
+    EXPECT_TRUE(de_error_last() == NULL);
+    de_gpu_cmd_end_render(c);
+    f->d->caps.depth_resolve = had;
+    ASSERT_EQ(
+        de_gpu_queue_submit(f->d, DE_QUEUE_GRAPHICS, &(de_gpu_submit){.cmds = &c, .cmd_count = 1}),
+        DE_OK);
+#endif
+}

@@ -111,6 +111,12 @@ typedef struct de_gpu_caps {
      * bit n set = 2^n samples (1 = 1 sample only, 0x7 = 1, 2 and 4). DENG-1265.
      */
     u32 render_sample_counts;
+    /**
+     * A multisampled depth attachment can resolve into a single-sample depth at the end of the
+     * render pass (de_gpu_attachment.resolve on the depth attachment; DENG-1336). The resolve
+     * keeps the nearest sample (reverse-Z: the maximum). Metal only for now.
+     */
+    bool depth_resolve;
 } de_gpu_caps;
 
 /** de_gpu_device_create() parameters. `(de_gpu_device_desc){0}` is valid. */
@@ -501,10 +507,13 @@ typedef struct de_gpu_attachment {
     f32 clear_depth;
     bool store;
     /**
-     * Color attachments only (DENG-1265): when set, the multisampled `texture` is averaged into
-     * this single-sample texture (same format and size, RENDER_TARGET usage, mip 0 layer 0) at
-     * the end of the render pass. 0 = no resolve. The render graph declares it as a
-     * render-target write.
+     * When set, the multisampled `texture` resolves into this single-sample texture (same format
+     * and size, mip 0 layer 0) at the end of the render pass. 0 = no resolve.
+     * Color (DENG-1265): the samples are averaged; the target needs RENDER_TARGET usage and the
+     * render graph declares it as a render-target write.
+     * Depth (DENG-1336, only with de_gpu_caps.depth_resolve): the nearest sample is kept
+     * (reverse-Z: the maximum); the target needs DEPTH usage and the render graph declares it as
+     * a depth write. The whole target is overwritten.
      */
     de_gpu_texture resolve;
 } de_gpu_attachment;

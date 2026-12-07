@@ -1293,6 +1293,7 @@ static void csm_retry_test(lx *f, de_gpu_backend backend) {
         DE_OK);
     ASSERT_EQ(de__csm_create_ex(f->dev, &f->alloc, &f->csm), DE_OK);
     cvar_set("r.csm_far_update_interval", "16");
+    cvar_set("r.csm_static_cache", "0"); /* DENG-1335: this test drives the periodic cadence */
     u32 mat = material_add(.7f, .6f, 0, .5f), plane = lx_mesh_plane(f, 1, 1, 20);
     world_set(&f->w, 0, plane, at(0, 0, 0), mat);
     f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
@@ -1386,6 +1387,7 @@ static void csm_retry_test(lx *f, de_gpu_backend backend) {
     standalone_csm_end(f, 10, true, false);
     EXPECT_EQ(validation_errors(f->dev), 0);
     cvar_set("r.csm_far_update_interval", "1");
+    cvar_set("r.csm_static_cache", "1");
 }
 #define RETRY_TEST(tag, backend)                                                                   \
     TEST_F(csm, cadence_metadata_failure_retry_##tag, lx) {                                        \
@@ -1394,6 +1396,55 @@ static void csm_retry_test(lx *f, de_gpu_backend backend) {
 RETRY_TEST(metal, DE_GPU_METAL)
 RETRY_TEST(vulkan, DE_GPU_VULKAN)
 RETRY_TEST(d3d12, DE_GPU_D3D12)
+/* DENG-1335: with r.csm_static_cache (the default), a settled scene draws no cascade; turning
+ * the cache off brings the periodic cadence back, and moving a caster redraws. */
+static void csm_static_cache_test(lx *f, de_gpu_backend backend) {
+    lx_open(f, backend);
+    ASSERT_EQ(de__csm_create_ex(f->dev, &f->alloc, &f->csm), DE_OK);
+    u32 mat = material_add(.7f, .6f, 0, .5f), plane = lx_mesh_plane(f, 1, 1, 20);
+    world_set(&f->w, 0, plane, at(0, 0, 0), mat);
+    f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
+    DeLight sun = {
+        .kind = DE_LIGHT_DIRECTIONAL, .color = {1, 1, 1}, .intensity = 5, .cast_shadows = true};
+    world_light(&f->w, 0, &sun, at(0, 0, 0));
+    de__csm_info info;
+    u64 frame = 0;
+    for (; frame < 8; ++frame) {
+        ASSERT_EQ(standalone_csm_build(f, frame, frame, 0), DE_OK);
+        ASSERT_TRUE(de__csm_get(f->csm, (de_view){.id = 1}, &info));
+        if (frame == 0)
+            EXPECT_TRUE(info.draws > 0);
+        standalone_csm_end(f, frame, true, false);
+    }
+    EXPECT_EQ(info.draws, 0); /* settled */
+    cvar_set("r.csm_static_cache", "0");
+    ASSERT_EQ(standalone_csm_build(f, frame, frame, 0), DE_OK);
+    ASSERT_TRUE(de__csm_get(f->csm, (de_view){.id = 1}, &info));
+    EXPECT_TRUE(info.draws > 0); /* the near cascades update every frame */
+    standalone_csm_end(f, frame, true, false);
+    ++frame;
+    cvar_set("r.csm_static_cache", "1");
+    for (u32 i = 0; i < 3; ++i, ++frame) {
+        ASSERT_EQ(standalone_csm_build(f, frame, frame, 0), DE_OK);
+        standalone_csm_end(f, frame, true, false);
+    }
+    ASSERT_TRUE(de__csm_get(f->csm, (de_view){.id = 1}, &info));
+    EXPECT_EQ(info.draws, 0);
+    world_set(&f->w, 0, plane, at(0, 0, 1), mat); /* a caster moves */
+    f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
+    ASSERT_EQ(standalone_csm_build(f, frame, frame, 0), DE_OK);
+    ASSERT_TRUE(de__csm_get(f->csm, (de_view){.id = 1}, &info));
+    EXPECT_TRUE(info.draws > 0);
+    standalone_csm_end(f, frame, true, false);
+    EXPECT_EQ(validation_errors(f->dev), 0);
+}
+#define STATIC_CACHE_TEST(tag, backend)                                                            \
+    TEST_F(csm, static_cache_##tag, lx) {                                                          \
+        csm_static_cache_test(f, backend);                                                         \
+    }
+STATIC_CACHE_TEST(metal, DE_GPU_METAL)
+STATIC_CACHE_TEST(vulkan, DE_GPU_VULKAN)
+STATIC_CACHE_TEST(d3d12, DE_GPU_D3D12)
 static void runtime_shadows(lx *f, de_gpu_backend backend) {
     lx_open(f, backend);
     f->width = 129;

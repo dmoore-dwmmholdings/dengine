@@ -103,6 +103,7 @@ static bool same_fit(const de__csm_cascade *a, const de__csm_cascade *b) {
 #include "render/lighting/lighting.h"
 #include "render/world/render_world.h"
 #include "render/graph/rg_internal.h"
+#include "render/materials/material_instances.h"
 
 typedef struct csm_view {
     de_view view;
@@ -115,6 +116,9 @@ typedef struct csm_view {
     u64 entities[2];
     u32 cascades, resolution, lights, depth_access, mirror_access[8], draws;
     bool valid[8], ready, borrowed;
+    /* DENG-1335: what the cached layers were drawn with (see de__csm_build). */
+    u64 material_epoch;
+    u32 layer_mask;
     u64 last_used;
     u64 metadata_frame[DE__VIS_FRAME_RING], pending_frame;
     bool metadata_live[DE__VIS_FRAME_RING];
@@ -126,7 +130,7 @@ struct de__csm {
     const de_allocator *alloc;
     de__shadow_views *pool;
     csm_view views[DE__VIEW_MAX], capture_maps;
-    de_cvar cv_lights, cv_distance, cv_far_interval, cv_pcss;
+    de_cvar cv_lights, cv_distance, cv_far_interval, cv_pcss, cv_static;
 };
 /* DENG-1270: the per-light shadow distance override (0 or invalid = the global r.shadow_distance). */
 static f32 light_distance(const DeLight *l, f32 global, f32 near_z) {
@@ -204,6 +208,14 @@ de_result de__csm_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__c
         .min = 1,
         .max = 16,
         .help = "Far cascade update cadence; changed coverage/casters force an update"});
+    s->cv_static = de_cvar_register(&(de_cvar_desc){
+        .name = "r.csm_static_cache",
+        .type = DE_CVAR_INT,
+        .default_number = 1,
+        .min = 0,
+        .max = 1,
+        .help = "Keep CSM layers while casters, materials, skinning and the fit are unchanged "
+                "(0: redraw the two near cascades every frame)"});
     *out = s;
     return DE_OK;
 }
@@ -398,6 +410,26 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
     }
     bool changed = vf->world->dirty_instance_count || vf->world->removed_instance_count ||
                    vf->world->origin_changed;
+    /* DENG-1335: a static scene keeps every cascade. Anything that can change the depth of a
+     * caster without a render-world change list redraws all layers: GPU-scene instance, mesh or
+     * material uploads (streaming, deferred uploads, permutation changes), a material or texture
+     * reload (the pool epoch, as the shadow atlas does), skinned poses, and the view's layer mask.
+     * The fit (camera and light direction), hidden set, entities and failed graphs already force an
+     * update below. */
+    const bool cache_static = de_cvar_int(s->cv_static) != 0;
+    {
+        const de__gpu_scene_stats *stats = de__gpu_scene_stats_get(vc->gpu_scene);
+        u64 epoch = vf->renderer && vf->renderer->material_instances
+                        ? de__material_instances_epoch(vf->renderer->material_instances)
+                        : 0;
+        if (!stats || stats->frame_entries[DE__GS_INSTANCES] ||
+            stats->frame_entries[DE__GS_MESHES] || stats->frame_entries[DE__GS_MATERIALS] ||
+            vf->world->skin_count || epoch != v->material_epoch ||
+            vc->layer_mask != v->layer_mask)
+            changed = true;
+        v->material_epoch = epoch;
+        v->layer_mask = vc->layer_mask;
+    }
     u32 cadence = (u32)de_cvar_int(s->cv_far_interval);
     if (cadence < 1)
         cadence = 1;
@@ -416,7 +448,8 @@ de_result de__csm_build(de__csm *s, const de__view_frame *vf, const de__vis_cont
             u32 layer = l * count + c;
             mirrors[layer] =
                 de_rg_import_texture(vf->graph, v->mirrors[layer], v->mirror_access[layer]);
-            bool update = vf->probe_capture || c < 2 || vf->frame_index % cadence == 0 || changed ||
+            const bool periodic = !cache_static && (c < 2 || vf->frame_index % cadence == 0);
+            bool update = vf->probe_capture || periodic || changed ||
                           !v->valid[layer] || v->entities[l] != world->entity[index] ||
                           !same_fit(&v->fit[layer], &fitted[c]);
             if (update) {

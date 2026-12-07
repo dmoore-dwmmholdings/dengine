@@ -12,8 +12,10 @@
  *                   arguments. Pass "forward.depth" fills the view's single-sample depth, which
  *                   the shadows, sky, fog, transparent pass and post read as they read the vis
  *                   depth. With MSAA, "forward.depth_msaa" fills a multisampled depth the colour
- *                   pass tests against: there is no depth resolve in the RHI, so the prepass
- *                   runs once per sample count.
+ *                   pass tests against; where the device has a depth resolve
+ *                   (de_gpu_caps.depth_resolve, DENG-1336) it also resolves the nearest sample
+ *                   into the view's depth and "forward.depth" is not added (one depth raster per
+ *                   frame). Without one, the prepass runs once per sample count.
  *   forward.opaque  (DE__VIEW_SLOT_LIGHTING, order 1: after the lighting stage published the
  *                   cluster lists, the LTC tables and the lighting constants) shades each opaque
  *                   surface once (depth test equal-or-nearer, no depth write: the prepass already
@@ -58,6 +60,7 @@ struct de__forward_opaque {
     const de_allocator *alloc;
     bool enabled;
     u32 samples; /* colour pass samples: the renderer's MSAA count (1: none) */
+    bool depth_resolve; /* DENG-1336: the MSAA prepass resolves into the view's depth */
     u32 push_bytes;
     de_gpu_pipeline depth;      /* 1x prepass */
     de_gpu_pipeline depth_msaa; /* `samples` prepass (samples > 1) */
@@ -79,7 +82,7 @@ typedef struct fo_pass {
     de__fwd_params pc;
     const fo_frame *f;
     de_gpu_pipeline full, base, layered; /* equal for the prepasses */
-    de_rg_resource color, resolve, depth, views;
+    de_rg_resource color, resolve, depth, depth_resolve, views;
     de_rg_resource lights, dir_lights, grid, list, counters, ltc1, ltc2;
     bool clear_depth;
 } fo_pass;
@@ -128,6 +131,7 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
     fo->samples = samples > 1u && caps != NULL && (caps->render_sample_counts & samples) != 0u
                       ? samples
                       : 1u;
+    fo->depth_resolve = fo->samples > 1u && caps->depth_resolve;
     if (!vis->enabled || vis->depth_only || !de__lighting_enabled(lighting)) {
         *out = fo; /* off: the forward path draws nothing opaque */
         return DE_OK;
@@ -249,10 +253,12 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
             color.resolve = de_rg_texture(pass, p->resolve);
         }
     }
-    const de_gpu_attachment depth = {.texture = de_rg_texture(pass, p->depth),
-                                     .clear = p->clear_depth,
-                                     .clear_depth = 0.0f, /* reverse-Z far */
-                                     .store = true};
+    de_gpu_attachment depth = {.texture = de_rg_texture(pass, p->depth),
+                               .clear = p->clear_depth,
+                               .clear_depth = 0.0f, /* reverse-Z far */
+                               .store = true};
+    if (DE_HANDLE_VALID(p->depth_resolve))
+        depth.resolve = de_rg_texture(pass, p->depth_resolve);
     de_gpu_cmd_begin_render(cmd, DE_HANDLE_VALID(p->color) ? &color : NULL,
                             DE_HANDLE_VALID(p->color) ? 1u : 0u, &depth);
     de_gpu_cmd_set_index_buffer(cmd, de_rg_buffer(pass, p->f->indices), 0, false);
@@ -291,8 +297,8 @@ static void declare_draws(de_rg_pass *p, const fo_frame *f, const de__vis_contex
 }
 
 static de_result add_depth_pass(de_rg *g, de__vis_context *vc, const fo_pass *tmpl,
-                                de_rg_resource depth, de_gpu_pipeline pipeline, bool clear,
-                                const char *name) {
+                                de_rg_resource depth, de_rg_resource resolve,
+                                de_gpu_pipeline pipeline, bool clear, const char *name) {
     fo_pass *pd = de_arena_push(vc->arena, sizeof *pd, 16);
     if (pd == NULL)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward opaque: depth pass");
@@ -300,13 +306,21 @@ static de_result add_depth_pass(de_rg *g, de__vis_context *vc, const fo_pass *tm
     pd->depth = depth;
     pd->full = pd->base = pd->layered = pipeline;
     pd->clear_depth = clear;
+    pd->depth_resolve = resolve;
     de_rg_pass *p = de_rg_add_pass(g, name, DE_QUEUE_GRAPHICS, draw_execute, pd);
     if (p == NULL)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward opaque: depth pass");
     declare_draws(p, pd->f, vc);
-    if (!clear)
+    /* A clearing pass reads nothing (as shadow_atlas.c's clear): a write with read access would
+     * need a declared read of the same range. */
+    if (clear) {
+        de_rg_write(p, depth, DE_ACCESS_DEPTH_WRITE);
+    } else {
         de_rg_read(p, depth, DE_ACCESS_DEPTH_READ);
-    de_rg_write(p, depth, DE_ACCESS_DEPTH_READ | DE_ACCESS_DEPTH_WRITE);
+        de_rg_write(p, depth, DE_ACCESS_DEPTH_READ | DE_ACCESS_DEPTH_WRITE);
+    }
+    if (DE_HANDLE_VALID(resolve)) /* DENG-1336: overwritten whole by the depth resolve */
+        de_rg_write(p, resolve, DE_ACCESS_DEPTH_WRITE);
     return DE_OK;
 }
 
@@ -402,7 +416,12 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                  .width = vc->width,
                                  .height = vc->height,
                                  .aerial = DE_GPU_BINDLESS_INVALID}};
-    DE_TRY(add_depth_pass(g, vc, &tmpl, vc->depth, fo->depth, false, "forward.depth"));
+    /* DENG-1336: with a depth resolve, the MSAA prepass alone fills both depths. Only into the
+     * view's own cleared D32 depth: a test's depth_override keeps the two prepasses. */
+    const bool resolve = fo->depth_resolve && vc->depth_target;
+    if (!resolve)
+        DE_TRY(add_depth_pass(g, vc, &tmpl, vc->depth, (de_rg_resource){0}, fo->depth, false,
+                              "forward.depth"));
     if (fo->samples > 1u) {
         f->msaa_depth = de_rg_create_texture(
             g, &(de_gpu_texture_desc){.format = DE_FMT_D32_FLOAT,
@@ -413,8 +432,9 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                       .name = "forward.depth_msaa"});
         if (!f->msaa_depth.id)
             return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward opaque: MSAA depth");
-        DE_TRY(add_depth_pass(g, vc, &tmpl, f->msaa_depth, fo->depth_msaa, true,
-                              "forward.depth_msaa"));
+        DE_TRY(add_depth_pass(g, vc, &tmpl, f->msaa_depth,
+                              resolve ? vc->depth : (de_rg_resource){0},
+                              fo->depth_msaa, true, "forward.depth_msaa"));
     }
     fo->graph[slot] = g;
     fo->frame[slot] = vc->frame_index;
