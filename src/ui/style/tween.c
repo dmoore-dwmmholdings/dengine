@@ -2,32 +2,19 @@
 #include <math.h>
 #include <string.h>
 f32 de_ui__ease(de_ui_easing easing, f32 t) {
-    t = fmaxf(0, fminf(1, t));
-    switch (easing) {
-    case DE_UI_EASE_QUAD_IN:
-        return t * t;
-    case DE_UI_EASE_QUAD_OUT:
-        return 1 - (1 - t) * (1 - t);
-    case DE_UI_EASE_QUAD_IN_OUT:
-        return t < .5f ? 2 * t * t : 1 - powf(-2 * t + 2, 2) * .5f;
-    case DE_UI_EASE_CUBIC_IN:
-        return t * t * t;
-    case DE_UI_EASE_CUBIC_OUT:
-        return 1 - powf(1 - t, 3);
-    case DE_UI_EASE_CUBIC_IN_OUT:
-        return t < .5f ? 4 * t * t * t : 1 - powf(-2 * t + 2, 3) * .5f;
-    case DE_UI_EASE_BACK_OUT: {
-        f32 x = t - 1;
-        return 1 + 2.70158f * x * x * x + 1.70158f * x * x;
-    }
-    case DE_UI_EASE_ELASTIC_OUT:
-        return t == 0 || t == 1
-                   ? t
-                   : powf(2, -10 * t) * sinf((t * 10 - .75f) * (2 * 3.14159265358979323846f / 3)) +
-                         1;
-    default:
-        return t;
-    }
+    /* The curves live in de_ease (de_math.h, DENG-1325), shared with DeTransformTween. */
+    static const de_ease_curve k_curve[] = {
+        [DE_UI_EASE_LINEAR] = DE_EASE_LINEAR,
+        [DE_UI_EASE_QUAD_IN] = DE_EASE_QUAD_IN,
+        [DE_UI_EASE_QUAD_OUT] = DE_EASE_QUAD_OUT,
+        [DE_UI_EASE_QUAD_IN_OUT] = DE_EASE_QUAD_IN_OUT,
+        [DE_UI_EASE_CUBIC_IN] = DE_EASE_CUBIC_IN,
+        [DE_UI_EASE_CUBIC_OUT] = DE_EASE_CUBIC_OUT,
+        [DE_UI_EASE_CUBIC_IN_OUT] = DE_EASE_CUBIC_IN_OUT,
+        [DE_UI_EASE_BACK_OUT] = DE_EASE_BACK_OUT,
+        [DE_UI_EASE_ELASTIC_OUT] = DE_EASE_ELASTIC_OUT,
+    };
+    return de_ease((u32)easing <= DE_UI_EASE_ELASTIC_OUT ? k_curve[easing] : DE_EASE_LINEAR, t);
 }
 de_result de_ui__tween_field(de_ui_style_system *state, de_entity entity, de_component component,
                              u32 offset, f32 value, f32 seconds, de_ui_easing easing,

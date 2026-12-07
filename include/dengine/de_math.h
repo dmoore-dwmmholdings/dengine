@@ -730,5 +730,35 @@ DE_API de_mat4 de_transform_to_m4_relative(const de_transform *t, de_dvec3 origi
  *  of de_transform_to_m4_relative, computed the same way. Cheap, branch-free, deterministic. */
 DE_API de_affine de_transform_to_affine_relative(const de_transform *t, de_dvec3 origin);
 
+/* ---- Easing (DENG-1325) ---- */
+/**
+ * The standard easing curves. Shared by de_ui tweens (de_ui_easing maps onto it) and
+ * DeTransformTween. de_ease(curve, 0) = 0 and de_ease(curve, 1) = 1 for every curve. BACK, ELASTIC
+ * and SPRING overshoot 1 (and BACK_IN, ELASTIC_IN dip below 0) between the ends.
+ */
+typedef enum de_ease_curve {
+    DE_EASE_LINEAR = 0,
+    DE_EASE_QUAD_IN,
+    DE_EASE_QUAD_OUT,
+    DE_EASE_QUAD_IN_OUT,
+    DE_EASE_CUBIC_IN,
+    DE_EASE_CUBIC_OUT,
+    DE_EASE_CUBIC_IN_OUT,
+    DE_EASE_QUINT_IN,
+    DE_EASE_QUINT_OUT,
+    DE_EASE_QUINT_IN_OUT,
+    DE_EASE_BACK_IN,
+    DE_EASE_BACK_OUT,
+    DE_EASE_BACK_IN_OUT,
+    DE_EASE_ELASTIC_IN,
+    DE_EASE_ELASTIC_OUT,
+    DE_EASE_ELASTIC_IN_OUT,
+    DE_EASE_SPRING, /**< damped spring step response: overshoots, settles at 1 */
+    DE_EASE_CURVE_COUNT
+} de_ease_curve;
+/** The curve value at progress `t`. `t` is clamped to [0, 1]; NaN gives 0. An unknown `curve` is
+ * LINEAR. Pure and thread-safe. */
+DE_API f32 de_ease(de_ease_curve curve, f32 t);
+
 DE_EXTERN_C_END
 #endif

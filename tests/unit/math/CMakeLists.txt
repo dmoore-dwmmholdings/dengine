@@ -8,6 +8,7 @@ de_add_test(NAME math
         test_mat.c
         test_geom.c
         test_transform.c
+        test_ease.c
     LIBS de_core
 )
 
