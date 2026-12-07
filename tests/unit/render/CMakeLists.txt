@@ -972,6 +972,20 @@ if(APPLE AND NOT IOS AND TARGET de_gpu_metal)
     endif()
 endif()
 
+# DENG-1319: soft, stable card-on-felt shadows in the forward path, analytic runtime pixel tests
+# (no stored image): no acne, the shadow touches the card edge at 0.3 mm, the penumbra widens from
+# 0.3 to 30 mm, the edge stays put under sub-texel camera motion. Metal only.
+if(APPLE AND NOT IOS AND TARGET de_gpu_metal)
+    de_add_test(NAME render_forward_card_shadow
+        SOURCES test_forward_card_shadow.c render_d3d12_test.c
+        LIBS ${_de_vis_libs}
+        LABELS unit gpu render
+        TIMEOUT 300)
+    if(TARGET test_render_forward_card_shadow)
+        target_include_directories(test_render_forward_card_shadow PRIVATE "${DE_ROOT_DIR}/src")
+    endif()
+endif()
+
 # DENG-306: screen-space separable subsurface scattering with the Burley profile
 # (src/render/passes/sss/, shaders/sss/), executable test_render_sss; CTest names
 # render_sss.sss.<test>. The CPU tests check the kernel tables against the numerically integrated
