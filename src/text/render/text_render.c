@@ -236,7 +236,10 @@ de_result de_text_draw(de_text_system *t, de_view view, const de_glyph_quad *qua
     de_mutex_unlock(&r->mutex);
     return DE_OK;
 }
-de_gpu_texture de_text_page_texture(de_text_system *t, de_font font, u32 page) {
+de_gpu_texture de__text_page_texture_state(de_text_system *t, de_font font, u32 page,
+                                           bool *initialized) {
+    if (initialized)
+        *initialized = false;
     if (!t || !t->render)
         return (de_gpu_texture){0};
     struct de__text_render *r = t->render;
@@ -244,9 +247,14 @@ de_gpu_texture de_text_page_texture(de_text_system *t, de_font font, u32 page) {
     de_mutex_lock(&r->mutex);
     de__text_page *p = de__text_page_ensure(r, font, page);
     de_gpu_texture texture = p ? p->texture : (de_gpu_texture){0};
+    if (initialized)
+        *initialized = p && p->initialized;
     de_mutex_unlock(&r->mutex);
     de__text_unlock(t->runtime);
     return texture;
+}
+de_gpu_texture de_text_page_texture(de_text_system *t, de_font font, u32 page) {
+    return de__text_page_texture_state(t, font, page, NULL);
 }
 de_text_render_stats de_text_get_render_stats(const de_text_system *t) {
     de_text_render_stats result = {0};
@@ -521,11 +529,16 @@ de_result de_text_draw(de_text_system *t, de_view v, const de_glyph_quad *q, u32
     (void)opts;
     return DE_OK;
 }
-de_gpu_texture de_text_page_texture(de_text_system *t, de_font f, u32 p) {
+de_gpu_texture de__text_page_texture_state(de_text_system *t, de_font f, u32 p, bool *init) {
     (void)t;
     (void)f;
     (void)p;
+    if (init)
+        *init = false;
     return (de_gpu_texture){0};
+}
+de_gpu_texture de_text_page_texture(de_text_system *t, de_font f, u32 p) {
+    return de__text_page_texture_state(t, f, p, NULL);
 }
 de_text_render_stats de_text_get_render_stats(const de_text_system *t) {
     (void)t;

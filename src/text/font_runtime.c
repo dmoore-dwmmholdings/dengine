@@ -8,6 +8,14 @@
 #include "cook/lib/de_cooker.h"
 #endif
 static de_atomic_u64 font_identity;
+static de_atomic_u32 font_generation;
+/* Process-wide monotonic atlas revision. Every decode and every integrated glyph batch takes a
+ * fresh value, so a freed or re-decoded font (or a reused font id) can never present a revision
+ * an older UI text cache entry was built against (DENG-1310). Never returns 0. */
+u32 de_text__next_generation(void) {
+    u32 g = de_atomic_fetch_add_u32(&font_generation, 1, DE_ATOMIC_RELAXED) + 1;
+    return g ? g : de_atomic_fetch_add_u32(&font_generation, 1, DE_ATOMIC_RELAXED) + 1;
+}
 /* Immutable font bytes are shared with HarfBuzz independently of atlas/runtime
  * storage, so shaping can outlive an asset generation without copying its source. */
 struct de__font_source {
@@ -86,7 +94,7 @@ de_result de_text__font_decode(const de_allocator *a, const void *data, u64 size
     f->alloc = a;
     f->block_bytes = total;
     f->mode = mode;
-    f->generation = 1;
+    f->generation = de_text__next_generation();
     f->count = ng;
     f->cmap_count = nc;
     f->kern_count = nk;
@@ -258,7 +266,7 @@ de_result de_text_get_page_info(de_text_system *t, de_font font, u32 page, de_te
                                .bitmap = f->mode != DE_FONT_MSDF,
                                .pixel = f->mode == DE_FONT_PIXEL};
     de__text_unlock(t->runtime);
-    out->texture = de_text_page_texture(t, font, page);
+    out->texture = de__text_page_texture_state(t, font, page, &out->initialized);
     return DE_OK;
 }
 de_result de_text_copy_font_atlas(de_text_system *t, de_font font, u32 page, u32 max_edge,

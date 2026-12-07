@@ -123,6 +123,8 @@ typedef struct de_text_page_info {
     u32 width, height, generation;
     f32 distance_range;
     bool bitmap, pixel;
+    /** The page's first atlas upload has been recorded; sampling it before that reads garbage. */
+    bool initialized;
 } de_text_page_info;
 DE_API de_result de_text_get_page_info(de_text_system *t, de_font font, u32 page,
                                        de_text_page_info *out);
@@ -159,6 +161,7 @@ typedef struct DeWorldText {
 } DeWorldText;
 typedef struct de_text_render_stats {
     u64 uploaded_bytes;
+    u64 upload_failures; /**< Dirty rects that could not be staged; kept dirty and retried. */
     u32 uploads, draw_calls, glyphs;
 } de_text_render_stats;
 DE_API de_text_render_stats de_text_get_render_stats(const de_text_system *t);
