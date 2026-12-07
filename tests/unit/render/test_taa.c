@@ -10,6 +10,8 @@
 #define MFX_FLIP_LIMIT .06
 #include <dengine/de_platform.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #if DE_TAA_SCENE_TEST
 #include <dengine/de_asset.h>
@@ -322,7 +324,8 @@ static void step(taa_fx *f, bool reset) {
     de_gpu_cmd_copy_texture_to_buffer(cmd, f->readback, 0, COLOR_PITCH, f->output, 0, 0);
     b.texture = f->history.color[write];
     de_gpu_cmd_barriers(cmd, &b, 1);
-    de_gpu_cmd_copy_texture_to_buffer(cmd, f->readback, COLOR_BYTES, COLOR_PITCH,
+    /* DENG-1300: the history colour is RGBA16F (half the pitch of the f32 output). */
+    de_gpu_cmd_copy_texture_to_buffer(cmd, f->readback, COLOR_BYTES, COLOR_PITCH / 2,
                                       f->history.color[write], 0, 0);
     b.before = DE_ACCESS_COPY_SRC;
     b.after = DE_ACCESS_SHADER_READ;
@@ -339,7 +342,9 @@ static void step(taa_fx *f, bool reset) {
     ASSERT_EQ(de_gpu_fence_wait(f->device, f->fence, serial, WAIT_NS), DE_OK);
     const u8 *readback = de_gpu_buffer_map(f->device, f->readback);
     memcpy(f->pixels, readback, COLOR_BYTES);
-    memcpy(f->ages, readback + COLOR_BYTES, COLOR_BYTES);
+    const _Float16 *half = (const _Float16 *)(readback + COLOR_BYTES);
+    for (u32 i = 0; i < W * H * 4; ++i)
+        f->ages[i] = (f32)half[i];
 }
 TEST_F(taa, native_history_reprojection_rejection_and_resize, taa_fx) {
     open_taa(f);
@@ -362,7 +367,7 @@ TEST_F(taa, native_history_reprojection_rejection_and_resize, taa_fx) {
     step(f, true);
     fill(f, true, -1, 2, (de_vec2){2.f / W, 0});
     step(f, false);
-    EXPECT_FLOAT_EQ(f->pixels[(16 * W + 16) * 4], 15.f / (W - 1), 1e-5);
+    EXPECT_FLOAT_EQ(f->pixels[(16 * W + 16) * 4], 15.f / (W - 1), 3e-4); /* half history */
     /* Newly revealed background must replace the old surface, including its accumulated age. */
     fill(f, false, .8f, 8, (de_vec2){0});
     step(f, false);
@@ -398,7 +403,7 @@ TEST_F(taa, native_pre_exposure_reactive_and_sharpen_contract, taa_fx) {
     f->pre_exposure = 2;
     f->previous_pre_exposure = 1;
     step(f, false);
-    EXPECT_FLOAT_EQ(f->pixels[(16 * W + 16) * 4], 32.f / (W - 1), 1e-5);
+    EXPECT_FLOAT_EQ(f->pixels[(16 * W + 16) * 4], 32.f / (W - 1), 1e-4); /* half history */
     f->pre_exposure = f->previous_pre_exposure = 1;
     fill(f, false, .2f, 2, (de_vec2){0});
     step(f, true);
@@ -420,7 +425,7 @@ TEST_F(taa, native_pre_exposure_reactive_and_sharpen_contract, taa_fx) {
     f->sharpen = 1;
     step(f, true);
     EXPECT_TRUE(f->pixels[(16 * W + 16) * 4] > reset + .1f);
-    EXPECT_FLOAT_EQ(f->ages[(16 * W + 16) * 4], reset, 1e-6); /* Sharpen stays out of history. */
+    EXPECT_FLOAT_EQ(f->ages[(16 * W + 16) * 4], reset, 2e-3); /* Sharpen stays out of history. */
 }
 
 #if DE_TAA_SCENE_TEST
@@ -1599,6 +1604,171 @@ TEST_F(taa, rendered_metalfx_jitter_sign_on_moving_scene, taa_scene) {
         EXPECT_TRUE(error[0] <= error[i] * 1.02);
 }
 #endif
+
+/* DENG-1300: GPU time of the TAA and MetalFX dispatch at 2560x1600 from a 0.5 render scale, with
+ * timestamp queries around the dispatch only. Off unless DE_TAA_BENCH is set; DE_TAA_BENCH=metalfx
+ * times the MetalFX scaler instead. Prints the median, quartile and minimum over 240 timed runs. */
+#define BENCH_IW 1280u
+#define BENCH_IH 800u
+#define BENCH_OW 2560u
+#define BENCH_OH 1600u
+static int bench_cmp(const void *a, const void *b) {
+    const f64 x = *(const f64 *)a, y = *(const f64 *)b;
+    return (x > y) - (x < y);
+}
+TEST(taa, bench_gpu_pass_2560x1600) {
+    const char *mode = getenv("DE_TAA_BENCH");
+    if (!mode || !*mode)
+        SKIP("set DE_TAA_BENCH=1 (or metalfx) to time the dispatch");
+    const bool mfx = !strcmp(mode, "metalfx");
+    de_tracking_allocator tracking;
+    de_allocator allocator = de_tracking_allocator_init(&tracking, NULL, DE_MEM_RENDER);
+    de_gpu_device *dev = NULL;
+    de_result r = de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_METAL}, &dev);
+    de_test_require_base_device(r, dev);
+    de_renderer *renderer = NULL;
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = dev, .allocator = &allocator},
+                                 &renderer),
+              DE_OK);
+    const de__upscaler_backend *be = mfx ? de__metalfx_backend() : de__taa_backend();
+    void *state = NULL;
+    if (be->init(renderer, &state) != DE_OK)
+        SKIP("backend unavailable");
+    const de__upscale_size size = {BENCH_IW, BENCH_IH, BENCH_OW, BENCH_OH};
+    de__upscale_history hist = {0};
+    ASSERT_EQ(be->resize(state, size, &hist), DE_OK);
+    /* Inputs: noisy RGBA16F colour, linear R32F depth with a few surfaces, small RG16F motion. */
+    const u32 cp = BENCH_IW * 8u, dp = BENCH_IW * 4u, mp = BENCH_IW * 4u;
+    const u32 co = 0, dof = cp * BENCH_IH, mo = dof + dp * BENCH_IH, total = mo + mp * BENCH_IH;
+    de_gpu_buffer up = de_gpu_buffer_create(dev, &(de_gpu_buffer_desc){.size = total,
+                                                                       .usage = DE_USAGE_COPY_SRC,
+                                                                       .memory = DE_MEM_UPLOAD});
+    de_gpu_buffer rb = de_gpu_buffer_create(dev, &(de_gpu_buffer_desc){.size = 4096,
+                                                                       .usage = DE_USAGE_COPY_DST,
+                                                                       .memory = DE_MEM_READBACK});
+    ASSERT_TRUE(up.id && rb.id);
+    u8 *bytes = de_gpu_buffer_map(dev, up);
+    u32 seed = 12345;
+    for (u32 y = 0; y < BENCH_IH; ++y)
+        for (u32 x = 0; x < BENCH_IW; ++x) {
+            seed = seed * 1664525u + 1013904223u;
+            const f32 n = (f32)(seed >> 8) / 16777216.f;
+            _Float16 *c = (_Float16 *)(bytes + co + y * cp) + x * 4;
+            const f32 base = .2f + .6f * (f32)((x / 64 + y / 64) & 1) + .15f * n;
+            c[0] = (_Float16)base;
+            c[1] = (_Float16)(base * .8f);
+            c[2] = (_Float16)(base * .6f);
+            c[3] = (_Float16)1;
+            ((f32 *)(bytes + dof + y * dp))[x] = 5.f + (f32)((x / 128) & 3);
+            _Float16 *m = (_Float16 *)(bytes + mo + y * mp) + x * 2;
+            m[0] = (_Float16)(.0004f * (n - .5f));
+            m[1] = (_Float16)(.0002f * (.5f - n));
+        }
+    de_gpu_texture in[3], out;
+    const de_gpu_format fmts[3] = {DE_FMT_RGBA16_FLOAT, DE_FMT_R32_FLOAT, DE_FMT_RG16_FLOAT};
+    const u32 offs[3] = {co, dof, mo}, pitches[3] = {cp, dp, mp};
+    for (u32 i = 0; i < 3; ++i) {
+        in[i] = de_gpu_texture_create(dev, &(de_gpu_texture_desc){.width = BENCH_IW,
+                                                                  .height = BENCH_IH,
+                                                                  .format = fmts[i],
+                                                                  .usage = DE_USAGE_COPY_DST |
+                                                                           DE_USAGE_SAMPLED});
+        ASSERT_TRUE(in[i].id);
+    }
+    out = de_gpu_texture_create(dev, &(de_gpu_texture_desc){.width = BENCH_OW,
+                                                            .height = BENCH_OH,
+                                                            .format = DE_FMT_RGBA16_FLOAT,
+                                                            .usage = DE_USAGE_STORAGE |
+                                                                     DE_USAGE_SAMPLED |
+                                                                     DE_USAGE_COPY_SRC |
+                                                                     DE_USAGE_RENDER_TARGET});
+    de_gpu_query_heap heap =
+        de_gpu_query_heap_create(dev, &(de_gpu_query_heap_desc){.type = DE_QUERY_TIMESTAMP,
+                                                                .count = 2,
+                                                                .name = "bench"});
+    de_gpu_fence fence = de_gpu_fence_create(dev, 0);
+    ASSERT_TRUE(out.id && heap.id && fence.id);
+    const f64 tick_ms = 1000. / (f64)de_gpu_timestamp_frequency(dev, DE_QUEUE_GRAPHICS);
+    f64 ms[240];
+    u32 timed = 0;
+    for (u32 frame = 0; frame < 252; ++frame) {
+        de_gpu_cmd *cmd = de_gpu_cmd_begin(dev, DE_QUEUE_GRAPHICS, "taa bench");
+        ASSERT_TRUE(cmd);
+        for (u32 i = 0; i < 3; ++i) {
+            de_gpu_barrier b = {.texture = in[i],
+                                .before = frame ? DE_ACCESS_SHADER_READ : DE_ACCESS_NONE,
+                                .after = DE_ACCESS_COPY_DST};
+            de_gpu_cmd_barriers(cmd, &b, 1);
+            de_gpu_cmd_copy_buffer_to_texture(cmd, in[i], 0, 0, up, offs[i], pitches[i]);
+            b.before = DE_ACCESS_COPY_DST;
+            b.after = DE_ACCESS_SHADER_READ;
+            de_gpu_cmd_barriers(cmd, &b, 1);
+        }
+        const u32 write = frame & 1, read = 1 - write;
+        de_gpu_barrier bs[5];
+        u32 n = 0;
+        bs[n++] = (de_gpu_barrier){.texture = out,
+                                   .before = frame ? DE_ACCESS_SHADER_WRITE : DE_ACCESS_NONE,
+                                   .after = DE_ACCESS_SHADER_WRITE};
+        if (hist.color[0].id) {
+            bs[n++] = (de_gpu_barrier){.texture = hist.color[write],
+                                       .before = frame > 1 ? DE_ACCESS_SHADER_READ : DE_ACCESS_NONE,
+                                       .after = DE_ACCESS_SHADER_WRITE};
+            bs[n++] = (de_gpu_barrier){.texture = hist.depth[write],
+                                       .before = frame > 1 ? DE_ACCESS_SHADER_READ : DE_ACCESS_NONE,
+                                       .after = DE_ACCESS_SHADER_WRITE};
+            bs[n++] = (de_gpu_barrier){.texture = hist.color[read],
+                                       .before = frame ? DE_ACCESS_SHADER_READ : DE_ACCESS_NONE,
+                                       .after = DE_ACCESS_SHADER_READ};
+            bs[n++] = (de_gpu_barrier){.texture = hist.depth[read],
+                                       .before = frame ? DE_ACCESS_SHADER_READ : DE_ACCESS_NONE,
+                                       .after = DE_ACCESS_SHADER_READ};
+        }
+        de_gpu_cmd_barriers(cmd, bs, n);
+        de__upscale_inputs uin = {.color = in[0],
+                                  .depth = in[1],
+                                  .motion = in[2],
+                                  .history_color = hist.color[read],
+                                  .history_depth = hist.depth[read],
+                                  .size = size,
+                                  .pre_exposure = 1,
+                                  .previous_pre_exposure = 1,
+                                  .reset = frame == 0,
+                                  .depth_format = DE_FMT_R32_FLOAT,
+                                  .linear_depth = true};
+        uin.projection = de_m4_identity();
+        de__upscale_outputs uout = {out, hist.color[write], hist.depth[write]};
+        de_gpu_cmd_timestamp(cmd, heap, 0);
+        be->dispatch(state, cmd, &uin, &uout);
+        de_gpu_cmd_timestamp(cmd, heap, 1);
+        de_gpu_cmd_resolve_queries(cmd, heap, 0, 2, rb, 0);
+        const u64 serial = frame + 1;
+        ASSERT_EQ(de_gpu_queue_submit(dev, DE_QUEUE_GRAPHICS,
+                                      &(de_gpu_submit){.cmds = &cmd,
+                                                       .cmd_count = 1,
+                                                       .signal = fence,
+                                                       .signal_value = serial}),
+                  DE_OK);
+        ASSERT_EQ(de_gpu_fence_wait(dev, fence, serial, 120ull * 1000000000ull), DE_OK);
+        const u64 *t = de_gpu_buffer_map(dev, rb);
+        if (frame >= 12)
+            ms[timed++] = (f64)(t[1] - t[0]) * tick_ms;
+    }
+    qsort(ms, timed, sizeof ms[0], bench_cmp);
+    printf("BENCH %s %ux%u -> %ux%u GPU ms: median %.4f p25 %.4f min %.4f (n=%u)\n", be->name,
+           BENCH_IW, BENCH_IH, BENCH_OW, BENCH_OH, ms[timed / 2], ms[timed / 4], ms[0], timed);
+    de_gpu_wait_idle(dev);
+    de_gpu_fence_destroy(dev, fence);
+    de_gpu_query_heap_destroy(dev, heap);
+    de_gpu_texture_destroy(dev, out);
+    for (u32 i = 0; i < 3; ++i)
+        de_gpu_texture_destroy(dev, in[i]);
+    de_gpu_buffer_destroy(dev, up);
+    de_gpu_buffer_destroy(dev, rb);
+    be->destroy(state);
+    de_renderer_destroy(renderer);
+    de_gpu_device_destroy(dev);
+}
 
 #else
 #define TAA_METAL_TEST_REQUIRES_MACOS(name)                                                        \
