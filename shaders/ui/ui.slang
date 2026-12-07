@@ -12,5 +12,5 @@ UiVertex vs_main(uint vertex:SV_VertexID,uint instance:SV_InstanceID,uniform UiP
 [shader("fragment")]
 float4 ps_main(UiVertex v,uniform UiPush p):SV_Target{
  UiQuad q=de_robuffer<UiQuad>(p.data)[v.index];
- float4 color=de_ui_sample(q,v.uv,v.local);color.rgb*=p.white;return color;
+ float4 color;if(de_ui_has_mask(q)){UiQuad chain=de_robuffer<UiQuad>(p.data)[de_ui_mask_slot(q)];color=de_ui_sample_masked(q,chain,v.uv,v.local);}else color=de_ui_sample(q,v.uv,v.local);color.rgb*=p.white;return color;
 }

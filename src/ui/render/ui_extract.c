@@ -64,6 +64,8 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
     de_ui__packet_unpin(r, packet);
     memcpy(packet->commands, r->build.commands, (size_t)r->build.count * sizeof *packet->commands);
     memcpy(packet->roots, r->build.roots, (size_t)r->build.root_count * sizeof *packet->roots);
+    memcpy(packet->masks, r->build.masks, (size_t)r->build.mask_count * sizeof *packet->masks);
+    packet->mask_count = r->build.mask_count;
     packet->count = r->build.count;
     packet->root_count = r->build.root_count;
     packet->generation = token;
@@ -99,7 +101,7 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
             de_text_page_info info = {0};
             if (de_text_get_page_info(ui->desc.text, c->font, c->page, &info) == DE_OK) {
                 c->gpu.params.z = info.distance_range;
-                c->gpu.flags = info.bitmap ? 1u : 0;
+                c->gpu.flags = (c->gpu.flags & ~1u) | (info.bitmap ? 1u : 0); /* keeps the mask slot */
 #if DE_HAS_RENDER
                 if (r->device) {
                     /* A page not yet uploaded draws nothing this frame; the text pass uploads
@@ -133,11 +135,15 @@ static bool list_alloc(struct de_ui_render *r, de_ui_draw_list *list) {
                               _Alignof(de_ui_draw_cmd), DE_MEM_UI);
     list->roots = DE_ALLOC(ui->alloc, (u64)ui->capacity * sizeof *list->roots,
                            _Alignof(de_ui_root_list), DE_MEM_UI);
-    return list->commands && list->roots;
+    list->masks = DE_ALLOC(ui->alloc, (u64)DE_UI_MASK_SLOTS * sizeof *list->masks,
+                           _Alignof(de_ui_gpu_quad), DE_MEM_UI);
+    return list->commands && list->roots && list->masks;
 }
 static void list_free(struct de_ui_render *r, de_ui_draw_list *list) {
     if (list->commands)
         DE_FREE(r->ui->alloc, list->commands, (u64)r->capacity * sizeof *list->commands);
+    if (list->masks)
+        DE_FREE(r->ui->alloc, list->masks, (u64)DE_UI_MASK_SLOTS * sizeof *list->masks);
     if (list->roots)
         DE_FREE(r->ui->alloc, list->roots, (u64)r->ui->capacity * sizeof *list->roots);
 }

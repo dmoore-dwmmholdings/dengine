@@ -141,9 +141,10 @@ PostUpdate `ui.draw_list`, after layout, builds per-root commands in stable
 stylesheet/`DeUiStyle` `corner_radius` also adds a rounded mask (DENG-1323): its padding box
 (border inset) with the inner radius, applied to every descendant quad (fills, borders,
 images, 9-slice, text, widget quads) with anti-aliased edges, never to the node's own
-quads. A quad carries up to four masks (`DE_UI_MAX_MASKS`, innermost kept); a mask is
-dropped for quads that sit inside it clear of the corners, so interior content costs
-nothing extra. The quad stride is 240 bytes (256 for world panels). Commands include SDF rounded fill/border, tinted image,
+quads. A chain holds up to four masks (`DE_UI_MAX_MASKS`, innermost kept) in a per-frame
+mask slot (4096 slots, stored in the quad buffer after the quads; siblings share one). A quad
+names its slot in `flags >> 8`, so the quad stride stays 144 bytes. A quad inside the masks and
+clear of the corners takes no slot, so interior content costs nothing extra. Commands include SDF rounded fill/border, tinted image,
 CPU-expanded 9-slice image, and cached MSDF/bitmap text quads. Resolved stylesheet
 background images/nine-slice values use the same image path. `text_common.slang`
 is shared with ordinary text rendering. Per-root metadata distinguishes screen

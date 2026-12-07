@@ -61,7 +61,7 @@ typedef struct world_push {
     de_forward_shader_bindings bindings;
     u32 data, first, roots, root;
 } world_push;
-_Static_assert(sizeof(world_gpu_quad) == 256, "world quad shader stride");
+_Static_assert(sizeof(world_gpu_quad) == 160, "world quad shader stride");
 _Static_assert(sizeof(world_gpu_root) == 64, "world root shader stride");
 _Static_assert(sizeof(world_push) == 64, "world shader push ABI");
 struct de_ui_world_state {
@@ -158,6 +158,8 @@ static bool world_upload(struct de_ui_world_state *s, const de_ui_draw_list *pac
         return false;
     for (u32 i = 0; i < packet->count; ++i)
         quads[i] = (world_gpu_quad){packet->commands[i].gpu, packet->commands[i].clip};
+    for (u32 i = 0; i < packet->mask_count; ++i)
+        quads[r->capacity + i] = (world_gpu_quad){.quad = packet->masks[i]};
     for (u32 i = 0; i < packet->root_count; ++i) {
         const de_ui_root_list *root = &packet->roots[i];
         if (!root->world || !root->transform_valid)
@@ -337,7 +339,7 @@ de_result de_ui__world_init(struct de_ui_render *r) {
     }
     for (u32 i = 0; i < DE_UI_RENDER_GPU_SLOTS; ++i) {
         s->quads[i] = de_gpu_buffer_create(
-            r->device, &(de_gpu_buffer_desc){.size = (u64)r->capacity * sizeof(world_gpu_quad),
+            r->device, &(de_gpu_buffer_desc){.size = (u64)(r->capacity + DE_UI_MASK_SLOTS) * sizeof(world_gpu_quad),
                                              .usage = DE_USAGE_STORAGE,
                                              .memory = DE_MEM_UPLOAD,
                                              .name = "world UI quads"});

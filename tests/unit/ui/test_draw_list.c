@@ -163,6 +163,14 @@ static de_entity clip_panel(ui_fx *f, de_entity parent, f32 size, f32 radius, f3
     s->corner_radius = radius;
     return e;
 }
+static const de_ui_gpu_quad *quad_chain(const struct de_ui_render *r, u32 command) {
+    u32 slot = r->build.commands[command].gpu.flags >> DE_UI_QUAD_MASK_SHIFT;
+    return slot ? &r->build.masks[slot - r->capacity] : NULL;
+}
+static u32 quad_masks(const struct de_ui_render *r, u32 command) {
+    const de_ui_gpu_quad *chain = quad_chain(r, command);
+    return chain ? chain->texture : 0;
+}
 TEST_F(ui_draw, rounded_clip_masks_children_only_and_skips_interior_quads, ui_fx) {
     de_entity root = ui_node(f, (de_entity){0});
     de_entity panel = clip_panel(f, root, 100, 20, 0);
@@ -181,12 +189,15 @@ TEST_F(ui_draw, rounded_clip_masks_children_only_and_skips_interior_quads, ui_fx
     ui_frame(f);
     struct de_ui_render *r = render(f);
     ASSERT_EQ(r->build.count, 4u);
-    EXPECT_EQ(r->build.commands[0].gpu.mask_count, 0u); /* the panel's own fill */
-    EXPECT_EQ(r->build.commands[1].gpu.mask_count, 1u); /* touches the rounded corner */
-    expect_rect(r->build.commands[1].gpu.mask[0], 0, 0, 100, 100);
-    EXPECT_FLOAT_EQ(r->build.commands[1].gpu.mask_radius.x, 20, 0);
-    EXPECT_EQ(r->build.commands[2].gpu.mask_count, 0u); /* interior: the scissor is exact */
-    EXPECT_EQ(r->build.commands[3].gpu.mask_count, 1u); /* wider than the panel */
+    EXPECT_EQ(quad_masks(r, 0), 0u); /* the panel's own fill */
+    EXPECT_EQ(quad_masks(r, 1), 1u); /* touches the rounded corner */
+    expect_rect(quad_chain(r, 1)->rect, 0, 0, 100, 100);
+    EXPECT_FLOAT_EQ(quad_chain(r, 1)->params.x, 20, 0);
+    EXPECT_EQ(quad_masks(r, 2), 0u); /* interior: the scissor is exact */
+    EXPECT_EQ(quad_masks(r, 3), 1u); /* wider than the panel */
+    EXPECT_EQ(r->build.mask_count, 1u); /* the children of one node share a slot */
+    EXPECT_EQ(quad_chain(r, 1), quad_chain(r, 3));
+    EXPECT_EQ(sizeof(de_ui_gpu_quad), 144u);
 }
 TEST_F(ui_draw, rounded_clip_chain_keeps_innermost_four, ui_fx) {
     de_entity parent = ui_node(f, (de_entity){0});
@@ -198,11 +209,12 @@ TEST_F(ui_draw, rounded_clip_chain_keeps_innermost_four, ui_fx) {
     ui_frame(f);
     struct de_ui_render *r = render(f);
     ASSERT_EQ(r->build.count, 1u);
-    const de_ui_gpu_quad *q = &r->build.commands[0].gpu;
-    ASSERT_EQ(q->mask_count, DE_UI_MAX_MASKS);
-    EXPECT_FLOAT_EQ(q->mask_radius.x, 12, 0); /* outermost two dropped: 10 and 11 */
-    EXPECT_FLOAT_EQ(q->mask_radius.w, 15, 0);
-    EXPECT_FLOAT_EQ(q->mask[3].z, 150, 0);
+    const de_ui_gpu_quad *q = quad_chain(r, 0);
+    ASSERT_TRUE(q);
+    ASSERT_EQ(quad_masks(r, 0), DE_UI_MAX_MASKS);
+    EXPECT_FLOAT_EQ(q->params.x, 12, 0); /* outermost two dropped: 10 and 11 */
+    EXPECT_FLOAT_EQ(q->params.w, 15, 0);
+    EXPECT_FLOAT_EQ(q->border.z, 150, 0);
 }
 TEST_F(ui_draw, twenty_rounded_clip_panels_build_cost, ui_fx) {
     de_entity root = ui_node(f, (de_entity){0});
@@ -235,7 +247,7 @@ TEST_F(ui_draw, twenty_rounded_clip_panels_build_cost, ui_fx) {
     u32 masked = 0;
     const struct de_ui_render *r = render(f);
     for (u32 i = 0; i < r->build.count; ++i)
-        masked += r->build.commands[i].gpu.mask_count > 0;
+        masked += quad_masks(r, i) > 0;
     printf("20 rounded clip panels: %u quads, %u masked, build+Extract best-batch mean %.4fms\n",
            r->build.count, masked, best);
     EXPECT_GT(masked, 20u);
@@ -553,6 +565,7 @@ TEST_F(ui_draw, metal_unsent_image_packet_keeps_same_slot_reload_generation_aliv
     SKIP("hot reload is a Debug/Dev feature");
 #endif
 }
+static f32 clip_coverage(f32 px, f32 py, const de_vec4 *m, const f32 *radius, u32 count);
 TEST_F(ui_draw, metal_bound_text_tint_changes_actual_glyph_pixels_with_default_sheet, ui_fx) {
     de_asset_system_desc assets = {.types = f->types};
 #if !DE_HAS_COOKER
@@ -632,6 +645,86 @@ TEST_F(ui_draw, metal_bound_text_tint_changes_actual_glyph_pixels_with_default_s
         EXPECT_GT(phase ? green : red, 100u);
         EXPECT_EQ(phase ? red : green, 0u);
         EXPECT_GT(de_ui_get_render_stats(f->ui).draw_calls, 0u);
+    }
+    de_gpu_buffer_destroy(f->device, readback);
+    de_gpu_texture_destroy(f->device, target);
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    de_text_destroy(text);
+    ASSERT_EQ(de_fs_unmount("uitint", DE_UI_DRAW_ASSET_ROOT), DE_OK);
+}
+TEST_F(ui_draw, metal_rounded_clip_masks_text_glyphs, ui_fx) {
+    de_asset_system_desc assets = {.types = f->types};
+#if !DE_HAS_COOKER
+    assets.mode = DE_ASSET_MODE_PACKED;
+#endif
+    ASSERT_EQ(de_asset_system_create(&assets, &f->assets), DE_OK);
+    de_text_system *text = NULL;
+    ASSERT_EQ(de_text_create(NULL, f->assets, &text), DE_OK);
+    draw_renderer(f, DE_GPU_METAL);
+    ASSERT_EQ(de_text_attach(text, f->renderer, f->world), DE_OK);
+    f->ui->desc.text = text;
+    ASSERT_EQ(de_fs_mount("uitint", DE_UI_DRAW_ASSET_ROOT, DE_MOUNT_READ_ONLY, 0), DE_OK);
+    ASSERT_EQ(de_asset_manifest_load(f->assets, "uitint:/tests/golden/ui/assets.toml"), DE_OK);
+#if !DE_HAS_COOKER
+    text_fixture_pack(f->assets, "uitint:/", f->asset_pack);
+#endif
+    de_asset_id id = de_asset_id_from("ui/font");
+    de_font font = de_asset_font(f->assets, id);
+    f->load = de_asset_load(f->assets, id, 0);
+    u64 deadline = de_time_now_ns() + 30000000000ULL;
+    while (de_asset_status(f->assets, f->load, NULL) != DE_LOAD_READY &&
+           de_time_now_ns() < deadline) {
+        de_asset_system_update(f->assets, NULL);
+        de_text_update(text);
+        de__renderer_kick_prepare(f->renderer);
+        de_sleep_ns(1000000);
+    }
+    ASSERT_EQ(de_asset_status(f->assets, f->load, NULL), DE_LOAD_READY);
+    de_gpu_buffer readback;
+    de_view view;
+    de_gpu_texture target = floating_view(f, &readback, &view);
+    /* A 200x70 pill whose rounded ends cut into the first and last glyph. */
+    de_entity panel = clip_panel(f, ui_node(f, (de_entity){0}), 200, 35, 0), label = ui_node(f, panel);
+    dimensions(f, panel, 200, 70);
+    DeUiText *t = de_entity_add(f->world, label, f->ui->ids.text);
+    t->style = (de_text_style){.font = font, .size_px = 64, .color = {1, 1, 1, 1}};
+    strcpy(t->text, "MMMM");
+    static f32 reference[70][200];
+    const de_vec4 mask = {0, 0, 200, 70};
+    const f32 radius = 35;
+    for (u32 phase = 0; phase < 2; ++phase) {
+        ui_node_edit(f, panel)->clip = phase == 1; /* phase 0: the same glyphs, unclipped */
+        for (u32 frame = 0; frame < 3; ++frame) {
+            de_asset_system_update(f->assets, NULL);
+            de_text_update(text);
+            draw_kick(f);
+        }
+        (void)read_float_pixel(f, target, readback, 0, 0);
+        const de_vec4 *pixels = de_gpu_buffer_map(f->device, readback);
+        ASSERT_TRUE(pixels);
+        u32 cut = 0, kept = 0, bad = 0, partial = 0;
+        for (u32 y = 0; y < 70; ++y)
+            for (u32 x = 0; x < 200; ++x) {
+                f32 got = pixels[y * 512 + x].x;
+                if (!phase) {
+                    reference[y][x] = got;
+                    continue;
+                }
+                f32 want = reference[y][x] *
+                           clip_coverage((f32)x + .5f, (f32)y + .5f, &mask, &radius, 1);
+                bad += fabsf(want - got) > .1f;
+                cut += reference[y][x] > .3f && want < .02f;
+                kept += want > .3f && fabsf(want - reference[y][x]) < .02f;
+                partial += reference[y][x] > .3f && want > .05f && want < .95f * reference[y][x];
+            }
+        if (phase) {
+            printf("Metal rounded clip text: %u glyph pixels cut, %u kept, %u AA, %u bad\n", cut,
+                   kept, partial, bad);
+            EXPECT_GT(cut, 20u); /* the corners remove real glyph pixels */
+            EXPECT_GT(kept, 500u);
+            EXPECT_EQ(bad, 0u);
+        }
     }
     de_gpu_buffer_destroy(f->device, readback);
     de_gpu_texture_destroy(f->device, target);

@@ -3,17 +3,18 @@
 #include "ui/ui_internal.h"
 /* CPU node/style reads are confined to PostUpdate; Extract copies only this owned packet. */
 typedef enum de_ui_quad_kind { DE_UI_QUAD_RECT, DE_UI_QUAD_IMAGE, DE_UI_QUAD_TEXT } de_ui_quad_kind;
-/** Rounded clip masks a quad can carry; deeper chains keep the innermost ones (DENG-1323). */
+/** Rounded clip masks (DENG-1323). A chain of up to DE_UI_MAX_MASKS rounded rects is stored in
+ * a mask slot, laid out like a quad: rect, uv, color, border are the masks' x, y, w, h, params
+ * their radii, texture their count. Slots sit in the quad buffer after the DE_UI capacity
+ * quads, and a quad names its slot (an absolute buffer index) in flags >> DE_UI_QUAD_MASK_SHIFT. */
 #define DE_UI_MAX_MASKS 4u
+#define DE_UI_MASK_SLOTS 4096u
+#define DE_UI_QUAD_MASK_SHIFT 8u
 typedef struct de_ui_gpu_quad {
     de_vec4 rect, uv, color, border, params, outline, shadow, shadow_offset;
     u32 texture, sampler, kind, flags;
-    /* Rounded clip masks in the quad's pixel space: rect x, y, w, h and the corner radius of
-     * each, anded together with anti-aliased edges. mask_count of them are active. */
-    de_vec4 mask[DE_UI_MAX_MASKS], mask_radius;
-    u32 mask_count, mask_pad[3];
 } de_ui_gpu_quad;
-_Static_assert(sizeof(de_ui_gpu_quad) == 240, "UI shader stride");
+_Static_assert(sizeof(de_ui_gpu_quad) == 144, "UI shader stride");
 typedef struct de_ui_draw_cmd {
     de_ui_gpu_quad gpu;
     de_vec4 clip;
@@ -21,7 +22,6 @@ typedef struct de_ui_draw_cmd {
     de_font font;
     de_gpu_texture texture_lease;
     u32 page, root, pins;
-    u32 mask_node; /* record index + 1 whose rounded clip chain applies; 0 for none */
 } de_ui_draw_cmd;
 typedef struct de_ui_root_list {
     de_entity entity;
@@ -33,7 +33,8 @@ typedef struct de_ui_root_list {
 typedef struct de_ui_draw_list {
     de_ui_draw_cmd *commands;
     de_ui_root_list *roots;
-    u32 count, root_count;
+    u32 count, root_count, mask_count;
+    de_ui_gpu_quad *masks; /* mask slots, DE_UI_MASK_SLOTS */
     u64 generation, last_gpu_fence;
     bool valid, camera_valid;
     de_view_frame_info camera;
