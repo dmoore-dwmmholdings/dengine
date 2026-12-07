@@ -46,6 +46,18 @@ typedef enum de_antialias {
     DE_AA_FXAA, /**< FXAA (luma edge search, one pass) */
     DE_AA_SMAA  /**< SMAA 1x (luma edges, area-texture weights, neighbourhood blend; DENG-1118) */
 } de_antialias;
+/**
+ * SMAA quality (DENG-1303): the presets of the SMAA reference. Zero is HIGH, the quality SMAA ran
+ * at before the setting existed, so zero-initialised settings and every preset keep their output.
+ * LOW: threshold 0.15, 4 search steps, no diagonal or corner detection. MEDIUM: 0.1, 8 steps, none.
+ * HIGH: 0.1, 16 steps, 8 diagonal steps, corner rounding 25. ULTRA: 0.05, 32, 16, 25.
+ */
+typedef enum de_smaa_quality {
+    DE_SMAA_HIGH, /**< the default */
+    DE_SMAA_LOW,
+    DE_SMAA_MEDIUM,
+    DE_SMAA_ULTRA
+} de_smaa_quality;
 /** The largest `render_scale`: 2.0 (2 x 2 supersampling), with `upscaler` None only. */
 #define DE_RENDER_SCALE_MAX 2.0f
 typedef enum de_gi_mode { DE_GI_STATIC_PROBES, DE_GI_SCREEN_SPACE, DE_GI_RT } de_gi_mode;
@@ -114,6 +126,7 @@ typedef struct de_render_settings {
     de_gi_mode gi_mode;        /**< Static volumes, screen-space plus volumes, or reserved RT. */
     de_ui_output_calibration ui_output; /**< Copied with the frame settings. */
     de_antialias aa; /**< spatial AA (DENG-1113); DE_AA_NONE in every preset */
+    de_smaa_quality smaa_quality; /**< SMAA preset (DENG-1303); DE_SMAA_HIGH in every preset; used when `aa` is SMAA */
     /** Maximum anisotropy of the material samplers (DENG-1114): 1..16, 1 (off) in every preset.
      * Sharpens tilted textured surfaces; the samplers are rebuilt when it changes. The GPU
      * backend clamps it to the device limit. It is renderer-wide (a view's own settings do not
@@ -189,7 +202,7 @@ DE_API de_render_settings de_render_settings_auto(de_renderer *r);
  * `r.ao_quality`, `r.reflection_quality`, `r.gi_quality`, `r.volumetric_quality`,
  * `r.sss_quality` (off .. ultra), `r.rt_shadows`, `r.rt_ao`, `r.rt_reflections`, `r.rt_gi`,
  * `r.rt_refraction`, `r.upscaler`, `r.render_scale`, `r.dynamic_res_target_ms`, `r.path_tracer`, `r.disabled_passes`,
- * `r.path_max_bounces`, `r.aa` (none, fxaa, smaa), `r.anisotropy` (1 to 16). Choosing a preset in `r.quality` sets every
+ * `r.path_max_bounces`, `r.aa` (none, fxaa, smaa), `r.smaa_quality` (high, low, medium, ultra), `r.anisotropy` (1 to 16). Choosing a preset in `r.quality` sets every
  * per-effect value; changing a per-effect cvar makes `r.quality` name the preset the settings now
  * equal, or "custom". The renderer writes the settings it applies (clamped) back to the
  * per-effect cvars. With several renderers in one process, only the first one created reads and
@@ -363,7 +376,7 @@ DE_API void de_renderer_attach(de_renderer *r, de_world *w);
  * RT tier only with ray tracing (hardware or API only) and inline ray queries; at the Base tier
  * every `rt_*` and `path_tracer` are false; qualities and the upscaler outside their enums
  * become Off and Auto; `render_scale` 0.33..1.0, or 0.33..DE_RENDER_SCALE_MAX with `upscaler`
- * None (NaN: 1.0); `aa` outside its enum becomes None; `max_anisotropy` 1..16 (NaN or below 1: 1); `dynamic_res_target_ms` >= 0;
+ * None (NaN: 1.0); `aa` outside its enum becomes None; `smaa_quality` outside its enum becomes High; `max_anisotropy` 1..16 (NaN or below 1: 1); `dynamic_res_target_ms` >= 0;
  * `path_max_bounces` 1..64. Writes the cvars (`r.tier`, `r.quality` = the matching preset or
  * "custom", and the per-effect ones). Main thread.
  */

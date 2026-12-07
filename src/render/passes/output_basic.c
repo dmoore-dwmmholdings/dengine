@@ -219,7 +219,9 @@ de_rg_resource de__output_debug_add(de__output_basic *ob, de_rg *g, de_arena *ar
     return dst;
 }
 
-/* The view stage. */
+/* The view stage. DENG-1301: with a temporal upscaler this runs on the upscaled scene-linear colour,
+ * at output size (the upscaler stage is order 10, this is DE__VIEW_ORDER_TONEMAP). That is
+ * deliberate; see the comment on the upscaler stage and docs/modules/render.md. */
 static void output_stage(de__view_frame *vf, void *user) {
     de__output_basic *ob = (de__output_basic *)user;
     if (!de__output_basic_enabled(ob))

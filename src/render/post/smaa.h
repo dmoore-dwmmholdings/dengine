@@ -8,6 +8,7 @@
  * (tests/unit/render/test_smaa.c).
  */
 #include <dengine/de_gpu.h>
+#include <dengine/de_render.h>
 
 #include <stddef.h>
 
@@ -42,12 +43,13 @@ void de__smaa_gpu_destroy(de_gpu_device *dev, de__smaa_gpu *gpu);
 
 /**
  * Records one pass: binds its pipeline, pushes the bindless indices and dispatches over
- * `width` x `height`. `src` is the colour (EDGES, BLEND) or the edges (WEIGHTS); `aux` the
+ * `width` x `height`. `quality` picks the preset (DENG-1303; edges and weights only, the blend
+ * ignores it). `src` is the colour (EDGES, BLEND) or the edges (WEIGHTS); `aux` the
  * weights (BLEND only, otherwise ignored); `dst` the storage output. The caller places barriers.
  */
 void de__smaa_record(de_gpu_cmd *cmd, de_gpu_device *dev, const de__smaa_gpu *gpu,
                      de__smaa_pass pass, de_gpu_texture src, de_gpu_texture aux,
-                     de_gpu_texture dst, u32 width, u32 height);
+                     de_gpu_texture dst, u32 width, u32 height, de_smaa_quality quality);
 
 DE_EXTERN_C_END
 

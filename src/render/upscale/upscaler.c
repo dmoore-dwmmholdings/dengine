@@ -219,6 +219,14 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     out.history_depth = graph_texture(pass, p->next_depth);
     p->view->implementation->dispatch(p->view->backend, cmd, &in, &out);
 }
+/* DENG-1301: this stage (POST order 10) runs before "post.tonemap" (order 70) on purpose. The
+ * upscalers take scene-linear HDR and pre-exposure, TAA weights highlights by 1/(1+luma) in its
+ * resolve and keeps its history in scene-linear space (DENG-1302), and MetalFX gets the HDR colour
+ * and exposure. The result is scene-linear at output size, which text.world_overlay (DENG-1299)
+ * and the DE_HOOK_BEFORE_TONEMAP hooks draw onto before the tonemap. Moving the tonemap before
+ * this stage would resolve clipped colour, and a tonemap-upscale-inverse round trip would still
+ * run the final tonemap at output size. See docs/modules/render.md, "Tonemap and temporal
+ * upscalers". */
 static void stage(de__view_frame *f, void *user) {
     de__upscalers *s = user;
     temporal_view *v = view_of(f->renderer, f->view);
