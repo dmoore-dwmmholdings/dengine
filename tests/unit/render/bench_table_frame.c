@@ -2312,3 +2312,196 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
            startup_ms, load);
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
+
+/* ---- DENG-1320: a stack of near-coplanar cards keeps a stable draw order ------------------------
+ * 20 unlit opaque cards (0.3 m, each its own colour) lie in a stack 0.05 mm apart (or coplanar),
+ * rotated about the vertical, under a camera 0.5 m above that moves a little every frame, in the
+ * forward path (the simple preset, scale 1, no upscaler) at MSAA 1 and 4. DeMeshRenderer.sort_key
+ * (here the instance's sort_key array) decides which card shows on top where cards overlap:
+ *   A: the keys run against the heights (the lowest card has the highest key, two keys apart:
+ *      the bias of a key step, 2^-13 of the distance, is 0.06 mm here, more than the 0.05 mm gap),
+ *   B: every card at the same height, a key per card.
+ * Over 120 frames of each, every sample point away from a card edge shows the card with the
+ * highest key among those covering it (compared to that card drawn alone), and two static frames
+ * are byte-identical. Metal only, as the rest of this file. */
+#define TFS_CARDS  20u
+#define TFS_W      320u
+#define TFS_H      240u
+#define TFS_FRAMES 120u
+#define TFS_HALF   0.15f
+#define TFS_MARGIN 0.006f
+#define TFS_HEIGHT 0.5f
+#define TFS_FOV    0.9f
+
+static void tfs_card_pose(u32 i, f32 *cx, f32 *cy, f32 *yaw) {
+    *cx = 0.012f * cosf((f32)i * 1.3f);
+    *cy = 0.012f * sinf((f32)i * 1.3f);
+    *yaw = (f32)i * 0.31f;
+}
+
+static void tfs_place(tfx *f, u32 i, f32 z, i16 key, bool present) {
+    f32 cx, cy, yaw;
+    tfs_card_pose(i, &cx, &cy, &yaw);
+    const de_affine xf = present ? trs((de_vec3){cx, cy, z}, (de_vec3){0, 0, 1}, yaw, 1.0f)
+                                 : at(100.0f + (f32)i, 100.0f, 0.0f);
+    tfr_move(f, i, xf);
+    f->scene.f.instances.sort_key[i] = key;
+}
+
+static void tfs_camera(tfx *f, f32 ex, f32 ey, f32 ez) {
+    const de_vec3 eye = {ex, ey, ez};
+    const de_mat4 view = de_m4_look_at(eye, (de_vec3){ex, ey, 0.0f}, (de_vec3){0, 1, 0});
+    const de_mat4 inv = de_m4_inverse_affine(&view);
+    f->camera.transform = de_affine_from_m4(&inv);
+    f->camera.offset = eye;
+    de_mat3 rot;
+    memcpy(rot.m, f->camera.transform.m, sizeof rot.m);
+    f->camera.rotation = de_quat_from_m3(&rot);
+}
+
+static void tfs_read(tfx *f, u8 *dst) {
+    const u32 pitch = (TFS_W * 4u + 255u) & ~255u;
+    de_gpu_buffer out = de_gpu_buffer_create(
+        f->dev, &(de_gpu_buffer_desc){.size = (u64)pitch * TFS_H,
+                                      .usage = DE_USAGE_COPY_DST,
+                                      .memory = DE_MEM_READBACK,
+                                      .name = "card stack read"});
+    ASSERT_TRUE(DE_HANDLE_VALID(out));
+    de_gpu_cmd *cmd = de_gpu_cmd_begin(f->dev, DE_QUEUE_GRAPHICS, "card stack read");
+    de_gpu_cmd_copy_texture_to_buffer(cmd, out, 0, pitch, f->r->offscreen, 0, 0);
+    ASSERT_EQ(de_gpu_queue_submit(f->dev, DE_QUEUE_GRAPHICS,
+                                  &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}),
+              DE_OK);
+    de_gpu_wait_idle(f->dev);
+    const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, out);
+    ASSERT_TRUE(m != NULL);
+    for (u32 y = 0; y < TFS_H; ++y)
+        memcpy(dst + (u64)y * TFS_W * 4u, m + (u64)y * pitch, TFS_W * 4u);
+    de_gpu_buffer_destroy(f->dev, out);
+}
+
+/* Checks one frame at camera (ex, ey): each sample point away from every card edge shows the card
+ * with the highest key among those covering it. Returns the number of points checked. */
+static u32 tfs_check(const u8 *img, const u32 ref[TFS_CARDS], const i16 key[TFS_CARDS], f32 ex,
+                     f32 ey, u32 *bad) {
+    const f32 hh = TFS_HEIGHT * tanf(TFS_FOV * 0.5f);
+    u32 checked = 0;
+    for (i32 gy = -8; gy <= 8; ++gy)
+        for (i32 gx = -8; gx <= 8; ++gx) {
+            const f32 x = 0.02f * (f32)gx, y = 0.02f * (f32)gy;
+            i32 top = -1;
+            bool ambiguous = false;
+            for (u32 i = 0; i < TFS_CARDS; ++i) {
+                f32 cx, cy, yaw;
+                tfs_card_pose(i, &cx, &cy, &yaw);
+                const f32 c = cosf(yaw), s = sinf(yaw);
+                const f32 lx = c * (x - cx) + s * (y - cy), ly = -s * (x - cx) + c * (y - cy);
+                const f32 inside = TFS_HALF - fmaxf(fabsf(lx), fabsf(ly));
+                if (fabsf(inside) < TFS_MARGIN)
+                    ambiguous = true;
+                if (inside > 0 && (top < 0 || key[i] > key[top]))
+                    top = (i32)i;
+            }
+            if (ambiguous || top < 0)
+                continue;
+            const f32 px = (f32)TFS_W * 0.5f + (x - ex) / hh * ((f32)TFS_H * 0.5f);
+            const f32 py = (f32)TFS_H * 0.5f - (y - ey) / hh * ((f32)TFS_H * 0.5f);
+            if (px < 2 || py < 2 || px > (f32)TFS_W - 3 || py > (f32)TFS_H - 3)
+                continue;
+            const u8 *p = img + ((u64)(u32)py * TFS_W + (u32)px) * 4u;
+            u32 got;
+            memcpy(&got, p, 4);
+            checked++;
+            if (got != ref[top] && (*bad)++ < 4u)
+                printf("point %.2f,%.2f: got %08x want %08x (card %d)\n", (double)x, (double)y,
+                       got, ref[top], top);
+        }
+    return checked;
+}
+
+static void tfs_run(tfx *f, u32 msaa) {
+    g_tfb.width = TFS_W;
+    g_tfb.height = TFS_H;
+    g_tfb.msaa = msaa;
+    g_tfb.fif = 2u;
+    g_tfb.scale = 1.0f;
+    g_tfb.pipelined = false;
+    char *cv_args[] = {(char *)"bench", (char *)"+r.render_path", (char *)"forward"};
+    (void)de_cvar_apply_args(3, cv_args);
+    tf_open(f, DE_GPU_METAL);
+    de_render_settings st = de_render_settings_preset_simple();
+    st.render_path = DE_RENDER_PATH_FORWARD;
+    st.render_scale = 1.0f;
+    st.upscaler = DE_UPSCALE_NONE;
+    st.dynamic_res_target_ms = 0;
+    de_renderer_set_settings(f->r, &st);
+    world_init(&f->scene, TFS_CARDS + 4u);
+    f->scene_live = true;
+    const u32 quad = tf_mesh_plane(f, 1, 1, 0.3f);
+    for (u32 i = 0; i < TFS_CARDS; ++i) {
+        const u32 m = material_add(0.5f, 0.5f, 0.0f, 0.5f);
+        g_mat[m - 1].standard.base_color = (de_vec4){0.15f + 0.04f * (f32)i, 0.9f - 0.04f * (f32)i,
+                                                     0.2f + 0.05f * (f32)((i * 7u) % 10u), 1.0f};
+        g_mat[m - 1].standard.unlit = true;
+        g_mat[m - 1].standard.double_sided = true;
+        world_set(&f->scene, i, quad, at(0, 0, 0), m);
+    }
+    f->camera = (de__rw_view){
+        .entity = 100, .camera = {.near_z = 0.05f, .fov_y = TFS_FOV, .exposure_ev100 = 0.0f}};
+    tfs_camera(f, 0, 0, TFS_HEIGHT);
+    f->scene.f.views = &f->camera;
+    f->scene.f.view_count = 1;
+    EXPECT_EQ(f->r->msaa_samples, msaa);
+
+    static u8 img[TFS_W * TFS_H * 4u], img2[TFS_W * TFS_H * 4u];
+    u32 ref[TFS_CARDS];
+    i16 key[TFS_CARDS];
+    /* Each card drawn alone gives its colour. */
+    for (u32 c = 0; c < TFS_CARDS; ++c) {
+        for (u32 i = 0; i < TFS_CARDS; ++i)
+            tfs_place(f, i, 0.0f, 0, i == c);
+        tf_frame(f);
+        tf_frame(f);
+        tfs_read(f, img);
+        memcpy(&ref[c], img + ((u64)(TFS_H / 2u) * TFS_W + TFS_W / 2u) * 4u, 4);
+        for (u32 k = 0; k < c; ++k)
+            ASSERT_TRUE(ref[k] != ref[c]); /* every card is told apart */
+    }
+    for (u32 scenario = 0; scenario < 2u; ++scenario) {
+        u32 checked = 0, bad = 0;
+        for (u32 i = 0; i < TFS_CARDS; ++i) {
+            key[i] = scenario == 0u ? (i16)(2u * (TFS_CARDS - 1u - i)) : (i16)i;
+            tfs_place(f, i, scenario == 0u ? 0.00005f * (f32)i : 0.0f, key[i], true);
+        }
+        for (u32 n = 0; n < TFS_FRAMES; ++n) {
+            const f32 t = (f32)n;
+            const f32 ex = 0.01f * sinf(t * 0.37f), ey = 0.01f * cosf(t * 0.53f);
+            tfs_camera(f, ex, ey, TFS_HEIGHT + 0.004f * sinf(t * 0.2f));
+            tf_frame(f);
+            tfs_read(f, img);
+            checked += tfs_check(img, ref, key, ex, ey, &bad);
+        }
+        printf("card stack %s, MSAA %u: %u points over %u frames, %u wrong\n",
+               scenario == 0u ? "A (keys against heights)" : "B (coplanar)", msaa, checked,
+               TFS_FRAMES, bad);
+        EXPECT_GT(checked, TFS_FRAMES * 50u);
+        EXPECT_EQ(bad, 0u);
+        /* Static: two identical frames match exactly. */
+        tfs_camera(f, 0.004f, -0.003f, TFS_HEIGHT);
+        tf_frame(f);
+        tf_frame(f);
+        tfs_read(f, img);
+        tf_frame(f);
+        tfs_read(f, img2);
+        EXPECT_EQ(memcmp(img, img2, sizeof img), 0);
+    }
+    (void)de_cvar_set(de_cvar_find("r.render_path"), "deferred");
+}
+
+TEST_F(table_frame, forward_card_stack_order_msaa1_metal, tfx) {
+    tfs_run(f, 1u);
+}
+
+TEST_F(table_frame, forward_card_stack_order_msaa4_metal, tfx) {
+    tfs_run(f, 4u);
+}

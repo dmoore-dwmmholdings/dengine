@@ -45,7 +45,7 @@ static const struct {
     size_t offset; /* in DeRenderComponents */
 } k_comps[] = {
     {"DeCamera", 9, offsetof(DeRenderComponents, camera)},
-    {"DeMeshRenderer", 5, offsetof(DeRenderComponents, mesh_renderer)},
+    {"DeMeshRenderer", 6, offsetof(DeRenderComponents, mesh_renderer)},
     {"DeLight", 16, offsetof(DeRenderComponents, light)},
     {"DeEnvironment", 3, offsetof(DeRenderComponents, environment)},
     {"DeSprite", 17, offsetof(DeRenderComponents, sprite)},

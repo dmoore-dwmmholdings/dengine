@@ -37,7 +37,8 @@ static u32 inst_arrays(de__rw_instances *x, rw_array *out) {
     out[7] = (rw_array){(void **)&x->flags, sizeof(u8), DE_ALIGNOF(u8)};
     out[8] = (rw_array){(void **)&x->sprite, sizeof(DeSprite), DE_ALIGNOF(DeSprite)};
     out[9] = (rw_array){(void **)&x->fade, sizeof(f32), DE_ALIGNOF(f32)};
-    return 10;
+    out[10] = (rw_array){(void **)&x->sort_key, sizeof(i16), DE_ALIGNOF(i16)};
+    return 11;
 }
 
 static u32 light_arrays(de__rw_lights *x, rw_array *out) {

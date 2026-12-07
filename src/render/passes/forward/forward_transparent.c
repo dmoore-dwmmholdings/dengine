@@ -281,7 +281,7 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         const de__forward_draw *d = &p->draws[i];
         pc.instance = d->instance;
         pc.meshlet_first = d->meshlet_first;
-        pc.side = d->side;
+        pc.side = de__fwd_side_key(d->side, d->depth_key);
         const de_gpu_pipeline pipeline = d->base_standard ? p->fw->base_pipeline : p->fw->pipeline;
         if (p->rt) {
             de__rt_refraction_clear(cmd, p->rt, &pc);
@@ -408,12 +408,14 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
             draws[nd++] =
                 (de__forward_draw){.instance = it->instance,
                                    .side = DE__FWD_SIDE_BACK,
+                                   .depth_key = it->depth_key,
                                    .meshlet_first = it->meshlet_first,
                                    .meshlet_count = it->meshlet_count,
                                    .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};
         draws[nd++] =
             (de__forward_draw){.instance = it->instance,
                                .side = DE__FWD_SIDE_FRONT,
+                               .depth_key = it->depth_key,
                                .meshlet_first = it->meshlet_first,
                                .meshlet_count = it->meshlet_count,
                                .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};

@@ -106,6 +106,7 @@ typedef struct de__rw_instances {
                                     loaded (no asset system, or not READY yet) */
     u32 *layer_mask;           /**< DeMeshRenderer.layer_mask */
     u8 *flags;                 /**< DE__RW_INST_* */
+    i16 *sort_key;             /**< DENG-1320: DeMeshRenderer.sort_key */
     DeSprite *sprite;          /**< S19: component snapshot for sprite instances. */
     f32 *fade;                 /**< DENG-830: signed dither fade from DeRenderFade; 0 = none,
                                     d > 0 drops a share d, d < 0 keeps the complement of -d */

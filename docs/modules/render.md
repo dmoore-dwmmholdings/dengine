@@ -52,6 +52,30 @@ publishes constants without dispatching nonexistent deferred tiles. Opaque
 screen-space RT production is skipped when no opaque G-buffer exists; forward
 surfaces retain their own direct clustered shading.
 
+## Stacked card order: DeMeshRenderer.sort_key (DENG-1320)
+
+Thin quads that lie nearly in one plane (a fanned hand, a discard pile, a card on a card, a glint
+or shadow quad over a card) need a draw order that does not depend on spawn order, camera motion
+or depth noise. `DeMeshRenderer.sort_key` (i16, default 0, clamped to +-1023) gives it. A higher
+key is in front of a lower one. In the forward render path (`r.render_path=forward`):
+
+- Translucent draws (forward materials: alpha blend, transmission) sort by key, then by view depth
+  back to front, then by entity. The key comes before the depth, so a glint with a higher key
+  always draws over the card below it. Sprites keep `DeSprite.layer` and `order`.
+- Opaque draws and translucent draws get a depth bias of key x 2^-13 of the surface's view
+  distance, towards the camera (the vertex shader scales the clip depth by 1 + key / 8192; key 0
+  changes nothing). A card with a higher key wins the depth test against a lower one that lies
+  within that margin, whatever the camera does: at 0.5 m one key step is 0.06 mm, at 2 m 0.24 mm.
+  The bias is the same in the depth prepass, the MSAA colour pass and the resolve, so a surface
+  never fights its own depth. Surfaces farther apart than the margin keep their true depth order.
+  Use steps of 1 for cards that are 0.05 mm or more apart and 2 or more when you want the key to
+  win against a card that lies slightly on the other side.
+- Equal keys fall back to the old order: depth, then entity index.
+
+The deferred path (visibility buffer) does not read `sort_key` yet. Tests: `render.forward_card_stack`
+(`bench_table_frame`, Metal): 20 stacked cards, 120 frames of camera motion at MSAA 1 and 4, the
+card on top is the one with the highest key at every sample point, and two static frames match.
+
 ## Transparent Standard material specialization
 
 The renderer prewarms a base Standard pipeline alongside the full forward pipeline.
