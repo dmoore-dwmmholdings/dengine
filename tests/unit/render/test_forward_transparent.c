@@ -1804,7 +1804,8 @@ static i64 const_of(const char *text, const char *name) {
 
 /* forward.layout_match: the shader constants and ForwardParams against forward.h. */
 TEST(forward, layout_match) {
-    char *t = read_text(DE_FWD_TEST_SHADER_DIR "/forward/forward_transparent.slang");
+    /* DENG-1317: the constants and ForwardParams moved to the shared module. */
+    char *t = read_text(DE_FWD_TEST_SHADER_DIR "/forward/forward_shade.slang");
     char *r = read_text(DE_FWD_TEST_SHADER_DIR "/forward/forward_routing.slang");
     char *c = read_text(DE_FWD_TEST_SHADER_DIR "/culling/meshlet_cull.slang");
     ASSERT_TRUE(t != NULL && r != NULL && c != NULL);

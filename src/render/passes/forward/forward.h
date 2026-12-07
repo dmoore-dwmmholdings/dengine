@@ -93,7 +93,10 @@ enum {
     DE__FWD_ITEM_DOUBLE_SIDED = 1u, /**< a forward material of it draws both faces: two draws */
     DE__FWD_ITEM_TRANSMISSIVE = 2u, /**< a forward material of it transmits: the scene colour */
     DE__FWD_ITEM_BASE_STANDARD = 4u, /**< every forward submesh needs only base lobes */
-    DE__FWD_ITEM_LAYERED = 8u /**< opaque only: no submesh needs more than clearcoat and sheen */
+    DE__FWD_ITEM_LAYERED = 8u, /**< opaque only: no submesh needs more than clearcoat and sheen */
+    /** DENG-1317, opaque only: a submesh has a layered (finish, holo) material and none needs more
+     * than clearcoat and sheen besides: the finish pipeline resolves it with the layered model. */
+    DE__FWD_ITEM_FINISH = 16u
 };
 
 /** One instance of a view's transparent list. */
@@ -108,6 +111,7 @@ typedef struct de__transparent_item {
     u32 meshlet_first, meshlet_count; /**< Selected LOD's meshlets (automatic forward uses LOD0). */
     i16 layer, order;                 /**< S19: authored sprite order; meshes: DeMeshRenderer.sort_key */
     i16 depth_key;                    /**< DENG-1320: the depth bias key (DE__FWD_SIDE_KEY_SHIFT) */
+    u8 custom_model;                  /**< DENG-1317, opaque only: 1 + the id of the forward-hook model of a submesh; 0: none */
 } de__transparent_item;
 
 /** The C mirror of forward_routing.slang de_material_forward: material entry `m` is READY and its
@@ -151,6 +155,16 @@ static inline bool de__opaque_layered_material(const de__gs_material *m) {
            m->model == DE__GS_MATERIAL_MODEL_STANDARD && (m->features & ~allowed) == 0u;
 }
 
+/** DENG-1317: the opaque forward path's finish tier: a READY, non-forward material of the engine's
+ * layered model (DE__MATERIAL_FLAG_LAYERED: the packer sets it only for that model) whose features
+ * the finish shader covers (double sided, unlit, alpha mask: the packer keeps no other). */
+static inline bool de__opaque_finish_material(const de__gs_material *m) {
+    const u32 allowed = DE__MATERIAL_FEATURE_DOUBLE_SIDED | DE__MATERIAL_FEATURE_UNLIT |
+                        DE__MATERIAL_FEATURE_ALPHA_MASK;
+    return (m->flags & DE__GS_MATERIAL_READY) != 0u && !de__forward_material(m) &&
+           (m->flags & DE__MATERIAL_FLAG_LAYERED) != 0u && (m->features & ~allowed) == 0u;
+}
+
 /** True when `a` draws before `b`: farther first, then the smaller entity, then the smaller index
  * (a total order on distinct indices). NaN depths count as the farthest. */
 bool de__transparent_before(const de__transparent_item *a, const de__transparent_item *b);
@@ -165,6 +179,7 @@ typedef struct de__transparent_view {
     const struct de__render_world_frame *world;
     const de__vis_cull_view *cull; /**< frustum (when its flags have DE__VIS_CULL_FRUSTUM) */
     u32 layer_mask;                /**< instances need a common bit */
+    u32 hook_models;               /**< DENG-1317, opaque only: a bit per model id with a forward hook */
     de_mat4 view_matrix;           /**< render-origin space -> view space (camera along -z) */
 } de__transparent_view;
 
@@ -206,6 +221,8 @@ typedef struct de__forward_draw {
     u32 participant, participant_item;
     bool base_standard;
     bool layered; /**< opaque only: the clearcoat and sheen tier (when not base_standard) */
+    bool finish;  /**< DENG-1317, opaque only: the finish tier (layered materials; wins over layered) */
+    u8 custom_model; /**< DENG-1317, opaque only: 1 + the model whose forward hook draws it; 0: none */
 } de__forward_draw;
 
 /** What one view's pass did this frame (the graph's frame arena). */
@@ -273,6 +290,24 @@ void de__forward_opaque_destroy(de__forward_opaque *fo);
 bool de__forward_opaque_enabled(const de__forward_opaque *fo);
 /** The colour pass's samples per pixel (1: no MSAA). */
 u32 de__forward_opaque_samples(const de__forward_opaque *fo);
+
+/** DENG-1317: most game models with a forward hook. */
+#define DE__FWD_HOOK_MAX 8u
+
+/** DENG-1317: gives game model `model` the fragment shader `ps` (entry ps_forward_model of a
+ * game shader; it must use the ForwardParams push block) for the opaque forward path: makes the
+ * pipeline with the colour pipelines' state and publishes it (the renderer's forward_hooks bit).
+ * Main thread, between frames.
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (not a game model, the forward path is off, push block
+ *         too big); DE_ERR_ALREADY_EXISTS (the model has a hook); DE_ERR_BUSY (DE__FWD_HOOK_MAX
+ *         hooks); DE_ERR_INTERNAL (the pipeline failed). */
+de_result de__forward_opaque_set_hook(de__forward_opaque *fo, u32 model,
+                                      const de_gpu_shader_blob *ps, u32 push_bytes);
+/** The pipeline of `model`'s hook; invalid without one. Any thread (after the hook's bit is
+ * published). */
+de_gpu_pipeline de__forward_opaque_hook(const de__forward_opaque *fo, u32 model);
+/** A bit per model id with a hook. Any thread. */
+u32 de__forward_opaque_hook_mask(const de__forward_opaque *fo);
 
 /** Creates the opaque path with the renderer's MSAA count and registers its view stages
  * "forward.depth" and "forward.opaque". Both do nothing for a view that is not on

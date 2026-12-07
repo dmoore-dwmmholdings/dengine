@@ -147,8 +147,37 @@ fetches its colour texture but skips the rest; the pattern is fetched only when 
 - On dielectrics, the film raises metallic by `k` so the hue shows in the specular. This is an
   approximation of a coloured F0.
 - A blended (`DE_ALPHA_BLEND`) layered material draws in the forward pass as its Standard base,
-  without layers.
+  without layers. This holds for the forward transparent pass; the opaque forward path (below)
+  draws opaque and alpha-masked layered materials with their layers.
 - Without mesh tangents, the tilt uses an arbitrary tangent frame around the normal.
+
+## Forward path (DENG-1317)
+
+A view on `DE_RENDER_PATH_FORWARD` shades an opaque or alpha-masked layered material with the same
+`LayeredModel` as the deferred resolve: the same mask, pattern, tilt and strength inputs, from the
+raw material block. The pixel shader is `ps_opaque_finish` (the finish tier): a fragment whose
+material is layered resolves the layers, any other fragment of the instance shades as Standard with
+clear coat and sheen. The lighting is Standard's, as deferred lighting. The tier costs the layered
+resolve (see Cost) plus the forward Standard shading; a Standard material with anisotropy,
+iridescence or volume in the same instance as a layered one takes the full Standard shader and
+shades the layered surface as its Standard base.
+
+The forward path matches the deferred path within a few units of 255 (tests/unit/render/
+test_forward_layered.c compares the two at three view angles at runtime). Differences come from the
+texture footprint (hardware derivatives against the resolve's analytic ones).
+
+### Custom hook
+
+`de_material_model_set_forward(r, model, shader)` gives a game model its own forward pixel shader
+(`ps_forward_model`, built with `de_forward_shade_model<Model>` from `forward/forward_model`), so a
+game extends Standard in forward as the Bevy port does with
+`ExtendedMaterial<StandardMaterial, LayeredSurface>`. See the header for the contract.
+
+### Unknown models
+
+A game model with no forward hook cannot be shaded by the forward path. A forward view that draws
+one renders with the deferred path instead and logs one line (`material model "<name>" ... has no
+forward shading`). It returns to the forward path when no such material is drawn.
 
 ## Follow-ups (under DENG-922)
 
