@@ -101,6 +101,7 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.path_tracer = false;
     s.path_max_bounces = PRESET_PATH_BOUNCES;
     s.aa = DE_AA_NONE;
+    s.smaa_quality = DE_SMAA_HIGH;
     s.max_anisotropy = 1.0f;
     s.disabled_passes = 0u;
     s.render_path = DE_RENDER_PATH_DEFERRED;
@@ -129,7 +130,7 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->dynamic_res_target_ms == b->dynamic_res_target_ms &&
            a->dynamic_res_min_scale == b->dynamic_res_min_scale &&
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
-           a->gi_mode == b->gi_mode && a->aa == b->aa &&
+           a->gi_mode == b->gi_mode && a->aa == b->aa && a->smaa_quality == b->smaa_quality &&
            a->max_anisotropy == b->max_anisotropy &&
            a->disabled_passes == b->disabled_passes && a->render_path == b->render_path &&
            a->ui_output.hdr == b->ui_output.hdr &&
@@ -201,6 +202,8 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
         s->render_scale = max_scale;
     if ((u32)s->aa > (u32)DE_AA_SMAA)
         s->aa = DE_AA_NONE;
+    if ((u32)s->smaa_quality > (u32)DE_SMAA_ULTRA)
+        s->smaa_quality = DE_SMAA_HIGH;
     if (!(s->max_anisotropy >= 1.0f)) /* also NaN */
         s->max_anisotropy = 1.0f;
     if (s->max_anisotropy > 16.0f)
@@ -331,6 +334,7 @@ static const char *const k_quality_names[] = {"off", "low", "medium", "high", "u
 static const char *const k_gi_mode_names[] = {"static_probes", "screen_space", "rt"};
 static const char *const k_upscaler_names[] = {"none", "taa", "fsr", "metalfx", "auto"};
 static const char *const k_aa_names[] = {"none", "fxaa", "smaa"};
+static const char *const k_smaa_quality_names[] = {"high", "low", "medium", "ultra"};
 static const char *const k_render_path_names[] = {"deferred", "forward"};
 
 _Static_assert(sizeof k_tier_names / sizeof k_tier_names[0] == DE__RENDER_TIER_SEL_COUNT,
@@ -344,6 +348,8 @@ _Static_assert(sizeof k_upscaler_names / sizeof k_upscaler_names[0] == DE_UPSCAL
                "upscaler names follow de_upscaler");
 _Static_assert(sizeof k_aa_names / sizeof k_aa_names[0] == DE_AA_SMAA + 1,
                "aa names follow de_antialias");
+_Static_assert(sizeof k_smaa_quality_names / sizeof k_smaa_quality_names[0] == DE_SMAA_ULTRA + 1,
+               "smaa quality names follow de_smaa_quality");
 _Static_assert(sizeof k_render_path_names / sizeof k_render_path_names[0] == DE_RENDER_PATH_COUNT,
                "render path names follow de_render_path");
 
@@ -424,6 +430,9 @@ void de__render_cvars_init(de_renderer *r) {
     h[DE__RCV_AA] = reg_enum("r.aa",
                              "Spatial anti-aliasing when no temporal upscaler runs: none, fxaa, smaa",
                              k_aa_names, DE_AA_SMAA + 1, "none");
+    h[DE__RCV_SMAA_QUALITY] =
+        reg_enum("r.smaa_quality", "SMAA preset: high (default), low, medium, ultra",
+                 k_smaa_quality_names, DE_SMAA_ULTRA + 1, "high");
     h[DE__RCV_ANISOTROPY] =
         reg_number("r.anisotropy", "Maximum anisotropy of the material samplers, 1 (off) to 16",
                    DE_CVAR_FLOAT, 1.0, 1.0, 16.0);
@@ -525,6 +534,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.path_tracer = s->v[DE__RCV_PATH_TRACER] != 0.0;
     o.path_max_bounces = (u32)s->v[DE__RCV_PATH_BOUNCES];
     o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
+    o.smaa_quality = (de_smaa_quality)(u32)s->v[DE__RCV_SMAA_QUALITY];
     o.max_anisotropy = (f32)s->v[DE__RCV_ANISOTROPY];
     o.disabled_passes = (u32)s->v[DE__RCV_DISABLED_PASSES];
     o.render_path = (de_render_path)(u32)s->v[DE__RCV_RENDER_PATH];
@@ -642,6 +652,8 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     put(r, DE__RCV_PATH_BOUNCES, (f64)s->path_max_bounces, bounces);
     const u32 aa = (u32)s->aa <= (u32)DE_AA_SMAA ? (u32)s->aa : DE_AA_NONE;
     put(r, DE__RCV_AA, (f64)aa, k_aa_names[aa]);
+    const u32 sq = (u32)s->smaa_quality <= (u32)DE_SMAA_ULTRA ? (u32)s->smaa_quality : 0u;
+    put(r, DE__RCV_SMAA_QUALITY, (f64)sq, k_smaa_quality_names[sq]);
     put_float(r, DE__RCV_ANISOTROPY, s->max_anisotropy);
     char passes[16];
     snprintf(passes, sizeof passes, "%u", s->disabled_passes);

@@ -41,13 +41,15 @@ struct SmaaPush
     uint search; // bindless search lookup texture (64 x 16, R8)
     uint width;  // size of the view, in pixels
     uint height;
+    float threshold;       // luma edge threshold (DENG-1303 preset)
+    uint max_steps;        // orthogonal search steps; the search window is 2 * max_steps texels
+    uint max_steps_diag;   // diagonal search steps; 0 turns diagonal detection off
+    float corner_rounding; // corner rounding norm 0..1; 1 turns corner detection off
 };
 
-// Preset HIGH of the reference.
-static const float kThreshold = 0.1;
-static const int kMaxSearchSteps = 16;
-static const int kMaxSearchStepsDiag = 8;
-static const float kCornerRoundingNorm = 25.0 / 100.0;
+// The preset parameters (threshold, search steps, diagonal steps, corner rounding) come from the
+// push constants (DENG-1303, r.smaa_quality: low, medium, high, ultra of the reference). HIGH,
+// the default, is 0.1, 16, 8, 0.25.
 static const float kLocalContrastAdaptation = 2.0;
 
 static const float kAreaMaxDistance = 16.0;
@@ -103,7 +105,7 @@ void cs_smaa_edges(uint3 id : SV_DispatchThreadID, uniform SmaaPush p)
 
     float4 delta;
     delta.xy = abs(L - float2(Lleft, Ltop));
-    float2 edges = step(float2(kThreshold), delta.xy);
+    float2 edges = step(float2(p.threshold), delta.xy);
     if (dot(edges, float2(1.0)) == 0.0)
     {
         de_rwtex2d(p.dst)[id.xy] = float4(0.0);
@@ -146,7 +148,7 @@ float2 search_diag1(SmaaPush p, float2 texcoord, float2 dir, out float2 e)
     float4 coord = float4(texcoord, -1.0, 1.0);
     const float3 t = float3(rt_metrics(p).xy, 1.0);
     e = float2(0.0);
-    while (coord.z < float(kMaxSearchStepsDiag - 1) && coord.w > 0.9)
+    while (coord.z < float(int(p.max_steps_diag) - 1) && coord.w > 0.9)
     {
         coord.xyz = mad(t, float3(dir, 1.0), coord.xyz);
         e = sample0(p.src, p, coord.xy).rg;
@@ -161,7 +163,7 @@ float2 search_diag2(SmaaPush p, float2 texcoord, float2 dir, out float2 e)
     coord.x += 0.25 * rt_metrics(p).x;
     const float3 t = float3(rt_metrics(p).xy, 1.0);
     e = float2(0.0);
-    while (coord.z < float(kMaxSearchStepsDiag - 1) && coord.w > 0.9)
+    while (coord.z < float(int(p.max_steps_diag) - 1) && coord.w > 0.9)
     {
         coord.xyz = mad(t, float3(dir, 1.0), coord.xyz);
         e = sample0(p.src, p, coord.xy).rg;
@@ -306,7 +308,7 @@ float2 area(SmaaPush p, float2 dist, float e1, float e2, float offset)
 float2 corner_horizontal(SmaaPush p, float2 weights, float4 texcoord, float2 d)
 {
     const float2 leftRight = step(d.xy, d.yx);
-    float2 rounding = (1.0 - kCornerRoundingNorm) * leftRight;
+    float2 rounding = (1.0 - p.corner_rounding) * leftRight;
     rounding /= leftRight.x + leftRight.y;
     float2 factor = float2(1.0);
     factor.x -= rounding.x * sample0_off(p.src, p, texcoord.xy, float2(0.0, 1.0)).r;
@@ -319,7 +321,7 @@ float2 corner_horizontal(SmaaPush p, float2 weights, float4 texcoord, float2 d)
 float2 corner_vertical(SmaaPush p, float2 weights, float4 texcoord, float2 d)
 {
     const float2 leftRight = step(d.xy, d.yx);
-    float2 rounding = (1.0 - kCornerRoundingNorm) * leftRight;
+    float2 rounding = (1.0 - p.corner_rounding) * leftRight;
     rounding /= leftRight.x + leftRight.y;
     float2 factor = float2(1.0);
     factor.x -= rounding.x * sample0_off(p.src, p, texcoord.xy, float2(1.0, 0.0)).g;
@@ -347,13 +349,14 @@ void cs_smaa_weights(uint3 id : SV_DispatchThreadID, uniform SmaaPush p)
     // The offsets the reference's vertex shader computes.
     float4 offset0 = mad(rt.xyxy, float4(-0.25, -0.125, 1.25, -0.125), texcoord.xyxy);
     float4 offset1 = mad(rt.xyxy, float4(-0.125, -0.25, -0.125, 1.25), texcoord.xyxy);
-    float4 offset2 = mad(rt.xxyy, float4(-2.0, 2.0, -2.0, 2.0) * float(kMaxSearchSteps),
+    float4 offset2 = mad(rt.xxyy, float4(-2.0, 2.0, -2.0, 2.0) * float(p.max_steps),
                          float4(offset0.xz, offset1.yw));
 
     float4 weights = float4(0.0);
     if (e.g > 0.0) // edge at the top
     {
-        weights.rg = calculate_diag_weights(p, texcoord, e);
+        if (p.max_steps_diag > 0u)
+            weights.rg = calculate_diag_weights(p, texcoord, e);
         if (weights.r == -weights.g) // no diagonal: search horizontally
         {
             float2 d;

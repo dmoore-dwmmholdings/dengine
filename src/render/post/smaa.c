@@ -29,8 +29,11 @@
 /** Push constants of smaa.slang (SmaaPush). */
 typedef struct smaa_push {
     u32 src, aux, dst, smp, area, search, width, height;
+    f32 threshold;
+    u32 max_steps, max_steps_diag;
+    f32 corner_rounding;
 } smaa_push;
-DE_STATIC_ASSERT(sizeof(smaa_push) == 32, "SmaaPush ABI");
+DE_STATIC_ASSERT(sizeof(smaa_push) == 48, "SmaaPush ABI");
 
 /* Staging layout: rows padded to the 256-byte copy pitch; the search table starts at a 512-byte
  * boundary after the area table. */
@@ -43,6 +46,19 @@ DE_STATIC_ASSERT(AREATEX_PITCH <= SMAA_AREA_PITCH && SEARCHTEX_PITCH <= SMAA_SEA
 DE_STATIC_ASSERT(SMAA_AREA_BYTES % 512u == 0, "search table offset is 512-aligned");
 DE_STATIC_ASSERT(sizeof areaTexBytes == AREATEX_SIZE && sizeof searchTexBytes == SEARCHTEX_SIZE,
                  "SMAA table sizes");
+
+/* The presets of the SMAA reference, indexed by de_smaa_quality (DENG-1303). Diagonal detection
+ * off is zero diagonal steps; corner detection off is a rounding norm of 1. */
+static const struct {
+    f32 threshold;
+    u32 max_steps, max_steps_diag;
+    f32 corner_rounding;
+} k_presets[] = {
+    [DE_SMAA_HIGH] = {0.1f, 16, 8, 0.25f},
+    [DE_SMAA_LOW] = {0.15f, 4, 0, 1.0f},
+    [DE_SMAA_MEDIUM] = {0.1f, 8, 0, 1.0f},
+    [DE_SMAA_ULTRA] = {0.05f, 32, 16, 0.25f},
+};
 
 static const char *const k_entries[DE__SMAA_PASS_COUNT] = {"cs_smaa_edges", "cs_smaa_weights",
                                                            "cs_smaa_blend"};
@@ -179,7 +195,8 @@ void de__smaa_gpu_destroy(de_gpu_device *dev, de__smaa_gpu *gpu) {
 
 void de__smaa_record(de_gpu_cmd *cmd, de_gpu_device *dev, const de__smaa_gpu *gpu,
                      de__smaa_pass pass, de_gpu_texture src, de_gpu_texture aux,
-                     de_gpu_texture dst, u32 width, u32 height) {
+                     de_gpu_texture dst, u32 width, u32 height, de_smaa_quality quality) {
+    const u32 q = (u32)quality <= (u32)DE_SMAA_ULTRA ? (u32)quality : (u32)DE_SMAA_HIGH;
     const smaa_push push = {
         .src = de_gpu_texture_bindless(dev, src, 0, false),
         .aux = pass == DE__SMAA_BLEND ? de_gpu_texture_bindless(dev, aux, 0, false) : 0,
@@ -188,7 +205,11 @@ void de__smaa_record(de_gpu_cmd *cmd, de_gpu_device *dev, const de__smaa_gpu *gp
         .area = gpu->area_index,
         .search = gpu->search_index,
         .width = width,
-        .height = height};
+        .height = height,
+        .threshold = k_presets[q].threshold,
+        .max_steps = k_presets[q].max_steps,
+        .max_steps_diag = k_presets[q].max_steps_diag,
+        .corner_rounding = k_presets[q].corner_rounding};
     de_gpu_cmd_set_pipeline(cmd, gpu->pipeline[pass]);
     de_gpu_cmd_push_constants(cmd, &push, sizeof push);
     de_gpu_cmd_dispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
@@ -208,6 +229,7 @@ typedef struct smaa_pass {
     de__smaa_pass kind;
     de_rg_resource src, aux, dst;
     u32 width, height;
+    de_smaa_quality quality;
 } smaa_pass;
 
 static bool ensure_ready(de__smaa *s) {
@@ -230,17 +252,19 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     const de_gpu_texture aux = p->kind == DE__SMAA_BLEND ? de_rg_texture(pass, p->aux)
                                                          : (de_gpu_texture){0};
     de__smaa_record(cmd, p->s->r->dev, &p->s->gpu, p->kind, de_rg_texture(pass, p->src), aux,
-                    de_rg_texture(pass, p->dst), p->width, p->height);
+                    de_rg_texture(pass, p->dst), p->width, p->height, p->quality);
 }
 
 static de_rg_resource add_pass(de_rg *g, de__smaa *s, de__smaa_pass kind, de_rg_resource src,
-                               de_rg_resource aux, u32 w, u32 h, de_gpu_format fmt) {
+                               de_rg_resource aux, u32 w, u32 h, de_gpu_format fmt,
+                               de_smaa_quality quality) {
     smaa_pass *p = de_arena_push(g->arena, sizeof *p, 16);
     if (p == NULL) {
         g->oom = true;
         return (de_rg_resource){0};
     }
-    *p = (smaa_pass){.s = s, .kind = kind, .src = src, .aux = aux, .width = w, .height = h};
+    *p = (smaa_pass){.s = s, .kind = kind, .src = src, .aux = aux, .width = w, .height = h,
+                        .quality = quality};
     u32 usage = DE_USAGE_STORAGE | DE_USAGE_SAMPLED;
     if (kind == DE__SMAA_BLEND)
         usage |= DE_USAGE_COPY_SRC;
@@ -276,17 +300,18 @@ static void stage(de__view_frame *vf, void *user) {
         return;
     de_rg *g = vf->graph;
     const u32 w = vf->width, h = vf->height;
+    const de_smaa_quality q = vf->settings->smaa_quality;
     const de_rg_resource none = {0};
     const de_rg_resource edges =
-        add_pass(g, s, DE__SMAA_EDGES, vf->color, none, w, h, DE__SMAA_INTERMEDIATE_FORMAT);
+        add_pass(g, s, DE__SMAA_EDGES, vf->color, none, w, h, DE__SMAA_INTERMEDIATE_FORMAT, q);
     if (!edges.id)
         return;
     const de_rg_resource weights =
-        add_pass(g, s, DE__SMAA_WEIGHTS, edges, none, w, h, DE__SMAA_INTERMEDIATE_FORMAT);
+        add_pass(g, s, DE__SMAA_WEIGHTS, edges, none, w, h, DE__SMAA_INTERMEDIATE_FORMAT, q);
     if (!weights.id)
         return;
     const de_rg_resource out =
-        add_pass(g, s, DE__SMAA_BLEND, vf->color, weights, w, h, DE_FMT_RGBA16_FLOAT);
+        add_pass(g, s, DE__SMAA_BLEND, vf->color, weights, w, h, DE_FMT_RGBA16_FLOAT, q);
     if (!out.id)
         return;
     vf->color = out;

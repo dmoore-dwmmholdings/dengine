@@ -232,6 +232,17 @@ TEST(renderer, settings_render_scale_supersample) {
     EXPECT_EQ(clamped(&caps, b).aa, DE_AA_NONE);
     a.aa = (de_antialias)9;
     EXPECT_EQ(clamped(&caps, a).aa, DE_AA_NONE);
+    /* DENG-1303: SMAA quality; zero is High, a preset has it, out of range becomes High. */
+    EXPECT_EQ(s.smaa_quality, DE_SMAA_HIGH);
+    EXPECT_EQ((int)DE_SMAA_HIGH, 0);
+    b.smaa_quality = DE_SMAA_ULTRA;
+    EXPECT_EQ(clamped(&caps, b).smaa_quality, DE_SMAA_ULTRA);
+    de_render_settings c = s;
+    c.smaa_quality = DE_SMAA_LOW;
+    EXPECT_FALSE(de__render_settings_equal(&s, &c));
+    EXPECT_FALSE(de_render_settings_is_preset(&c));
+    b.smaa_quality = (de_smaa_quality)(DE_SMAA_ULTRA + 1);
+    EXPECT_EQ(clamped(&caps, b).smaa_quality, DE_SMAA_HIGH);
     for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
         for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q)
             EXPECT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).aa, DE_AA_NONE);
@@ -1362,6 +1373,19 @@ TEST_F(renderer, settings_aa_cvar, rfx) {
     g.aa = DE_AA_NONE;
     de_renderer_set_settings(r, &g);
     EXPECT_STREQ(cvar_text("r.aa"), "none");
+    /* DENG-1303: r.smaa_quality defaults to high; set by cvar and written back from the API. */
+    EXPECT_STREQ(cvar_text("r.smaa_quality"), "high");
+    EXPECT_EQ(g.smaa_quality, DE_SMAA_HIGH);
+    set_cvar("r.smaa_quality", "low");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    g = de_renderer_get_settings(r);
+    EXPECT_EQ(g.smaa_quality, DE_SMAA_LOW);
+    g.smaa_quality = DE_SMAA_ULTRA;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.smaa_quality"), "ultra");
+    g.smaa_quality = DE_SMAA_HIGH;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.smaa_quality"), "high");
     /* A temporal upscaler: the scale is clamped to 1 and written back. */
     set_cvar("r.upscaler", "taa");
     ASSERT_EQ(de_renderer_render_frame(r), DE_OK);

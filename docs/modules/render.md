@@ -325,6 +325,46 @@ enum see it in the select. The built-in values and the `DeCamera` layout do not 
 with no registered mapper renders as AgX. Register custom mappers before loading scenes that name
 them. `DeCamera.tonemapper` (the runtime handle) still wins when it is set.
 
+## SMAA quality (DENG-1303)
+
+`r.smaa_quality` (`de_render_settings.smaa_quality`) picks the SMAA preset used when `r.aa` is
+`smaa`: `high` (the default), `low`, `medium` or `ultra`. The presets are those of the SMAA
+reference:
+
+| Preset | Edge threshold | Search steps | Diagonal steps | Corner rounding |
+| :- | :- | :- | :- | :- |
+| low | 0.15 | 4 | off | off |
+| medium | 0.1 | 8 | off | off |
+| high (default) | 0.1 | 16 | 8 | 25 |
+| ultra | 0.05 | 32 | 16 | 25 |
+
+`high` is the quality SMAA ran at before the setting existed, with the same constants, so the
+output at the default is unchanged. A lower preset does fewer texture reads in the weights pass.
+The value zero is `high`, so zero-initialised settings keep the default.
+
+## Tonemap and temporal upscalers (DENG-1301)
+
+With a temporal upscaler (TAA or MetalFX) the tonemap runs after the upscaler, at output
+resolution. It is not moved to render resolution. The reasons:
+
+- The upscalers take scene-linear HDR with the pre-exposure value. TAA weights HDR highlights by
+  `1 / (1 + luma)` inside its resolve, and MetalFX is given the HDR colour and the exposure.
+  Both keep their history in scene-linear space, and the history rules (DENG-1302) depend on it.
+  Resolving tonemapped colour would clip bright edges (a 16 / 0 pattern resolves much darker).
+  `tonemap.temporal_reconstruction_precedes_nonlinear_mapper` checks this order.
+- Reversing the tonemap after the upscale gives nothing. The inverse runs at output resolution,
+  and the final tonemap then runs there again, so the pass count rises and the cost is the same or
+  higher. Custom mappers (`de_tonemapper_register`) have no inverse, and AgX and ACES only an
+  approximate one.
+- Everything between the upscaler and the tonemap expects scene-linear colour at output size:
+  `text.world_overlay` (DENG-1299, drawn at order 11 after the upscaler, outside the history) and
+  the `DE_HOOK_BEFORE_TONEMAP` hooks. After a move, text would be drawn into tonemapped colour
+  and change look.
+
+The tonemap is one full-screen compute pass, so the saving at a render scale of 0.67 would be
+about half of a pass. If it becomes worth doing, the route is a separate tonemapped-space
+resolve that keeps the scene-linear history, not moving the stage.
+
 ## Particle effect params (DENG-1195)
 
 An effect TOML (`kind = "particle_effect"`) declares exposed params as `[[param]]` tables with
