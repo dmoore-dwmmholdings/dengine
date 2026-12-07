@@ -115,6 +115,9 @@ typedef struct de__sss_context {
 
 /** The stage's state without a renderer (tests): loads the kernels and uploads the tables. */
 de_result de__sss_create_ex(struct de__vis_shared *vis, de__sss **out);
+/** DENG-1322: makes the kernels a forward renderer left out at create (a no-op when they exist or
+ * the vis frame is off). Main thread, render thread idle. */
+de_result de__sss_pipelines(de__sss *ss);
 /** The same, and registers the view stage "sss" (views.c; after lighting). */
 de_result de__sss_create(de_renderer *r, struct de__vis_shared *vis, struct de__lighting *lt,
                          de__sss **out);

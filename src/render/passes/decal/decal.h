@@ -73,6 +73,9 @@ typedef struct de__decal de__decal;
 /** Loads the project kernel and registers the "decal" stage on `r`. A backend without compute
  * shaders gets a stage that does nothing. */
 de_result de__decal_create(struct de_renderer *r, de__decal **out);
+/** DENG-1322: makes the kernel and sampler a forward renderer left out at create (a no-op when
+ * they exist). */
+de_result de__decal_pipelines(de__decal *d);
 /** Unregisters the stage and frees the per-view buffers. The caller waited for the GPU. NULL is
  * ignored. */
 void de__decal_destroy(struct de_renderer *r, de__decal *d);

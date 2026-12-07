@@ -267,6 +267,28 @@ static void ssr_stage(de__view_frame *vf, void *user) {
                              .previous_exposure = c->previous_exposure,
                              .current_exposure = c->current_exposure};
 }
+/* DENG-1322: the trace and resolve kernels; made at create, or later for a forward renderer. */
+de_result de__ssr_pipelines(de__ssr *s) {
+    if (!s || !s->vis || !s->vis->enabled || s->vis->stages_pending ||
+        DE_HANDLE_VALID(s->trace.pipeline))
+        return DE_OK;
+    const char *files[] = {"ssr_trace", "ssr_resolve"},
+               *entries[] = {"cs_ssr_trace", "cs_ssr_resolve"};
+    const u32 group[] = {8, 8, 1};
+    de__vis_kernel *kernels[] = {&s->trace, &s->resolve};
+    de_result result = DE_OK;
+    for (u32 i = 0; i < 2 && result == DE_OK; ++i) {
+        de__engine_shader_code code;
+        result = de__vis_shader_load(s->vis, files[i], &entries[i], 1, &code);
+        if (result == DE_OK) {
+            result = de__vis_kernel_create(s->vis, &code, 0, entries[i], group, sizeof(ssr_params),
+                                           kernels[i]);
+            de__engine_shader_code_free(&code);
+        }
+    }
+    return result;
+}
+
 de_result de__ssr_create(de_renderer *r, de__ssr **out) {
     *out = NULL;
     de__ssr *s = DE_NEW(r->alloc, de__ssr, DE_MEM_RENDER);
@@ -291,21 +313,8 @@ de_result de__ssr_create(de_renderer *r, de__ssr **out) {
                                                     .min = 16,
                                                     .max = 2048});
     de_result result = de__scene_history_create(r, &s->history);
-    if (result == DE_OK && s->vis && s->vis->enabled) {
-        const char *files[] = {"ssr_trace", "ssr_resolve"},
-                   *entries[] = {"cs_ssr_trace", "cs_ssr_resolve"};
-        const u32 group[] = {8, 8, 1};
-        de__vis_kernel *kernels[] = {&s->trace, &s->resolve};
-        for (u32 i = 0; i < 2 && result == DE_OK; ++i) {
-            de__engine_shader_code code;
-            result = de__vis_shader_load(s->vis, files[i], &entries[i], 1, &code);
-            if (result == DE_OK) {
-                result = de__vis_kernel_create(s->vis, &code, 0, entries[i], group,
-                                               sizeof(ssr_params), kernels[i]);
-                de__engine_shader_code_free(&code);
-            }
-        }
-    }
+    if (result == DE_OK)
+        result = de__ssr_pipelines(s);
     if (result == DE_OK)
         result = de__view_register_stage(r, DE__VIEW_SLOT_VISIBILITY, 10, "screen.closest_depth",
                                          common_stage, s);

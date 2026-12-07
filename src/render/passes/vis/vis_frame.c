@@ -189,25 +189,9 @@ static void shutdown_stages(de__vis_shared *s, u32 count) {
         k_stages[i].shutdown(s);
 }
 
-de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared **out) {
-    if (out != NULL)
-        *out = NULL;
-    if (desc == NULL || out == NULL || desc->device == NULL)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__vis_shared_create: %s",
-                       desc == NULL || out == NULL ? "NULL argument" : "no device");
-    const de_allocator *a = desc->allocator != NULL ? desc->allocator : de_heap_allocator();
-    de__vis_shared *s = DE_NEW(a, de__vis_shared, DE_MEM_RENDER);
-    if (s == NULL)
-        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de__vis_shared_create: no memory");
-    memset(s, 0, sizeof *s);
-    s->depth_only = desc->depth_only;
-    s->renderer = desc->renderer;
-    s->material_models = desc->material_models;
-    s->dev = desc->device;
-    s->alloc = a;
-    s->log = de_log_register_category("render", DE_LOG_INFO);
-    register_cvars(s);
-    s->enabled = true;
+/* The stages' init and the occlusion state. An error other than DE_ERR_UNSUPPORTED has shut down
+ * what was made; UNSUPPORTED (no shader code for this backend) turns the frame off. */
+static de_result init_stages(de__vis_shared *s) {
     for (u32 i = 0; i < DE__VIS_STAGE_COUNT; ++i) {
         if (s->depth_only && i != DE__VIS_STAGE_CULL_INSTANCES &&
             i != DE__VIS_STAGE_CULL_MESHLETS && i != DE__VIS_STAGE_RASTER &&
@@ -217,11 +201,8 @@ de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared 
         if (r == DE_OK)
             continue;
         shutdown_stages(s, i);
-        if (r != DE_ERR_UNSUPPORTED) {
-            const de_result w = DE_FAIL_WRAP(r, "vis: the %s stage", k_stages[i].name);
-            DE_FREE(a, s, sizeof *s);
-            return w;
-        }
+        if (r != DE_ERR_UNSUPPORTED)
+            return DE_FAIL_WRAP(r, "vis: the %s stage", k_stages[i].name);
         /* No shader code for this backend in this build (or a failed Dev cook): the frame is
          * off. */
         const de_error *e = de_error_last();
@@ -243,34 +224,76 @@ de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared 
             de_error_clear();
         } else if (r != DE_OK) {
             shutdown_stages(s, DE__VIS_STAGE_COUNT);
-            DE_FREE(a, s, sizeof *s);
             return DE_FAIL_WRAP(r, "vis: occlusion");
+        }
+    }
+    return DE_OK;
+}
+
+/* DENG-1265: MSAA edge coverage. A failure leaves it off (one sample, as before). */
+static de_result init_msaa(de__vis_shared *s) {
+    s->msaa_samples = 1;
+    if (s->enabled && !s->depth_only && s->msaa_wanted > 1u) {
+        const de_result mr = de__vis_msaa_set_samples(s, s->msaa_wanted);
+        if (mr == DE_ERR_OUT_OF_MEMORY)
+            return DE_FAIL_WRAP(mr, "vis: MSAA");
+        if (mr != DE_OK) {
+            const de_error *e = de_error_last();
+            DE_WARN(s->log, "vis: MSAA is off: %s", e != NULL ? e->message : "no pipelines");
+            de_error_clear();
+        }
+    }
+    return DE_OK;
+}
+
+de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared **out) {
+    if (out != NULL)
+        *out = NULL;
+    if (desc == NULL || out == NULL || desc->device == NULL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de__vis_shared_create: %s",
+                       desc == NULL || out == NULL ? "NULL argument" : "no device");
+    const de_allocator *a = desc->allocator != NULL ? desc->allocator : de_heap_allocator();
+    de__vis_shared *s = DE_NEW(a, de__vis_shared, DE_MEM_RENDER);
+    if (s == NULL)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de__vis_shared_create: no memory");
+    memset(s, 0, sizeof *s);
+    s->depth_only = desc->depth_only;
+    s->renderer = desc->renderer;
+    s->material_models = desc->material_models;
+    s->dev = desc->device;
+    s->alloc = a;
+    s->log = de_log_register_category("render", DE_LOG_INFO);
+    register_cvars(s);
+    s->enabled = true;
+    /* DENG-1322: a forward-path renderer leaves the stages' pipelines to de__vis_shared_prepare. */
+    s->stages_pending = desc->defer_pipelines && !desc->depth_only;
+    s->msaa_wanted = desc->msaa_samples;
+    if (!s->stages_pending) {
+        const de_result r = init_stages(s);
+        if (r != DE_OK) {
+            DE_FREE(a, s, sizeof *s);
+            return r;
         }
     }
     /* DENG-239: picking (its CPU state also when the frame is off). */
     const de_result pr = s->depth_only ? DE_OK : de__vis_pick_init(s);
     if (pr != DE_OK) {
-        de__vis_occlusion_shutdown(s);
-        if (s->enabled)
-            shutdown_stages(s, DE__VIS_STAGE_COUNT);
+        if (!s->stages_pending) {
+            de__vis_occlusion_shutdown(s);
+            if (s->enabled)
+                shutdown_stages(s, DE__VIS_STAGE_COUNT);
+        }
         DE_FREE(a, s, sizeof *s);
         return DE_FAIL_WRAP(pr, "vis: picking");
     }
-    /* DENG-1265: MSAA edge coverage. A failure leaves it off (one sample, as before). */
-    s->msaa_samples = 1;
-    if (s->enabled && !s->depth_only && desc->msaa_samples > 1u) {
-        const de_result mr = de__vis_msaa_set_samples(s, desc->msaa_samples);
-        if (mr == DE_ERR_OUT_OF_MEMORY) {
+    if (!s->stages_pending) {
+        const de_result mr = init_msaa(s);
+        if (mr != DE_OK) {
             de__vis_pick_shutdown(s);
             de__vis_occlusion_shutdown(s);
             shutdown_stages(s, DE__VIS_STAGE_COUNT);
             DE_FREE(a, s, sizeof *s);
-            return DE_FAIL_WRAP(mr, "vis: MSAA");
-        }
-        if (mr != DE_OK) {
-            const de_error *e = de_error_last();
-            DE_WARN(s->log, "vis: MSAA is off: %s", e != NULL ? e->message : "no pipelines");
-            de_error_clear();
+            return mr;
         }
     }
     *out = s;
@@ -283,9 +306,29 @@ void de__vis_shared_destroy(de__vis_shared *s) {
     de__vis_msaa_shutdown(s);      /* DENG-1265 */
     de__vis_pick_shutdown(s);      /* DENG-239 */
     de__vis_occlusion_shutdown(s); /* DENG-233 */
-    if (s->enabled)
+    if (s->enabled && !s->stages_pending)
         shutdown_stages(s, DE__VIS_STAGE_COUNT);
     DE_FREE(s->alloc, s, sizeof *s);
+}
+
+de_result de__vis_shared_prepare(de__vis_shared *s) {
+    if (s == NULL || !s->stages_pending)
+        return DE_OK;
+    s->stages_pending = false;
+    de_result r = init_stages(s);
+    if (r == DE_OK && s->enabled && !s->depth_only)
+        r = de__vis_pick_kernel_init(s);
+    if (r == DE_OK)
+        r = init_msaa(s);
+    if (r != DE_OK) {
+        /* What init_stages made is shut down; the frame stays off rather than half made. */
+        const de_error *e = de_error_last();
+        snprintf(s->why, sizeof s->why, "%.250s", e != NULL ? e->message : de_result_str(r));
+        s->enabled = false;
+        DE_ERROR(s->log, "vis: the visibility-buffer frame is off: %s", s->why);
+        de_error_clear();
+    }
+    return r;
 }
 
 /* =================================================================================================
@@ -513,6 +556,13 @@ de_result de__vis_frame_build(de__vis_shared *s, de_rg *g, const de__vis_frame_d
                               (vc->instance_count > 0 || participants);
     if (forward_path)
         return forward_frame(s, g, vc, out);
+    /* DENG-1322: the renderer prepares these before a deferred view's first frame (main thread);
+     * this is the net for a caller that did not. */
+    if (s->stages_pending) {
+        (void)de__vis_shared_prepare(s);
+        if (!s->enabled)
+            return DE_FAIL(DE_ERR_UNSUPPORTED, "vis: the frame is off: %s", s->why);
+    }
 
     /* DENG-233: the depth, the HZB and the visibility flags of a view that culls. */
     if (vc->instance_count > 0 || participants)
@@ -621,7 +671,8 @@ de_result de__vis_frame_create(de_renderer *r, struct de__vis_shared **out) {
                                                      .allocator = r->alloc,
                                                      .renderer = r,
                                                      .material_models = r->material_models,
-                                                     .msaa_samples = r->msaa_samples},
+                                                     .msaa_samples = r->msaa_samples,
+                                                     .defer_pipelines = r->prewarm_forward},
                               &s);
     if (res != DE_OK)
         return res;

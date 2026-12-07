@@ -36,6 +36,9 @@ de_result de__gi_blob_read(const void *src, u64 size, u64 hash, de__gi_layout *l
                            const void **payload);
 struct de__irradiance;
 de_result de__irradiance_create(de_renderer *r, struct de__irradiance **out);
+/** DENG-1322: makes the bake kernels a forward renderer left out at create (a no-op when they
+ * exist). */
+de_result de__irradiance_pipelines(struct de__irradiance *s);
 void de__irradiance_destroy(struct de__irradiance *s);
 void de__irradiance_prepare(de_renderer *r, const de__render_world_frame *world);
 void de__irradiance_view_complete(de_renderer *r, de_view view, bool success);
