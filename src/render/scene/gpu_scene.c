@@ -82,6 +82,8 @@ static const de__gs_layout_const k_consts[] = {
     {"DE_GPU_INSTANCE_HAS_BOUNDS", DE__GS_INSTANCE_HAS_BOUNDS},
     {"DE_GPU_INSTANCE_SKINNED", DE__GS_INSTANCE_SKINNED},
     {"DE_GPU_INSTANCE_SPRITE", DE__GS_INSTANCE_SPRITE},
+    {"DE_GPU_INSTANCE_DEPTH_KEY_SHIFT", DE__GS_INSTANCE_DEPTH_KEY_SHIFT},
+    {"DE_GPU_INSTANCE_DEPTH_KEY_MASK", DE__GS_INSTANCE_DEPTH_KEY_MASK},
     {"DE_GPU_INSTANCE_DITHER", DE__GS_INSTANCE_DITHER},
     {"DE_GPU_MESH_READY", DE__GS_MESH_READY},
     {"DE_GPU_MESH_MESHLETS", DE__GS_MESH_MESHLETS},
@@ -489,6 +491,12 @@ void de__gpu_scene_pack_frame_instance(const de__gpu_scene *gs, const de__render
         /* DENG-830: a dithered fade (DeRenderFade); the visibility pass reads reserved0. */
         flags |= DE__GS_INSTANCE_DITHER;
         memcpy(&o->reserved0, &in->fade[s], sizeof(u32));
+    }
+    /* DENG-1345: the vis raster's depth bias (key 0 stays 0; sprites keep layer and order) */
+    if (in->sort_key != NULL && !(in->flags[s] & DE__RW_INST_SPRITE) && in->sort_key[s] != 0) {
+        const i32 sk = in->sort_key[s];
+        const i32 k = sk < -1023 ? -1023 : sk > 1023 ? 1023 : sk;
+        flags |= (u32)(k + 1024) << DE__GS_INSTANCE_DEPTH_KEY_SHIFT;
     }
     o->flags = flags;
     o->layer_mask = in->layer_mask[s];

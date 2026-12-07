@@ -2583,18 +2583,19 @@ static u32 tfs_check(const u8 *img, const u32 ref[TFS_CARDS], const i16 key[TFS_
 }
 
 /* The renderer, the 20 cards (parked at the origin) and the camera, forward path, scale 1. */
-static void tfs_open(tfx *f, u32 msaa) {
+static void tfs_open_path(tfx *f, u32 msaa, bool deferred) {
     g_tfb.width = TFS_W;
     g_tfb.height = TFS_H;
     g_tfb.msaa = msaa;
     g_tfb.fif = 2u;
     g_tfb.scale = 1.0f;
     g_tfb.pipelined = false;
-    char *cv_args[] = {(char *)"bench", (char *)"+r.render_path", (char *)"forward"};
+    char *cv_args[] = {(char *)"bench", (char *)"+r.render_path",
+                       (char *)(deferred ? "deferred" : "forward")};
     (void)de_cvar_apply_args(3, cv_args);
     tf_open(f, DE_GPU_METAL);
     de_render_settings st = de_render_settings_preset_simple();
-    st.render_path = DE_RENDER_PATH_FORWARD;
+    st.render_path = deferred ? DE_RENDER_PATH_DEFERRED : DE_RENDER_PATH_FORWARD;
     st.render_scale = 1.0f;
     st.upscaler = DE_UPSCALE_NONE;
     st.dynamic_res_target_ms = 0;
@@ -2618,8 +2619,13 @@ static void tfs_open(tfx *f, u32 msaa) {
     EXPECT_EQ(f->r->msaa_samples, msaa);
 }
 
-static void tfs_run(tfx *f, u32 msaa) {
-    tfs_open(f, msaa);
+static void tfs_open(tfx *f, u32 msaa) {
+    tfs_open_path(f, msaa, false);
+}
+
+/* DENG-1345: the same stack on the deferred (vis-buffer) path; `deferred` picks it. */
+static void tfs_run(tfx *f, u32 msaa, bool deferred) {
+    tfs_open_path(f, msaa, deferred);
 
     static u8 img[TFS_W * TFS_H * 4u], img2[TFS_W * TFS_H * 4u];
     u32 ref[TFS_CARDS];
@@ -2667,11 +2673,19 @@ static void tfs_run(tfx *f, u32 msaa) {
 }
 
 TEST_F(table_frame, forward_card_stack_order_msaa1_metal, tfx) {
-    tfs_run(f, 1u);
+    tfs_run(f, 1u, false);
 }
 
 TEST_F(table_frame, forward_card_stack_order_msaa4_metal, tfx) {
-    tfs_run(f, 4u);
+    tfs_run(f, 4u, false);
+}
+
+TEST_F(table_frame, forward_card_stack_order_deferred_msaa1_metal, tfx) {
+    tfs_run(f, 1u, true);
+}
+
+TEST_F(table_frame, forward_card_stack_order_deferred_msaa4_metal, tfx) {
+    tfs_run(f, 4u, true);
 }
 
 /* ---- DENG-1346: a world panel keyed above a keyed card stack stays on top ----------------------
