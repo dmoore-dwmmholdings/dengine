@@ -3,6 +3,13 @@
 #include "ui/ui_internal.h"
 /* CPU node/style reads are confined to PostUpdate; Extract copies only this owned packet. */
 typedef enum de_ui_quad_kind { DE_UI_QUAD_RECT, DE_UI_QUAD_IMAGE, DE_UI_QUAD_TEXT } de_ui_quad_kind;
+/** Rounded clip masks (DENG-1323). A chain of up to DE_UI_MAX_MASKS rounded rects is stored in
+ * a mask slot, laid out like a quad: rect, uv, color, border are the masks' x, y, w, h, params
+ * their radii, texture their count. Slots sit in the quad buffer after the DE_UI capacity
+ * quads, and a quad names its slot (an absolute buffer index) in flags >> DE_UI_QUAD_MASK_SHIFT. */
+#define DE_UI_MAX_MASKS 4u
+#define DE_UI_MASK_SLOTS 4096u
+#define DE_UI_QUAD_MASK_SHIFT 8u
 typedef struct de_ui_gpu_quad {
     de_vec4 rect, uv, color, border, params, outline, shadow, shadow_offset;
     u32 texture, sampler, kind, flags;
@@ -26,7 +33,8 @@ typedef struct de_ui_root_list {
 typedef struct de_ui_draw_list {
     de_ui_draw_cmd *commands;
     de_ui_root_list *roots;
-    u32 count, root_count;
+    u32 count, root_count, mask_count;
+    de_ui_gpu_quad *masks; /* mask slots, DE_UI_MASK_SLOTS */
     u64 generation, last_gpu_fence;
     bool valid, camera_valid;
     de_view_frame_info camera;
@@ -40,6 +48,9 @@ typedef struct de_ui_inherited {
     de_vec4 clip;
     f32 opacity;
     u32 popup;
+    de_vec4 mask[DE_UI_MAX_MASKS]; /* rounded clip rects, outermost first */
+    f32 mask_radius[DE_UI_MAX_MASKS];
+    u32 mask_count, own_masks; /* own_masks: the prefix this node's own quads use (not its own) */
 } de_ui_inherited;
 typedef struct de_ui_text_cache {
     de_entity entity;

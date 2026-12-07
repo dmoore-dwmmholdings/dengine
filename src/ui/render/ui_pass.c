@@ -109,6 +109,15 @@ void de_ui__render_hook(de_rg *graph, de_view view, void *user) {
         ++p->runs[p->count - 1].count;
         ++count;
     }
+    if (r->upload_frame[info.ring_index] != info.frame_index)
+        for (u32 i = 0; i < packet->mask_count; ++i) {
+            mapped[r->capacity + i] = packet->masks[i];
+            for (u32 m = 0; m < 4; ++m) { /* the rects: rect, uv, color, border */
+                de_vec4 *rect = &(&mapped[r->capacity + i].rect)[m];
+                rect->x += border;
+                rect->y += border;
+            }
+        }
     if (r->stats_frame != info.frame_index) {
         r->stats.draw_calls = 0;
         r->stats_frame = info.frame_index;
@@ -159,7 +168,7 @@ de_result de_ui__pass_init(struct de_ui_render *r) {
     for (u32 i = 0; i < DE_UI_RENDER_GPU_SLOTS; ++i) {
         r->upload_frame[i] = UINT64_MAX;
         r->buffers[i] = de_gpu_buffer_create(
-            r->device, &(de_gpu_buffer_desc){.size = (u64)r->capacity * sizeof(de_ui_gpu_quad),
+            r->device, &(de_gpu_buffer_desc){.size = (u64)(r->capacity + DE_UI_MASK_SLOTS) * sizeof(de_ui_gpu_quad),
                                              .usage = DE_USAGE_STORAGE,
                                              .memory = DE_MEM_UPLOAD,
                                              .name = "retained UI frame quads"});

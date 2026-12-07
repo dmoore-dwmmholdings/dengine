@@ -59,7 +59,8 @@ WorldVertex vs_world(uint vertex:SV_VertexID,uint instance:SV_InstanceID,uniform
 float4 ps_world(WorldVertex v,uniform WorldPush p):SV_Target{
  WorldQuad q=de_robuffer<WorldQuad>(p.data)[v.index];
  if(any(v.panel<q.clip.xy)||any(v.panel>=q.clip.xy+q.clip.zw)) discard;
- float4 color=de_ui_sample(q.quad,v.uv,v.local);
+ float4 color;
+ if(de_ui_has_mask(q.quad)){WorldQuad chain=de_robuffer<WorldQuad>(p.data)[de_ui_mask_slot(q.quad)];color=de_ui_sample_masked(q.quad,chain.quad,v.uv,v.local);}else color=de_ui_sample(q.quad,v.uv,v.local);
  if(color.a<=0) discard;
  WorldRoot root=de_robuffer<WorldRoot>(p.roots)[p.root];
  DeLightingView lv=de_robuffer<DeLightingView>(p.lighting)[p.entry];

@@ -46,6 +46,8 @@ typedef enum de_ui_dir {
     DE_UI_ROW_REVERSE,
     DE_UI_COLUMN_REVERSE
 } de_ui_dir;
+/** Flex line wrapping. WRAP_REVERSE stacks lines from the cross end. */
+typedef enum de_ui_wrap { DE_UI_NOWRAP, DE_UI_WRAP, DE_UI_WRAP_REVERSE } de_ui_wrap;
 typedef enum de_ui_align {
     DE_UI_ALIGN_START,
     DE_UI_ALIGN_CENTER,
@@ -208,6 +210,8 @@ typedef struct DeUiNode {
     de_name style_class;
     i32 z_order;
     bool clip, safe_area;
+    de_ui_wrap wrap; /* flex only; NOWRAP is a single line */
+    de_ui_align align_content; /* wrapped flex only: START..STRETCH, SPACE_BETWEEN, SPACE_AROUND */
     de_vec4 computed_rect; /* output: x, y, w, h in screen pixels */
 } DeUiNode;
 

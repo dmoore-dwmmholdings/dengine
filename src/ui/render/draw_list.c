@@ -88,6 +88,54 @@ static de_ui_draw_cmd *push(struct de_ui_render *r, const de_ui_draw_node *node)
     ++r->build.roots[node->root].count;
     return cmd;
 }
+/* Give the quads one node emitted (commands first..count) their rounded clip chain: one mask
+ * slot per node, shared by its quads. A quad drops the chain when it lies inside every mask and
+ * clear of the corner squares (plus one pixel of anti-aliasing): the scissor already clips it
+ * exactly there, so interior quads cost nothing in the shader. */
+static void apply_masks(struct de_ui_render *r, const de_ui_draw_node *node, u32 first) {
+    const de_ui_inherited *in = &r->inherited[node->index];
+    if (!in->own_masks)
+        return;
+    u32 slot = 0;
+    for (u32 i = first; i < r->build.count; ++i) {
+        de_ui_gpu_quad *q = &r->build.commands[i].gpu;
+        f32 left = q->rect.x, top = q->rect.y, right = q->rect.x + q->rect.z,
+            bottom = q->rect.y + q->rect.w;
+        bool needed = false;
+        for (u32 m = 0; m < in->own_masks && !needed; ++m) {
+            de_vec4 box = in->mask[m];
+            f32 corner = in->mask_radius[m] + 1;
+            bool inside = left >= box.x && top >= box.y && right <= box.x + box.z &&
+                          bottom <= box.y + box.w;
+            bool near_corner = (left < box.x + corner || right > box.x + box.z - corner) &&
+                               (top < box.y + corner || bottom > box.y + box.w - corner);
+            needed = !inside || near_corner;
+        }
+        if (!needed)
+            continue;
+        if (!slot) {
+            de_ui_gpu_quad chain = {0};
+            de_vec4 *rects[4] = {&chain.rect, &chain.uv, &chain.color, &chain.border};
+            f32 radius[4] = {0};
+            for (u32 m = 0; m < in->own_masks; ++m) {
+                *rects[m] = in->mask[m];
+                radius[m] = in->mask_radius[m];
+            }
+            chain.params = (de_vec4){radius[0], radius[1], radius[2], radius[3]};
+            chain.texture = in->own_masks;
+            /* Siblings under one clip node have the same chain: reuse the last slot. */
+            u32 last = r->build.mask_count;
+            if (last && memcmp(&r->build.masks[last - 1], &chain, sizeof chain) == 0)
+                slot = r->capacity + last - 1;
+            else if (last < DE_UI_MASK_SLOTS) {
+                r->build.masks[last] = chain;
+                slot = r->capacity + r->build.mask_count++;
+            } else
+                return; /* out of slots: the rest of the frame keeps the scissor only */
+        }
+        q->flags |= slot << DE_UI_QUAD_MASK_SHIFT;
+    }
+}
 static de_vec4 tint_alpha(de_vec4 color, f32 opacity) {
     color.w *= opacity;
     return color;
@@ -262,7 +310,7 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
     if (!r)
         return;
     const u64 start = de_time_now_ns();
-    r->build.count = r->build.root_count = r->node_count = 0;
+    r->build.count = r->build.root_count = r->build.mask_count = r->node_count = 0;
     r->stats.truncated = 0;
     de_component panel = de_component_find(ui->world, "DeUiWorldPanel");
     /* An overlay root (DENG-1229) also puts popups in the top band, as a raised panel does. */
@@ -290,15 +338,39 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
             u32 parent = index == root ? DE_UI_NONE_INDEX : de_ui__find(ui, v->parent);
             de_ui_inherited inherited =
                 parent == DE_UI_NONE_INDEX
-                    ? (de_ui_inherited){r->build.roots[ordinal].world ? record->node.computed_rect
-                                                                      : full_clip(ui),
-                                        1, 0}
+                    ? (de_ui_inherited){.clip = r->build.roots[ordinal].world
+                                                    ? record->node.computed_rect
+                                                    : full_clip(ui),
+                                        .opacity = 1}
                     : r->inherited[parent];
             const DeUiStyle *style = de_entity_get_const(ui->world, v->entity, ui->ids.style);
             if (style)
                 inherited.opacity *= fmaxf(0, fminf(1, style->opacity));
-            if (v->node.clip)
+            inherited.own_masks = inherited.mask_count;
+            if (v->node.clip) {
                 inherited.clip = de_ui__clip_intersect(inherited.clip, v->node.computed_rect);
+                /* A rounded clip also masks to the padding box with the inner radius (CSS
+                 * overflow clip), so children never paint past the rounded corners. */
+                f32 mask_scale = r->build.roots[ordinal].world ? 1 : ui->scale;
+                f32 radius = style ? style->corner_radius * mask_scale : 0,
+                    border = style ? style->border_width * mask_scale : 0;
+                de_vec4 box = v->node.computed_rect;
+                box = (de_vec4){box.x + border, box.y + border, fmaxf(0, box.z - 2 * border),
+                                fmaxf(0, box.w - 2 * border)};
+                radius = fminf(fmaxf(0, radius - border), fminf(box.z, box.w) * .5f);
+                if (radius > 0) {
+                    if (inherited.mask_count == DE_UI_MAX_MASKS) {
+                        memmove(inherited.mask, inherited.mask + 1,
+                                (DE_UI_MAX_MASKS - 1) * sizeof inherited.mask[0]);
+                        memmove(inherited.mask_radius, inherited.mask_radius + 1,
+                                (DE_UI_MAX_MASKS - 1) * sizeof inherited.mask_radius[0]);
+                        --inherited.mask_count;
+                        --inherited.own_masks;
+                    }
+                    inherited.mask[inherited.mask_count] = box;
+                    inherited.mask_radius[inherited.mask_count++] = radius;
+                }
+            }
             if (de_entity_has(ui->world, v->entity, ui->ids.popup))
                 ++inherited.popup;
             r->inherited[index] = inherited;
@@ -329,6 +401,7 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
         ui->scale = root->world ? 1 : screen_scale;
         if (!root->count)
             root->first = r->build.count;
+        const u32 first_cmd = r->build.count;
         de_vec4 rect = record->node.computed_rect;
         f32 opacity = r->inherited[node->index].opacity;
         const DeUiStyle *style = de_entity_get_const(ui->world, record->entity, ui->ids.style);
@@ -360,12 +433,20 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
         const DeUiText *label = de_entity_get_const(ui->world, record->entity, ui->ids.text);
         if (label)
             text(r, node, label, style, rect, opacity);
+        apply_masks(r, node, first_cmd);
     }
     ui->scale = screen_scale;
     if (ui->desc.pixel_art) {
         for (u32 i = 0; i < r->build.count; ++i) {
             de_ui__pixel_snap_rect(&r->build.commands[i].gpu.rect);
             de_ui__pixel_snap_rect(&r->build.commands[i].clip);
+        }
+        for (u32 i = 0; i < r->build.mask_count; ++i) {
+            de_ui_gpu_quad *chain = &r->build.masks[i];
+            de_ui__pixel_snap_rect(&chain->rect);
+            de_ui__pixel_snap_rect(&chain->uv);
+            de_ui__pixel_snap_rect(&chain->color);
+            de_ui__pixel_snap_rect(&chain->border);
         }
     }
     ++r->build.generation;

@@ -10,9 +10,16 @@ InteractionState holds hover, press, focus and disabled state for later input/st
 
 These components share one layout system rather than separate widget layouts.
 Nodes use reference pixels, percentages or intrinsic AUTO sizing. Grid tracks may
-also use fractional units. The flex subset is single-line: row/column and reverse,
-grow/shrink, min/max, margins/padding, gaps, justification and alignment. Wrapping
-containers are outside this version. UI rendering, widget interaction, focus and
+also use fractional units. The flex subset covers row/column and reverse,
+grow/shrink, min/max, margins/padding, gaps, justification and alignment.
+`DeUiNode.wrap` (`NOWRAP`, `WRAP`, `WRAP_REVERSE`) makes a container multi-line: lines
+break at the hypothetical main sizes, each line resolves grow/shrink and justification
+on its own, and `align_content` (START, CENTER, END, STRETCH, SPACE_BETWEEN, SPACE_AROUND)
+distributes the lines on the cross axis. `gap` applies between items and between lines.
+`WRAP_REVERSE` stacks lines from the cross end (margins stay physical). An AUTO cross
+size measures to the wrapped lines. Layout scratch comes from the frame arena, so a
+resize rewraps with no heap allocation. Ten rectangle cases are checked against Taffy
+(CSS flexbox) output. UI rendering, widget interaction, focus and
 binding are separate S29 issues; this foundation does not invent their behavior.
 
 Authored labels use the bounded inline `DeUiText.text` string or localization ID.
@@ -130,8 +137,14 @@ headers, layering, and all 11 unique UI C sources compile with render/GPU disabl
 
 PostUpdate `ui.draw_list`, after layout, builds per-root commands in stable
 (root order, popup layer, z order, tree order). Descendant opacity multiplies;
-`clip` intersects an axis-aligned scissor with its parent. Rounded clip masks
-remain unsupported. Commands include SDF rounded fill/border, tinted image,
+`clip` intersects an axis-aligned scissor with its parent. A clip node with a
+stylesheet/`DeUiStyle` `corner_radius` also adds a rounded mask (DENG-1323): its padding box
+(border inset) with the inner radius, applied to every descendant quad (fills, borders,
+images, 9-slice, text, widget quads) with anti-aliased edges, never to the node's own
+quads. A chain holds up to four masks (`DE_UI_MAX_MASKS`, innermost kept) in a per-frame
+mask slot (4096 slots, stored in the quad buffer after the quads; siblings share one). A quad
+names its slot in `flags >> 8`, so the quad stride stays 144 bytes. A quad inside the masks and
+clear of the corners takes no slot, so interior content costs nothing extra. Commands include SDF rounded fill/border, tinted image,
 CPU-expanded 9-slice image, and cached MSDF/bitmap text quads. Resolved stylesheet
 background images/nine-slice values use the same image path. `text_common.slang`
 is shared with ordinary text rendering. Per-root metadata distinguishes screen
