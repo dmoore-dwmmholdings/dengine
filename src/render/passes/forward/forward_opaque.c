@@ -1,7 +1,7 @@
 /*
  * forward_opaque.c: the opaque draws of the forward render path (DENG-1311). forward.h describes
  * the module; shaders/forward/forward_transparent.slang has the shaders (vs_opaque, ps_opaque,
- * ps_opaque_base, ps_opaque_depth).
+ * ps_opaque_base, ps_opaque_layered, ps_opaque_depth).
  *
  * A view whose settings select DE_RENDER_PATH_FORWARD skips every vis-buffer pass (vis_frame.c
  * forward_frame: only the depth and the lighting target are made). Per view and frame:
@@ -61,7 +61,7 @@ struct de__forward_opaque {
     u32 push_bytes;
     de_gpu_pipeline depth;      /* 1x prepass */
     de_gpu_pipeline depth_msaa; /* `samples` prepass (samples > 1) */
-    de_gpu_pipeline color, color_base;
+    de_gpu_pipeline color, color_base, color_layered;
     de_gpu_sampler sampler;
     u32 sampler_bindless;
     f32 sampler_aniso;
@@ -78,7 +78,7 @@ typedef struct fo_pass {
     const de__forward_opaque *fo;
     de__fwd_params pc;
     const fo_frame *f;
-    de_gpu_pipeline full, base; /* equal for the prepasses */
+    de_gpu_pipeline full, base, layered; /* equal for the prepasses */
     de_rg_resource color, resolve, depth, views;
     de_rg_resource lights, dir_lights, grid, list, counters, ltc1, ltc2;
     bool clear_depth;
@@ -138,13 +138,13 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "forward opaque: the material sampler");
     if (r == DE_OK) {
-        static const char *const k_entries[4] = {"vs_opaque", "ps_opaque_depth", "ps_opaque",
-                                                 "ps_opaque_base"};
+        static const char *const k_entries[5] = {"vs_opaque", "ps_opaque_depth", "ps_opaque",
+                                                 "ps_opaque_base", "ps_opaque_layered"};
         de__engine_shader_code code;
-        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 4, &code);
+        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 5, &code);
         if (r == DE_OK) {
             u32 reflected = 0;
-            for (u32 i = 0; i < 4; ++i)
+            for (u32 i = 0; i < 5; ++i)
                 if (code.entries[i].push_constant_bytes > reflected)
                     reflected = code.entries[i].push_constant_bytes;
             fo->push_bytes = push_of(reflected, (u32)sizeof(de__fwd_params));
@@ -157,8 +157,10 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
             fo->color = make(fo, vs, code.entries[2].blob, true, fo->samples, "forward opaque");
             fo->color_base =
                 make(fo, vs, code.entries[3].blob, true, fo->samples, "forward opaque base");
+            fo->color_layered =
+                make(fo, vs, code.entries[4].blob, true, fo->samples, "forward opaque layered");
             de__engine_shader_code_free(&code);
-            if (!fo->depth.id || !fo->color.id || !fo->color_base.id ||
+            if (!fo->depth.id || !fo->color.id || !fo->color_base.id || !fo->color_layered.id ||
                 (fo->samples > 1u && !fo->depth_msaa.id)) {
                 const de_error *e = de_error_last();
                 r = DE_FAIL_WRAP(e != NULL && e->result != DE_OK ? e->result : DE_ERR_INTERNAL,
@@ -192,6 +194,7 @@ void de__forward_opaque_destroy(de__forward_opaque *fo) {
     de_gpu_pipeline_destroy(fo->dev, fo->depth_msaa);
     de_gpu_pipeline_destroy(fo->dev, fo->color);
     de_gpu_pipeline_destroy(fo->dev, fo->color_base);
+    de_gpu_pipeline_destroy(fo->dev, fo->color_layered);
     if (DE_HANDLE_VALID(fo->sampler))
         de_gpu_sampler_destroy(fo->dev, fo->sampler);
     DE_FREE(fo->alloc, fo, sizeof *fo);
@@ -258,7 +261,9 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     de_gpu_pipeline bound = {0};
     for (u32 i = 0; i < p->f->draw_count; ++i) {
         const de__forward_draw *d = &p->f->draws[i];
-        const de_gpu_pipeline pipeline = d->base_standard ? p->base : p->full;
+        const de_gpu_pipeline pipeline = d->base_standard ? p->base
+                                         : d->layered     ? p->layered
+                                                          : p->full;
         if (pipeline.id != bound.id) {
             de_gpu_cmd_set_pipeline(cmd, pipeline);
             bound = pipeline;
@@ -293,7 +298,7 @@ static de_result add_depth_pass(de_rg *g, de__vis_context *vc, const fo_pass *tm
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward opaque: depth pass");
     *pd = *tmpl;
     pd->depth = depth;
-    pd->full = pd->base = pipeline;
+    pd->full = pd->base = pd->layered = pipeline;
     pd->clear_depth = clear;
     de_rg_pass *p = de_rg_add_pass(g, name, DE_QUEUE_GRAPHICS, draw_execute, pd);
     if (p == NULL)
@@ -339,7 +344,8 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                       .meshlet_first = it->meshlet_first,
                                       .meshlet_count = it->meshlet_count,
                                       .base_standard =
-                                          (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};
+                                          (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u,
+                                      .layered = (it->flags & DE__FWD_ITEM_LAYERED) != 0u};
     }
 
     if (!fo->indices.id) {
@@ -426,6 +432,7 @@ static de_result build_color(de__forward_opaque *fo, de_rg *g, de__vis_context *
                     .f = f,
                     .full = fo->color,
                     .base = fo->color_base,
+                    .layered = fo->color_layered,
                     .views = vc->scene_views,
                     .lights = lc->lights,
                     .dir_lights = lc->dir_lights,

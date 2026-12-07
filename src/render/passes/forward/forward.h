@@ -82,7 +82,8 @@ DE_STATIC_ASSERT(sizeof(de__fwd_params) == 128, "ForwardParams is 128 bytes");
 enum {
     DE__FWD_ITEM_DOUBLE_SIDED = 1u, /**< a forward material of it draws both faces: two draws */
     DE__FWD_ITEM_TRANSMISSIVE = 2u, /**< a forward material of it transmits: the scene colour */
-    DE__FWD_ITEM_BASE_STANDARD = 4u /**< every forward submesh needs only base lobes */
+    DE__FWD_ITEM_BASE_STANDARD = 4u, /**< every forward submesh needs only base lobes */
+    DE__FWD_ITEM_LAYERED = 8u /**< opaque only: no submesh needs more than clearcoat and sheen */
 };
 
 /** One instance of a view's transparent list. */
@@ -126,6 +127,17 @@ static inline bool de__opaque_base_material(const de__gs_material *m) {
            (m->model == DE__GS_MATERIAL_MODEL_STANDARD || m->model == DE__GS_MATERIAL_MODEL_UNLIT ||
             m->model == DE__GS_MATERIAL_MODEL_SPRITE) &&
            (m->features & ~allowed) == 0u;
+}
+
+/** DENG-1311: the opaque forward path's layered tier: like de__opaque_base_material, but clearcoat
+ * and sheen are allowed too. A card table needs only those, so it skips the full Standard shader.
+ */
+static inline bool de__opaque_layered_material(const de__gs_material *m) {
+    const u32 allowed = DE__MATERIAL_FEATURE_DOUBLE_SIDED | DE__MATERIAL_FEATURE_UNLIT |
+                        DE__MATERIAL_FEATURE_ALPHA_MASK | DE__MATERIAL_FEATURE_CLEARCOAT |
+                        DE__MATERIAL_FEATURE_SHEEN;
+    return (m->flags & DE__GS_MATERIAL_READY) != 0u && !de__forward_material(m) &&
+           m->model == DE__GS_MATERIAL_MODEL_STANDARD && (m->features & ~allowed) == 0u;
 }
 
 /** True when `a` draws before `b`: farther first, then the smaller entity, then the smaller index
@@ -181,6 +193,7 @@ typedef struct de__forward_draw {
     u32 instance, side, meshlet_first, meshlet_count;
     u32 participant, participant_item;
     bool base_standard;
+    bool layered; /**< opaque only: the clearcoat and sheen tier (when not base_standard) */
 } de__forward_draw;
 
 /** What one view's pass did this frame (the graph's frame arena). */

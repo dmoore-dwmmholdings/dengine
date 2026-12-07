@@ -1819,6 +1819,50 @@ TEST_F(table_frame, forward_matches_deferred_metal, tfx) {
  * alternating them (A B, B A, ...) so load on a shared machine hits both alike. Output size
  * BENCH_W x BENCH_H (default 2560 x 1600), render scale 1, BENCH_MSAA samples (default 4).
  * Prints one RESULT line per path: the median over the runs of each run's GPU p95. */
+/* Per-pass GPU time summed over a path's measured frames, for the top-5 breakdown. */
+typedef struct tf_pass_sum {
+    u32 count;
+    char name[128][48]; /* above the deferred frame's 93 passes */
+    f64 ms[128];
+} tf_pass_sum;
+
+static void tf_pass_add(tf_pass_sum *t, const de_render_stats *st) {
+    for (u32 p = 0; p < st->pass_count; ++p) {
+        u32 i = 0;
+        while (i < t->count && strcmp(t->name[i], st->pass_names[p]) != 0)
+            ++i;
+        if (i == t->count) {
+            if (t->count == 128u)
+                continue;
+            snprintf(t->name[i], sizeof t->name[i], "%s", st->pass_names[p]);
+            t->ms[i] = 0.0;
+            ++t->count;
+        }
+        t->ms[i] += st->pass_gpu_ms[p];
+    }
+}
+
+static void tf_pass_top(const char *path, const tf_pass_sum *t, f64 frames, f64 gap, u32 passes,
+                        u64 skipped) {
+    bool used[128] = {false};
+    /* BENCH_PASSES_TOP: how many passes to list (default 5; a large value lists them all). */
+    const u32 top = tfb_u32("BENCH_PASSES_TOP", 5u);
+    printf("PASSES path=%s passes=%u gap=%.2f skipped=%llu top%u:", path, passes, gap / frames,
+           (unsigned long long)skipped, top);
+    for (u32 k = 0; k < top && k < t->count; ++k) {
+        u32 best = 0;
+        f64 v = -1.0;
+        for (u32 i = 0; i < t->count; ++i)
+            if (!used[i] && t->ms[i] > v) {
+                v = t->ms[i];
+                best = i;
+            }
+        used[best] = true;
+        printf(" %s=%.2f", t->name[best], v / frames);
+    }
+    printf("\n");
+}
+
 TEST_F(table_frame, perf_forward_metal, tfx) {
     const char *on = getenv("BENCH_FORWARD");
     if (!on || strcmp(on, "1") != 0)
@@ -1831,10 +1875,18 @@ TEST_F(table_frame, perf_forward_metal, tfx) {
     tf_scene(f);
     tf_env(f);
     tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
-    enum { RUNS = 7 };
+    enum { RUNS_MAX = 7 };
+    /* BENCH_RUNS (1 to 7, default 7): fewer runs for a quick look; the RESULT is their median. */
+    u32 RUNS = tfb_u32("BENCH_RUNS", RUNS_MAX);
+    RUNS = RUNS < 1u ? 1u : RUNS > RUNS_MAX ? RUNS_MAX : RUNS;
     static f64 gpu[TF_FRAMES];
-    f64 p95[2][RUNS], p50[2][RUNS], main_ms[2][RUNS];
+    f64 p95[2][RUNS_MAX], p50[2][RUNS_MAX], main_ms[2][RUNS_MAX];
     static const char *const main_pass[2] = {"lighting.deferred", "forward.opaque"};
+    static tf_pass_sum sums[2];
+    memset(sums, 0, sizeof sums);
+    f64 gap[2] = {0.0, 0.0};
+    u32 passes[2] = {0u, 0u};
+    const u64 skipped0 = de_renderer_stats(f->r)->frames_skipped;
     for (u32 k = 0; k < RUNS; ++k)
         for (u32 j = 0; j < 2; ++j) {
             const u32 mode = (k & 1) ? 1u - j : j;
@@ -1846,6 +1898,9 @@ TEST_F(table_frame, perf_forward_metal, tfx) {
                 tf_frame(f);
                 const de_render_stats *st = de_renderer_stats(f->r);
                 gpu[i] = st->gpu_ms;
+                tf_pass_add(&sums[mode], st);
+                gap[mode] += st->gpu_gap_ms;
+                passes[mode] = st->pass_count;
                 for (u32 p = 0; p < st->pass_count; ++p)
                     if (strcmp(st->pass_names[p], main_pass[mode]) == 0)
                         main_ms[mode][k] += st->pass_gpu_ms[p] / (f64)TF_FRAMES;
@@ -1864,6 +1919,8 @@ TEST_F(table_frame, perf_forward_metal, tfx) {
                name[mode], g_tfb.width, g_tfb.height, de_renderer_msaa_samples(f->r),
                p95[mode][RUNS / 2], p50[mode][RUNS / 2], main_pass[mode], main_ms[mode][RUNS / 2],
                RUNS, TF_FRAMES);
+        tf_pass_top(name[mode], &sums[mode], (f64)(RUNS * TF_FRAMES), gap[mode], passes[mode],
+                    de_renderer_stats(f->r)->frames_skipped - skipped0);
     }
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }

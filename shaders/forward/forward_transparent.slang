@@ -460,6 +460,17 @@ float4 ps_opaque_base(FwdVertex i, uniform ForwardParams pc) : SV_Target
 {
     return shade_forward<0, 1>(i, pc);
 }
+// The layered tier: clearcoat and sheen only (a card table's felt, rim and card faces). The full
+// Standard shader also compiles anisotropy, iridescence, transmission and volume, which more than
+// doubles the cost per pixel even when the material leaves them off.
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_layered(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN, 1>(i, pc);
+}
 /// The depth prepass: only the alpha mask decides coverage.
 [shader("fragment")]
 void ps_opaque_depth(FwdVertex i, uniform ForwardParams pc)
