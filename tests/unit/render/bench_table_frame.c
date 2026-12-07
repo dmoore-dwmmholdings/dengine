@@ -1849,6 +1849,162 @@ TEST_F(table_frame, forward_matches_deferred_metal, tfx) {
     memset(&g_th, 0, sizeof g_th);
 }
 
+/* DENG-1344: the view depth (vis.depth) after the opaque passes, read back by a view stage at the
+ * start of the transparent slot. Sky, fog, transparents, world panels, shadows and post all read
+ * it, so a corrupt depth drops them out. */
+static struct {
+    de_gpu_device *dev;
+    de_gpu_buffer rb;
+    u64 rb_size;
+    bool armed, live;
+    de_rg_resource r;
+    u32 pitch, w, h;
+} g_td;
+
+static void tf_depth_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
+    (void)user;
+    de_gpu_cmd_copy_texture_to_buffer(cmd, g_td.rb, 0, g_td.pitch, de_rg_texture(pass, g_td.r), 0,
+                                      0);
+}
+
+static void tf_depth_stage(de__view_frame *vf, void *user) {
+    (void)user;
+    if (!g_td.armed)
+        return;
+    de__vis_context *vc = de__vis_frame_context(de__views_vis(vf->renderer), vf->view, vf->graph,
+                                                vf->frame_index);
+    if (vc == NULL || vc->depth.id == 0)
+        return;
+    g_td.r = vc->depth;
+    g_td.w = vc->depth_width;
+    g_td.h = vc->depth_height;
+    g_td.pitch = (g_td.w * 4u + 255u) & ~255u; /* D32 */
+    const u64 size = (u64)g_td.pitch * g_td.h;
+    if (size > g_td.rb_size) {
+        if (DE_HANDLE_VALID(g_td.rb))
+            de_gpu_buffer_destroy(g_td.dev, g_td.rb);
+        g_td.rb = de_gpu_buffer_create(g_td.dev, &(de_gpu_buffer_desc){.size = size,
+                                                                       .usage = DE_USAGE_COPY_DST,
+                                                                       .memory = DE_MEM_READBACK,
+                                                                       .name = "bench depth"});
+        g_td.rb_size = DE_HANDLE_VALID(g_td.rb) ? size : 0;
+    }
+    if (!DE_HANDLE_VALID(g_td.rb))
+        return;
+    de_rg_pass *p =
+        de_rg_add_pass(vf->graph, "bench.depth", DE_QUEUE_GRAPHICS, tf_depth_execute, NULL);
+    de_rg_pass_side_effect(p);
+    de_rg_read(p, g_td.r, DE_ACCESS_COPY_SRC);
+    de_rg_write(p, de_rg_import_buffer(vf->graph, g_td.rb, DE_ACCESS_NONE), DE_ACCESS_COPY_DST);
+    g_td.live = true;
+}
+
+/* One more frame with the depth stage armed; copies the depth into `out` (w * h floats). */
+static void tf_depth_get(tfx *f, f32 *out, u32 *w, u32 *h) {
+    g_td.live = false;
+    g_td.armed = true;
+    tf_frame(f);
+    g_td.armed = false;
+    de_gpu_wait_idle(f->dev);
+    *w = *h = 0;
+    ASSERT_TRUE(g_td.live);
+    const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, g_td.rb);
+    ASSERT_TRUE(m != NULL);
+    for (u32 y = 0; y < g_td.h; ++y)
+        memcpy(out + (u64)y * g_td.w, m + (u64)y * g_td.pitch, g_td.w * 4u);
+    *w = g_td.w;
+    *h = g_td.h;
+}
+
+/* DENG-1344: forward at MSAA 4 resolves its MSAA depth into vis.depth (DENG-1336) instead of
+ * drawing a single-sample depth prepass. The resolved depth must match the deferred path's depth
+ * (the same scene: cards, chips, felt, world panels, shadows on) everywhere but at silhouettes,
+ * where the max-of-samples resolve and the single-sample raster legitimately differ. Before the
+ * fix the MSAA depth shared heap bytes with post.tonemap (render-graph aliasing), and the
+ * stale bytes came through the resolve as NaN or wrong depth in the top rows of vis.depth, so
+ * world panels, cards and shadows dropped out there. */
+TEST_F(table_frame, forward_depth_resolve_matches_deferred_metal, tfx) {
+    if (tfb_on())
+        SKIP("BENCH_BASELINE=1: see perf_baseline_metal");
+    g_tfb.width = TF_WIDTH;
+    g_tfb.height = TF_HEIGHT;
+    g_tfb.msaa = 4u;
+    g_tfb.fif = 2u;
+    g_tfb.scale = 1.0f;
+    g_tfb.pipelined = false;
+    tf_open(f, DE_GPU_METAL);
+    if (f->r->msaa_samples < 4u) {
+        g_tfb.msaa = 0u;
+        g_tfb.scale = 2.0f;
+        SKIP("MSAA 4 not available");
+    }
+    const bool resolve = de_gpu_get_caps(f->dev)->depth_resolve;
+    g_td.dev = f->dev;
+    ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_TRANSPARENT, -1000000, "bench.depth",
+                                      tf_depth_stage, NULL),
+              DE_OK);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    tf_world_panels(f);
+    de_render_settings st = de_renderer_get_settings(f->r);
+    st.render_scale = 1.0f;
+    st.upscaler = DE_UPSCALE_NONE;
+    st.dynamic_res_target_ms = 0;
+    de_renderer_set_settings(f->r, &st);
+    static f32 deferred[TF_WIDTH * TF_HEIGHT], forward[TF_WIDTH * TF_HEIGHT];
+    u32 dw = 0, dh = 0, fw = 0, fh = 0;
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    EXPECT_TRUE(tf_has_pass(f, "vis.resolve"));
+    tf_depth_get(f, deferred, &dw, &dh);
+    tf_set_path(f, DE_RENDER_PATH_FORWARD);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    EXPECT_TRUE(tf_has_pass(f, "forward.opaque"));
+    EXPECT_TRUE(tf_has_pass(f, "forward.depth_msaa"));
+    EXPECT_EQ(tf_has_pass(f, "forward.depth"), !resolve);
+    /* Several frames: a race or a stale alias shows in some frames only. */
+    u64 worst_bad = 0, worst_holes = 0;
+    for (u32 run = 0; run < 4u; ++run) {
+        tf_depth_get(f, forward, &fw, &fh);
+        ASSERT_EQ(fw, dw);
+        ASSERT_EQ(fh, dh);
+        ASSERT_TRUE(dw > 0 && dw <= TF_WIDTH && dh <= TF_HEIGHT);
+        /* bad: differs by more than 2 % of the deferred depth (reverse-Z, 0 = far). holes: the
+         * deferred depth has geometry and the forward depth reads far, or the other way round. */
+        u64 bad = 0, holes = 0, geo = 0;
+        for (u32 i = 0; i < dw * dh; ++i) {
+            const f32 a = deferred[i], b = forward[i];
+            const f32 d = a > b ? a - b : b - a;
+            const f32 m = a > b ? a : b;
+            geo += a > 0.0f;
+            const bool nan = a != a || b != b;
+            bad += nan || d > 0.02f * m + 1e-6f;
+            holes += nan || (a > 0.0f) != (b > 0.0f);
+        }
+        const f64 n = (f64)dw * dh;
+        printf("perf note: forward msaa4 depth (%s) vs deferred, frame %u: %.4f of pixels off, "
+               "%.4f holes, geometry %.3f\n",
+               resolve ? "resolve" : "prepass", run, (f64)bad / n, (f64)holes / n, (f64)geo / n);
+        EXPECT_TRUE(geo > dw * dh / 4u);
+        worst_bad = bad > worst_bad ? bad : worst_bad;
+        worst_holes = holes > worst_holes ? holes : worst_holes;
+    }
+    /* Silhouettes only: well under 1 % of a 1280 x 768 frame. Blocky corruption is tens of %. */
+    EXPECT_TRUE((f64)worst_bad < 0.01 * dw * dh);
+    EXPECT_TRUE((f64)worst_holes < 0.005 * dw * dh);
+    tf_set_path(f, DE_RENDER_PATH_DEFERRED);
+    de__view_unregister_stage(f->r, tf_depth_stage, NULL);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+    de_gpu_wait_idle(f->dev);
+    if (DE_HANDLE_VALID(g_td.rb))
+        de_gpu_buffer_destroy(f->dev, g_td.rb);
+    memset(&g_td, 0, sizeof g_td);
+    g_tfb.msaa = 0u;
+    g_tfb.scale = 2.0f;
+}
+
 /* DENG-1311: BENCH_FORWARD=1 measures the forward path against the deferred path in one process,
  * alternating them (A B, B A, ...) so load on a shared machine hits both alike. Output size
  * BENCH_W x BENCH_H (default 2560 x 1600), render scale 1, BENCH_MSAA samples (default 4).

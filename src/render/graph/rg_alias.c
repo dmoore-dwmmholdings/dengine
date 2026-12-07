@@ -10,11 +10,12 @@
  * Packing (greedy, per class). Transients are placed in the order of their first step (then
  * declaration order), each at the lowest offset (aligned) that does not overlap any transient
  * already placed that it may not alias. Transient B may reuse the bytes of A when both are
- * aliasable (textures that are not exported: the issue limits aliasing to textures, and exported
- * resources are outputs) and A's last use on every queue completes before B's first use on every
- * queue starts (de__rg_step_before). On one queue that is "an earlier step", because B's first
- * barrier is from NONE, which waits for all earlier work of the queue on every backend; across
- * queues it needs a wait in the schedule (the vector clock). So a lifetime used on two queues
+ * aliasable (single-sample textures that are not exported: the issue limits aliasing to
+ * textures, exported resources are outputs, and MSAA textures do not alias, DENG-1344) and A's
+ * last use on every queue completes before B's first use on every queue starts
+ * (de__rg_step_before). On one queue that is "an earlier step", because B's first barrier is
+ * from NONE, which waits for all earlier work of the queue on every backend; across queues it
+ * needs a wait in the schedule (the vector clock). So a lifetime used on two queues
  * lasts until the later of its last uses, as seen by the queue that wants the memory.
  *
  * Pool. A graph keeps one transient region per memory class (de__gpu_transient_region_create),
@@ -140,7 +141,12 @@ de_result de__rg_alias_transients(de__rg_cbuild *b) {
         }
         if (r->flags & DE__RG_RES_EXPORTED) /* lives to the end of the frame */
             ai->last_on[DE_QUEUE_GRAPHICS] = b->step_count - 1u;
-        ai->aliasable = r->kind == DE__RG_TEXTURE && !(r->flags & DE__RG_RES_EXPORTED);
+        /* DENG-1344: a multisampled texture never shares bytes. On Apple GPUs an MSAA depth
+         * placed over bytes that another texture wrote (post.tonemap) resolves with those bytes
+         * in it, although its pass clears it, and with every command buffer serialised: the
+         * forward MSAA depth resolve then corrupts vis.depth. */
+        ai->aliasable = r->kind == DE__RG_TEXTURE && !(r->flags & DE__RG_RES_EXPORTED) &&
+                        r->tex.sample_count <= 1u;
         b->transient_of[i] = t;
         /* Insert into `order` by (first step, declaration order): stable. */
         u32 k = t;

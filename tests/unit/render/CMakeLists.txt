@@ -666,6 +666,12 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     set_tests_properties(render.forward_card_stack PROPERTIES
         LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
         ENVIRONMENT "MTL_DEBUG_LAYER=0")
+    # DENG-1344: forward MSAA 4 resolved depth (vis.depth) matches the deferred depth.
+    add_test(NAME render.forward_depth_resolve
+             COMMAND bench_table_frame --filter=table_frame.forward_depth_resolve*)
+    set_tests_properties(render.forward_depth_resolve PROPERTIES
+        LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
 # DENG-298: the BSDF modules (shaders/brdf/), the material interface and the material model
