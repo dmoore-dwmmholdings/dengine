@@ -135,6 +135,18 @@ public float4 de_vis_clip(float4 vp[4], float3 w)
     return float4(dot(vp[0], h), dot(vp[1], h), dot(vp[2], h), dot(vp[3], h));
 }
 
+/// DENG-1345: DeMeshRenderer.sort_key as the depth bias of forward_shade.slang. DeGpuInstance.flags
+/// holds key + 1024 in DE_GPU_INSTANCE_DEPTH_KEY_BITS above DE_GPU_INSTANCE_DEPTH_KEY_SHIFT (0 = key 0).
+/// Scales the clip depth by 1 + key / 8192 (key x 2^-13 of the view distance, towards the camera
+/// in reverse-Z); key 0 returns `clip` untouched. Raster stages only; culling keeps the true clip.
+public float4 de_vis_depth_bias(uint instance_flags, float4 clip)
+{
+    int bits = int((instance_flags >> DE_GPU_INSTANCE_DEPTH_KEY_SHIFT) & DE_GPU_INSTANCE_DEPTH_KEY_MASK);
+    if (bits != 0)
+        clip.z *= 1.0 + float(bits - 1024) * (1.0 / 8192.0);
+    return clip;
+}
+
 /// The material slot of submesh `submesh` of an instance (DE_GPU_NONE: the default material).
 public uint de_vis_instance_material(DeGpuInstance inst, uint submesh)
 {

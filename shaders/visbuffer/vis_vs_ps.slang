@@ -46,8 +46,8 @@ VisVertex vs_draw(uint vid : SV_VertexID, uniform DrawParams pc)
     DeVisMeshletInfo m = de_vis_meshlet_info(mesh, vm.meshlet);
     DeBytes tris = de_bytes(mesh.meshlet_triangles);
     uint local = de_vis_load_u8(tris, m.triangle_offset + de_vis_id_triangle(id) * 3u + corner);
-    o.pos = de_vis_clip(sc.view_proj, de_vis_transform_point(
-                                          inst.transform, de_vis_meshlet_position(mesh, m, local)));
+    o.pos = de_vis_depth_bias(inst.flags, de_vis_clip(sc.view_proj, de_vis_transform_point(
+                                          inst.transform, de_vis_meshlet_position(mesh, m, local))));
     o.id = id;
     return o;
 }

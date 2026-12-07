@@ -37,6 +37,9 @@ public static const uint DE_GPU_INSTANCE_SPRITE = 32;
 /// DENG-830: a dithered fade; reserved0 holds the signed fade as f32 bits (vis_alpha.slang).
 public static const uint DE_GPU_INSTANCE_DITHER = 64;
 public static const uint DE_GPU_INSTANCE_HAS_BOUNDS = 8;     // aabb_* and sphere are valid
+/// DENG-1345: DeMeshRenderer.sort_key + 1024 in 11 bits at this shift; 0 means key 0.
+public static const uint DE_GPU_INSTANCE_DEPTH_KEY_SHIFT = 8;
+public static const uint DE_GPU_INSTANCE_DEPTH_KEY_MASK = 2047;
 
 /// DeGpuMesh.flags
 public static const uint DE_GPU_MESH_READY = 1;    // the mesh is loaded; the fields are valid

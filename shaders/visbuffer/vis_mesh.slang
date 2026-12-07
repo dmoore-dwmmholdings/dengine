@@ -101,7 +101,7 @@ void ms_vis(uint3 group : SV_GroupID, uint tid : SV_GroupThreadID, uniform Raste
         float4 clip = de_vis_clip(sc.view_proj, de_vis_transform_point(inst.transform, p));
         g_clip[tid] = clip;
         VisVertex v;
-        v.pos = clip;
+        v.pos = de_vis_depth_bias(inst.flags, clip);
         verts[tid] = v;
     }
     GroupMemoryBarrierWithGroupSync();

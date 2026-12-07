@@ -72,9 +72,13 @@ key is in front of a lower one. In the forward render path (`r.render_path=forwa
   win against a card that lies slightly on the other side.
 - Equal keys fall back to the old order: depth, then entity index.
 
-The deferred path (visibility buffer) does not read `sort_key` yet. Tests: `render.forward_card_stack`
-(`bench_table_frame`, Metal): 20 stacked cards, 120 frames of camera motion at MSAA 1 and 4, the
-card on top is the one with the highest key at every sample point, and two static frames match.
+The deferred path (visibility buffer) applies the same bias (DENG-1345): the render world packs
+`sort_key + 1024` into `DeGpuInstance.flags` (11 bits at `DE_GPU_INSTANCE_DEPTH_KEY_SHIFT`; 0 means
+key 0, so no scale), and every vis raster vertex stage (mesh shader, compute-expansion draw, alpha
+raster) scales the clip depth through `de_vis_depth_bias`. Culling keeps the true clip position, and
+sprites ignore the key. Tests: `render.forward_card_stack` (`bench_table_frame`, Metal), on both
+paths: 20 stacked cards, 120 frames of camera motion at MSAA 1 and 4, the card on top is the one
+with the highest key at every sample point, and two static frames match.
 
 ## Transparent Standard material specialization
 

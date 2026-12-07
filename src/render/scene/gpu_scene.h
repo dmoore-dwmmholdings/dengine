@@ -112,7 +112,9 @@ enum {
     DE__GS_INSTANCE_SKINNED = 16u,
     DE__GS_INSTANCE_SPRITE = 32u,
     DE__GS_INSTANCE_HAS_BOUNDS = 8u,
-    DE__GS_INSTANCE_DITHER = 64u /**< DENG-830: reserved0 holds the signed fade (f32 bits) */
+    DE__GS_INSTANCE_DITHER = 64u, /**< DENG-830: reserved0 holds the signed fade (f32 bits) */
+    DE__GS_INSTANCE_DEPTH_KEY_SHIFT = 8u, /**< DENG-1345: sort_key + 1024 in 11 bits here, 0 = key 0 */
+    DE__GS_INSTANCE_DEPTH_KEY_MASK = 2047u
 };
 /** DeGpuMesh.flags */
 enum { DE__GS_MESH_READY = 1u, DE__GS_MESH_MESHLETS = 2u };
