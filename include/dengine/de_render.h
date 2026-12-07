@@ -492,6 +492,55 @@ DE_API bool de_view_pick_result(de_renderer *r, u64 request_id, u64 *entity_bits
  */
 DE_API void de_view_set_layer_mask(de_renderer *r, de_view v, u32 mask);
 
+/* ---------- Screen rays and projection (DENG-1326) ----------
+ * Picking and drag from the cursor, and the inverse for overlays. Pure math on a camera
+ * description: no renderer or view state is read, so it works on the main thread without a GPU.
+ * It follows the renderer's camera rules: the view matrix is the inverse of the camera's world
+ * transform (camera space looks down -Z, +Y up), the aspect ratio is the viewport's width / height,
+ * a zero `fov_y` / `ortho_height` / `near_z` selects the defaults (60 degrees, 10 m, 0.1 m), and
+ * depth is reverse-Z: 1 at the near plane, 0 at the far plane (perspective: at infinity; ortho:
+ * 100 km). Computed in f64: the round trip screen -> ray -> screen is well under 0.01 px at
+ * 2560 x 1600. */
+/** The space a screen point is in. Origin is the viewport's top left, y down. */
+typedef enum de_view_space {
+    /** Points: window / UI coordinates. output pixels = points x `content_scale`. The default. */
+    DE_VIEW_SPACE_POINTS = 0,
+    /** Pixels of the view's output (its viewport on the target): `content_scale` is ignored. */
+    DE_VIEW_SPACE_OUTPUT_PIXELS,
+    /** Pixels of the view's internal resolution (viewport x `render_scale`, rounded, at least
+     * 1 x 1), as in de_view_size inside hooks: `content_scale` is ignored. The renderer lowers a
+     * scale above 1 to fit its memory budget; give the effective scale then. */
+    DE_VIEW_SPACE_RENDER_PIXELS
+} de_view_space;
+typedef struct de_view_camera {
+    de_transform transform;   /**< the camera's world transform (its DeGlobalTransform) */
+    de_projection projection; /**< as DeCamera */
+    f32 fov_y;                /**< radians, perspective */
+    f32 ortho_height;         /**< meters, orthographic */
+    f32 near_z;
+    /** The view's viewport size in output pixels (at least 1 x 1): physical pixels. */
+    f32 viewport_width, viewport_height;
+    f32 render_scale;  /**< the view's render scale; 0 = 1 (used by DE_VIEW_SPACE_RENDER_PIXELS) */
+    f32 content_scale; /**< display content scale (de_display_info.content_scale); 0 = 1 */
+    de_view_space space;
+} de_view_camera;
+/** A ray in world space. `direction` has length 1. A point at distance t >= 0 along it is in front
+ * of the near plane (depth <= 1) from `t_near` and beyond the far plane (depth < 0) past `t_far`
+ * (INFINITY for perspective). Perspective rays start at the eye (t_near = the near plane);
+ * orthographic rays start on the near plane (t_near = 0). */
+typedef struct de_view_ray {
+    de_dvec3 origin, direction;
+    f64 t_near, t_far;
+} de_view_ray;
+/** The ray through screen `point` (in camera->space). False (`out` untouched) for a NULL argument,
+ * a viewport under 1 x 1 or a non-finite value. Point outside the viewport still gives a ray. */
+DE_API bool de_view_screen_ray(const de_view_camera *camera, de_vec2 point, de_view_ray *out);
+/** The screen position of `world` in camera->space, and its reverse-Z depth (1 near plane, 0 far
+ * plane; outside [0, 1] when clipped). Either output may be NULL. False for a perspective point
+ * behind the eye or an invalid argument. The point may lie outside the viewport. */
+DE_API bool de_view_world_to_screen(const de_view_camera *camera, de_dvec3 world, de_vec2 *point,
+                                    f32 *depth);
+
 /** Per-view visualization of the resolved G-buffer (opaque and alpha-tested geometry).
  * Diagnostic views use the current frame's material data and bypass lighting/RT effects.
  * Depth is raw reverse-Z; motion is signed NDC velocity mapped around neutral gray.

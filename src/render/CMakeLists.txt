@@ -636,3 +636,8 @@ endif()
 if(TARGET de_render)
     target_sources(de_render PRIVATE passes/vis/msaa.c)
 endif()
+
+# DENG-1326: screen ray and world-to-screen helpers (pure math on a camera description).
+if(TARGET de_render)
+    target_sources(de_render PRIVATE view_ray.c)
+endif()
