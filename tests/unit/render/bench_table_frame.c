@@ -50,6 +50,7 @@
 #include <dengine/de_ecs.h>
 #include <dengine/de_reflect.h>
 #include <dengine/de_gpu.h>
+#include <dengine/de_image.h>
 #include <dengine/de_math.h>
 #include <dengine/de_memory.h>
 #include <dengine/de_platform.h>
@@ -112,7 +113,8 @@ static struct {
     u32 width, height, cards, msaa, fif, extra_lights;
     f32 scale;
     bool pipelined;
-} g_tfb = {TF_WIDTH, TF_HEIGHT, TF_CARDS, 0u, 2u, 0u, 2.0f, false};
+    u32 chips; /* DENG-1316: poker chips on the felt (the card-table report); 0 elsewhere */
+} g_tfb = {TF_WIDTH, TF_HEIGHT, TF_CARDS, 0u, 2u, 0u, 2.0f, false, 0u};
 
 typedef struct tfx {
     de_tracking_allocator tracking;
@@ -139,6 +141,8 @@ typedef struct tfx {
         u32 first, count;
     } ui_draw[3];
     de_ui *world_ui; /* DENG-1219: the world panels (BENCH_WORLD_PANELS=1 only) */
+    /* DENG-1316: instances a workload moved since the last frame (tf_frame marks them dirty) */
+    u32 moved[128], moved_count;
 } tfx;
 
 /* DENG-1174: the GPU scene's texture resolver. A de_texture id k (1-based) is tfx.tex[k - 1]. */
@@ -745,7 +749,7 @@ static bool tf_card_finishes(void) {
 
 static void tf_scene(tfx *f) {
     const u32 cards_n = g_tfb.cards;
-    world_init(&f->scene, 2u * cards_n + 3u);
+    world_init(&f->scene, 2u * cards_n + 3u + g_tfb.chips);
     f->scene_live = true;
     const u32 plane = tf_mesh_plane(f, 4, 4, 0.25f); /* 1 m x 1 m, scaled per instance */
     const u32 card = tf_mesh_plane(f, 1, 1, 0.09f);
@@ -867,6 +871,24 @@ static void tf_scene(tfx *f) {
         const u32 fm = finishes ? finish[i % 4u] : face[i % 3u];
         world_set(&f->scene, 3u + 2u * i, card, xf, up ? fm : back);
         world_set(&f->scene, 4u + 2u * i, card, under, up ? back : fm);
+    }
+    /* DENG-1316: chips, small flat squares in stacks by the centre pile (the report's card table;
+     * none in the other benches, so their meshes, materials and ids are unchanged). */
+    if (g_tfb.chips > 0u) {
+        const u32 chip = tf_mesh_plane(f, 1, 1, 0.012f);
+        const u32 chip_m = material_add(0.0f, 0.35f, 0.0f, 0.5f);
+        m = &g_mat[chip_m - 1].standard;
+        m->base_color = (de_vec4){0.55f, 0.04f, 0.04f, 1.0f};
+        m->clearcoat = 0.6f;
+        m->clearcoat_roughness = 0.1f;
+        for (u32 j = 0; j < g_tfb.chips; ++j) {
+            const u32 stack = j / 6u, level = j % 6u;
+            const de_vec3 at = {0.45f + 0.06f * (f32)stack, -0.25f, 0.003f + 0.002f * (f32)level};
+            world_set(&f->scene, 3u + 2u * cards_n + j, chip,
+                      de_affine_from_trs(at, de_quat_axis_angle((de_vec3){0, 0, 1}, 0.0f),
+                                         (de_vec3){1, 1, 1}),
+                      chip_m);
+        }
     }
     /* The key light (pf_card_scene.c, shadows on): travelling along (0.32, 0.86, -0.40), Z up.
      * A light shines along its transform's -Z, so rotate -Z onto that direction. */
@@ -1114,6 +1136,11 @@ static void tf_ui(tfx *f, u32 faces, u32 back, u32 felt) {
 
 static void tf_frame(tfx *f) {
     world_begin(&f->scene);
+    /* DENG-1316: the instances a workload moved (tf_move) are the only dirty ones. */
+    if (f->scene.f.dirty_instance_count == 0u) /* else every instance is already dirty */
+        for (u32 i = 0; i < f->moved_count; ++i)
+            f->scene.f.dirty_instances[f->scene.f.dirty_instance_count++] = f->moved[i];
+    f->moved_count = 0;
     if (f->world_ui) {
         /* DENG-1219: publish the UI packet for this frame's Extract token (the scene frame). */
         f->r->render_world->filling = &f->scene.f;
@@ -1956,4 +1983,332 @@ TEST_F(table_frame, perf_1280x768_metal, tfx) {
         de_gpu_buffer_destroy(f->dev, g_th.rb);
     }
     memset(&g_th, 0, sizeof g_th);
+}
+
+/* ---- DENG-1316: the card-table benchmark report (acceptance harness of DENG-1314) ----------------
+ * The same table as above, configured as Playfoil runs it: the simple preset
+ * (de_render_settings_preset_simple), r.render_path=forward set before the renderer is created
+ * (as game.toml [cvars] does), render scale 1, no upscaler, MSAA 4x, 52 cards, 24 chips, one
+ * shadow-casting directional light and the de_ui-style HUD of tf_ui. Three scripted workloads,
+ * each with a warm-up then a sample (3 s and 10 s; BENCH_WARM_S, BENCH_SAMPLE_S):
+ *   deck-browse    all 52 cards on the table, the camera sweeping over it
+ *   table-deal     16 cards flying from the deck to the seats, looping
+ *   close-up-tilt  one card filling the frame, the camera tilting over it
+ * Cards a workload does not show are parked below the floor (culled), so "cards" is what is drawn.
+ * Output (BENCH_REPORT=<dir>; default off): <dir>/benchmark.txt in the format of the Bevy port's
+ * verification/final-benchmark/benchmark.txt, plus CPU, GPU and interval percentile lines;
+ * <dir>/frames.csv (every sampled frame); <dir>/<workload>.png (the last sampled frame). The
+ * offscreen target has no swapchain: "present interval" is the start-to-start frame interval and
+ * the present mode reads "offscreen". BENCH_STARTUP=<file> appends the lines of
+ * tools/diagnostics/startup_bench.sh (the host's startup trace, DENG-1322) to the header, and
+ * tools/diagnostics/card_table_bench.sh runs both. BENCH_REPORT_SMOKE=1 is the 1 s CTest smoke:
+ * 0.3 s warm-up, 1 s sample, checks the files exist and that every workload drew frames.
+ * Load above about 8 makes the numbers UNVERIFIED (the header says so). */
+#define TFR_FRAMES_MAX 40000u
+
+typedef struct tfr_frame {
+    f32 interval_ms, cpu_ms, gpu_ms;
+} tfr_frame;
+
+typedef struct tfr_stats {
+    u32 frames, over_16, over_20;
+    f64 p50, p95, p99, worst;
+} tfr_stats;
+
+static f64 tfr_env_f(const char *name, f64 def) {
+    const char *v = getenv(name);
+    return v && *v ? atof(v) : def;
+}
+
+static f64 tfr_load(void) {
+    f64 l[3] = {0, 0, 0};
+    return getloadavg(l, 1) >= 1 ? l[0] : -1.0;
+}
+
+static tfr_stats tfr_pct(const f32 *v, u32 n, f64 *scratch, f32 over_a, f32 over_b) {
+    tfr_stats s = {.frames = n};
+    if (n == 0u)
+        return s;
+    for (u32 i = 0; i < n; ++i) {
+        scratch[i] = (f64)v[i];
+        s.over_16 += v[i] > over_a;
+        s.over_20 += v[i] > over_b;
+    }
+    qsort(scratch, n, sizeof scratch[0], cmp_f64);
+    s.p50 = scratch[n / 2u];
+    s.p95 = scratch[(u64)n * 95u / 100u];
+    s.p99 = scratch[(u64)n * 99u / 100u];
+    s.worst = scratch[n - 1u];
+    return s;
+}
+
+static void tfr_camera(tfx *f, de_vec3 eye, de_vec3 target) {
+    const de_mat4 view = de_m4_look_at(eye, target, (de_vec3){0, 0, 1});
+    const de_mat4 inv = de_m4_inverse_affine(&view);
+    f->camera.transform = de_affine_from_m4(&inv);
+    f->camera.offset = eye;
+    de_mat3 rot;
+    memcpy(rot.m, f->camera.transform.m, sizeof rot.m);
+    f->camera.rotation = de_quat_from_m3(&rot);
+}
+
+/* Moves instance `slot` to `xf` (keeps mesh, materials and flags; the bounds follow). */
+static void tfr_move(tfx *f, u32 slot, de_affine xf) {
+    de__rw_instances *in = &f->scene.f.instances;
+    const de_render_mesh *m = &g_mesh[in->mesh[slot].id - 1u].rm;
+    const de_aabb b = {{m->bounds_min[0], m->bounds_min[1], m->bounds_min[2]},
+                       {m->bounds_max[0], m->bounds_max[1], m->bounds_max[2]}};
+    in->prev_transform[slot] = in->transform[slot];
+    in->transform[slot] = xf;
+    in->bounds[slot] = de_aabb_transform(b, &xf);
+    if (f->moved_count < (u32)(sizeof f->moved / sizeof f->moved[0]))
+        f->moved[f->moved_count++] = slot;
+}
+
+/* Card `i` (slot 3 + 2i the top side, 4 + 2i the hidden one, as tf_scene lays them out). */
+static void tfr_card(tfx *f, u32 i, de_vec3 at, f32 yaw, f32 tilt) {
+    const de_quat q = de_quat_mul(de_quat_axis_angle((de_vec3){0, 0, 1}, yaw),
+                                  de_quat_axis_angle((de_vec3){1, 0, 0}, tilt));
+    tfr_move(f, 3u + 2u * i, de_affine_from_trs(at, q, (de_vec3){1, 1, 1}));
+    const de_quat qb = de_quat_mul(q, de_quat_axis_angle((de_vec3){1, 0, 0}, 3.14159265f));
+    tfr_move(f, 4u + 2u * i, de_affine_from_trs((de_vec3){at.x, at.y, at.z - 0.0003f}, qb,
+                                                 (de_vec3){1, 1, 1}));
+}
+
+typedef struct tfr_home {
+    de_vec3 at;
+    f32 yaw;
+} tfr_home;
+
+static tfr_home g_tfr_home[TF_CARDS]; /* each card's place in tf_scene, read back before parking */
+
+static void tfr_home_read(tfx *f) {
+    for (u32 i = 0; i < g_tfb.cards; ++i) {
+        const de_affine *t = &f->scene.f.instances.transform[3u + 2u * i];
+        const de_vec3 p = de_affine_transform_point(t, (de_vec3){0, 0, 0});
+        g_tfr_home[i].at = p;
+        g_tfr_home[i].yaw = (f32)(i % (TF_SEATS + 1u)) * 1.5707963f;
+    }
+}
+
+/* Parks the cards >= `shown` (and the chips when `chips` is false) below the floor, or puts them
+ * back; a parked instance is frustum-culled, so it is not drawn. */
+static void tfr_show(tfx *f, u32 shown, bool chips) {
+    for (u32 i = 0; i < g_tfb.cards; ++i) {
+        if (i < shown)
+            tfr_card(f, i, g_tfr_home[i].at, g_tfr_home[i].yaw, 0.0f);
+        else
+            tfr_card(f, i, (de_vec3){0, 0, -40.0f}, 0.0f, 0.0f);
+    }
+    for (u32 j = 0; j < g_tfb.chips; ++j) {
+        const u32 slot = 3u + 2u * g_tfb.cards + j;
+        const u32 stack = j / 6u, level = j % 6u;
+        const de_vec3 at = chips ? (de_vec3){0.45f + 0.06f * (f32)stack, -0.25f,
+                                             0.003f + 0.002f * (f32)level}
+                                 : (de_vec3){0, 0, -40.0f};
+        tfr_move(f, slot, de_affine_from_trs(at, de_quat_axis_angle((de_vec3){0, 0, 1}, 0.0f),
+                                             (de_vec3){1, 1, 1}));
+    }
+}
+
+enum { TFR_DECK, TFR_DEAL, TFR_CLOSE, TFR_COUNT };
+static const char *const g_tfr_name[TFR_COUNT] = {"deck-browse", "table-deal", "close-up-tilt"};
+static const u32 g_tfr_cards[TFR_COUNT] = {52u, 16u, 1u};
+
+/* The scripted scene at `t` seconds into the workload. */
+static void tfr_script(tfx *f, u32 w, f64 t) {
+    const f32 ft = (f32)t;
+    if (w == TFR_DECK) {
+        const f32 a = 0.55f * sinf(ft * 0.7f);
+        tfr_camera(f, (de_vec3){1.4f * sinf(a), -1.6f * cosf(a), 1.5f - 0.25f * sinf(ft * 0.5f)},
+                   (de_vec3){0, 0.1f, 0});
+    } else if (w == TFR_DEAL) {
+        tfr_camera(f, (de_vec3){0, -1.6f, 1.5f}, (de_vec3){0, 0.1f, 0});
+        for (u32 i = 0; i < 16u; ++i) {
+            const f32 u = fmodf(ft * 0.8f - 0.06f * (f32)i, 1.2f), e = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
+            const f32 s = e * e * (3.0f - 2.0f * e);
+            const tfr_home *h = &g_tfr_home[i];
+            const de_vec3 at = {h->at.x * s, h->at.y * s, h->at.z + 0.35f * sinf(3.14159265f * s)};
+            tfr_card(f, i, at, h->yaw + 6.2831853f * (1.0f - s), 0.0f);
+        }
+    } else {
+        const f32 tilt = 0.45f * sinf(ft * 1.1f), yaw = 0.35f * sinf(ft * 0.7f);
+        const de_vec3 c = g_tfr_home[0].at;
+        tfr_camera(f, (de_vec3){c.x + 0.28f * sinf(yaw) * cosf(tilt), c.y - 0.28f * sinf(tilt),
+                                c.z + 0.30f * cosf(tilt)},
+                   c);
+    }
+}
+
+static void tfr_png(tfx *f, const char *dir, const char *name) {
+    const u32 w = g_tfb.width, h = g_tfb.height, pitch = (w * 4u + 255u) & ~255u;
+    de_gpu_buffer out = de_gpu_buffer_create(
+        f->dev, &(de_gpu_buffer_desc){.size = (u64)pitch * h,
+                                      .usage = DE_USAGE_COPY_DST,
+                                      .memory = DE_MEM_READBACK,
+                                      .name = "bench report read"});
+    ASSERT_TRUE(DE_HANDLE_VALID(out));
+    de_gpu_cmd *cmd = de_gpu_cmd_begin(f->dev, DE_QUEUE_GRAPHICS, "bench report read");
+    de_gpu_cmd_copy_texture_to_buffer(cmd, out, 0, pitch, f->r->offscreen, 0, 0);
+    ASSERT_EQ(de_gpu_queue_submit(f->dev, DE_QUEUE_GRAPHICS,
+                                  &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}),
+              DE_OK);
+    de_gpu_wait_idle(f->dev);
+    const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, out);
+    ASSERT_TRUE(m != NULL);
+    u8 *px = (u8 *)malloc((size_t)w * h * 4u);
+    ASSERT_TRUE(px != NULL);
+    for (u32 y = 0; y < h; ++y)
+        memcpy(px + (size_t)y * w * 4u, m + (size_t)y * pitch, (size_t)w * 4u);
+    de_gpu_buffer_destroy(f->dev, out);
+    de_image_png png;
+    ASSERT_EQ(de_image_encode_png(px, w, h, DE_IMAGE_PIXELS_RGBA8, NULL, &png), DE_OK);
+    char path[600];
+    snprintf(path, sizeof path, "%s/%s.png", dir, name);
+    FILE *fp = fopen(path, "wb");
+    ASSERT_TRUE(fp != NULL);
+    EXPECT_EQ(fwrite(png.data, 1, (size_t)png.size, fp), (size_t)png.size);
+    fclose(fp);
+    free(px);
+    de_image_png_free(&png);
+}
+
+static tfr_frame g_tfr_fr[TFR_COUNT][TFR_FRAMES_MAX];
+static u32 g_tfr_n[TFR_COUNT];
+
+TEST_F(table_frame, report_card_table_metal, tfx) {
+    const char *dir = getenv("BENCH_REPORT");
+    if (!dir || !*dir)
+        SKIP("BENCH_REPORT=<dir> not set");
+    const bool smoke = getenv("BENCH_REPORT_SMOKE") && *getenv("BENCH_REPORT_SMOKE") == '1';
+    const f64 warm_s = tfr_env_f("BENCH_WARM_S", smoke ? 0.3 : 3.0);
+    const f64 sample_s = tfr_env_f("BENCH_SAMPLE_S", smoke ? 1.0 : 10.0);
+    g_tfb.width = tfb_u32("BENCH_W", 1280u);
+    g_tfb.height = tfb_u32("BENCH_H", 800u);
+    g_tfb.cards = 52u;
+    g_tfb.chips = 24u;
+    g_tfb.msaa = 4u;
+    g_tfb.fif = 2u;
+    g_tfb.extra_lights = 0u;
+    g_tfb.pipelined = false;
+    g_tfb.scale = 1.0f;
+    /* r.render_path=forward from the start, as game.toml [cvars] sets it for Playfoil. */
+    char *cv_args[] = {(char *)"bench", (char *)"+r.render_path", (char *)"forward"};
+    (void)de_cvar_apply_args(3, cv_args);
+    const u64 t_start = de_time_now_ns();
+    tf_open(f, DE_GPU_METAL);
+    /* The simple preset; tf_open's Playfoil-table settings are replaced, the create-time path stays. */
+    de_render_settings st = de_render_settings_preset_simple();
+    st.render_path = DE_RENDER_PATH_FORWARD;
+    st.render_scale = 1.0f;
+    st.upscaler = DE_UPSCALE_NONE;
+    de_renderer_set_settings(f->r, &st);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    tfr_home_read(f);
+    tfr_script(f, TFR_DECK, 0.0);
+    tf_frame(f);
+    const f64 startup_ms = (f64)(de_time_now_ns() - t_start) * 1e-6;
+    st = de_renderer_get_settings(f->r);
+    EXPECT_EQ((u32)st.render_path, (u32)DE_RENDER_PATH_FORWARD);
+    /* r->msaa_samples, not de_renderer_msaa_samples: a forward-at-create renderer has no vis buffer
+     * to ask, and the forward pass draws with r->msaa_samples. */
+    EXPECT_EQ(f->r->msaa_samples, 4u);
+    const f64 load = tfr_load();
+    f64 *scratch = (f64 *)malloc(sizeof(f64) * TFR_FRAMES_MAX);
+    ASSERT_TRUE(scratch != NULL);
+    tfr_stats iv[TFR_COUNT], cpu[TFR_COUNT], gpu[TFR_COUNT];
+    char png_dir[512];
+    snprintf(png_dir, sizeof png_dir, "%s", dir);
+    for (u32 w = 0; w < TFR_COUNT; ++w) {
+        tfr_show(f, g_tfr_cards[w], w != TFR_CLOSE);
+        f64 t0 = (f64)de_time_now_ns() * 1e-9, now = t0;
+        while (now - t0 < warm_s) {
+            tfr_script(f, w, now - t0);
+            tf_frame(f);
+            now = (f64)de_time_now_ns() * 1e-9;
+        }
+        t0 = now;
+        u64 last = de_time_now_ns();
+        g_tfr_n[w] = 0;
+        while (now - t0 < sample_s && g_tfr_n[w] < TFR_FRAMES_MAX) {
+            tfr_script(f, w, now - t0);
+            tf_frame(f);
+            const u64 n = de_time_now_ns();
+            const de_render_stats *rs = de_renderer_stats(f->r);
+            g_tfr_fr[w][g_tfr_n[w]++] = (tfr_frame){(f32)((f64)(n - last) * 1e-6),
+                                                    rs->cpu_record_ms, rs->gpu_ms};
+            last = n;
+            now = (f64)n * 1e-9;
+        }
+        ASSERT_TRUE(g_tfr_n[w] > 0u);
+        tfr_png(f, png_dir, g_tfr_name[w]);
+        f32 *v = (f32 *)malloc(sizeof(f32) * g_tfr_n[w]);
+        ASSERT_TRUE(v != NULL);
+        for (u32 k = 0; k < 3u; ++k) {
+            for (u32 i = 0; i < g_tfr_n[w]; ++i)
+                v[i] = k == 0u ? g_tfr_fr[w][i].interval_ms
+                       : k == 1u ? g_tfr_fr[w][i].cpu_ms
+                                 : g_tfr_fr[w][i].gpu_ms;
+            const tfr_stats s = tfr_pct(v, g_tfr_n[w], scratch, 16.67f, 20.0f);
+            if (k == 0u)
+                iv[w] = s;
+            else if (k == 1u)
+                cpu[w] = s;
+            else
+                gpu[w] = s;
+        }
+        free(v);
+    }
+    free(scratch);
+    char path[600];
+    snprintf(path, sizeof path, "%s/benchmark.txt", dir);
+    FILE *fp = fopen(path, "w");
+    ASSERT_TRUE(fp != NULL);
+    const de_gpu_caps *caps = de_gpu_get_caps(f->dev);
+    fprintf(fp, "DEngine card-table bench | %s (Metal) | %u logical x %u logical | %u x %u drawable "
+                "| scale %.2f | offscreen (no swapchain) | no display rate | %.0f ms startup "
+                "(device, renderer, scene, first frame) | path forward, simple preset, MSAA %ux, "
+                "no upscaler, skip_splash%s\n",
+            caps->device_name, g_tfb.width, g_tfb.height, g_tfb.width, g_tfb.height,
+            (double)g_tfb.scale, startup_ms, f->r->msaa_samples,
+            load >= 8.0 ? " | UNVERIFIED (load average >= 8)" : "");
+    const char *sf = getenv("BENCH_STARTUP");
+    if (sf && *sf) {
+        FILE *in = fopen(sf, "r");
+        char line[1024];
+        while (in && fgets(line, sizeof line, in))
+            fprintf(fp, "startup: %s", line[strlen(line) - 1] == '\n' ? line : strcat(line, "\n"));
+        if (in)
+            fclose(in);
+    }
+    fprintf(fp, "\nWarm-up %.4g s, sample %.4g s per workload. Frame intervals are start to start "
+                "of the frame loop (offscreen, GPU-bound); no presentation.\n",
+            warm_s, sample_s);
+    for (u32 w = 0; w < TFR_COUNT; ++w) {
+        const f64 fps = iv[w].frames ? 1000.0 / (f64)(sample_s * 1000.0 / iv[w].frames) : 0.0;
+        fprintf(fp, "%s: %u frames, %u peak rendered cards, %.1f FPS, p50 %.2f ms, p95 %.2f ms, "
+                    "p99 %.2f ms, worst %.2f ms, >16.67 ms %u, >20 ms %u\n",
+                g_tfr_name[w], iv[w].frames, g_tfr_cards[w], fps, iv[w].p50, iv[w].p95, iv[w].p99,
+                iv[w].worst, iv[w].over_16, iv[w].over_20);
+        fprintf(fp, "  cpu (render record): p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, worst %.2f ms\n",
+                cpu[w].p50, cpu[w].p95, cpu[w].p99, cpu[w].worst);
+        fprintf(fp, "  gpu: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, worst %.2f ms, >16.67 ms %u, "
+                    ">20 ms %u\n",
+                gpu[w].p50, gpu[w].p95, gpu[w].p99, gpu[w].worst, gpu[w].over_16, gpu[w].over_20);
+    }
+    fclose(fp);
+    snprintf(path, sizeof path, "%s/frames.csv", dir);
+    fp = fopen(path, "w");
+    ASSERT_TRUE(fp != NULL);
+    fprintf(fp, "workload,frame_ms,cpu_ms,gpu_ms,visible_mesh_cards\n");
+    for (u32 w = 0; w < TFR_COUNT; ++w)
+        for (u32 i = 0; i < g_tfr_n[w]; ++i)
+            fprintf(fp, "%s,%.3f,%.3f,%.3f,%u\n", g_tfr_name[w], (double)g_tfr_fr[w][i].interval_ms,
+                    (double)g_tfr_fr[w][i].cpu_ms, (double)g_tfr_fr[w][i].gpu_ms, g_tfr_cards[w]);
+    fclose(fp);
+    printf("perf note: card-table report written to %s (startup %.0f ms, load %.1f)\n", dir,
+           startup_ms, load);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
