@@ -309,14 +309,9 @@ static void forward_clear_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void 
     de_gpu_cmd_end_render(cmd);
 }
 
-/* DENG-233: the view's depth (cleared, or the test's), its HZB and its visibility flags. */
-static void prepare_occlusion(de__vis_shared *s, de_rg *g, const de__vis_frame_desc *d,
-                              de__vis_context *vc) {
-    if (DE_HANDLE_VALID(d->depth_override)) {
-        vc->depth = d->depth_override;
-        vc->depth_width = d->depth_override_width;
-        vc->depth_height = d->depth_override_height;
-    } else if (vc->width > 0 && vc->height > 0) {
+/* The view's own D32 depth, cleared by "vis.depth_clear" (raster passes draw into it). */
+static void create_depth(de_rg *g, de__vis_context *vc) {
+    if (vc->width > 0 && vc->height > 0) {
         vc->depth = de_rg_create_texture(
             g, &(de_gpu_texture_desc){.format = DE_FMT_D32_FLOAT,
                                       .width = vc->width,
@@ -337,9 +332,83 @@ static void prepare_occlusion(de__vis_shared *s, de_rg *g, const de__vis_frame_d
             vc->depth = (de_rg_resource){0};
         }
     }
+}
+
+/* DENG-233: the view's depth (cleared, or the test's), its HZB and its visibility flags. */
+static void prepare_occlusion(de__vis_shared *s, de_rg *g, const de__vis_frame_desc *d,
+                              de__vis_context *vc) {
+    if (DE_HANDLE_VALID(d->depth_override)) {
+        vc->depth = d->depth_override;
+        vc->depth_width = d->depth_override_width;
+        vc->depth_height = d->depth_override_height;
+    } else {
+        create_depth(g, vc);
+    }
     (void)s;
     de__vis_hzb_prepare(g, vc);
     de__vis_occlusion_prepare(g, vc);
+}
+
+/* DENG-303: later stages of this view graph (lighting) find the context. */
+static void publish_context(de__vis_shared *s, de_rg *g, de__vis_context *vc) {
+    s->frame_context[vc->view_slot] = vc;
+    s->frame_context_graph[vc->view_slot] = g;
+    s->frame_context_frame[vc->view_slot] = vc->frame_index;
+    s->frame_context_view[vc->view_slot] = vc->view;
+}
+
+/* An RGBA16F lighting target (the HDR scene colour), cleared by "forward.empty_clear" so the
+ * pixels nothing draws are black, as the deferred lighting leaves them. */
+static de_result create_lighting_target(de_rg *g, de__vis_context *vc, const char *name) {
+    vc->gbuffer[DE__GB_LIGHTING] = de_rg_create_texture(
+        g, &(de_gpu_texture_desc){.format = DE_FMT_RGBA16_FLOAT,
+                                  .width = vc->width,
+                                  .height = vc->height,
+                                  .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
+                                           DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
+                                  .name = name});
+    de_rg_resource *color = de_arena_push(g->arena, sizeof *color, 8);
+    if (!color || !vc->gbuffer[DE__GB_LIGHTING].id)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward-only scene target");
+    *color = vc->gbuffer[DE__GB_LIGHTING];
+    de_rg_pass *p =
+        de_rg_add_pass(g, "forward.empty_clear", DE_QUEUE_GRAPHICS, forward_clear_execute, color);
+    if (!p)
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward-only scene clear");
+    de_rg_write(p, *color, DE_ACCESS_RENDER_TARGET);
+    return DE_OK;
+}
+
+/* DENG-1311: the vis context of a DE_RENDER_PATH_FORWARD view. No cull, raster, classify or
+ * resolve pass: the depth and the lighting target are made and cleared, and the culling view is
+ * the camera's (as de__vis_cull_instances fills it, without occlusion: there is no HZB). */
+static de_result forward_frame(de__vis_shared *s, de_rg *g, de__vis_context *vc,
+                               de__vis_context **out) {
+    create_depth(g, vc);
+    if (!DE_HANDLE_VALID(vc->depth))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward: the view depth");
+    de__vis_cull_view cv;
+    de__vis_cull_view_init(&cv, &(de__vis_cull_camera){.view_proj = vc->view_proj,
+                                                       .proj = vc->proj,
+                                                       .position = vc->camera_position,
+                                                       .height = vc->height,
+                                                       .lod_error_px = vc->lod_error_px,
+                                                       .lod_bias = vc->lod_bias});
+    cv.lod[3] = (f32)vc->forced_lod;
+    if (vc->cull_disable)
+        cv.flags &= ~(u32)DE__VIS_CULL_FRUSTUM;
+    cv.instance_count = vc->instance_count;
+    cv.layer_mask = vc->layer_mask;
+    cv.hidden_entities = vc->hidden_bindless;
+    cv.hidden_count = vc->hidden_count;
+    vc->cull = cv;
+    DE_TRY(create_lighting_target(g, vc, "forward.lighting"));
+    vc->forward_only = true;
+    vc->forward_path = true;
+    publish_context(s, g, vc);
+    if (out != NULL)
+        *out = vc;
+    return DE_OK;
 }
 
 static bool mat_is_zero(const de_mat4 *m) {
@@ -434,6 +503,17 @@ de_result de__vis_frame_build(de__vis_shared *s, de_rg *g, const de__vis_frame_d
         }
     }
 
+    /* DENG-1311: a forward view skips every vis-buffer pass. Its depth is cleared here and
+     * filled by "forward.depth"; the opaque pass culls on the CPU with the camera's frustum, so
+     * the culling view is filled here instead of by the instance cull. A test's depth override
+     * keeps the deferred path (the override is the vis frame's own test hook). */
+    const bool forward_path = vc->settings != NULL &&
+                              vc->settings->render_path == DE_RENDER_PATH_FORWARD &&
+                              !DE_HANDLE_VALID(d->depth_override) && vc->scene_views.id &&
+                              (vc->instance_count > 0 || participants);
+    if (forward_path)
+        return forward_frame(s, g, vc, out);
+
     /* DENG-233: the depth, the HZB and the visibility flags of a view that culls. */
     if (vc->instance_count > 0 || participants)
         prepare_occlusion(s, g, d, vc);
@@ -453,28 +533,9 @@ de_result de__vis_frame_build(de__vis_shared *s, de_rg *g, const de__vis_frame_d
     de__vis_msaa(g, vc); /* DENG-1265: MSAA edge coverage (off at one sample) */
     if (participants && !vc->gbuffer[DE__GB_LIGHTING].id && vc->depth.id && vc->scene_views.id) {
         vc->forward_only = true;
-        vc->gbuffer[DE__GB_LIGHTING] = de_rg_create_texture(
-            g, &(de_gpu_texture_desc){.format = DE_FMT_RGBA16_FLOAT,
-                                      .width = vc->width,
-                                      .height = vc->height,
-                                      .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
-                                               DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
-                                      .name = "forward.empty_scene"});
-        de_rg_resource *color = de_arena_push(g->arena, sizeof *color, 8);
-        if (!color || !vc->gbuffer[DE__GB_LIGHTING].id)
-            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward-only scene target");
-        *color = vc->gbuffer[DE__GB_LIGHTING];
-        de_rg_pass *p = de_rg_add_pass(g, "forward.empty_clear", DE_QUEUE_GRAPHICS,
-                                       forward_clear_execute, color);
-        if (!p)
-            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward-only scene clear");
-        de_rg_write(p, *color, DE_ACCESS_RENDER_TARGET);
+        DE_TRY(create_lighting_target(g, vc, "forward.empty_scene"));
     }
-    /* DENG-303: later stages of this view graph (lighting) find the context. */
-    s->frame_context[d->view_slot] = vc;
-    s->frame_context_graph[d->view_slot] = g;
-    s->frame_context_frame[d->view_slot] = d->frame_index;
-    s->frame_context_view[d->view_slot] = d->view;
+    publish_context(s, g, vc);
     if (out != NULL)
         *out = vc;
     return DE_OK;

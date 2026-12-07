@@ -381,7 +381,8 @@ if(TARGET de_render)
     target_sources(de_render PRIVATE
         passes/forward/forward.h
         passes/forward/transparent_sort.c
-        passes/forward/forward_transparent.c)
+        passes/forward/forward_transparent.c
+        passes/forward/forward_opaque.c)
 endif()
 
 # DENG-306: screen-space separable subsurface scattering with the Burley profile

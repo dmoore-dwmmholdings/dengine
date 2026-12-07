@@ -173,6 +173,8 @@ typedef struct de__views {
     de__output_basic *output_basic;
     /* DENG-305: the forward transparent pass (passes/forward/), the stage "forward.transparent". */
     struct de__forward *forward;
+    /* DENG-1311: the forward render path's opaque draws, "forward.depth" and "forward.opaque". */
+    struct de__forward_opaque *forward_opaque;
     /* DENG-306: screen-space subsurface scattering (passes/sss/sss.c), the stage "sss" (after
      * lighting, before the transparent slot). */
     struct de__sss *sss;
@@ -2116,6 +2118,10 @@ de_result de__views_create(de_renderer *r) {
     res = de__forward_create(r, vs->vis, vs->lighting, &vs->forward);
     if (res != DE_OK)
         return res;
+    /* DENG-1311: the forward path's opaque stages (they skip deferred views). */
+    res = de__forward_opaque_create(r, vs->vis, vs->lighting, &vs->forward_opaque);
+    if (res != DE_OK)
+        return res;
     /* DENG-306: subsurface scattering registers its stage "sss" (after lighting). */
     res = de__sss_create(r, vs->vis, vs->lighting, &vs->sss);
     if (res != DE_OK)
@@ -2143,6 +2149,7 @@ void de__views_destroy(de_renderer *r) {
     de__fxaa_destroy(r, vs->fxaa);              /* DENG-1113 */
     de__output_basic_destroy(vs->output_basic); /* DENG-304 */
     de__forward_destroy(vs->forward);           /* DENG-305 */
+    de__forward_opaque_destroy(vs->forward_opaque); /* DENG-1311 */
     de__sss_destroy(vs->sss);                   /* DENG-306 */
     de__lighting_destroy(vs->lighting);         /* DENG-303 */
     de__vis_frame_destroy(r, vs->vis);          /* DENG-229 */

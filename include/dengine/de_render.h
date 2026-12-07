@@ -58,6 +58,25 @@ typedef struct de_ui_output_calibration {
 } de_ui_output_calibration;
 
 /**
+ * (DENG-1311) How a view renders its opaque surfaces (de_render_settings.render_path).
+ */
+typedef enum de_render_path {
+    /** The visibility buffer, material resolve, tile classification and deferred lighting. Scales
+     * to many lights and large scenes; TAA or an upscaler gives the anti-aliasing. */
+    DE_RENDER_PATH_DEFERRED = 0,
+    /** One forward pass for simple scenes (a card table, a board, a few lights): a depth prepass,
+     * then every opaque mesh is drawn and lit in a single MSAA pass (de_renderer_desc.msaa_samples,
+     * clamped to the device; 1 when 0), then resolved. Specular colour and IOR take the deferred
+     * path's defaults, so the two paths match. Same materials, meshes, lights, shadows, transparent
+     * meshes, post, 2D quads and de_ui as the deferred path. Not drawn: screen-space AO,
+     * reflections and GI, decals, contact shadows, ReSTIR, ray tracing, the path tracer and the
+     * object picker (each is off for the view). The material model is Standard for every
+     * surface (as forward transparent meshes). */
+    DE_RENDER_PATH_FORWARD = 1,
+    DE_RENDER_PATH_COUNT
+} de_render_path;
+
+/**
  * What the renderer draws, and how well. de_renderer_set_settings clamps every field to the
  * device (see there); `(de_render_settings){0}` is valid (Base, every effect off, then clamped:
  * render_scale 0.33, one bounce).
@@ -101,6 +120,11 @@ typedef struct de_render_settings {
      * (every quality preset) leaves every pass as the other settings choose it, so existing output
      * is unchanged. Unknown bits are cleared. */
     u32 disabled_passes;
+    /** (DENG-1311) How the view lights its opaque surfaces. DE_RENDER_PATH_DEFERRED (0, every
+     * preset) is the visibility buffer and deferred lighting. DE_RENDER_PATH_FORWARD is one MSAA
+     * forward pass for simple scenes (see de_render_path). Set it per view with
+     * de_view_set_settings. Unknown values are clamped to DE_RENDER_PATH_DEFERRED. */
+    de_render_path render_path;
 } de_render_settings;
 
 /** (DENG-1276) de_render_settings.disabled_passes bits. */

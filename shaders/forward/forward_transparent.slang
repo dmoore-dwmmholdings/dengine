@@ -52,6 +52,8 @@ import "../volumetrics/froxel_common";
 /// ForwardParams.side
 public static const uint DE_FWD_SIDE_FRONT = 0;
 public static const uint DE_FWD_SIDE_BACK = 1;
+/// DENG-1311: the opaque path's single draw: front faces, and back faces of double-sided materials.
+public static const uint DE_FWD_SIDE_ANY = 2;
 /// Vertices per meshlet instance of a draw (3 x DE_VIS_MESHLET_MAX_TRIANGLES).
 public static const uint DE_FWD_VERTICES = 372;
 /// Bytes per pixel of the scene-colour copy (RGBA16F).
@@ -117,8 +119,9 @@ bool fwd_ortho(DeSceneConstants sc)
     return sc.proj[3].w != 0.0;
 }
 
-[shader("vertex")]
-FwdVertex vs_forward(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform ForwardParams pc)
+/// The vertex `vid` of meshlet instance `iid`: of forward materials for the transparent pass, of
+/// every other READY material for the opaque forward path (DENG-1311). Others are dropped.
+FwdVertex fwd_vertex(uint vid, uint iid, ForwardParams pc, bool opaque)
 {
     FwdVertex o;
     o.pos = float4(2.0, 2.0, 2.0, 1.0); // dropped: outside the clip volume, zero area
@@ -151,7 +154,8 @@ FwdVertex vs_forward(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform F
     if (slot == DE_GPU_NONE || slot >= sc.material_count)
         return o;
     DeGpuMaterial mat = de_robuffer<DeGpuMaterial>(sc.materials)[slot];
-    if (!de_material_forward(mat))
+    if (opaque ? ((mat.flags & DE_GPU_MATERIAL_READY) == 0u || de_material_forward(mat))
+               : !de_material_forward(mat))
         return o;
     bool double_sided = (mat.flags & DE_GPU_MATERIAL_DOUBLE_SIDED) != 0u;
     if (pc.side == DE_FWD_SIDE_BACK && !double_sided)
@@ -169,7 +173,8 @@ FwdVertex vs_forward(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform F
     float3 gn = normalize(c) * (det < 0.0 ? -1.0 : 1.0);
     float3 to_eye = fwd_ortho(sc) ? sc.view[2].xyz : sc.camera_position.xyz - w0;
     bool front = dot(gn, to_eye) > 0.0;
-    if (front != (pc.side == DE_FWD_SIDE_FRONT))
+    if (pc.side == DE_FWD_SIDE_ANY ? !(front || double_sided)
+                                   : front != (pc.side == DE_FWD_SIDE_FRONT))
         return o;
     uint vtx = corner == 0u ? vi.x : (corner == 1u ? vi.y : vi.z);
     float3 wp = corner == 0u ? w0 : (corner == 1u ? w1 : w2);
@@ -191,6 +196,18 @@ FwdVertex vs_forward(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform F
     o.object_pos = float3(inst.transform[0].w, inst.transform[1].w, inst.transform[2].w);
     o.has_tangent = de_vis_mesh_has_stream(mesh, DE_VIS_STREAM_TANGENT) ? 1u : 0u;
     return o;
+}
+
+[shader("vertex")]
+FwdVertex vs_forward(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform ForwardParams pc)
+{
+    return fwd_vertex(vid, iid, pc, false);
+}
+
+[shader("vertex")]
+FwdVertex vs_opaque(uint vid : SV_VertexID, uint iid : SV_InstanceID, uniform ForwardParams pc)
+{
+    return fwd_vertex(vid, iid, pc, true);
 }
 
 void fwd_resolve_surface(FwdVertex i,ForwardParams pc,DeSceneConstants sc,out DeGpuMaterial m,out VertexAttribs v,out TextureLodInfo lod,out float curvature,out float alpha) {
@@ -271,7 +288,7 @@ float4 fwd_aerial(FwdVertex i, ForwardParams pc, DeSceneConstants sc, uint2 px, 
 }
 
 [ForceInline]
-float4 shade_forward<let FEATURES : uint>(FwdVertex i, uniform ForwardParams pc)
+float4 shade_forward<let FEATURES : uint, let OPAQUE : uint>(FwdVertex i, uniform ForwardParams pc)
 {
     DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
     DeLightingView lv = de_robuffer<DeLightingView>(pc.view)[pc.entry];
@@ -296,6 +313,14 @@ float4 shade_forward<let FEATURES : uint>(FwdVertex i, uniform ForwardParams pc)
     uint2 px = uint2(i.pos.xy);
     DeGpuMaterial m;VertexAttribs v;TextureLodInfo lod;float curvature,alpha;
     fwd_resolve_surface(i,pc,sc,m,v,lod,curvature,alpha);
+    if (OPAQUE != 0u)
+    {
+        // DENG-1311: an opaque surface covers its pixel; a mask material drops below its cutoff,
+        // as the vis buffer's alpha test (vis_alpha.slang) does.
+        if (m.alpha_mode == DE_GPU_MATERIAL_ALPHA_MASK && alpha < m.pbr.w)
+            discard;
+        alpha = 1.0;
+    }
     float3 base_normal=v.normal;
     float e = lv.pre_exposure;
     if ((m.model & (DE_GPU_MATERIAL_MODELS - 1u)) == DE_GPU_MATERIAL_MODEL_UNLIT)
@@ -315,6 +340,14 @@ float4 shade_forward<let FEATURES : uint>(FwdVertex i, uniform ForwardParams pc)
         s = StandardModelT<FEATURES>.resolve_gbuffer(StandardModelT<FEATURES>.load_params(m), v, lod);
     }
     s.brdf_lut = lv.brdf_lut;
+    // DENG-1311: the deferred path shades opaque surfaces from the thin G-buffer, which has no
+    // specular colour or IOR (de_surface_from_gb uses the defaults). Match it so a game that
+    // switches a view between the two paths sees the same table.
+    if (OPAQUE != 0u)
+    {
+        s.specular_color = float3(1.0, 1.0, 1.0);
+        s.ior = 1.5;
+    }
     bool identity = pc.refraction != 0 && t > 0 && abs(s.ior - 1) < 1e-3;
     // With equal indices there is no dielectric interface, even at grazing incidence.
     // Keep this specialization local to transmissive materials; opaque shading is unchanged.
@@ -396,7 +429,7 @@ float4 shade_forward<let FEATURES : uint>(FwdVertex i, uniform ForwardParams pc)
 [shader("fragment")]
 float4 ps_forward(FwdVertex i, uniform ForwardParams pc) : SV_Target
 {
-    return shade_forward<DE_STANDARD_FEATURES_ALL>(i, pc);
+    return shade_forward<DE_STANDARD_FEATURES_ALL, 0>(i, pc);
 }
 #if defined(DE_SHADER_TARGET_METAL)
 [earlydepthstencil]
@@ -404,5 +437,47 @@ float4 ps_forward(FwdVertex i, uniform ForwardParams pc) : SV_Target
 [shader("fragment")]
 float4 ps_forward_base(FwdVertex i, uniform ForwardParams pc) : SV_Target
 {
-    return shade_forward<0>(i, pc);
+    return shade_forward<0, 0>(i, pc);
+}
+
+// DENG-1311: the opaque forward path. The colour pipelines write no depth, so forcing the depth
+// test early is safe even though a mask material discards: the discard only drops the colour.
+// Without it the discard moves the test after the shader, and every hidden layer of the table
+// (cards on cards) is shaded before the prepass depth rejects it.
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_STANDARD_FEATURES_ALL, 1>(i, pc);
+}
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_base(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<0, 1>(i, pc);
+}
+// The layered tier: clearcoat and sheen only (a card table's felt, rim and card faces). The full
+// Standard shader also compiles anisotropy, iridescence, transmission and volume, which more than
+// doubles the cost per pixel even when the material leaves them off.
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_layered(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN, 1>(i, pc);
+}
+/// The depth prepass: only the alpha mask decides coverage.
+[shader("fragment")]
+void ps_opaque_depth(FwdVertex i, uniform ForwardParams pc)
+{
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
+    DeGpuMaterial m;VertexAttribs v;TextureLodInfo lod;float curvature,alpha;
+    fwd_resolve_surface(i,pc,sc,m,v,lod,curvature,alpha);
+    if (m.alpha_mode == DE_GPU_MATERIAL_ALPHA_MASK && alpha < m.pbr.w)
+        discard;
 }

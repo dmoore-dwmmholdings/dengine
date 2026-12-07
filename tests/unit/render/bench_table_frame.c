@@ -96,6 +96,9 @@
 #define TF_SEATS   4u
 #define TF_WARM    30u
 #define TF_FRAMES  120u
+/* DENG-1311: the forward path golden's tolerance against the deferred output. */
+#define TF_FWD_MEAN_MAX 1.5
+#define TF_FWD_FAR_MAX  0.01
 #define TF_TEX_MAX 12u
 /* The ids tf_scene's textures get (tf_tex, in order). */
 #define TF_TEX_FELT      1u
@@ -1415,7 +1418,8 @@ TEST_F(table_frame, perf_world_panels_metal, tfx) {
  *   BENCH_LIGHTS (extra point lights, 0), BENCH_SET ("key=int,..." over the render settings:
  *   tier, shadows, ao, reflections, gi, volumetrics, sss, upscaler, aa, rt_shadows, aniso),
  *   BENCH_CVARS ("name=value,..." engine cvars, for example r.rt.restir_di=1), BENCH_NOENV (1: no
- *   environment), BENCH_SET also takes disabled_passes (DE_RENDER_PASS_OFF_* mask).
+ *   environment), BENCH_SET also takes disabled_passes (DE_RENDER_PASS_OFF_* mask) and
+ *   render_path (DE_RENDER_PATH_*, DENG-1311).
  * Without BENCH_BASELINE the test skips, and perf_1280x768_metal skips when it is set. */
 static u32 tfb_u32(const char *name, u32 def) {
     const char *v = getenv(name);
@@ -1448,6 +1452,7 @@ static void tfb_apply_set(de_render_settings *s, const char *list) {
         else if (!strcmp(tok, "rt_shadows")) s->rt_shadows = v != 0;
         else if (!strcmp(tok, "aniso")) s->max_anisotropy = (f32)v;
         else if (!strcmp(tok, "disabled_passes")) s->disabled_passes = (u32)v;
+        else if (!strcmp(tok, "render_path")) s->render_path = (de_render_path)v;
         else if (!strcmp(tok, "simple")) *s = de_render_settings_preset_simple();
     }
 }
@@ -1602,6 +1607,7 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
     static char names[TFB_PASSES_MAX][64];
     static f64 sum_ms[TFB_PASSES_MAX];
     u32 n = 0;
+    static f64 gpu_ms[TF_FRAMES]; /* sorted for the p95 the DENG-1311 budget is stated in */
     f64 ms[TF_FRAMES], gpu = 0.0, total = 0.0, wait = 0.0, rec = 0.0, idle = 0.0, gap = 0.0;
     u64 last = de_time_now_ns();
     for (u32 i = 0; i < TF_FRAMES; ++i) {
@@ -1612,6 +1618,7 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
         total += ms[i];
         const de_render_stats *st = de_renderer_stats(f->r);
         gpu += st->gpu_ms;
+        gpu_ms[i] = st->gpu_ms;
         wait += st->frame_wait_ms;
         rec += st->cpu_record_ms;
         idle += st->gpu_idle_ms;
@@ -1627,16 +1634,17 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
         }
     }
     qsort(ms, TF_FRAMES, sizeof ms[0], cmp_f64);
+    qsort(gpu_ms, TF_FRAMES, sizeof gpu_ms[0], cmp_f64);
     const u32 w = g_tfb.width, h = g_tfb.height;
     printf("BASELINE out=%ux%u scale=%.2f msaa_req=%u msaa_used=%u fif=%u pipelined=%u cards=%u "
            "lights=%u set=\"%s\" cvars=\"%s\" frame_p50=%.2f frame_mean=%.2f gpu_mean=%.2f "
-           "gap=%.2f idle=%.2f wait=%.2f record=%.2f passes=%u\n",
+           "gpu_p95=%.2f gap=%.2f idle=%.2f wait=%.2f record=%.2f passes=%u\n",
            w, h, (double)g_tfb.scale, g_tfb.msaa, de_renderer_msaa_samples(f->r), g_tfb.fif,
            g_tfb.pipelined, g_tfb.cards, 1u + g_tfb.extra_lights,
            getenv("BENCH_SET") ? getenv("BENCH_SET") : "",
            getenv("BENCH_CVARS") ? getenv("BENCH_CVARS") : "", ms[TF_FRAMES / 2],
-           total / TF_FRAMES, gpu / TF_FRAMES, gap / TF_FRAMES, idle / TF_FRAMES,
-           wait / TF_FRAMES, rec / TF_FRAMES, n);
+           total / TF_FRAMES, gpu / TF_FRAMES, gpu_ms[(TF_FRAMES * 95u) / 100u],
+           gap / TF_FRAMES, idle / TF_FRAMES, wait / TF_FRAMES, rec / TF_FRAMES, n);
     for (u32 k = 0; k < n; ++k)
         printf("BASELINE.pass %-40s %.3f\n", names[k], sum_ms[k] / TF_FRAMES);
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
@@ -1684,6 +1692,237 @@ TEST_F(table_frame, material_slots_identical_metal, tfx) {
         de_gpu_buffer_destroy(f->dev, g_th.rb);
     }
     memset(&g_th, 0, sizeof g_th);
+}
+
+/* DENG-1311: the offscreen output (RGBA8, TF_WIDTH x TF_HEIGHT) read back into `dst`, packed. */
+static void tf_read_output(tfx *f, u8 *dst) {
+    const u32 pitch = (TF_WIDTH * 4u + 255u) & ~255u;
+    de_gpu_buffer out = de_gpu_buffer_create(
+        f->dev, &(de_gpu_buffer_desc){.size = (u64)pitch * TF_HEIGHT,
+                                      .usage = DE_USAGE_COPY_DST,
+                                      .memory = DE_MEM_READBACK,
+                                      .name = "bench output read"});
+    ASSERT_TRUE(DE_HANDLE_VALID(out));
+    de_gpu_cmd *cmd = de_gpu_cmd_begin(f->dev, DE_QUEUE_GRAPHICS, "bench output read");
+    de_gpu_cmd_copy_texture_to_buffer(cmd, out, 0, pitch, f->r->offscreen, 0, 0);
+    ASSERT_EQ(de_gpu_queue_submit(f->dev, DE_QUEUE_GRAPHICS,
+                                  &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}),
+              DE_OK);
+    de_gpu_wait_idle(f->dev);
+    const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, out);
+    ASSERT_TRUE(m != NULL);
+    for (u32 y = 0; y < TF_HEIGHT; ++y)
+        memcpy(dst + (u64)y * TF_WIDTH * 4u, m + (u64)y * pitch, TF_WIDTH * 4u);
+    de_gpu_buffer_destroy(f->dev, out);
+}
+
+/* BENCH_FWD_DUMP=<dir>: the golden's two outputs as <dir>/<what>.ppm, to look at a failure. */
+static void tf_dump_ppm(const char *what, const u8 *rgba) {
+    const char *dir = getenv("BENCH_FWD_DUMP");
+    if (dir == NULL || *dir == 0)
+        return;
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.ppm", dir, what);
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "P6\n%u %u\n255\n", TF_WIDTH, TF_HEIGHT);
+    for (u32 i = 0; i < TF_WIDTH * TF_HEIGHT; ++i)
+        fwrite(rgba + i * 4u, 1, 3, fp);
+    fclose(fp);
+}
+
+static void tf_set_path(tfx *f, de_render_path path) {
+    de_render_settings st = de_renderer_get_settings(f->r);
+    st.render_path = path;
+    de_renderer_set_settings(f->r, &st);
+}
+
+/* DENG-1311: the forward path's golden against the deferred path. The forward frame is
+ * deterministic (two frames hash the same), runs forward.opaque and none of the visibility-buffer
+ * resolve, and its output stays close to the deferred output: the two paths share materials,
+ * lights, shadows, sky, transparents and post, and differ only where the forward path drops
+ * effects (contact shadows, SSS, the full material models) and in rasterisation details. */
+TEST_F(table_frame, forward_matches_deferred_metal, tfx) {
+    if (tfb_on())
+        SKIP("BENCH_BASELINE=1: see perf_baseline_metal");
+    tf_open(f, DE_GPU_METAL);
+    g_th.dev = f->dev;
+    ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_TRANSPARENT, -1000000, "bench.hash",
+                                      tf_hash_stage, NULL),
+              DE_OK);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    /* Contact shadows jitter with the frame index: without shadows two frames hash the same. */
+    de_render_settings st = de_renderer_get_settings(f->r);
+    st.shadows = DE_QUALITY_OFF;
+    de_renderer_set_settings(f->r, &st);
+    static u8 deferred[TF_WIDTH * TF_HEIGHT * 4u], forward[TF_WIDTH * TF_HEIGHT * 4u];
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    EXPECT_TRUE(tf_has_pass(f, "vis.resolve"));
+    tf_read_output(f, deferred);
+    tf_set_path(f, DE_RENDER_PATH_FORWARD);
+    EXPECT_EQ(de_renderer_get_settings(f->r).render_path, DE_RENDER_PATH_FORWARD);
+    for (u32 i = 0; i < TF_WARM; ++i)
+        tf_frame(f);
+    u64 a[TF_HASH_TARGETS + 1], b[TF_HASH_TARGETS + 1];
+    tf_hash_get(f, "forward", a);
+    tf_hash_get(f, "forward", b);
+    EXPECT_TRUE(tf_has_pass(f, "forward.opaque"));
+    EXPECT_TRUE(tf_has_pass(f, "forward.depth"));
+    EXPECT_FALSE(tf_has_pass(f, "vis.resolve"));
+    EXPECT_NE(a[TF_HASH_LIGHTING], 0u);
+    for (u32 i = 0; i < TF_HASH_TARGETS + 1; ++i)
+        EXPECT_EQ(a[i], b[i]);
+    tf_read_output(f, forward);
+    tf_dump_ppm("forward", forward);
+    tf_dump_ppm("deferred", deferred);
+    /* Mean absolute difference per channel (RGB, 0..255) and the share of pixels off by more
+     * than 24 in any channel: the golden's tolerance. */
+    u64 sum = 0, far = 0;
+    for (u32 i = 0; i < TF_WIDTH * TF_HEIGHT; ++i) {
+        u32 worst = 0;
+        for (u32 c = 0; c < 3; ++c) {
+            const int d = (int)forward[i * 4u + c] - (int)deferred[i * 4u + c];
+            const u32 ad = (u32)(d < 0 ? -d : d);
+            sum += ad;
+            worst = ad > worst ? ad : worst;
+        }
+        far += worst > 24u;
+    }
+    const f64 mean = (f64)sum / (3.0 * TF_WIDTH * TF_HEIGHT);
+    const f64 share = (f64)far / (f64)(TF_WIDTH * TF_HEIGHT);
+    printf("perf note: forward vs deferred output: mean abs diff %.3f / 255, %.4f of pixels off "
+           "by more than 24\n",
+           mean, share);
+    EXPECT_TRUE(mean < TF_FWD_MEAN_MAX);
+    EXPECT_TRUE(share < TF_FWD_FAR_MAX);
+    /* Back to deferred: the view's graph goes back to the visibility buffer. The stats lag the
+     * submitted frame by the frames in flight, so run a few frames before looking. */
+    tf_set_path(f, DE_RENDER_PATH_DEFERRED);
+    for (u32 i = 0; i < 4; ++i)
+        tf_frame(f);
+    EXPECT_TRUE(tf_has_pass(f, "vis.resolve"));
+    EXPECT_FALSE(tf_has_pass(f, "forward.opaque"));
+    de__view_unregister_stage(f->r, tf_hash_stage, NULL);
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+    if (DE_HANDLE_VALID(g_th.rb)) {
+        de_gpu_wait_idle(f->dev);
+        de_gpu_buffer_destroy(f->dev, g_th.rb);
+    }
+    memset(&g_th, 0, sizeof g_th);
+}
+
+/* DENG-1311: BENCH_FORWARD=1 measures the forward path against the deferred path in one process,
+ * alternating them (A B, B A, ...) so load on a shared machine hits both alike. Output size
+ * BENCH_W x BENCH_H (default 2560 x 1600), render scale 1, BENCH_MSAA samples (default 4).
+ * Prints one RESULT line per path: the median over the runs of each run's GPU p95. */
+/* Per-pass GPU time summed over a path's measured frames, for the top-5 breakdown. */
+typedef struct tf_pass_sum {
+    u32 count;
+    char name[128][48]; /* above the deferred frame's 93 passes */
+    f64 ms[128];
+} tf_pass_sum;
+
+static void tf_pass_add(tf_pass_sum *t, const de_render_stats *st) {
+    for (u32 p = 0; p < st->pass_count; ++p) {
+        u32 i = 0;
+        while (i < t->count && strcmp(t->name[i], st->pass_names[p]) != 0)
+            ++i;
+        if (i == t->count) {
+            if (t->count == 128u)
+                continue;
+            snprintf(t->name[i], sizeof t->name[i], "%s", st->pass_names[p]);
+            t->ms[i] = 0.0;
+            ++t->count;
+        }
+        t->ms[i] += st->pass_gpu_ms[p];
+    }
+}
+
+static void tf_pass_top(const char *path, const tf_pass_sum *t, f64 frames, f64 gap, u32 passes,
+                        u64 skipped) {
+    bool used[128] = {false};
+    /* BENCH_PASSES_TOP: how many passes to list (default 5; a large value lists them all). */
+    const u32 top = tfb_u32("BENCH_PASSES_TOP", 5u);
+    printf("PASSES path=%s passes=%u gap=%.2f skipped=%llu top%u:", path, passes, gap / frames,
+           (unsigned long long)skipped, top);
+    for (u32 k = 0; k < top && k < t->count; ++k) {
+        u32 best = 0;
+        f64 v = -1.0;
+        for (u32 i = 0; i < t->count; ++i)
+            if (!used[i] && t->ms[i] > v) {
+                v = t->ms[i];
+                best = i;
+            }
+        used[best] = true;
+        printf(" %s=%.2f", t->name[best], v / frames);
+    }
+    printf("\n");
+}
+
+TEST_F(table_frame, perf_forward_metal, tfx) {
+    const char *on = getenv("BENCH_FORWARD");
+    if (!on || strcmp(on, "1") != 0)
+        SKIP("BENCH_FORWARD=1 not set");
+    g_tfb.width = tfb_u32("BENCH_W", 2560u);
+    g_tfb.height = tfb_u32("BENCH_H", 1600u);
+    g_tfb.msaa = tfb_u32("BENCH_MSAA", 4u);
+    g_tfb.scale = 1.0f;
+    tf_open(f, DE_GPU_METAL);
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    enum { RUNS_MAX = 7 };
+    /* BENCH_RUNS (1 to 7, default 7): fewer runs for a quick look; the RESULT is their median. */
+    u32 RUNS = tfb_u32("BENCH_RUNS", RUNS_MAX);
+    RUNS = RUNS < 1u ? 1u : RUNS > RUNS_MAX ? RUNS_MAX : RUNS;
+    static f64 gpu[TF_FRAMES];
+    f64 p95[2][RUNS_MAX], p50[2][RUNS_MAX], main_ms[2][RUNS_MAX];
+    static const char *const main_pass[2] = {"lighting.deferred", "forward.opaque"};
+    static tf_pass_sum sums[2];
+    memset(sums, 0, sizeof sums);
+    f64 gap[2] = {0.0, 0.0};
+    u32 passes[2] = {0u, 0u};
+    const u64 skipped0 = de_renderer_stats(f->r)->frames_skipped;
+    for (u32 k = 0; k < RUNS; ++k)
+        for (u32 j = 0; j < 2; ++j) {
+            const u32 mode = (k & 1) ? 1u - j : j;
+            tf_set_path(f, (de_render_path)mode);
+            for (u32 i = 0; i < TF_WARM; ++i)
+                tf_frame(f);
+            main_ms[mode][k] = 0.0;
+            for (u32 i = 0; i < TF_FRAMES; ++i) {
+                tf_frame(f);
+                const de_render_stats *st = de_renderer_stats(f->r);
+                gpu[i] = st->gpu_ms;
+                tf_pass_add(&sums[mode], st);
+                gap[mode] += st->gpu_gap_ms;
+                passes[mode] = st->pass_count;
+                for (u32 p = 0; p < st->pass_count; ++p)
+                    if (strcmp(st->pass_names[p], main_pass[mode]) == 0)
+                        main_ms[mode][k] += st->pass_gpu_ms[p] / (f64)TF_FRAMES;
+            }
+            qsort(gpu, TF_FRAMES, sizeof gpu[0], cmp_f64);
+            p95[mode][k] = gpu[(TF_FRAMES * 95u) / 100u];
+            p50[mode][k] = gpu[TF_FRAMES / 2u];
+        }
+    static const char *const name[2] = {"deferred", "forward"};
+    for (u32 mode = 0; mode < 2; ++mode) {
+        qsort(p95[mode], RUNS, sizeof(f64), cmp_f64);
+        qsort(p50[mode], RUNS, sizeof(f64), cmp_f64);
+        qsort(main_ms[mode], RUNS, sizeof(f64), cmp_f64);
+        printf("RESULT path=%s out=%ux%u scale=1 msaa=%u gpu_p95=%.2f gpu_p50=%.2f %s=%.2f "
+               "(medians of %u alternating runs of %u frames)\n",
+               name[mode], g_tfb.width, g_tfb.height, de_renderer_msaa_samples(f->r),
+               p95[mode][RUNS / 2], p50[mode][RUNS / 2], main_pass[mode], main_ms[mode][RUNS / 2],
+               RUNS, TF_FRAMES);
+        tf_pass_top(name[mode], &sums[mode], (f64)(RUNS * TF_FRAMES), gap[mode], passes[mode],
+                    de_renderer_stats(f->r)->frames_skipped - skipped0);
+    }
+    ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
 }
 
 TEST_F(table_frame, perf_1280x768_metal, tfx) {
