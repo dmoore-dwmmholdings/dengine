@@ -590,6 +590,10 @@ void de__renderer_prepare_deferred(de_renderer *r) {
     if (res == DE_OK)
         res = de__decal_pipelines(r->decal);
     if (res == DE_OK)
+        res = de__lighting_pipelines(de__views_lighting(r)); /* DENG-1342 */
+    if (res == DE_OK)
+        res = de__contact_pipelines(r->contact);
+    if (res == DE_OK)
         res = de__forward_pipelines(de__views_forward(r));
     de__gpu_pipeline_stats_get(r->dev, &p1);
     const u32 made = (u32)(p1.created - p0.created);
