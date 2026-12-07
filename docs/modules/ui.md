@@ -137,8 +137,13 @@ headers, layering, and all 11 unique UI C sources compile with render/GPU disabl
 
 PostUpdate `ui.draw_list`, after layout, builds per-root commands in stable
 (root order, popup layer, z order, tree order). Descendant opacity multiplies;
-`clip` intersects an axis-aligned scissor with its parent. Rounded clip masks
-remain unsupported. Commands include SDF rounded fill/border, tinted image,
+`clip` intersects an axis-aligned scissor with its parent. A clip node with a
+stylesheet/`DeUiStyle` `corner_radius` also adds a rounded mask (DENG-1323): its padding box
+(border inset) with the inner radius, applied to every descendant quad (fills, borders,
+images, 9-slice, text, widget quads) with anti-aliased edges, never to the node's own
+quads. A quad carries up to four masks (`DE_UI_MAX_MASKS`, innermost kept); a mask is
+dropped for quads that sit inside it clear of the corners, so interior content costs
+nothing extra. The quad stride is 240 bytes (256 for world panels). Commands include SDF rounded fill/border, tinted image,
 CPU-expanded 9-slice image, and cached MSDF/bitmap text quads. Resolved stylesheet
 background images/nine-slice values use the same image path. `text_common.slang`
 is shared with ordinary text rendering. Per-root metadata distinguishes screen

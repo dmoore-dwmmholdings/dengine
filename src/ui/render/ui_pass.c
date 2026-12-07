@@ -100,6 +100,10 @@ void de_ui__render_hook(de_rg *graph, de_view view, void *user) {
             mapped[count] = c->gpu;
             mapped[count].rect.x += border;
             mapped[count].rect.y += border;
+            for (u32 m = 0; m < mapped[count].mask_count; ++m) {
+                mapped[count].mask[m].x += border;
+                mapped[count].mask[m].y += border;
+            }
         }
         de_vec4 clip = c->clip;
         clip.x += border;

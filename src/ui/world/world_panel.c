@@ -61,7 +61,7 @@ typedef struct world_push {
     de_forward_shader_bindings bindings;
     u32 data, first, roots, root;
 } world_push;
-_Static_assert(sizeof(world_gpu_quad) == 160, "world quad shader stride");
+_Static_assert(sizeof(world_gpu_quad) == 256, "world quad shader stride");
 _Static_assert(sizeof(world_gpu_root) == 64, "world root shader stride");
 _Static_assert(sizeof(world_push) == 64, "world shader push ABI");
 struct de_ui_world_state {

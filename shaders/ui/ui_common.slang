@@ -1,9 +1,24 @@
 module ui_common;
 import bindless;
 import "../text/text_common";
-public struct UiQuad {public float4 rect,uv,color,border,params,outline,shadow,shadow_offset;public uint texture,sampler,kind,flags;};
+public struct UiQuad {public float4 rect,uv,color,border,params,outline,shadow,shadow_offset;public uint texture,sampler,kind,flags;public float4 mask0,mask1,mask2,mask3,mask_radius;public uint mask_count,mask_pad0,mask_pad1,mask_pad2;};
 public float de_ui_distance_rect(float2 point,float2 half_size,float radius){float2 d=abs(point)-half_size+radius;return length(max(d,0))+min(max(d.x,d.y),0)-radius;}
+// DENG-1323: anti-aliased coverage of one rounded clip mask (x,y,w,h in the quad's pixel space).
+float de_ui_mask_coverage(float2 pixel,float4 m,float radius){
+ float2 half_size=m.zw*.5;float d=de_ui_distance_rect(pixel-m.xy-half_size,half_size,min(radius,min(half_size.x,half_size.y)));
+ float aa=max(length(float2(ddx(d),ddy(d))),1e-5);return saturate(.5-d/aa);
+}
+float4 de_ui_sample_unmasked(UiQuad q,float2 uv,float2 local);
 public float4 de_ui_sample(UiQuad q,float2 uv,float2 local){
+ float4 color=de_ui_sample_unmasked(q,uv,local);
+ if(q.mask_count==0)return color;
+ float2 pixel=q.rect.xy+local;float coverage=de_ui_mask_coverage(pixel,q.mask0,q.mask_radius.x);
+ if(q.mask_count>1)coverage*=de_ui_mask_coverage(pixel,q.mask1,q.mask_radius.y);
+ if(q.mask_count>2)coverage*=de_ui_mask_coverage(pixel,q.mask2,q.mask_radius.z);
+ if(q.mask_count>3)coverage*=de_ui_mask_coverage(pixel,q.mask3,q.mask_radius.w);
+ return color*coverage;
+}
+float4 de_ui_sample_unmasked(UiQuad q,float2 uv,float2 local){
  if(q.kind!=0 && q.texture==0xffffffffu) return float4(0);
  float4 color;
  if(q.kind==0){

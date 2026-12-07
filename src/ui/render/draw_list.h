@@ -3,11 +3,17 @@
 #include "ui/ui_internal.h"
 /* CPU node/style reads are confined to PostUpdate; Extract copies only this owned packet. */
 typedef enum de_ui_quad_kind { DE_UI_QUAD_RECT, DE_UI_QUAD_IMAGE, DE_UI_QUAD_TEXT } de_ui_quad_kind;
+/** Rounded clip masks a quad can carry; deeper chains keep the innermost ones (DENG-1323). */
+#define DE_UI_MAX_MASKS 4u
 typedef struct de_ui_gpu_quad {
     de_vec4 rect, uv, color, border, params, outline, shadow, shadow_offset;
     u32 texture, sampler, kind, flags;
+    /* Rounded clip masks in the quad's pixel space: rect x, y, w, h and the corner radius of
+     * each, anded together with anti-aliased edges. mask_count of them are active. */
+    de_vec4 mask[DE_UI_MAX_MASKS], mask_radius;
+    u32 mask_count, mask_pad[3];
 } de_ui_gpu_quad;
-_Static_assert(sizeof(de_ui_gpu_quad) == 144, "UI shader stride");
+_Static_assert(sizeof(de_ui_gpu_quad) == 240, "UI shader stride");
 typedef struct de_ui_draw_cmd {
     de_ui_gpu_quad gpu;
     de_vec4 clip;
@@ -15,6 +21,7 @@ typedef struct de_ui_draw_cmd {
     de_font font;
     de_gpu_texture texture_lease;
     u32 page, root, pins;
+    u32 mask_node; /* record index + 1 whose rounded clip chain applies; 0 for none */
 } de_ui_draw_cmd;
 typedef struct de_ui_root_list {
     de_entity entity;
@@ -40,6 +47,9 @@ typedef struct de_ui_inherited {
     de_vec4 clip;
     f32 opacity;
     u32 popup;
+    de_vec4 mask[DE_UI_MAX_MASKS]; /* rounded clip rects, outermost first */
+    f32 mask_radius[DE_UI_MAX_MASKS];
+    u32 mask_count, own_masks; /* own_masks: the prefix this node's own quads use (not its own) */
 } de_ui_inherited;
 typedef struct de_ui_text_cache {
     de_entity entity;
