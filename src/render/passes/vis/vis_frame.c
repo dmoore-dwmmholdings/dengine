@@ -12,6 +12,8 @@
 #include "render/passes/vis/gbuffer.h"
 
 #include "render/graph/rg_internal.h"
+#include "render/materials/material_models.h"
+#include "render/materials/material_params.h"
 #include "render/renderer_internal.h"
 #include "render/world/render_world.h"
 
@@ -454,6 +456,48 @@ static de_result forward_frame(de__vis_shared *s, de_rg *g, de__vis_context *vc,
     return DE_OK;
 }
 
+/* DENG-1317: the id of a READY material model in the GPU scene that the forward path cannot shade:
+ * a game model (or material graph) that is not the engine's layered model and has no forward hook
+ * (de_material_model_set_forward). DE__MATERIAL_MODEL_MAX when every model is supported. */
+static u32 forward_unsupported_model(const de__vis_shared *s, const de__vis_frame_desc *d) {
+    if (d->gpu_scene == NULL)
+        return DE__MATERIAL_MODEL_MAX;
+    const u32 hooks =
+        s->renderer != NULL ? de_atomic_load_u32(&s->renderer->forward_hooks, memory_order_acquire) : 0u;
+    /* The engine's layered model is shaded by the finish tier (a record packed without the model
+     * registry, as some fixtures do, lacks the layered flag but is still this model). */
+    const u32 layered = s->material_models != NULL
+                            ? de__material_models_find(s->material_models, "layered")
+                            : DE__MATERIAL_MODEL_MAX;
+    const u32 count = de__gpu_scene_table(d->gpu_scene, DE__GS_MATERIALS).count;
+    for (u32 i = 0; i < count; ++i) {
+        const de__gs_material *m =
+            (const de__gs_material *)de__gpu_scene_entry(d->gpu_scene, DE__GS_MATERIALS, i);
+        if (m == NULL || (m->flags & DE__GS_MATERIAL_READY) == 0u ||
+            m->model < DE__MATERIAL_MODEL_FIRST_GAME || m->model >= DE__MATERIAL_MODEL_MAX)
+            continue;
+        if ((m->flags & DE__MATERIAL_FLAG_LAYERED) != 0u || m->model == layered || ((hooks >> m->model) & 1u) != 0u)
+            continue;
+        return m->model;
+    }
+    return DE__MATERIAL_MODEL_MAX;
+}
+
+/* Logs the first fallback only (one line per renderer), and asks the main thread for the
+ * deferred pipelines a forward-started renderer has not made. */
+static void forward_fallback_note(de__vis_shared *s, u32 model) {
+    if (s->renderer == NULL)
+        return;
+    if (de_atomic_exchange_u32(&s->renderer->forward_fallback, 1u, memory_order_acq_rel) == 0u) {
+        const char *name = de__material_models_name(s->material_models, model);
+        DE_WARN(s->log,
+                "forward: material model \"%s\" (id %u) has no forward shading: views that draw it "
+                "use the deferred path (register a forward hook with "
+                "de_material_model_set_forward to keep them on the forward path)",
+                name != NULL ? name : "?", model);
+    }
+}
+
 static bool mat_is_zero(const de_mat4 *m) {
     for (u32 i = 0; i < 16; ++i)
         if (m->m[i] != 0.0f)
@@ -550,10 +594,19 @@ de_result de__vis_frame_build(de__vis_shared *s, de_rg *g, const de__vis_frame_d
      * filled by "forward.depth"; the opaque pass culls on the CPU with the camera's frustum, so
      * the culling view is filled here instead of by the instance cull. A test's depth override
      * keeps the deferred path (the override is the vis frame's own test hook). */
-    const bool forward_path = vc->settings != NULL &&
+    bool forward_path = vc->settings != NULL &&
                               vc->settings->render_path == DE_RENDER_PATH_FORWARD &&
                               !DE_HANDLE_VALID(d->depth_override) && vc->scene_views.id &&
                               (vc->instance_count > 0 || participants);
+    /* DENG-1317: a material model the forward path cannot shade (a game model without a forward
+     * hook) sends the view down the deferred path, whose resolve runs the model's own kernel. */
+    if (forward_path) {
+        const u32 model = forward_unsupported_model(s, d);
+        if (model < DE__MATERIAL_MODEL_MAX) {
+            forward_fallback_note(s, model);
+            forward_path = false;
+        }
+    }
     if (forward_path)
         return forward_frame(s, g, vc, out);
     /* DENG-1322: the renderer prepares these before a deferred view's first frame (main thread);

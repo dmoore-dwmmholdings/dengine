@@ -7,6 +7,8 @@
 #include "platform/de_atomic.h"
 #include "render/formats/de_cooked_material.h"
 #include "render/materials/material_instances.h"
+#include "render/passes/forward/forward.h"
+#include "render/views_internal.h"
 #include "render/renderer_internal.h"
 #include "render/scene/gpu_scene.h"
 
@@ -303,6 +305,39 @@ de_material_model de_material_model_register(de_renderer *r, const char *name, d
     /* DENG-302: materials that name it (DMAT model hash) resolve to it from the next kick. */
     de__material_instances_touch(r->material_instances);
     return (de_material_model){id + 1u};
+}
+
+de_result de_material_model_set_forward(de_renderer *r, de_material_model model, de_shader module) {
+    if (r == NULL || r->material_models == NULL || r->assets == NULL || !DE_HANDLE_VALID(model))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_material_model_set_forward: NULL renderer, no asset system or invalid "
+                       "model");
+    const u32 id = de_material_model_id(model);
+    const char *name = de__material_models_name(r->material_models, id);
+    if (name == NULL || id < DE__MATERIAL_MODEL_FIRST_GAME)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_material_model_set_forward: model %u is not a game model", id);
+    de__forward_opaque *fo = de__views_forward_opaque(r);
+    if (!de__forward_opaque_enabled(fo))
+        return DE_FAIL(DE_ERR_UNSUPPORTED,
+                       "material model \"%s\": the forward path is off on this device", name);
+    de_gpu_shader_blob code = {0};
+    de_shader_reflection refl;
+    memset(&refl, 0, sizeof refl);
+    const de_result res =
+        de_shader_get_code(r->assets, module, r->caps.backend, 0, "ps_forward_model", &code, &refl);
+    if (res == DE_ERR_BUSY)
+        return DE_FAIL(DE_ERR_BUSY, "material model \"%s\": the forward shader is not loaded", name);
+    if (res != DE_OK || refl.stage != DE_SHADER_STAGE_PIXEL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "material model \"%s\": the shader has no fragment entry `ps_forward_model` "
+                       "for the %s backend (import \"forward/forward_model\" and call "
+                       "de_forward_shade_model<Model>)",
+                       name, de_gpu_backend_name(r->caps.backend));
+    const de_result set = de__forward_opaque_set_hook(fo, id, &code, refl.push_constant_bytes);
+    if (set == DE_OK)
+        DE_INFO(r->log, "material model \"%s\": forward hook registered", name);
+    return set;
 }
 
 de_material_model de_material_model_find(de_renderer *r, const char *name) {

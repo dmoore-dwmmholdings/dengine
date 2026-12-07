@@ -571,7 +571,9 @@ void de__renderer_prepare_deferred(de_renderer *r) {
     (void)de__render_cvars_sync(r); /* a cvar flip the frame has not read yet */
     now = r->settings;
     de_mutex_unlock(&r->lock);
-    if (!de__views_any_deferred(r, &now))
+    /* DENG-1317: a forward view that fell back to deferred (a model it cannot shade) needs them too. */
+    if (!de__views_any_deferred(r, &now) &&
+        de_atomic_load_u32(&r->forward_fallback, memory_order_acquire) == 0u)
         return;
     r->prewarm_forward = false;
     de__gpu_pipeline_stats p0, p1;

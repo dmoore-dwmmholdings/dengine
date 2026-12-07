@@ -1464,6 +1464,7 @@ TEST_F(renderer, prewarm_forward_pipelines, rfx) {
     /* What the forward path draws with is made. */
     EXPECT_TRUE(prewarm_has(f, "forward opaque depth"));
     EXPECT_TRUE(prewarm_has(f, "forward opaque"));
+    EXPECT_TRUE(prewarm_has(f, "forward opaque finish")); /* DENG-1317: 30 -> 31 pipelines */
     EXPECT_TRUE(prewarm_has(f, "forward transparent"));
     EXPECT_TRUE(prewarm_has(f, "lighting lights fill"));
     EXPECT_TRUE(prewarm_has(f, "agx"));

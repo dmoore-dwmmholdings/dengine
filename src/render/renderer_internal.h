@@ -32,6 +32,7 @@
 #include <dengine/de_platform.h>
 #include <dengine/de_render.h>
 #include "asset/asset_internal.h"
+#include "platform/de_atomic.h"
 
 DE_EXTERN_C_BEGIN
 
@@ -136,6 +137,12 @@ struct de_renderer {
      * screen-space AO, reflection or GI pipeline. They are made by de__renderer_prepare_deferred
      * before the first frame of a view that does not take the forward path. */
     bool prewarm_forward;
+    /** DENG-1317: a bit per material model id that has a forward hook (de_material_model_set_forward;
+     * main thread writes, the render thread reads). */
+    de_atomic_u32 forward_hooks;
+    /** DENG-1317: set (render thread) when a forward view fell back to deferred for a model it
+     * cannot shade; de__renderer_prepare_deferred then makes the deferred pipelines. */
+    de_atomic_u32 forward_fallback;
 
     de_gpu_caps caps;          /**< a copy (pure functions take it) */
     de_gpu_tier_report report; /**< de_gpu_evaluate_tier of `caps` */

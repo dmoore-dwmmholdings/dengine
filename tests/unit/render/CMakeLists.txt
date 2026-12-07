@@ -957,6 +957,21 @@ if(TARGET test_render_forward_transparent)
     endif()
 endif()
 
+# DENG-1317: the layered (finish, holo) material in the forward path against the deferred path, at
+# three view angles, compared at runtime (no stored image); the unknown-model fallback. Metal only.
+if(APPLE AND NOT IOS AND TARGET de_gpu_metal)
+    de_add_test(NAME render_forward_layered
+        SOURCES test_forward_layered.c render_d3d12_test.c
+        LIBS ${_de_vis_libs}
+        LABELS unit gpu render
+        TIMEOUT 300)
+    if(TARGET test_render_forward_layered)
+        target_include_directories(test_render_forward_layered PRIVATE "${DE_ROOT_DIR}/src")
+        target_compile_definitions(test_render_forward_layered PRIVATE
+            "DE_FWL_SHADER_DIR=\"${DE_ROOT_DIR}/shaders\"")
+    endif()
+endif()
+
 # DENG-306: screen-space separable subsurface scattering with the Burley profile
 # (src/render/passes/sss/, shaders/sss/), executable test_render_sss; CTest names
 # render_sss.sss.<test>. The CPU tests check the kernel tables against the numerically integrated

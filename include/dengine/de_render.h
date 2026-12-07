@@ -71,7 +71,10 @@ typedef enum de_render_path {
      * meshes, post, 2D quads and de_ui as the deferred path. Not drawn: screen-space AO,
      * reflections and GI, decals, contact shadows, ReSTIR, ray tracing, the path tracer and the
      * object picker (each is off for the view). The material model is Standard for every
-     * surface (as forward transparent meshes). */
+     * surface (as forward transparent meshes), except the engine's layered model (finish and
+     * holo cards: DENG-1317, the same mask, pattern and strength inputs as the deferred resolve)
+     * and a game model with a forward hook (de_material_model_set_forward). A view that draws a
+     * game model with no hook renders with the deferred path instead (one log line). */
     DE_RENDER_PATH_FORWARD = 1,
     DE_RENDER_PATH_COUNT
 } de_render_path;
@@ -907,6 +910,41 @@ DE_API de_material_model de_material_model_register(de_renderer *r, const char *
 DE_API de_material_model de_material_model_find(de_renderer *r, const char *name);
 /** The id of `model` (what a material's model id holds, 0..31); 0 (standard) when invalid. */
 DE_API u32 de_material_model_id(de_material_model model);
+
+/**
+ * (DENG-1317) Lets game material `model` draw in DE_RENDER_PATH_FORWARD: a forward hook, the way
+ * the Bevy port extends StandardMaterial (ExtendedMaterial<StandardMaterial, LayeredSurface>).
+ * `module` is a READY `shader` asset whose source imports the engine's forward module and defines
+ * the fragment entry `ps_forward_model` for the model's type (the same type registered with
+ * de_material_model_register, so the deferred path and the forward path run one definition):
+ *
+ *     import "forward/forward_model";   // relative to the source: the engine's shaders/
+ *     import "materials/standard/standard";
+ *     struct FoilModel : IMaterialModel { ... }   // resolve_gbuffer starts from StandardModel
+ *     [shader("fragment")]
+ *     float4 ps_forward_model(FwdVertex i, uniform ForwardParams pc) : SV_Target
+ *     { return de_forward_shade_model<FoilModel>(i, pc); }
+ *
+ * The model's load_params gets the material's own record (its extra rows and texture slots); its
+ * resolve_gbuffer the interpolated attributes and the texture footprint. The surface is then lit
+ * as the engine lights Standard (one specular lobe, clear coat, sheen), as deferred lighting
+ * lights every game model. Opaque and alpha-masked surfaces only (a blended material draws as its
+ * Standard base). One draw takes one hook: an instance whose submeshes use the hooked model and
+ * other models shades all of them with the hook. At most 8 hooks per renderer.
+ *
+ * A material whose model is a game model with no hook cannot be shaded by the forward path: a view
+ * on DE_RENDER_PATH_FORWARD that draws it renders with the deferred path instead (one log line,
+ * no failure). Registering the hook returns the view to the forward path.
+ *
+ * Main thread, between frames. The pipeline is made now (one more pipeline, on the main thread).
+ * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL renderer, `model` invalid or built in, a shader
+ *         without `ps_forward_model` for this backend, or whose push constants are not
+ *         ForwardParams); DE_ERR_BUSY (the shader is not loaded yet, or 8 hooks exist);
+ *         DE_ERR_ALREADY_EXISTS (`model` has a hook); DE_ERR_UNSUPPORTED (the forward path is off
+ *         on this device); DE_ERR_INTERNAL (the pipeline failed).
+ */
+DE_API de_result de_material_model_set_forward(de_renderer *r, de_material_model model,
+                                               de_shader module);
 
 /* ===================== ECS components ===================== */
 

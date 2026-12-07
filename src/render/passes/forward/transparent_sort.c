@@ -141,17 +141,24 @@ enum {
     MAT_DOUBLE_SIDED = 2u,
     MAT_TRANSMISSIVE = 4u,
     MAT_FULL_MODEL = 8u,
-    MAT_LAYERED = 16u
+    MAT_LAYERED = 16u,
+    MAT_FINISH = 32u, /* DENG-1317: a layered (finish, holo) material, within the finish shader */
+    MAT_CUSTOM = 64u  /* DENG-1317: a model with a forward hook (de_material_model_set_forward) */
 };
 
 /* The material bits of slot `m` for the list kind: the transparent list takes forward materials,
  * the opaque list (DENG-1311) every other READY material. 0: not listed. */
-static u8 material_bits(const de__gs_material *m, bool opaque) {
+static u8 material_bits(const de__gs_material *m, bool opaque, u32 hook_models) {
     if (opaque) {
         if ((m->flags & DE__GS_MATERIAL_READY) == 0u || de__forward_material(m))
             return 0u;
+        if (m->model >= DE__MATERIAL_MODEL_FIRST_GAME && m->model < DE__MATERIAL_MODEL_MAX &&
+            ((hook_models >> m->model) & 1u) != 0u)
+            return (u8)(MAT_FORWARD | MAT_CUSTOM |
+                        ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
         const u32 model = de__opaque_base_material(m)      ? 0u
                           : de__opaque_layered_material(m) ? MAT_LAYERED
+                          : de__opaque_finish_material(m)  ? MAT_FINISH
                                                            : MAT_FULL_MODEL;
         return (u8)(MAT_FORWARD | model |
                     ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
@@ -183,10 +190,20 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
         (void)DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward: the frame arena is full");
         return 0;
     }
+    u8 *model_of = (u8 *)de_arena_push_zero(arena, mt.count, 16);
+    if (model_of == NULL) {
+        if (counts != NULL) {
+            c.allocation_failed = true;
+            *counts = c;
+        }
+        (void)DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward: the frame arena is full");
+        return 0;
+    }
     for (u32 s = 0; s < mt.count; ++s) {
         const de__gs_material *m =
             (const de__gs_material *)de__gpu_scene_entry(v->gs, DE__GS_MATERIALS, s);
-        mat[s] = m != NULL ? material_bits(m, opaque) : 0u;
+        mat[s] = m != NULL ? material_bits(m, opaque, v->hook_models) : 0u;
+        model_of[s] = m != NULL && (mat[s] & MAT_CUSTOM) != 0u ? (u8)(m->model + 1u) : 0u;
         if (mat[s] != 0u)
             c.forward_materials++;
     }
@@ -226,12 +243,16 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
         if (!mesh->lods[lod].meshlet_count)
             continue;
         u32 bits = 0;
+        u8 custom = 0;
         const u32 subs = mesh->submesh_count < DE__GS_INSTANCE_MATERIALS
                              ? mesh->submesh_count
                              : DE__GS_INSTANCE_MATERIALS;
         for (u32 k = 0; k < subs; ++k)
-            if (mats[k] != DE__GS_NONE && mats[k] < mt.count)
+            if (mats[k] != DE__GS_NONE && mats[k] < mt.count) {
                 bits |= mat[mats[k]];
+                if (custom == 0u)
+                    custom = model_of[mats[k]];
+            }
         if ((bits & MAT_FORWARD) == 0)
             continue;
         c.candidates++;
@@ -274,14 +295,19 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
             .instance = s,
             .entity = in->entity[s],
             .index = n,
-            .flags = ((bits & (MAT_FULL_MODEL | MAT_LAYERED)) == 0u
+            .flags = ((bits & (MAT_FULL_MODEL | MAT_LAYERED | MAT_FINISH | MAT_CUSTOM)) == 0u
                           ? (u32)DE__FWD_ITEM_BASE_STANDARD
                           : 0u) |
-                     ((bits & (MAT_FULL_MODEL | MAT_LAYERED)) == MAT_LAYERED
+                     ((bits & (MAT_FULL_MODEL | MAT_LAYERED | MAT_FINISH | MAT_CUSTOM)) ==
+                              MAT_LAYERED
                           ? (u32)DE__FWD_ITEM_LAYERED
+                          : 0u) |
+                     ((bits & (MAT_FULL_MODEL | MAT_FINISH | MAT_CUSTOM)) == MAT_FINISH
+                          ? (u32)DE__FWD_ITEM_FINISH
                           : 0u) |
                      ((bits & MAT_DOUBLE_SIDED) != 0u ? (u32)DE__FWD_ITEM_DOUBLE_SIDED : 0u) |
                      ((bits & MAT_TRANSMISSIVE) != 0u ? (u32)DE__FWD_ITEM_TRANSMISSIVE : 0u),
+            .custom_model = custom,
             .meshlet_first = mesh->lods[lod].meshlet_first,
             .meshlet_count = mesh->lods[lod].meshlet_count};
         n++;

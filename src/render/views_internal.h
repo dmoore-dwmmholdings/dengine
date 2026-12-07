@@ -337,6 +337,8 @@ struct de__lighting *de__views_lighting(const de_renderer *r);
  * de__views_create or without a vis frame. Its pipelines count in
  * de_render_stats.material_pipelines. */
 struct de__forward *de__views_forward(const de_renderer *r);
+/** DENG-1317: the opaque forward path (NULL before the views exist). */
+struct de__forward_opaque *de__views_forward_opaque(const de_renderer *r);
 /** DENG-239: true when `v` is a live view of `r` (takes the views lock). Any thread. */
 bool de__view_valid(const de_renderer *r, de_view v);
 

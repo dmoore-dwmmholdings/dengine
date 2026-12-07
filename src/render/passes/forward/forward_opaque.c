@@ -28,7 +28,10 @@
  *
  * Limits: no SSAO, SSR, SSGI, contact shadows, decals, RT or path tracer (no G-buffer); picking
  * reads the vis buffer, so a forward view cannot pick; every lit model shades as Standard (the
- * layered, terrain and water models take Standard's parameters). MSAA edges against the sky
+ * terrain and water models take Standard's parameters). DENG-1317: the engine's layered model
+ * resolves with LayeredModel (ps_opaque_finish, the finish tier) and a game model with a forward
+ * hook (de__forward_opaque_set_hook) with its own pixel shader; a game model with neither sends
+ * the view down the deferred path (vis_frame.c forward_unsupported_model). MSAA edges against the sky
  * resolve against black, then the sky draws where the single-sample depth is far.
  *
  * Threads: create and destroy on the main thread; the stages on the render thread, one view at a
@@ -64,7 +67,14 @@ struct de__forward_opaque {
     u32 push_bytes;
     de_gpu_pipeline depth;      /* 1x prepass */
     de_gpu_pipeline depth_msaa; /* `samples` prepass (samples > 1) */
-    de_gpu_pipeline color, color_base, color_layered;
+    de_gpu_pipeline color, color_base, color_layered, color_finish;
+    /* DENG-1317: the forward hooks of game models (de__forward_opaque_set_model), one pipeline each
+     * made with the colour pipelines' state. Main thread writes, between frames. */
+    struct {
+        u32 model;
+        de_gpu_pipeline pipeline;
+    } hooks[DE__FWD_HOOK_MAX];
+    u32 hook_count;
     de_gpu_sampler sampler;
     u32 sampler_bindless;
     f32 sampler_aniso;
@@ -81,10 +91,11 @@ typedef struct fo_pass {
     const de__forward_opaque *fo;
     de__fwd_params pc;
     const fo_frame *f;
-    de_gpu_pipeline full, base, layered; /* equal for the prepasses */
+    de_gpu_pipeline full, base, layered, finish; /* equal for the prepasses (finish: none) */
     de_rg_resource color, resolve, depth, depth_resolve, views;
     de_rg_resource lights, dir_lights, grid, list, counters, ltc1, ltc2;
     bool clear_depth;
+    bool hooks_on; /* DENG-1317: the colour pass draws the game hooks */
 } fo_pass;
 
 static u32 push_of(u32 reflected, u32 own) {
@@ -142,13 +153,14 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "forward opaque: the material sampler");
     if (r == DE_OK) {
-        static const char *const k_entries[5] = {"vs_opaque", "ps_opaque_depth", "ps_opaque",
-                                                 "ps_opaque_base", "ps_opaque_layered"};
+        static const char *const k_entries[6] = {"vs_opaque",      "ps_opaque_depth",
+                                                 "ps_opaque",      "ps_opaque_base",
+                                                 "ps_opaque_layered", "ps_opaque_finish"};
         de__engine_shader_code code;
-        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 5, &code);
+        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 6, &code);
         if (r == DE_OK) {
             u32 reflected = 0;
-            for (u32 i = 0; i < 5; ++i)
+            for (u32 i = 0; i < 6; ++i)
                 if (code.entries[i].push_constant_bytes > reflected)
                     reflected = code.entries[i].push_constant_bytes;
             fo->push_bytes = push_of(reflected, (u32)sizeof(de__fwd_params));
@@ -163,8 +175,12 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
                 make(fo, vs, code.entries[3].blob, true, fo->samples, "forward opaque base");
             fo->color_layered =
                 make(fo, vs, code.entries[4].blob, true, fo->samples, "forward opaque layered");
+            /* DENG-1317: the finish tier is made here too (one more at forward create). */
+            fo->color_finish =
+                make(fo, vs, code.entries[5].blob, true, fo->samples, "forward opaque finish");
             de__engine_shader_code_free(&code);
             if (!fo->depth.id || !fo->color.id || !fo->color_base.id || !fo->color_layered.id ||
+                !fo->color_finish.id ||
                 (fo->samples > 1u && !fo->depth_msaa.id)) {
                 const de_error *e = de_error_last();
                 r = DE_FAIL_WRAP(e != NULL && e->result != DE_OK ? e->result : DE_ERR_INTERNAL,
@@ -187,6 +203,53 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
     return DE_OK;
 }
 
+de_result de__forward_opaque_set_hook(de__forward_opaque *fo, u32 model,
+                                      const de_gpu_shader_blob *ps, u32 push_bytes) {
+    if (fo == NULL || ps == NULL || !fo->enabled || model < DE__MATERIAL_MODEL_FIRST_GAME ||
+        model >= DE__MATERIAL_MODEL_MAX || push_bytes > fo->push_bytes)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "forward hook: not a game model, or the forward path is off, or the "
+                       "push-constant block is not ForwardParams");
+    if (de__forward_opaque_hook(fo, model).id)
+        return DE_FAIL(DE_ERR_ALREADY_EXISTS, "forward hook: model %u has one", model);
+    if (fo->hook_count >= DE__FWD_HOOK_MAX)
+        return DE_FAIL(DE_ERR_BUSY, "forward hook: at most %u models", DE__FWD_HOOK_MAX);
+    static const char *const k_vs[1] = {"vs_opaque"};
+    de__engine_shader_code code;
+    de_result r = de__vis_shader_load(fo->vis, "forward_transparent", k_vs, 1, &code);
+    if (r != DE_OK)
+        return r;
+    char name[48];
+    snprintf(name, sizeof name, "forward opaque hook %u", model);
+    const de_gpu_pipeline pipe = make(fo, code.entries[0].blob, *ps, true, fo->samples, name);
+    de__engine_shader_code_free(&code);
+    if (!pipe.id)
+        return DE_FAIL(DE_ERR_INTERNAL, "forward hook: the pipeline of model %u failed", model);
+    fo->hooks[fo->hook_count].model = model;
+    fo->hooks[fo->hook_count].pipeline = pipe;
+    fo->hook_count++;
+    if (fo->vis->renderer != NULL) /* publish: the pipeline is stored before the bit */
+        (void)de_atomic_fetch_or_u32(&fo->vis->renderer->forward_hooks, 1u << model,
+                                     memory_order_release);
+    return DE_OK;
+}
+
+de_gpu_pipeline de__forward_opaque_hook(const de__forward_opaque *fo, u32 model) {
+    de_gpu_pipeline none = {0};
+    if (fo == NULL)
+        return none;
+    for (u32 i = 0; i < fo->hook_count; ++i)
+        if (fo->hooks[i].model == model)
+            return fo->hooks[i].pipeline;
+    return none;
+}
+
+u32 de__forward_opaque_hook_mask(const de__forward_opaque *fo) {
+    if (fo == NULL || fo->vis == NULL || fo->vis->renderer == NULL)
+        return 0u;
+    return de_atomic_load_u32(&fo->vis->renderer->forward_hooks, memory_order_acquire);
+}
+
 void de__forward_opaque_destroy(de__forward_opaque *fo) {
     if (fo == NULL)
         return;
@@ -199,6 +262,9 @@ void de__forward_opaque_destroy(de__forward_opaque *fo) {
     de_gpu_pipeline_destroy(fo->dev, fo->color);
     de_gpu_pipeline_destroy(fo->dev, fo->color_base);
     de_gpu_pipeline_destroy(fo->dev, fo->color_layered);
+    de_gpu_pipeline_destroy(fo->dev, fo->color_finish);
+    for (u32 i = 0; i < fo->hook_count; ++i)
+        de_gpu_pipeline_destroy(fo->dev, fo->hooks[i].pipeline);
     if (DE_HANDLE_VALID(fo->sampler))
         de_gpu_sampler_destroy(fo->dev, fo->sampler);
     DE_FREE(fo->alloc, fo, sizeof *fo);
@@ -267,9 +333,17 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     de_gpu_pipeline bound = {0};
     for (u32 i = 0; i < p->f->draw_count; ++i) {
         const de__forward_draw *d = &p->f->draws[i];
-        const de_gpu_pipeline pipeline = d->base_standard ? p->base
-                                         : d->layered     ? p->layered
-                                                          : p->full;
+        de_gpu_pipeline pipeline = d->base_standard ? p->base
+                                   : d->layered     ? p->layered
+                                                    : p->full;
+        /* DENG-1317: the colour pass's finish tier and game hooks (the prepasses have neither). */
+        if (d->finish && p->finish.id)
+            pipeline = p->finish;
+        if (d->custom_model != 0u && p->hooks_on) {
+            const de_gpu_pipeline hook = de__forward_opaque_hook(p->fo, d->custom_model - 1u);
+            if (hook.id)
+                pipeline = hook;
+        }
         if (pipeline.id != bound.id) {
             de_gpu_cmd_set_pipeline(cmd, pipeline);
             bound = pipeline;
@@ -335,6 +409,7 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                      .world = world,
                                      .cull = &vc->cull,
                                      .layer_mask = vc->layer_mask,
+                                     .hook_models = de__forward_opaque_hook_mask(fo),
                                      .view_matrix = vc->view_matrix};
     de__transparent_item *items = NULL;
     de__transparent_counts counts = {0};
@@ -360,7 +435,9 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                       .meshlet_count = it->meshlet_count,
                                       .base_standard =
                                           (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u,
-                                      .layered = (it->flags & DE__FWD_ITEM_LAYERED) != 0u};
+                                      .layered = (it->flags & DE__FWD_ITEM_LAYERED) != 0u,
+                                      .finish = (it->flags & DE__FWD_ITEM_FINISH) != 0u,
+                                      .custom_model = it->custom_model};
     }
 
     if (!fo->indices.id) {
@@ -454,6 +531,8 @@ static de_result build_color(de__forward_opaque *fo, de_rg *g, de__vis_context *
                     .full = fo->color,
                     .base = fo->color_base,
                     .layered = fo->color_layered,
+                    .finish = fo->color_finish,
+                    .hooks_on = true,
                     .views = vc->scene_views,
                     .lights = lc->lights,
                     .dir_lights = lc->dir_lights,
