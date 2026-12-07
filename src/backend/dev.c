@@ -40,6 +40,7 @@ de_backend_content *de_backend_dev_content(de_backend_dev *d) { return d ? d->co
 de_backend_tenancy *de_backend_dev_tenancy(de_backend_dev *d) { return d ? d->tc : NULL; }
 de_backend_auth *de_backend_dev_auth(de_backend_dev *d) { return d ? d->auth : NULL; }
 de_backend_lobbies *de_backend_dev_lobbies(de_backend_dev *d) { return d ? d->lobbies : NULL; }
+de_backend_ratelimit *de_backend_dev_ratelimit(de_backend_dev *d) { return d ? d->rl : NULL; }
 
 /* Applies the game's tenant config, forced to environment "dev" and given the dev provider. */
 static de_result apply_config(de_backend_dev *d, const de_backend_game_config *game) {
@@ -109,6 +110,8 @@ de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev 
     if (r == DE_OK) {
         de_backend_ratelimit_desc rd;
         memset(&rd, 0, sizeof rd);
+        if (desc->ratelimit)
+            rd = *desc->ratelimit; /* DENG-1349: tests raise the limits (one loopback IP) */
         r = de_backend_ratelimit_create(d->srv, &rd, &d->rl);
     }
     if (r == DE_OK) {

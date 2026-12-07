@@ -2478,6 +2478,11 @@ typedef struct de_backend_dev_desc {
     /** Content types to register (their `tenant` may be NULL). */
     const de_backend_content_type_desc *types;
     u32 type_count;
+    /** Rate limits (DENG-1349): the default rules and the ceiling a tenant's config may reach.
+     * NULL = the built-in defaults with the ceiling equal to them. Tests set it because every
+     * client shares one loopback IP and would get 429 rate_limited. Only the dev server uses
+     * it; production rate limits are unchanged. Copied during create. */
+    const de_backend_ratelimit_desc *ratelimit;
 } de_backend_dev_desc;
 
 /** Creates and starts listening (de_backend_server_port gives the port). The caller runs
@@ -2494,6 +2499,9 @@ DE_API de_backend_auth *de_backend_dev_auth(de_backend_dev *dev);
  * session and close it, as a session host would. Owned by `dev`. No connect key is set, so the
  * ticket route issues no connect tokens. NULL for NULL. */
 DE_API de_backend_lobbies *de_backend_dev_lobbies(de_backend_dev *dev);
+/** The dev backend's rate limiter (DENG-1349), for de_backend_ratelimit_set_tenant and
+ * de_backend_ratelimit_effective. Owned by `dev`. NULL for NULL. */
+DE_API de_backend_ratelimit *de_backend_dev_ratelimit(de_backend_dev *dev);
 
 /* ---------- Conformance suite (DENG-958, Disegno DBE-R39) ---------- */
 

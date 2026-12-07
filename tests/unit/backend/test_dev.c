@@ -397,6 +397,68 @@ TEST(backend_dev, dev_sign_in_works) {
     de_backend_dev_destroy(dev);
 }
 
+/* DENG-1349: signs in `n` times from the one loopback IP; returns how many got 429. */
+static u32 dev_sign_ins_limited(de_backend_server *srv, u32 n) {
+    u32 limited = 0;
+    for (u32 i = 0; i < n; ++i) {
+        char body[64];
+        snprintf(body, sizeof body, "{\"user\":\"user%u\"}", i);
+        bt_resp r;
+        if (!at_request(srv, "POST", "/v1/cards/auth/dev", NULL, body, &r))
+            return 0xFFFFFFFFu;
+        if (r.status == 429)
+            ++limited;
+    }
+    return limited;
+}
+
+TEST(backend_dev, ratelimit_option_raises_limits) {
+    de_backend_game_config g;
+    ASSERT_EQ(parse("[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n", &g, NULL, 0),
+              DE_OK);
+    /* Unset: today's behavior, the auth bucket (burst 10) runs out. */
+    de_backend_dev_desc d = {0};
+    d.game = &g;
+    de_backend_dev *dev = NULL;
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    EXPECT_GT(dev_sign_ins_limited(de_backend_dev_server(dev), 40), 0u);
+    de_backend_dev_destroy(dev);
+
+    /* Set: the raised defaults let the clients through; the ceiling is the set ceiling. */
+    de_backend_ratelimit_desc rd = {0};
+    for (u32 c = 0; c < DE_BACKEND_CLASS_COUNT_; ++c)
+        for (u32 s = 0; s < DE_BACKEND_RATE_SCOPE_COUNT_; ++s) {
+            rd.defaults.rules[c][s].per_minute = 100000;
+            rd.defaults.rules[c][s].burst = 10000;
+            rd.ceiling.rules[c][s].per_minute = 200000;
+            rd.ceiling.rules[c][s].burst = 20000;
+        }
+    d.ratelimit = &rd;
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    EXPECT_EQ(dev_sign_ins_limited(de_backend_dev_server(dev), 40), 0u);
+
+    /* The ceiling still applies: a tenant may reach it but not pass it. */
+    de_backend_ratelimit *rl = de_backend_dev_ratelimit(dev);
+    ASSERT_TRUE(rl != NULL);
+    de_backend_rate_config cfg = {0};
+    cfg.rules[DE_BACKEND_CLASS_AUTH][DE_BACKEND_RATE_IP].burst = 20000;
+    EXPECT_EQ(de_backend_ratelimit_set_tenant(rl, "cards", &cfg), DE_OK);
+    cfg.rules[DE_BACKEND_CLASS_AUTH][DE_BACKEND_RATE_IP].burst = 20001;
+    EXPECT_EQ(de_backend_ratelimit_set_tenant(rl, "cards", &cfg), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    de_backend_dev_destroy(dev);
+
+    /* Unset ceiling = the defaults, so a tenant may only lower. */
+    rd.ceiling = (de_backend_rate_config){0};
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    cfg = (de_backend_rate_config){0};
+    cfg.rules[DE_BACKEND_CLASS_AUTH][DE_BACKEND_RATE_IP].burst = 10001;
+    EXPECT_EQ(de_backend_ratelimit_set_tenant(de_backend_dev_ratelimit(dev), "cards", &cfg),
+              DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+    de_backend_dev_destroy(dev);
+}
+
 /* DENG-1262: dev mode wires the lobbies module and exposes the auth and lobbies handles, so a
  * game can create a lobby, start a table and redeem a join ticket on it. */
 TEST(backend_dev, lobby_and_table_start) {
