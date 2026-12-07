@@ -409,10 +409,12 @@ TEST(vk, barrier_translation_table) {
     EXPECT_EQ(a.stages, shaders);
     EXPECT_EQ(a.access, A2(SHADER_STORAGE_READ_BIT) | A2(SHADER_STORAGE_WRITE_BIT));
     EXPECT_EQ(a.layout, L(GENERAL)); /* bindless binding 1 */
+    /* DENG-1339: a depth image written as a render target or a resolve target. */
     a = de__vk_access_info_of(&g, DE_ACCESS_DEPTH_WRITE, true, true, false, false);
-    EXPECT_EQ(a.stages, S2(EARLY_FRAGMENT_TESTS_BIT) | S2(LATE_FRAGMENT_TESTS_BIT));
-    EXPECT_EQ(a.access,
-              A2(DEPTH_STENCIL_ATTACHMENT_READ_BIT) | A2(DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
+    EXPECT_EQ(a.stages, S2(EARLY_FRAGMENT_TESTS_BIT) | S2(LATE_FRAGMENT_TESTS_BIT) |
+                            S2(COLOR_ATTACHMENT_OUTPUT_BIT));
+    EXPECT_EQ(a.access, A2(DEPTH_STENCIL_ATTACHMENT_READ_BIT) |
+                            A2(DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) | A2(COLOR_ATTACHMENT_WRITE_BIT));
     EXPECT_EQ(a.layout, L(DEPTH_ATTACHMENT_OPTIMAL));
     a = de__vk_access_info_of(&g, DE_ACCESS_DEPTH_WRITE, true, true, true, false);
     EXPECT_EQ(a.layout, L(DEPTH_STENCIL_ATTACHMENT_OPTIMAL)); /* depth + stencil format */
