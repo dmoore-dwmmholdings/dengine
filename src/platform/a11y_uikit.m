@@ -27,7 +27,7 @@
 @property(nonatomic) u64 nodeId;
 @property(nonatomic) de_a11y_role nodeRole;
 @property(nonatomic) u32 nodeActions, nodeFlags;
-@property(nonatomic, copy) NSString *nodeLabel;
+@property(nonatomic, copy) NSString *nodeLabel, *nodeHint;
 @property(nonatomic) CGRect viewRect; /* host view coordinates (origin top-left, points) */
 @property(nonatomic) f32 nodeValue, nodeMin, nodeMax;
 @end
@@ -102,6 +102,9 @@
 - (NSString *)accessibilityLabel {
     return self.nodeLabel;
 }
+- (NSString *)accessibilityHint {
+    return self.nodeHint;
+}
 - (NSString *)accessibilityValue {
     switch (self.nodeRole) {
     case DE_A11Y_ROLE_CHECKBOX:
@@ -148,6 +151,15 @@ static NSString *label_of(const de_a11y_node *n) {
     return n->label && n->label[0] ? [NSString stringWithUTF8String:n->label] : nil;
 }
 
+static NSString *hint_of(const de_a11y_node *n) {
+    return n->hint && n->hint[0] ? [NSString stringWithUTF8String:n->hint] : nil;
+}
+/* Label and hint as one string: what same_tree compares against the last accepted tree. */
+static NSString *snapshot_of(const de_a11y_node *n) {
+    NSString *label = label_of(n), *hint = hint_of(n);
+    return [NSString stringWithFormat:@"%@\x1f%@", label ? label : @"", hint ? hint : @""];
+}
+
 static bool node_eq(const de_a11y_node *a, const de_a11y_node *b) {
     return a->id == b->id && a->parent == b->parent && a->role == b->role &&
            a->actions == b->actions && a->flags == b->flags && a->x == b->x && a->y == b->y &&
@@ -160,9 +172,8 @@ static bool same_tree(DeA11yBridge *b, const de_a11y_node *nodes, u32 count, f32
     if (b->lastCount != count || b->lastScale != scale)
         return false;
     for (u32 i = 0; i < count; ++i) {
-        const char *old = [b->lastLabels[i] length] ? b->lastLabels[i].UTF8String : "";
-        const char *neu = nodes[i].label ? nodes[i].label : "";
-        if (!node_eq(&nodes[i], &b->last[i]) || strcmp(old, neu) != 0)
+        if (!node_eq(&nodes[i], &b->last[i]) ||
+            ![b->lastLabels[i] isEqualToString:snapshot_of(&nodes[i])])
             return false;
     }
     return true;
@@ -242,12 +253,13 @@ de_result de_platform_a11y_set(de_platform_a11y *a11y, const de_a11y_node *nodes
             e.nodeActions = n->actions;
             e.nodeFlags = n->flags;
             e.nodeLabel = label_of(n);
+            e.nodeHint = hint_of(n);
             e.nodeValue = n->value;
             e.nodeMin = n->min;
             e.nodeMax = n->max;
             e.viewRect = CGRectMake(n->x / scale, n->y / scale, n->w / scale, n->h / scale);
             next[key] = e;
-            [labels addObject:e.nodeLabel ? e.nodeLabel : @""];
+            [labels addObject:snapshot_of(n)];
             if (n->flags & DE_A11Y_FOCUSED)
                 focus = n->id;
             DeA11yElement *parent = n->parent ? next[@(n->parent)] : nil;
@@ -280,6 +292,7 @@ de_result de_platform_a11y_set(de_platform_a11y *a11y, const de_a11y_node *nodes
         for (u32 i = 0; i < count; ++i) {
             b->last[i] = nodes[i];
             b->last[i].label = NULL;
+            b->last[i].hint = NULL;
         }
         b->lastLabels = labels;
         b->lastCount = count;

@@ -306,9 +306,112 @@ TEST_F(ui_text_input, keyboard_editor_context_blocks_navigation_submit_and_cance
     edit_frame(f);
     EXPECT_EQ(b->ui->advanced->active_input.bits, 0u);
 }
+/* DENG-1347: placeholder text shows only while the value is empty and nothing is composing. */
+static bool placeholder_shown(edit_fx *f) {
+    const DeUiText *t = de_entity_get_const(f->base.world, f->editor, f->base.ui->ids.text);
+    return de_ui__input_placeholder_shown(f->base.ui, f->editor) && t->literal.len == 5 &&
+           !memcmp(t->literal.ptr, "Rules", 5);
+}
+TEST_F(ui_text_input, placeholder_shows_while_empty_hides_when_typed_and_returns_when_cleared,
+       edit_fx) {
+    de_ui *ui = f->base.ui;
+    EXPECT_EQ(de_ui_text_input_get_placeholder(ui, f->editor).len, 0u); /* default: none */
+    EXPECT_FALSE(de_ui_text_input_set_placeholder(ui, (de_entity){0},
+                                                  (de_str){"x", 1}));
+    ASSERT_TRUE(de_ui_text_input_set_placeholder(ui, f->editor, (de_str){"Rules", 5}));
+    EXPECT_EQ(de_ui_text_input_get_placeholder(ui, f->editor).len, 5u);
+    edit_frame(f);
+    EXPECT_TRUE(placeholder_shown(f)); /* empty */
+    EXPECT_EQ(de_ui_text_input_get(ui, f->editor).len, 0u); /* the hint is not the value */
+    EXPECT_EQ(editing(f)->length, 0u);
+    input_test_text(f->input, "a");
+    edit_frame(f);
+    EXPECT_FALSE(placeholder_shown(f)); /* typed */
+    EXPECT_EQ(editing(f)->length, 1u);
+    ASSERT_EQ(de_ui_text_input_set(ui, f->editor, (de_str){"", 0}), DE_OK);
+    edit_frame(f);
+    EXPECT_TRUE(placeholder_shown(f)); /* cleared */
+    /* An IME composition hides it while the committed value is still empty. */
+    input_test_text_edit(f->input, "にほん", 2, 1);
+    edit_frame(f);
+    EXPECT_FALSE(placeholder_shown(f));
+    EXPECT_EQ(editing(f)->length, 0u);
+    input_test_text_edit(f->input, "", 0, 0);
+    edit_frame(f);
+    EXPECT_TRUE(placeholder_shown(f));
+    /* NULL or empty clears it; a too long or NUL-holding string is refused. */
+    EXPECT_FALSE(de_ui_text_input_set_placeholder(ui, f->editor, (de_str){"a\0b", 3}));
+    char big[300];
+    memset(big, 'x', sizeof big);
+    EXPECT_FALSE(de_ui_text_input_set_placeholder(ui, f->editor, (de_str){big, 256}));
+    EXPECT_TRUE(de_ui_text_input_set_placeholder(ui, f->editor, (de_str){0}));
+    edit_frame(f);
+    EXPECT_FALSE(placeholder_shown(f));
+    EXPECT_EQ(de_ui_text_input_get_placeholder(ui, f->editor).len, 0u);
+}
+TEST_F(ui_text_input, placeholder_works_on_multiline_inputs, edit_fx) {
+    editing(f)->multiline = true;
+    ASSERT_TRUE(de_ui_text_input_set_placeholder(f->base.ui, f->editor, (de_str){"Rules", 5}));
+    edit_frame(f);
+    EXPECT_TRUE(placeholder_shown(f));
+    input_test_text(f->input, "x");
+    edit_frame(f);
+    EXPECT_FALSE(placeholder_shown(f));
+}
 #if defined(DE_UI_TEST_FONTS)
 #include "../text/runtime_test_util.h"
 #include "text/glyph_cache_internal.h"
+/* DENG-1347 pixel check: the placeholder draws as text quads at the muted alpha, and a typed
+ * value draws at the full alpha. */
+static u32 text_quads(const ui_fx *b, f32 *alpha) {
+    const struct de_ui_render *r = b->ui->render;
+    u32 count = 0;
+    for (u32 i = 0; i < r->build.count; ++i)
+        if (r->build.commands[i].gpu.kind == DE_UI_QUAD_TEXT) {
+            ++count;
+            *alpha = r->build.commands[i].gpu.color.w;
+        }
+    return count;
+}
+TEST_F(ui_text_input, placeholder_draws_muted_then_value_draws_full_alpha, edit_fx) {
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    ui_fx *b = &f->base;
+    b->ui->desc.text = fonts.t;
+    de_font latin = de_asset_font(fonts.assets, de_asset_id_from("font/latin"));
+    de_load_handle load = de_asset_load(fonts.assets, de_asset_id_from("font/latin"), 0);
+    ASSERT_EQ(de_asset_wait(fonts.assets, load, 60ULL * 1000000000), (int)DE_LOAD_READY);
+    de_text_update(fonts.t);
+    DeUiText *text = de_entity_get(b->world, f->editor, b->ui->ids.text);
+    text->style =
+        (de_text_style){.font = latin, .size_px = 20, .line_height = 1, .color = {1, 1, 1, 1}};
+    ASSERT_TRUE(de_ui_text_input_set_placeholder(b->ui, f->editor, (de_str){"Rules", 5}));
+    f32 alpha = 0;
+    u32 quads = 0;
+    for (u32 i = 0; i < 32 && !quads; ++i) { /* glyphs may need a background atlas job */
+        edit_frame(f);
+        de_text__glyph_jobs_wait(fonts.t);
+        de_text_update(fonts.t);
+        quads = text_quads(b, &alpha);
+    }
+    EXPECT_EQ(quads, 5u);
+    EXPECT_FLOAT_EQ(alpha, .55f, .001f);
+    input_test_text(f->input, "ab");
+    for (u32 i = 0; i < 8; ++i) {
+        edit_frame(f);
+        de_text__glyph_jobs_wait(fonts.t);
+        de_text_update(fonts.t);
+    }
+    edit_frame(f);
+    quads = text_quads(b, &alpha);
+    EXPECT_EQ(quads, 2u);
+    EXPECT_FLOAT_EQ(alpha, 1.f, .001f);
+    b->ui->desc.text = NULL;
+    de_ui_attach(b->ui, NULL);
+    de_asset_release(fonts.assets, load);
+    de_text_destroy(fonts.t);
+    fonts.t = NULL;
+}
 typedef struct editor_glyph_gate {
     de_sem started, release;
     de_task_counter counter;

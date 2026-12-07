@@ -3,6 +3,7 @@
  * headless: the bridge sits on a plain NSView, so no window server is needed. */
 #include "nav_test_util.h"
 #include "ui/a11y/a11y_internal.h"
+#include "ui/widgets/advanced_internal.h"
 #include <stdio.h>
 #if defined(__APPLE__) && !defined(DE_HEADLESS)
 #include <TargetConditionals.h>
@@ -109,6 +110,36 @@ TEST_F(ui_a11y, maps_roles_labels_values_and_parents, nav_fx) {
     EXPECT_EQ(n->parent, 0u);
 }
 
+/* DENG-1347: a text input's placeholder is the node's hint; it is never the label or value. */
+TEST_F(ui_a11y, text_input_placeholder_is_the_hint_not_the_value, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity in = nav_node(f, f->root, 0, 0, 0, DE_UI_WIDGET_INPUT);
+    (void)de_entity_add(f->base.world, in, ui->advanced->input);
+    ASSERT_TRUE(de_ui_text_input_set_placeholder(ui, in, (de_str){"Card rules", 10}));
+    nav_frame(f);
+    bool changed = false;
+    ASSERT_EQ(de_ui_a11y_update(ui, &changed), DE_OK);
+    const de_a11y_node *n = find(ui, in);
+    ASSERT_TRUE(n);
+    EXPECT_EQ(n->role, DE_A11Y_ROLE_TEXT);
+    EXPECT_STREQ(n->hint, "Card rules");
+    EXPECT_TRUE(n->label == NULL || n->label[0] == 0); /* empty value: no label */
+    EXPECT_FALSE(n->flags & DE_A11Y_HAS_VALUE);
+    ASSERT_EQ(de_ui_text_input_set(ui, in, (de_str){"Draw 2", 6}), DE_OK);
+    nav_frame(f);
+    ASSERT_EQ(de_ui_a11y_update(ui, &changed), DE_OK);
+    EXPECT_TRUE(changed);
+    n = find(ui, in);
+    ASSERT_TRUE(n);
+    EXPECT_STREQ(n->label, "Draw 2"); /* the value is what the node reads */
+    EXPECT_STREQ(n->hint, "Card rules");
+    /* An input without a placeholder has no hint. */
+    ASSERT_TRUE(de_ui_text_input_set_placeholder(ui, in, (de_str){0}));
+    nav_frame(f);
+    ASSERT_EQ(de_ui_a11y_update(ui, &changed), DE_OK);
+    EXPECT_TRUE(changed);
+    EXPECT_TRUE(find(ui, in)->hint == NULL);
+}
 TEST_F(ui_a11y, follows_focus_disabled_and_hidden, nav_fx) {
     de_ui *ui = f->base.ui;
     de_world *w = f->base.world;
