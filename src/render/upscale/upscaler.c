@@ -44,7 +44,7 @@ typedef struct temporal_view {
     u64 camera, frame, epoch;
     u32 last, access[2], resets;
     u32 layer_mask, excluded_light_mask;
-    f32 exposure, mip_bias;
+    f32 exposure, mip_bias, extra_bias;
     bool initialized, valid, reset, pending;
 } temporal_view;
 struct de__upscalers {
@@ -102,16 +102,27 @@ void de__upscalers_prepare(de__view_frame *f) {
         *v = (temporal_view){.view = f->view, .implementation = implementation};
     }
     const de__upscale_size size = {f->width, f->height, f->output_width, f->output_height};
-    const bool resized = memcmp(&size, &v->size, sizeof size) != 0;
-    const f32 mip_bias = de__upscaler_mip_bias(size, (f32)de_cvar_float(r->upscalers->extra_bias));
+    /* DENG-1302: TAA keeps its history at output resolution, so a dynamic-resolution step (input
+     * size and the mip bias derived from it) and the render_scale field of the settings must not
+     * reset it. Native scalers (MetalFX) own input-sized state and still reset on any change. */
+    const bool taa = v->implementation->kind == DE_UPSCALE_TAA;
+    const bool resized = taa ? (size.output_width != v->size.output_width ||
+                                size.output_height != v->size.output_height)
+                             : memcmp(&size, &v->size, sizeof size) != 0;
+    const f32 extra_bias = (f32)de_cvar_float(r->upscalers->extra_bias);
+    const f32 mip_bias = de__upscaler_mip_bias(size, extra_bias);
     f32 difference = 0;
     for (u32 i = 0; i < 16; ++i)
         difference = fmaxf(difference, fabsf(v->matrix.m[i] - f->view_proj.m[i]));
     const u64 camera = f->camera ? f->camera->entity : 0;
+    de_render_settings compare = *f->settings;
+    if (taa)
+        compare.render_scale = v->settings.render_scale;
     v->reset = !v->valid || resized || v->frame + 1 != f->frame_index || v->camera != camera ||
                f->world->origin_changed || difference > .25f || v->layer_mask != f->layer_mask ||
-               v->excluded_light_mask != f->excluded_light_mask || v->mip_bias != mip_bias ||
-               !de__render_settings_equal(&v->settings, f->settings);
+               v->excluded_light_mask != f->excluded_light_mask ||
+               (taa ? v->extra_bias != extra_bias : v->mip_bias != mip_bias) ||
+               !de__render_settings_equal(&v->settings, &compare);
     if (v->reset) {
         v->epoch = f->frame_index;
         ++v->resets;
@@ -123,6 +134,7 @@ void de__upscalers_prepare(de__view_frame *f) {
     v->layer_mask = f->layer_mask;
     v->excluded_light_mask = f->excluded_light_mask;
     v->mip_bias = mip_bias;
+    v->extra_bias = extra_bias;
     f->temporal_enabled = true;
     f->jitter = de__jitter_sample(f->frame_index - v->epoch,
                                   de__jitter_phase_count(size.input_width, size.input_height,

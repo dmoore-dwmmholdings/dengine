@@ -1489,6 +1489,66 @@ TEST_F(taa, rendered_metalfx_resets_on_cut_and_resolution_change, taa_scene) {
     ASSERT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &b));
     EXPECT_EQ(b.resets, a.resets + 3u);
 }
+/* DENG-1302: TAA history is output-sized, so a dynamic-resolution step must not reset it. */
+static u32 taa_resets(taa_scene *f) {
+    de__upscaler_view_info info;
+    EXPECT_TRUE(de__upscalers_view_info(f->renderer, f->views[0], &info));
+    return info.resets;
+}
+TEST_F(taa, rendered_history_survives_scale_step_and_skipped_frames, taa_scene) {
+    open_scene(f, .75f);
+    mfx_scene(f, true);
+    mfx_settings(f, DE_UPSCALE_TAA, .75f);
+    mfx_frames(f, 48);
+    const u32 base = taa_resets(f);
+    mfx_frames(f, 8);
+    EXPECT_EQ(taa_resets(f), base);
+    /* Scale steps (0.75 to 0.5 and back): no reset, and the jitter index keeps running. */
+    mfx_settings(f, DE_UPSCALE_TAA, .5f);
+    mfx_frames(f, 1);
+    EXPECT_EQ(taa_resets(f), base);
+    scene_frame(f, true);
+    const f64 stepped = scene_flip(f);
+    mfx_settings(f, DE_UPSCALE_TAA, .75f);
+    mfx_frames(f, 2);
+    EXPECT_EQ(taa_resets(f), base);
+    /* The no-history level: the same first frame at 0.5 right after a forced reset. */
+    mfx_settings(f, DE_UPSCALE_NONE, .5f);
+    mfx_frames(f, 2);
+    mfx_settings(f, DE_UPSCALE_TAA, .5f);
+    scene_frame(f, true);
+    const f64 fresh = scene_flip(f);
+    EXPECT_GT(taa_resets(f), base);
+    mfx_frames(f, 64);
+    scene_frame(f, true);
+    const f64 converged = scene_flip(f);
+    printf("DENG-1302 FLIP vs 16xSSAA: first frame after 0.75->0.5 step %.6g, no-history %.6g, "
+           "converged %.6g\n", stepped, fresh, converged);
+    EXPECT_TRUE(stepped < fresh * .9);
+    EXPECT_TRUE(stepped <= converged * 2.5 + .01);
+    /* Skipped render-on-demand frames: no new image, history and jitter do not advance or reset. */
+    de_renderer_set_render_on_demand(f->renderer, true);
+    mfx_frames(f, 2);
+    const u32 before = taa_resets(f);
+    const u64 skipped = de_renderer_stats(f->renderer)->frames_skipped;
+    mfx_frames(f, 6);
+    EXPECT_TRUE(de_renderer_stats(f->renderer)->frames_skipped > skipped);
+    EXPECT_EQ(taa_resets(f), before);
+    de_renderer_set_render_on_demand(f->renderer, false);
+    mfx_frames(f, 4);
+    EXPECT_EQ(taa_resets(f), before);
+    /* A camera cut still resets. */
+    DeTransform *t = de_entity_get(f->world, f->cameras[0], f->transform);
+    t->position.x += 1.5;
+    mfx_frames(f, 2);
+    EXPECT_EQ(taa_resets(f), before + 1u);
+    /* A TAA toggle still resets. */
+    mfx_settings(f, DE_UPSCALE_NONE, .5f);
+    mfx_frames(f, 2);
+    mfx_settings(f, DE_UPSCALE_TAA, .5f);
+    mfx_frames(f, 2);
+    EXPECT_TRUE(taa_resets(f) > before + 1u);
+}
 /* No goldens: both upscalers are compared with the 16x supersampled reference of the same scene,
  * computed in the test (FLIP mean) on a rotated quad's edges. MetalFX at 0.67 must stay close to
  * native quality; TAA's number is printed for comparison (this scene is TAA's best case). */
@@ -1565,6 +1625,7 @@ TAA_METAL_TEST_REQUIRES_MACOS(rendered_frame_arena_failure_refuses_unfiltered_fr
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_is_explicit_only)
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_refusal_falls_back_to_taa)
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_resets_on_cut_and_resolution_change)
+TAA_METAL_TEST_REQUIRES_MACOS(rendered_history_survives_scale_step_and_skipped_frames)
 TAA_METAL_TEST_REQUIRES_MACOS(rendered_metalfx_quality_against_taa_at_two_thirds_scale)
 #endif
 #undef TAA_METAL_TEST_REQUIRES_MACOS
