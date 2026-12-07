@@ -36,3 +36,6 @@ de_mark_deterministic_sources(graph_runtime.c)
 # DENG-182: normalized sync clocks share the fixed evaluation arithmetic contract.
 target_sources(de_anim PRIVATE sync_groups.c sync_groups.h)
 de_mark_deterministic_sources(sync_groups.c)
+
+# DENG-1325: DeTransformTween (uses de_ease; not a deterministic-module source).
+target_sources(de_anim PRIVATE transform_tween.c)

@@ -62,6 +62,7 @@ de_add_module(
         math/fpenv.c
         math/dvec.c
         math/transform.c
+        math/ease.c
 )
 
 # DENG-148: thread scratch uses a pthread key destructor; glibc < 2.34 keeps it in libpthread.

@@ -4,6 +4,7 @@
 #include "widgets/widgets_internal.h"
 #include "widgets/advanced_internal.h"
 #include "world/world_internal.h"
+#include "a11y/a11y_internal.h"
 #if defined(DE_UI_NAVIGATION)
 #include "input/focus_internal.h"
 #endif
@@ -202,6 +203,7 @@ static void detach(de_ui *ui) {
 #if defined(DE_UI_NAVIGATION)
         de_ui__focus_detach(ui);
 #endif
+        de_ui__a11y_detach(ui);
         de_ui__advanced_detach(ui);
         de_ui__widgets_detach(ui);
         de_ui__style_detach(ui);
@@ -301,6 +303,11 @@ de_result de_ui_create(const de_ui_desc *desc, de_ui **out) {
         return focus_result;
     }
 #endif
+    de_result a11y_result = de_ui__a11y_init(ui);
+    if (a11y_result != DE_OK) {
+        de_ui_destroy(ui);
+        return a11y_result;
+    }
 #if defined(DE_UI_BINDING)
     de_result binding_result = de_ui__binding_init(ui);
     if (binding_result != DE_OK) {
@@ -324,6 +331,7 @@ void de_ui_destroy(de_ui *ui) {
 #if defined(DE_UI_NAVIGATION)
     de_ui__focus_shutdown(ui);
 #endif
+    de_ui__a11y_shutdown(ui);
     de_ui__advanced_shutdown(ui);
     de_ui__widgets_shutdown(ui);
     de_ui__style_shutdown(ui);
@@ -419,6 +427,7 @@ void de_ui_attach(de_ui *ui, de_world *world) {
 #if defined(DE_UI_BINDING)
     de_ui__binding_attach(ui);
 #endif
+    de_ui__a11y_attach(ui);
     ui->viewport_dirty = true;
 }
 void de_ui_set_viewport(de_ui *ui, u32 width, u32 height, de_window_insets safe) {

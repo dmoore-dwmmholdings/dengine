@@ -130,6 +130,10 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
         }
     de_vec2 children = {0};
     u32 count = 0;
+    /* Wrapped flex: running line (main used, cross max), finished lines (widest, stacked). */
+    bool wrapped = node->display == DE_UI_FLEX && node->wrap != DE_UI_NOWRAP;
+    f32 wrap_extent = 0, line_main = 0, line_cross = 0, wrap_main_max = 0, wrap_cross = 0;
+    u32 line_items = 0, line_total = 0;
     bool row = node->direction == DE_UI_ROW || node->direction == DE_UI_ROW_REVERSE;
     for (u32 child = record->first_child; child != DE_UI_NONE_INDEX;
          child = ui->records[child].next_sibling) {
@@ -142,7 +146,21 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
             mr = de_ui__length(r->node.margin[1], content.x, ui->scale, 0),
             mb = de_ui__length(r->node.margin[2], content.y, ui->scale, 0),
             ml = de_ui__length(r->node.margin[3], content.x, ui->scale, 0);
-        if (node->display == DE_UI_GRID) {
+        if (wrapped) {
+            f32 gap = node->gap * ui->scale, main = (row ? size.x + ml + mr : size.y + mt + mb),
+                cross = (row ? size.y + mt + mb : size.x + ml + mr);
+            wrap_extent = row ? content.x : content.y;
+            if (line_items && line_main + gap + main > wrap_extent + .001f) {
+                wrap_main_max = fmaxf(wrap_main_max, line_main);
+                wrap_cross += line_cross;
+                ++line_total;
+                line_main = line_cross = 0;
+                line_items = 0;
+            }
+            line_main += (line_items ? gap : 0) + main;
+            line_cross = fmaxf(line_cross, cross);
+            ++line_items;
+        } else if (node->display == DE_UI_GRID) {
             children.x = fmaxf(children.x, size.x + ml + mr);
             children.y = fmaxf(children.y, size.y + mt + mb);
         } else if (row) {
@@ -154,7 +172,16 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
         }
         ++count;
     }
-    if (node->display == DE_UI_GRID)
+    if (wrapped) {
+        if (line_items) {
+            wrap_main_max = fmaxf(wrap_main_max, line_main);
+            wrap_cross += line_cross;
+            ++line_total;
+        }
+        if (line_total > 1)
+            wrap_cross += (line_total - 1) * node->gap * ui->scale;
+        children = row ? (de_vec2){wrap_main_max, wrap_cross} : (de_vec2){wrap_cross, wrap_main_max};
+    } else if (node->display == DE_UI_GRID)
         children = de_ui__grid_measure(layout, index, content);
     else if (count > 1) {
         if (row)

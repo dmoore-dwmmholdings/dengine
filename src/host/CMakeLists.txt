@@ -13,6 +13,8 @@ de_add_module(
         host_run.c
         loop.c
         game_module.c
+        startup_trace.c
+        startup_trace.h
     DEPS
         core platform task reflect ecs asset anim input text sky terrain foliage water decal streaming spline
         tilemap crash mods save
