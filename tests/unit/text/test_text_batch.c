@@ -215,6 +215,48 @@ TEST_F(text_batch, submission_clipping_and_upload_regions, text_render_fx) {
     EXPECT_EQ(stats.uploads, 1u);
     EXPECT_EQ(stats.uploaded_bytes, 4u);
 }
+/* DENG-1310: a page is not reported sampleable until its first upload is recorded, and a dirty
+ * rect whose upload could not be staged stays dirty and is retried. */
+TEST_F(text_batch, uninitialized_page_not_sampleable_and_failed_rect_retried, text_render_fx) {
+    start_render(f, DE_GPU_NULL);
+    de_text_update(f->fonts.t);
+    de_text_page_info info = {0};
+    ASSERT_EQ(de_text_get_page_info(f->fonts.t, f->bitmap, 0, &info), DE_OK);
+    EXPECT_TRUE(info.texture.id != 0);
+    EXPECT_FALSE(info.initialized);
+    de_glyph_quad q = quad(f, f->bitmap, 'A', 10, 20, 8);
+    de_text_draw_opts options = {.font = f->bitmap, .pixel_snap = true};
+    ASSERT_EQ(de_text_draw(f->fonts.t, (de_view){0}, &q, 1, (de_vec2){0}, &options), DE_OK);
+    render_frame(f);
+    ASSERT_EQ(de_text_get_page_info(f->fonts.t, f->bitmap, 0, &info), DE_OK);
+    EXPECT_TRUE(info.initialized);
+    struct de__text_render *tr = f->fonts.t->render;
+    de_text_font *font = de_text__font_get(f->fonts.t, f->bitmap);
+    font->pixels[0][4 * (3 * font->width + 2)] = 20;
+    font->dirty[font->dirty_count++] = (de_text_dirty_rect){0, 2, 3, 1, 1};
+    /* Starve staging: the frame cursor when there is no uploader, else a ring smaller than the
+     * 4-byte rect. */
+    de_render_uploader *uploader = f->r->uploader;
+    const u64 ring_size = uploader ? uploader->ring_size : 0;
+    for (u32 i = 0; i < 3; ++i)
+        tr->cursor[i] = DE_TEXT_FRAME_BYTES;
+    if (uploader)
+        uploader->ring_size = 2;
+    de_text_update(f->fonts.t);
+    ASSERT_EQ(de_text_draw(f->fonts.t, (de_view){0}, &q, 1, (de_vec2){0}, &options), DE_OK);
+    render_frame(f);
+    EXPECT_GE(de_text_get_render_stats(f->fonts.t).upload_failures, 1u);
+    EXPECT_EQ(font->dirty_count, 1u);
+    if (uploader)
+        uploader->ring_size = ring_size;
+    for (u32 i = 0; i < 3; ++i)
+        tr->cursor[i] = 0;
+    de_text_update(f->fonts.t);
+    ASSERT_EQ(de_text_draw(f->fonts.t, (de_view){0}, &q, 1, (de_vec2){0}, &options), DE_OK);
+    render_frame(f);
+    EXPECT_EQ(font->dirty_count, 0u);
+    EXPECT_EQ(de_text_get_render_stats(f->fonts.t).uploads, 1u);
+}
 TEST_F(text_batch, mixed_fonts_same_page_zero, text_render_fx) {
     start_render(f, DE_GPU_NULL);
     de_text_update(f->fonts.t);

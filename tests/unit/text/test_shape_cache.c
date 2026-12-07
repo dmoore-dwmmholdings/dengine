@@ -34,7 +34,7 @@ TEST_F(shape_cache, fallback_identity_change_with_repeated_generation_changes_ke
     de__text_lock(runtime);
     for (u32 i = 0; i < runtime->watch_count; ++i) {
         if (runtime->watch[i].handle.id == f->emoji.id) {
-            next_generation = runtime->watch[i].generation + 1;
+            next_generation = de_text__next_generation(); /* consumed, so later fresh values exceed it */
             // Runtime glyph integration advances the decoded generation independently.
             original->generation = next_generation;
             found = true;
@@ -59,7 +59,7 @@ TEST_F(shape_cache, fallback_identity_change_with_repeated_generation_changes_ke
     de__text_unlock(runtime);
     // The watch high-water already absorbed the integrated generation, so the
     // replacement advances past it rather than reusing it (DENG-690).
-    EXPECT_EQ(observed_generation, next_generation + 1);
+    EXPECT_GT(observed_generation, next_generation); /* process-wide unique (DENG-1310) */
     EXPECT_NE(observed_epoch, old_epoch);
     EXPECT_NE(old_hash, new_hash);
     EXPECT_NE(before.generations, after.generations);

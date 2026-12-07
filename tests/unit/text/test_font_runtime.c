@@ -1,5 +1,6 @@
 #include "runtime_test_util.h"
 #include <hb-ot.h>
+#include "text/fallback_internal.h"
 TEST_F(font_runtime, typed_lookup_rejects_wrong_type_and_stale_handles, runtime_fx) {
     de_text_font *font = de_text__font_get(f->t, f->latin);
     de__slot *slot = de__slot_get(f->assets, f->latin.id);
@@ -197,4 +198,63 @@ TEST(font_runtime, immutable_source_lease_and_decode_allocation_failures) {
     EXPECT_EQ(de_tracking_allocator_stats(&tracking).blocks_live, 0u);
     EXPECT_EQ(de_tracking_allocator_stats(&tracking).bytes_live, 0u);
     de_cook_result_free(&cooked);
+}
+
+/* DENG-1310: a freed and re-decoded font never repeats an atlas revision the UI text cache may
+ * still hold, whether or not its handle is on the 256-entry watch list. */
+TEST(font_runtime, redecoded_font_generation_is_never_reused) {
+    const char *ranges[] = {"65-65"};
+    de__manifest_kv settings = {.key = "ranges",
+                                .value = {.type = DE__MANIFEST_STRING_ARRAY, .u.arr = {ranges, 1}}};
+    de_cook_result cooked = {0};
+    ASSERT_EQ(font_cook("NotoSans.ttf", &settings, 1, &cooked), DE_OK);
+    u32 seen[8];
+    for (u32 i = 0; i < 8; ++i) {
+        de_text_font *font = NULL;
+        ASSERT_EQ(de_text__font_decode(NULL, cooked.data, cooked.size, &font), DE_OK);
+        EXPECT_GT(font->generation, 0u);
+        for (u32 j = 0; j < i; ++j)
+            EXPECT_NE(font->generation, seen[j]);
+        if (i)
+            EXPECT_GT(font->generation, seen[i - 1]);
+        seen[i] = font->generation;
+        u32 before = font->generation;
+        EXPECT_GT(de_text__next_generation(), before);
+        de_text__font_free(font);
+    }
+    de_cook_result_free(&cooked);
+}
+static void watch_cap_sink(const de_log_record *rec, void *user) {
+    if (rec->level == DE_LOG_WARN && rec->message.len >= 10 &&
+        memcmp(rec->message.ptr, "font watch", 10) == 0)
+        ++*(u32 *)user;
+}
+TEST_F(font_runtime, reused_handle_with_new_decode_changes_generation_and_epoch, runtime_fx) {
+    de_font_metrics before = {0}, after = {0};
+    ASSERT_EQ(de_text_font_metrics(f->t, f->latin, 16, &before), DE_OK);
+    de_text_font *old = de_text__font_get(f->t, f->latin);
+    de__slot *slot = de__slot_get(f->assets, f->latin.id);
+    de__slot_set_object(slot, NULL);
+    de_text_update(f->t);
+    /* Gone and back as the same object: generation only moves forward. */
+    de__slot_set_object(slot, old);
+    de_text_update(f->t);
+    ASSERT_EQ(de_text_font_metrics(f->t, f->latin, 16, &after), DE_OK);
+    EXPECT_GT(after.generation, before.generation);
+    /* A watch past the cap is counted, and the first miss is logged. */
+    u32 logged = 0;
+    de_log_desc log = {.no_console_sink = true};
+    ASSERT_EQ(de_log_init(&log), DE_OK);
+    de_log_add_sink(watch_cap_sink, &logged);
+    struct de__text_runtime *r = f->t->runtime;
+    de__text_lock(r);
+    for (u32 i = 0; i < 300; ++i)
+        de__text_watch_font(f->t, (de_font){0x7000000u + i});
+    u32 overflows = r->watch_overflows;
+    de__text_unlock(r);
+    de_log_flush();
+    de_log_remove_sink(watch_cap_sink, &logged);
+    de_log_shutdown();
+    EXPECT_GT(overflows, 0u);
+    EXPECT_GT(logged, 0u);
 }
