@@ -508,6 +508,14 @@ typedef struct DeUiWorldPanel {
     f32 pixels_per_meter;
     bool lit, depth_test;
     u8 billboard; /**< A de_ui_billboard; any other value counts as NONE. */
+    /** DENG-1304: draw layer among the transparent forward items (meshes, sprites, panels).
+     * Lower layers draw first, whatever their depth; equal layers sort back to front. 0 is the
+     * default layer; a sprite uses DeSprite.layer. */
+    i16 layer;
+    /** DENG-1346: as DeMeshRenderer.sort_key (clamped to +-1023): orders the panel among
+     * transparent items of one layer and moves it nearer by key x 2^-13 of its distance, so a
+     * panel keyed above a keyed stack draws over it. 0: unchanged. */
+    i16 sort_key;
 } DeUiWorldPanel;
 
 /** One UI node under an editor pick point (DENG-779). */

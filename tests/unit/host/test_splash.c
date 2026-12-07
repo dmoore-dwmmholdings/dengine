@@ -76,6 +76,17 @@ TEST(splash, windowless_and_automation_policy) {
     host.desc.skip_splash = true;
     EXPECT_FALSE(de__splash_enabled(&host));
     host.desc.skip_splash = false;
+    /* DENG-1340: [window] skip_splash in game.toml; --splash still wins. */
+    host.config.window_skip_splash = true;
+    EXPECT_FALSE(de__splash_enabled(&host));
+    char *splash_arg[] = {"game", "--splash"};
+    host.desc.argv = splash_arg;
+    host.desc.argc = 2;
+    EXPECT_TRUE(de__splash_enabled(&host));
+    host.desc.argv = NULL;
+    host.desc.argc = 0;
+    host.config.window_skip_splash = false;
+    EXPECT_TRUE(de__splash_enabled(&host));
     host.desc.headless = true;
     EXPECT_FALSE(de__splash_enabled(&host));
     host.desc.headless = false;

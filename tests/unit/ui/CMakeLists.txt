@@ -119,6 +119,16 @@ if(TARGET de_ui AND DE_HAS_RENDER)
  endif()
 endif()
 
+# DENG-1304: the 2D stage below or above the retained UI, by real pixels (Metal; skips elsewhere).
+if(TARGET de_ui AND DE_HAS_RENDER)
+ de_add_test(NAME ui_layer_order SOURCES test_layer_order_native.c
+  LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS ui gpu render TIMEOUT 300)
+ target_include_directories(test_ui_layer_order PRIVATE "${DE_ROOT_DIR}/src")
+ if(TARGET de_gpu_metal)
+  target_link_libraries(test_ui_layer_order PRIVATE de_gpu_metal "-framework Metal" "-framework Foundation")
+ endif()
+endif()
+
 # DENG-657: replay the real cold-frame watchdog condition without a renderer or GPU.
 de_add_test(NAME ui_golden_wait SOURCES test_golden_glyph_wait.c LIBS de_core LABELS unit ui)
 

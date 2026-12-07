@@ -20,15 +20,19 @@ static de_result panel_register(de_ui *ui) {
             DE_FIELD_EX(DeUiWorldPanel, depth_test, DE_FK_BOOL, DE_FIELD_DEFAULT,
                         {0, 1, NULL, "Test opaque depth; false overlays transparents", NULL, 0}),
             DE_FIELD_EX(DeUiWorldPanel, billboard, DE_FK_U8, DE_FIELD_DEFAULT,
-                        {0, 2, NULL, "0 none, 1 spherical, 2 about the panel's +Y axis", NULL, 0})};
+                        {0, 2, NULL, "0 none, 1 spherical, 2 about the panel's +Y axis", NULL, 0}),
+            DE_FIELD_EX(DeUiWorldPanel, layer, DE_FK_I16, DE_FIELD_DEFAULT,
+                        {-32768, 32767, NULL, "Draw layer among transparent items; lower first", NULL, 0}),
+            DE_FIELD_EX(DeUiWorldPanel, sort_key, DE_FK_I16, DE_FIELD_DEFAULT,
+                        {-1023, 1023, NULL, "Draw-order and depth-bias key as DeMeshRenderer.sort_key; higher is in front", NULL, 0})};
         DE_TRY(de_type_register_ex(registry,
                                    &(de_type_desc){.name = "DeUiWorldPanel",
                                                    .size = sizeof(DeUiWorldPanel),
                                                    .align = _Alignof(DeUiWorldPanel),
-                                                   .version = 1,
+                                                   .version = 2,
                                                    .is_pod = true,
                                                    .fields = fields,
-                                                   .field_count = 5,
+                                                   .field_count = 7,
                                                    .hooks = {.construct = panel_construct}},
                                    &id, NULL));
     }
@@ -50,6 +54,12 @@ bool de_ui__world_root_extent(de_ui *ui, de_entity root, de_vec4 *rect) {
     return true;
 }
 
+/* DENG-1346: the panel's sort key clamped like DeMeshRenderer.sort_key, as key + 1024 in the
+ * shader's panel.w bits 3 and up; key 0 is 0, so a keyless panel's data is as before. */
+static u32 panel_key_bits(i16 key) {
+    const int k = key > 1023 ? 1023 : key < -1023 ? -1023 : key;
+    return k == 0 ? 0u : (u32)(k + 1024);
+}
 typedef struct world_gpu_quad {
     de_ui_gpu_quad quad;
     de_vec4 clip;
@@ -174,7 +184,8 @@ static bool world_upload(struct de_ui_world_state *s, const de_ui_draw_list *pac
                                        (root->panel.lit ? 1.f : 0.f) +
                                            2.f * (root->panel.billboard <= DE_UI_BILLBOARD_AXIS_Y
                                                       ? root->panel.billboard
-                                                      : 0)}};
+                                                      : 0) +
+                                           8.f * (float)panel_key_bits(root->panel.sort_key)}};
     }
     s->uploaded[ring] = info->frame_index;
     return true;
@@ -210,6 +221,8 @@ static u32 world_gather(const de_forward_context *context, de_forward_item *out,
             .center_relative = de_dv3_relative(root->transform.position, info.render_origin),
             .entity = root->entity.bits,
             .item_index = i,
+            .layer = root->panel.layer,
+            .order = (i16)(panel_key_bits(root->panel.sort_key) ? (int)panel_key_bits(root->panel.sort_key) - 1024 : 0),
             .always_on_top = !root->panel.depth_test};
     }
     if (count && !world_upload(s, packet, &info))

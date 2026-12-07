@@ -141,6 +141,7 @@ struct de__contact {
     de__vis_shared *vis;
     de_renderer *renderer;
     de__vis_kernel kernel;
+    bool pending; /**< DENG-1342: the kernel is not made yet */
     de_cvar length, steps, locals, thickness, settle;
     contact_view views[DE__VIEW_MAX];
 };
@@ -277,6 +278,7 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "contact configuration");
     if (!vc || !vc->depth.id || !vc->gbuffer[DE__GB1].id || !vf->world || !vf->width || !vf->height)
         return DE_OK;
+    DE_TRY(de__contact_pipelines(s)); /* the net for a caller that did not prepare the renderer */
     if (!s->kernel.pipeline.id)
         return DE_FAIL(DE_ERR_INTERNAL, "contact kernel unavailable");
     de__contact_metadata data;
@@ -446,6 +448,27 @@ static void stage(de__view_frame *vf, void *user) {
     if (de__contact_build(s, vf, vc, &cfg, directional, inputs) != DE_OK)
         ++vf->graph->error_count;
 }
+static de_result contact_kernel(de__contact *s) {
+    const char *entry = "cs_contact_shadows";
+    const u32 group[3] = {8, 8, 1};
+    de__engine_shader_code code;
+    de_result result = de__vis_shader_load(s->vis, "contact_shadows", &entry, 1, &code);
+    if (result == DE_OK) {
+        result = de__vis_kernel_create(s->vis, &code, 0, entry, group, sizeof(de__contact_params),
+                                       &s->kernel);
+        de__engine_shader_code_free(&code);
+    }
+    return result;
+}
+
+/* DENG-1342: makes the kernel a forward-path create left out. A no-op once made. */
+de_result de__contact_pipelines(de__contact *s) {
+    if (!s || !s->pending)
+        return DE_OK;
+    s->pending = false;
+    return contact_kernel(s);
+}
+
 de_result de__contact_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__vis_shared *vis,
                                 de__contact **out) {
     if (!dev || !alloc || !vis || !out)
@@ -458,16 +481,11 @@ de_result de__contact_create_ex(de_gpu_device *dev, const de_allocator *alloc, d
     s->dev = dev;
     s->alloc = alloc;
     s->vis = vis;
-    if (vis->enabled) {
-        const char *entry = "cs_contact_shadows";
-        const u32 group[3] = {8, 8, 1};
-        de__engine_shader_code code;
-        de_result result = de__vis_shader_load(vis, "contact_shadows", &entry, 1, &code);
-        if (result == DE_OK) {
-            result = de__vis_kernel_create(vis, &code, 0, entry, group, sizeof(de__contact_params),
-                                           &s->kernel);
-            de__engine_shader_code_free(&code);
-        }
+    /* DENG-1342: a forward-path renderer (the vis stages are pending) makes the kernel late. */
+    if (vis->enabled && vis->stages_pending) {
+        s->pending = true;
+    } else if (vis->enabled) {
+        const de_result result = contact_kernel(s);
         if (result != DE_OK) {
             de__contact_destroy(s);
             return result;

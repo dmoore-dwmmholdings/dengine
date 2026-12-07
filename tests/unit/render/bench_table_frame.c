@@ -2582,7 +2582,8 @@ static u32 tfs_check(const u8 *img, const u32 ref[TFS_CARDS], const i16 key[TFS_
     return checked;
 }
 
-static void tfs_run(tfx *f, u32 msaa) {
+/* The renderer, the 20 cards (parked at the origin) and the camera, forward path, scale 1. */
+static void tfs_open(tfx *f, u32 msaa) {
     g_tfb.width = TFS_W;
     g_tfb.height = TFS_H;
     g_tfb.msaa = msaa;
@@ -2615,6 +2616,10 @@ static void tfs_run(tfx *f, u32 msaa) {
     f->scene.f.views = &f->camera;
     f->scene.f.view_count = 1;
     EXPECT_EQ(f->r->msaa_samples, msaa);
+}
+
+static void tfs_run(tfx *f, u32 msaa) {
+    tfs_open(f, msaa);
 
     static u8 img[TFS_W * TFS_H * 4u], img2[TFS_W * TFS_H * 4u];
     u32 ref[TFS_CARDS];
@@ -2667,4 +2672,105 @@ TEST_F(table_frame, forward_card_stack_order_msaa1_metal, tfx) {
 
 TEST_F(table_frame, forward_card_stack_order_msaa4_metal, tfx) {
     tfs_run(f, 4u);
+}
+
+/* ---- DENG-1346: a world panel keyed above a keyed card stack stays on top ----------------------
+ * The stack of scenario B (coplanar, key = card index, 0..19) with a small opaque DeUiWorldPanel
+ * 0.5 mm above it. With key 0 the cards' depth bias (key x 2^-13 of the distance, 1.2 mm for key
+ * 19 at 0.5 m) puts them over the panel; with DeUiWorldPanel.sort_key 40 the panel shows over the
+ * whole stack. The camera looks at the panel at pitch 0, 30 and 60 degrees. The reference is the
+ * panel alone under the same camera: the sample points inside the panel match it exactly, and two
+ * static frames are byte-identical. Metal only, as the rest of this file. */
+static void tfs_pitch_camera(tfx *f, f32 pitch) {
+    const de_vec3 eye = {0.0f, -TFS_HEIGHT * sinf(pitch), TFS_HEIGHT * cosf(pitch)};
+    const de_mat4 view = de_m4_look_at(eye, (de_vec3){0, 0, 0}, (de_vec3){0, 1, 0});
+    const de_mat4 inv = de_m4_inverse_affine(&view);
+    f->camera.transform = de_affine_from_m4(&inv);
+    f->camera.offset = eye;
+    de_mat3 rot;
+    memcpy(rot.m, f->camera.transform.m, sizeof rot.m);
+    f->camera.rotation = de_quat_from_m3(&rot);
+}
+
+static de_entity tfs_panel(tfx *f, i16 key) {
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.renderer = f->r, .reference_height = TFS_H,
+                                         .max_nodes = 16},
+                           &f->world_ui),
+              (de_result)DE_OK);
+    de_ui_attach(f->world_ui, f->ecs);
+    de_entity e = {0};
+    ASSERT_EQ(de_entity_spawn_with(f->ecs, &f->world_ui->ids.node, 1, &e), DE_OK);
+    *(DeUiWorldPanel *)de_entity_add(f->ecs, e, de_component_find(f->ecs, "DeUiWorldPanel")) =
+        (DeUiWorldPanel){.size_m = {0.08f, 0.08f},
+                         .pixels_per_meter = 256,
+                         .depth_test = true,
+                         .sort_key = key};
+    *(DeUiStyle *)de_entity_add(f->ecs, e, f->world_ui->ids.style) =
+        (DeUiStyle){.background = {1.0f, 0.0f, 1.0f, 1.0f}, .opacity = 1};
+    DeTransform t = de_transform_identity();
+    t.position = (de_dvec3){0, 0, 0.0005};
+    *(DeTransform *)de_entity_add(f->ecs, e, f->world_ui->hierarchy.transform) = t;
+    for (u32 i = 0; i < 2; ++i)
+        ASSERT_EQ(de_world_run_schedule(f->ecs, DE_SCHEDULE_POST_UPDATE, 1.f / 60, 0), DE_OK);
+    return e;
+}
+
+#define TFS_PANEL_PTS 9u
+static void tfs_panel_points(const u8 *img, u32 out[TFS_PANEL_PTS]) {
+    u32 n = 0;
+    for (i32 dy = -1; dy <= 1; ++dy)
+        for (i32 dx = -1; dx <= 1; ++dx)
+            memcpy(&out[n++], img + (((i64)TFS_H / 2 + 6 * dy) * TFS_W + (i64)TFS_W / 2 + 6 * dx) * 4,
+                   4);
+}
+
+static u32 tfs_panel_scenario(tfx *f, i16 key, const f32 pitch[3], bool expect_on_top) {
+    static u8 img[TFS_W * TFS_H * 4u], img2[TFS_W * TFS_H * 4u];
+    u32 wrong = 0;
+    for (u32 pi = 0; pi < 3u; ++pi) {
+        tfs_pitch_camera(f, pitch[pi]);
+        /* The panel alone. */
+        for (u32 i = 0; i < TFS_CARDS; ++i)
+            tfs_place(f, i, 0.0f, (i16)i, false);
+        tf_frame(f);
+        tf_frame(f);
+        tfs_read(f, img);
+        u32 ref[TFS_PANEL_PTS], got[TFS_PANEL_PTS];
+        tfs_panel_points(img, ref);
+        /* The stack under it. */
+        for (u32 i = 0; i < TFS_CARDS; ++i)
+            tfs_place(f, i, 0.0f, (i16)i, true);
+        tf_frame(f);
+        tf_frame(f);
+        tfs_read(f, img);
+        tfs_panel_points(img, got);
+        for (u32 k = 0; k < TFS_PANEL_PTS; ++k)
+            wrong += got[k] != ref[k];
+        tf_frame(f);
+        tfs_read(f, img2);
+        EXPECT_EQ(memcmp(img, img2, sizeof img), 0);
+    }
+    printf("panel key %d over the stack: %u of %u points are not the panel\n", (int)key, wrong,
+           3u * TFS_PANEL_PTS);
+    if (expect_on_top)
+        EXPECT_EQ(wrong, 0u);
+    return wrong;
+}
+
+static void tfs_panel_run(tfx *f, i16 key, bool expect_on_top) {
+    tfs_open(f, 1u);
+    (void)tfs_panel(f, key);
+    const f32 pitch[3] = {0.0f, 0.5236f, 1.0472f};
+    const u32 wrong = tfs_panel_scenario(f, key, pitch, expect_on_top);
+    if (!expect_on_top) /* the control: without a key the cards do win, so the test can fail */
+        EXPECT_TRUE(wrong > 0u);
+    (void)de_cvar_set(de_cvar_find("r.render_path"), "deferred");
+}
+
+TEST_F(table_frame, forward_panel_key_over_card_stack_metal, tfx) {
+    tfs_panel_run(f, 40, true);
+}
+
+TEST_F(table_frame, forward_panel_without_key_loses_to_card_stack_metal, tfx) {
+    tfs_panel_run(f, 0, false);
 }

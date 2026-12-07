@@ -173,6 +173,16 @@ TEST_F(game_toml, window_orientations_and_system_ui, gt_fx) {
     EXPECT_EQ(warnings(), 0u);
 }
 
+/* DENG-1340 */
+TEST_F(game_toml, window_skip_splash, gt_fx) {
+    de__game_config c;
+    de__game_config_defaults(&c);
+    static const char text[] = "[window]\nskip_splash = true\n";
+    ASSERT_EQ(de__game_config_parse(text, sizeof text - 1, "inline", &c), DE_OK);
+    EXPECT_TRUE(c.window_skip_splash);
+    EXPECT_EQ(warnings(), 0u);
+}
+
 TEST_F(game_toml, defaults, gt_fx) {
     de__game_config c;
     /* The de_timing defaults of de_game.h. */
@@ -194,6 +204,7 @@ TEST_F(game_toml, defaults, gt_fx) {
     EXPECT_EQ(c.window_height, 720u);
     EXPECT_EQ(c.window_mode, DE_WINDOW_WINDOWED);
     EXPECT_TRUE(c.window_high_dpi);
+    EXPECT_FALSE(c.window_skip_splash); /* DENG-1340 */
     EXPECT_EQ(c.task_workers, 0u);
     EXPECT_EQ(c.frame_arena_mib, 64u);
     EXPECT_EQ(c.asset_io_threads, 2u); /* DENG-143 */
@@ -241,6 +252,7 @@ TEST_F(game_toml, bad_types, gt_fx) {
         {"[window]\nheight = 99999999999\n", "window.height"},
         {"[window]\nmode = 'tiny'\n", "window.mode"},
         {"[window]\nhigh_dpi = 1\n", "window.high_dpi"},
+        {"[window]\nskip_splash = 1\n", "window.skip_splash"}, /* DENG-1340 */
         {"[window]\ntitle = 3\n", "window.title"},
         {"[window]\norientations = 'sideways'\n", "window.orientations"}, /* DENG-888 */
         {"[window]\norientations = []\n", "window.orientations"},
