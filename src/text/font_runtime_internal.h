@@ -43,6 +43,10 @@ void de_text__font_dirty(de_text_font *f, de_text_dirty_rect rect);
 de_result de_text__font_decode(const de_allocator *a, const void *data, u64 size,
                                de_text_font **out);
 void de_text__font_free(de_text_font *f);
+u32 de_text__next_generation(void);
+/* Like de_text_page_texture, and reports whether the page has an atlas upload recorded. */
+de_gpu_texture de__text_page_texture_state(de_text_system *t, de_font font, u32 page,
+                                           bool *initialized);
 de_text_font *de_text__font_get(de_text_system *t, de_font font);
 bool de_text__resolve(de_text_system *t, de_font primary, u32 cp, de_font *out, u32 *glyph);
 bool de_text__glyph(de_text_system *t, de_font font, u32 glyph, de_text_glyph_entry *out);

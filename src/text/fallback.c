@@ -130,8 +130,14 @@ void de__text_watch_font(de_text_system *t, de_font handle) {
         if (r->watch[i].handle.id == handle.id)
             break;
     if (i == r->watch_count) {
-        if (i == 256)
+        if (i == 256) {
+            /* Unwatched handles get no epoch bump on replacement; say so once per 1024. */
+            if ((r->watch_overflows++ & 1023u) == 0)
+                DE_WARN(de_log_register_category("text", DE_LOG_INFO),
+                        "font watch list is full (256); font %u is not watched (%u misses)",
+                        handle.id, r->watch_overflows);
             return;
+        }
         ++r->watch_count;
         r->watch[i] = (de__text_watch){.handle = handle};
     }
@@ -144,9 +150,10 @@ void de__text_refresh_watch(de_text_system *t, de__text_watch *w) {
     if (w->object != f || w->identity != identity) {
         w->object = f;
         w->identity = identity;
-        ++w->generation;
-        /* A first watch may follow runtime integrations; never replace their newer counter. */
-        if (f && f->generation < w->generation)
+        /* Generations are process-wide unique (DENG-1310): follow the font's own, or take a
+         * fresh one when the font is gone, so a later decode cannot repeat this value. */
+        w->generation = de_text__next_generation();
+        if (f)
             f->generation = w->generation;
         ++r->epoch;
     }

@@ -132,8 +132,12 @@ void de__text_atlas_sync(struct de__text_render *r,
             continue;
         if (!page->initialized) {
             de_text_dirty_rect full = {page->page, 0, 0, f->width, f->height};
-            if (!upload_rect(r, vf, page, &full, pixels, f->width))
+            if (!upload_rect(r, vf, page, &full, pixels, f->width)) {
+                /* The page stays uninitialized, so it is not sampled and the full upload is
+                 * retried next frame. */
+                ++r->stats.upload_failures;
                 continue;
+            }
             for (u32 j = 0; j < f->dirty_count;) {
                 if (f->dirty[j].page == page->page) {
                     memmove(f->dirty + j, f->dirty + j + 1,
@@ -145,12 +149,17 @@ void de__text_atlas_sync(struct de__text_render *r,
         } else
             for (u32 j = 0; j < f->dirty_count;) {
                 de_text_dirty_rect rect = f->dirty[j];
-                if (rect.page == page->page && upload_rect(r, vf, page, &rect, pixels, f->width)) {
+                if (rect.page != page->page) {
+                    ++j;
+                } else if (upload_rect(r, vf, page, &rect, pixels, f->width)) {
                     memmove(f->dirty + j, f->dirty + j + 1,
                             (f->dirty_count - j - 1) * sizeof *f->dirty);
                     --f->dirty_count;
-                } else
+                } else {
+                    /* Keep the rect dirty: it is retried on the next frame. */
+                    ++r->stats.upload_failures;
                     ++j;
+                }
             }
     }
 }

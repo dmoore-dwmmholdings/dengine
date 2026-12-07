@@ -340,7 +340,7 @@ void de_text__integrate_glyphs(de_text_system *t) {
                 de_text__font_dirty(live, (de_text_dirty_rect){g->page, g->x, g->y, g->w, g->h});
             }
             j->status = GLYPH_INTEGRATED;
-            ++live->generation;
+            live->generation = de_text__next_generation();
             /* Retain the integrated revision even if this font is replaced before a lookup. */
             de__text_watch_font(t, f->handle);
             ++c->stats.runtime_generated;

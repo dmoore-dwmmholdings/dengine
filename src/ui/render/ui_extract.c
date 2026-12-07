@@ -102,7 +102,11 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
                 c->gpu.flags = info.bitmap ? 1u : 0;
 #if DE_HAS_RENDER
                 if (r->device) {
-                    if (de__gpu_texture_pin(r->device, info.texture))
+                    /* A page not yet uploaded draws nothing this frame; the text pass uploads
+                     * it and the next extract samples it (DENG-1310). */
+                    if (!info.initialized)
+                        info.texture = (de_gpu_texture){0};
+                    if (info.texture.id && de__gpu_texture_pin(r->device, info.texture))
                         c->texture_lease = info.texture;
                     else
                         info.texture = (de_gpu_texture){0};
