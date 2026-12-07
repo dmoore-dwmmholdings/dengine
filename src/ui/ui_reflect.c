@@ -27,6 +27,7 @@ static void node_construct(void *ptr) {
     memset(n, 0, sizeof *n);
     n->align_items = DE_UI_ALIGN_STRETCH;
     n->align_self = DE_UI_ALIGN_AUTO;
+    n->align_content = DE_UI_ALIGN_STRETCH;
     n->shrink = 1;
 }
 static void item_construct(void *ptr) {
@@ -106,6 +107,9 @@ static const de_field_info node_fields[] = {
     F(DeUiNode, clip, DE_FK_BOOL, AUTH, 0, 0, NULL, "Clip descendants to this rectangle", NULL, 0),
     F(DeUiNode, safe_area, DE_FK_BOOL, AUTH, 0, 0, NULL,
       "Inset this node into the physical safe area", NULL, 0),
+    F(DeUiNode, wrap, DE_FK_ENUM, AUTH, 0, 2, NULL, "Flex line wrapping", "de_ui_wrap", 0),
+    F(DeUiNode, align_content, DE_FK_ENUM, AUTH, 0, 5, NULL,
+      "Cross-axis line distribution when wrapping", "de_ui_align", 0),
     F(DeUiNode, computed_rect, DE_FK_VEC4, READONLY, 0, 0, "px",
       "Computed physical x,y,width,height;not serialized", NULL, 0)};
 static const de_field_info anchor_fields[] = {F(DeUiAnchor, anchor_min, DE_FK_VEC2, AUTH, 0, 1,
@@ -199,6 +203,8 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
                                          {"COLUMN", DE_UI_COLUMN},
                                          {"ROW_REVERSE", DE_UI_ROW_REVERSE},
                                          {"COLUMN_REVERSE", DE_UI_COLUMN_REVERSE}};
+    static const de_enum_value wraps[] = {
+        {"NOWRAP", DE_UI_NOWRAP}, {"WRAP", DE_UI_WRAP}, {"WRAP_REVERSE", DE_UI_WRAP_REVERSE}};
     static const de_enum_value aligns[] = {{"START", DE_UI_ALIGN_START},
                                            {"CENTER", DE_UI_ALIGN_CENTER},
                                            {"END", DE_UI_ALIGN_END},
@@ -223,6 +229,7 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
     DE_TRY(enumeration(r, "de_ui_unit", units, 4));
     DE_TRY(enumeration(r, "de_ui_display", displays, 3));
     DE_TRY(enumeration(r, "de_ui_dir", dirs, 4));
+    DE_TRY(enumeration(r, "de_ui_wrap", wraps, 3));
     DE_TRY(enumeration(r, "de_ui_align", aligns, 7));
     DE_TRY(enumeration(r, "de_ui_popup_placement", placements, 5));
     DE_TRY(enumeration(r, "de_text_align", text_aligns, 4));

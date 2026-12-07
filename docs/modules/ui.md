@@ -10,9 +10,16 @@ InteractionState holds hover, press, focus and disabled state for later input/st
 
 These components share one layout system rather than separate widget layouts.
 Nodes use reference pixels, percentages or intrinsic AUTO sizing. Grid tracks may
-also use fractional units. The flex subset is single-line: row/column and reverse,
-grow/shrink, min/max, margins/padding, gaps, justification and alignment. Wrapping
-containers are outside this version. UI rendering, widget interaction, focus and
+also use fractional units. The flex subset covers row/column and reverse,
+grow/shrink, min/max, margins/padding, gaps, justification and alignment.
+`DeUiNode.wrap` (`NOWRAP`, `WRAP`, `WRAP_REVERSE`) makes a container multi-line: lines
+break at the hypothetical main sizes, each line resolves grow/shrink and justification
+on its own, and `align_content` (START, CENTER, END, STRETCH, SPACE_BETWEEN, SPACE_AROUND)
+distributes the lines on the cross axis. `gap` applies between items and between lines.
+`WRAP_REVERSE` stacks lines from the cross end (margins stay physical). An AUTO cross
+size measures to the wrapped lines. Layout scratch comes from the frame arena, so a
+resize rewraps with no heap allocation. Ten rectangle cases are checked against Taffy
+(CSS flexbox) output. UI rendering, widget interaction, focus and
 binding are separate S29 issues; this foundation does not invent their behavior.
 
 Authored labels use the bounded inline `DeUiText.text` string or localization ID.
