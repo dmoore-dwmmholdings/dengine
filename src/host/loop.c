@@ -19,6 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS /* strtoull is fine; MSVC wants the _s forms otherwise */
 #include "host/host_internal.h"
 #include "host/timing.h"
+#include "host/startup_trace.h" /* DENG-1322 */
 #include "host/window_log.h" /* DENG-1000 */
 
 #include <dengine/de_debug.h>
@@ -562,6 +563,14 @@ de_result de__loop_run(de__host *h) {
         ++frame;
         de_frame_arena_begin(frame);
         ++h->loop_frames;
+        if (h->loop_frames == 1) { /* DENG-1322: the first frame is submitted */
+            f32 pipeline_ms = 0.0f;
+#if DE_HAS_RENDER
+            if (e->renderer != NULL)
+                pipeline_ms = de_renderer_stats(e->renderer)->create_pipeline_ms;
+#endif
+            de__startup_report(pipeline_ms);
+        }
 
         DE_PROFILE_FRAME(NULL);
         if (phase_trace)

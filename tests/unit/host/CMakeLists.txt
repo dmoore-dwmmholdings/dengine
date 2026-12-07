@@ -851,6 +851,10 @@ endif()
 
 # DENG-1233: de_app_argc / de_app_argv.
 de_add_test(NAME app_args SOURCES test_app_args.c LIBS de_host)
+de_add_test(NAME startup_trace SOURCES test_startup_trace.c LIBS de_host)
+if(TARGET test_startup_trace)
+    target_include_directories(test_startup_trace PRIVATE "${DE_ROOT_DIR}/src")
+endif()
 if(TARGET test_app_args)
     target_include_directories(test_app_args PRIVATE "${DE_ROOT_DIR}/src")
 endif()

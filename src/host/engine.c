@@ -10,6 +10,7 @@
 #endif
 #include "host/engine_internal.h"
 #include "host/host_crash.h" /* DENG-96 */
+#include "host/startup_trace.h" /* DENG-1322 */
 #include "host/host_packs.h" /* DENG-213 */
 #include "host/window_log.h" /* DENG-1000 */
 
@@ -201,6 +202,7 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
     }
     if (de_platform_headless() && !desc.offscreen)
         e->headless = true;
+    de__startup_mark("platform_init");
     /* 4b. Crash reports and the `quit` command (DENG-96, host_crash.c); never fails. */
     de__host_crash_engine_init(e);
 
@@ -312,6 +314,7 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
         return engine_fail(e, DE_ERR_OUT_OF_MEMORY, "asset events");
 #endif
 
+    de__startup_mark("assets_init");
     /* 7d. Input (DENG-84). After the world, which it joins as the de_input_resource resource
      * with the input.actions (PreUpdate) and input.fixed_tick (FixedUpdate) systems, at a fixed
      * point before the game registers its systems. The input follows the focus window (desc
@@ -332,6 +335,8 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
     r = de_text_create(a, e->pub.assets, &e->pub.text);
     if (r != DE_OK)
         return engine_fail(e, r, "text");
+
+    de__startup_mark("text_init");
 
     /* DENG-201: visual clip playback also runs without a renderer on headless hosts. */
     r = de_anim_create(a, e->pub.assets, &e->pub.anim);
@@ -393,6 +398,7 @@ de_result de__engine_create(const de__engine_desc *d, de_engine **out) {
         de__window_log_metrics(e->log_host, e->pub.window, "startup");
     }
 
+    de__startup_mark("window");
     DE_LOG(DE_LOG_DEBUG, e->log_host, "engine created: %u frame workers%s",
            de_task_worker_count(e->pub.tasks), e->headless ? ", headless" : "");
     *out = &e->pub;

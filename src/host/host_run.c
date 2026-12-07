@@ -24,6 +24,7 @@
 #endif
 #include "host/splash.h"
 #include "host/host_internal.h"
+#include "host/startup_trace.h" /* DENG-1322 */
 #include "host/host_crash.h" /* DENG-96 */
 #if DE_HAS_EDITOR_SERVICE
 #include "host/editor/editor_internal.h" /* DENG-623 */
@@ -36,6 +37,7 @@
 #include "world/streaming/partition_editor.h" /* DENG-875: --dump-registry */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define HOST_CONFIG_TOML "user:/config.toml"
@@ -184,6 +186,7 @@ static de_result host_run_game(de__host *h) {
     de_result r = de__engine_create(&ed, &h->engine);
     if (r != DE_OK)
         return r;
+    de__startup_mark("engine_create");
 
     /* Windowless hosts still need graceful stop handling. Offscreen permits a renderer;
      * headless retains its separate no-GPU policy. */
@@ -208,7 +211,9 @@ static de_result host_run_game(de__host *h) {
         h->engine = NULL;
         return r;
     }
+    de__startup_mark("game_attach");
     de__host_splash(h);
+    de__startup_mark("splash");
     if (de_engine_quit_requested(h->engine)) {
         de__headless_end(h);
         de__engine_destroy(h->engine);
@@ -259,6 +264,7 @@ static de_result host_run_game(de__host *h) {
         de__hot_reload_shutdown(h); /* DENG-93 */
         return r;
     }
+    de__startup_mark("game_init");
     if (api->register_types != NULL)
         api->register_types(e, e->types);
     if (api->register_systems != NULL)
@@ -363,6 +369,7 @@ int de_host_run(const de_host_desc *desc) {
     memset(&h, 0, sizeof h);
     if (desc != NULL)
         h.desc = *desc;
+    de__startup_mark("host_enter");
     de__app_args_set(h.desc.argc, h.desc.argv);
     /* Custom static hosts receive the same pre-platform mode selection as the generated and
      * development executables. Never defer this until a game's init callback. */
@@ -381,13 +388,18 @@ int de_host_run(const de_host_desc *desc) {
 
     /* Process-wide services: start each one the caller has not. */
     bool own_prof = false;
-    if (!de_prof_running()) {
+    /* DENG-1322: DE_NO_PROFILER=1 leaves the profiler off (Tracy start is ~200 ms in Dev builds;
+     * Shipping has none), so a startup measurement sees what a shipped game pays. */
+    const char *no_prof = getenv("DE_NO_PROFILER");
+    if (!de_prof_running() && !(no_prof != NULL && no_prof[0] == '1')) {
         own_prof = de_prof_init() == DE_OK; /* DE_ERR_UNSUPPORTED without a backend: fine */
         de_error_clear();
     }
+    de__startup_mark("prof_init");
     de_thread_set_name("main");
     bool own_log = de_log_init(NULL) == DE_OK; /* DE_ERR_BUSY: the caller runs it */
     de_error_clear();
+    de__startup_mark("log_init");
     h.log = de_log_register_category("host", DE_LOG_INFO);
     (void)de_log_register_category("game", DE_LOG_INFO);
 
@@ -406,11 +418,15 @@ int de_host_run(const de_host_desc *desc) {
         r = DE_FAIL_WRAP(r, "file system init");
     }
 
+    de__startup_mark("fs_init");
+    de__startup_sample_cache(); /* DENG-1322: before any device fills the pipeline cache */
     bool dev_mounted = false; /* DENG-143: --dev-dir */
     if (r == DE_OK)
         r = host_mount_dev_dir(&h, &dev_mounted);
     if (r == DE_OK)
         r = host_load_config(&h);
+    if (r == DE_OK)
+        de__startup_mark("config");
     if (r == DE_OK)
         r = host_run_game(&h);
     if (r != DE_OK) {
