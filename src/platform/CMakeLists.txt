@@ -149,13 +149,20 @@ endif()
 
 # ---- Accessibility bridge (DENG-1327) ----
 # a11y_appkit.m (macOS): NSAccessibilityElement tree in a transparent view over the content view,
-# with ARC. Every other platform: a11y_stub.c (DE_ERR_UNSUPPORTED). The window variant is
+# with ARC. iOS and iPadOS: a11y_uikit.m (UIAccessibilityElement, DENG-1337). Every other: a11y_stub.c (DE_ERR_UNSUPPORTED). The window variant is
 # sdl/a11y_sdl.c (headless builds: platform_headless.c).
 if(TARGET de_platform)
     if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         target_sources(de_platform PRIVATE a11y_internal.h a11y_appkit.m)
         set_source_files_properties(a11y_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(_de_a11y_frameworks "$<LINK_LIBRARY:FRAMEWORK,AppKit>")
+        target_link_libraries(de_platform PRIVATE ${_de_a11y_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_a11y_frameworks})
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        # DENG-1337: UIAccessibilityElement tree in a transparent view over the game view.
+        target_sources(de_platform PRIVATE a11y_internal.h a11y_uikit.m)
+        set_source_files_properties(a11y_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_a11y_frameworks "$<LINK_LIBRARY:FRAMEWORK,UIKit>")
         target_link_libraries(de_platform PRIVATE ${_de_a11y_frameworks})
         set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_a11y_frameworks})
     else()

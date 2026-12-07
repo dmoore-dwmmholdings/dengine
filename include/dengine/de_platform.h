@@ -331,7 +331,8 @@ DE_API de_native_window de_window_native(de_window w);
 /* ---- Accessibility bridge (DENG-1327) ----
  * A flat, platform-neutral accessibility tree that a UI layer (de_ui) fills and the OS reads
  * through its screen-reader API. macOS: NSAccessibilityElement objects in a transparent view
- * added to the window's content view (VoiceOver). Other platforms: de_platform_a11y_create*()
+ * added to the window's content view (VoiceOver). iOS and iPadOS: UIAccessibilityElement objects in a transparent view over
+ * the game view (VoiceOver). Other platforms: de_platform_a11y_create*()
  * returns DE_ERR_UNSUPPORTED and callers keep working without a bridge. Main thread only. */
 
 typedef enum de_a11y_role {
@@ -378,7 +379,8 @@ typedef struct de_platform_a11y de_platform_a11y;
  * native window); DE_ERR_INVALID_ARGUMENT for a null `out` or `action`. */
 DE_API de_result de_platform_a11y_create(de_window w, de_a11y_action_fn action, void *user,
                                          de_platform_a11y **out);
-/** macOS: a bridge on an existing NSView (`ns_view`), which needs no window server. */
+/** macOS: a bridge on an existing NSView; iOS and iPadOS: on an existing UIView (`ns_view`).
+ * Needs no window server. */
 DE_API de_result de_platform_a11y_create_view(void *ns_view, de_a11y_action_fn action, void *user,
                                               de_platform_a11y **out);
 /** Replaces the tree. `pixels_per_point` converts node rects to points (<= 0: 1). A tree equal
