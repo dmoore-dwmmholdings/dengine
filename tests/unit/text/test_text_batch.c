@@ -84,7 +84,11 @@ static void text_render_fx_teardown(text_render_fx *f) {
     de_fs_unmount("fontall", DE_FONT_DATA "/..");
     de_fs_unmount("textscene", DE_FONT_DATA "/../../../..");
 }
+static void start_render_ex(text_render_fx *f, de_gpu_backend backend, u32 msaa, bool forward);
 static void start_render(text_render_fx *f, de_gpu_backend backend) {
+    start_render_ex(f, backend, 0, false);
+}
+static void start_render_ex(text_render_fx *f, de_gpu_backend backend, u32 msaa, bool forward) {
     ASSERT_EQ(de_type_registry_create(NULL, &f->types), DE_OK);
     runtime_fx_setup_with_types(&f->fonts, f->types);
     de_result result = de_gpu_device_create(
@@ -100,7 +104,10 @@ static void start_render(text_render_fx *f, de_gpu_backend backend) {
         SKIP("native GPU is below the renderer Base tier");
     ASSERT_EQ(de_world_create(&(de_world_desc){.types = f->types}, &f->w), DE_OK);
     ASSERT_EQ(de_renderer_create(
-                  &(de_renderer_desc){.device = f->d, .assets = f->fonts.assets, .types = f->types},
+                  &(de_renderer_desc){.device = f->d,
+                                      .assets = f->fonts.assets,
+                                      .types = f->types,
+                                      .msaa_samples = msaa},
                   &f->r),
               DE_OK);
     de_renderer_attach(f->r, f->w);
@@ -108,6 +115,11 @@ static void start_render(text_render_fx *f, de_gpu_backend backend) {
         &(de_cvar_desc){.name = "r.pipelined", .type = DE_CVAR_BOOL, .default_number = 0});
     ASSERT_EQ(de_cvar_set(pipeline, "false"), DE_OK);
     de_render_settings settings = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_LOW);
+    if (forward) {
+        /* DENG-1318: the Playfoil table settings: forward path, scale 1, no upscaler (no TAA). */
+        settings = de_render_settings_preset_simple();
+        settings.render_path = DE_RENDER_PATH_FORWARD;
+    }
     settings.render_scale = 1;
     settings.ao = 0;
     settings.reflections = 0;
@@ -1083,4 +1095,5 @@ TEST_F(text_batch, metal_public_material_monitor_feed_and_resize, text_render_fx
 }
 
 #include "small_text_quality.h"
+#include "world_text_forward.h"
 #endif
