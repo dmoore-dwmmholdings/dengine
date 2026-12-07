@@ -168,7 +168,7 @@ static void ssr_stage(de__view_frame *vf, void *user) {
     de__screen_space_context *c =
         de__scene_history_context(s->history, vf->view, vf->graph, vf->frame_index);
     const de__vis_context *vc = de__vis_frame_context(s->vis, vf->view, vf->graph, vf->frame_index);
-    if (!c || !vc)
+    if (!c || !vc || vc->forward_path) /* DENG-1311: no G-buffer to trace from */
         return;
     bool half = vf->settings->reflections <= DE_QUALITY_MEDIUM;
     u32 tw = half ? (vf->width + 1) / 2 : vf->width, th = half ? (vf->height + 1) / 2 : vf->height;

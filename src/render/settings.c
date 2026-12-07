@@ -103,6 +103,7 @@ de_render_settings de_render_settings_preset(de_tier tier, de_quality quality) {
     s.aa = DE_AA_NONE;
     s.max_anisotropy = 1.0f;
     s.disabled_passes = 0u;
+    s.render_path = DE_RENDER_PATH_DEFERRED;
     return s;
 }
 
@@ -130,7 +131,8 @@ bool de__render_settings_equal(const de_render_settings *a, const de_render_sett
            a->path_tracer == b->path_tracer && a->path_max_bounces == b->path_max_bounces &&
            a->gi_mode == b->gi_mode && a->aa == b->aa &&
            a->max_anisotropy == b->max_anisotropy &&
-           a->disabled_passes == b->disabled_passes && a->ui_output.hdr == b->ui_output.hdr &&
+           a->disabled_passes == b->disabled_passes && a->render_path == b->render_path &&
+           a->ui_output.hdr == b->ui_output.hdr &&
            a->ui_output.ui_white_nits == b->ui_output.ui_white_nits &&
            a->ui_output.paper_white_nits == b->ui_output.paper_white_nits;
 }
@@ -204,6 +206,8 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
     if (s->max_anisotropy > 16.0f)
         s->max_anisotropy = 16.0f;
     s->disabled_passes &= (u32)DE_RENDER_PASS_OFF_ALL;
+    if ((u32)s->render_path >= (u32)DE_RENDER_PATH_COUNT)
+        s->render_path = DE_RENDER_PATH_DEFERRED;
     if (isnan(s->dynamic_res_target_ms) || s->dynamic_res_target_ms < 0.0f)
         s->dynamic_res_target_ms = 0.0f;
     if (isnan(s->dynamic_res_min_scale))
@@ -216,6 +220,23 @@ void de__render_settings_clamp(const de_gpu_caps *caps, const de_gpu_tier_report
         s->path_max_bounces = 1u;
     if (s->path_max_bounces > 64u)
         s->path_max_bounces = 64u;
+    /* DENG-1311: the forward path writes no G-buffer and no motion vectors, so every effect that
+     * reads them is off: screen-space AO and GI, SSS, contact shadows, ReSTIR, ray tracing, the
+     * path tracer, the temporal upscaler and the dynamic resolution that leans on it (MSAA is
+     * its anti-aliasing). SSR keeps its quality (it also names the reflection probes, which
+     * forward surfaces read) but skips forward views itself. */
+    if (s->render_path == DE_RENDER_PATH_FORWARD) {
+        s->tier = DE_TIER_BASE;
+        s->rt_shadows = s->rt_ao = s->rt_reflections = s->rt_gi = s->rt_refraction = false;
+        s->path_tracer = false;
+        s->ao = DE_QUALITY_OFF;
+        s->sss = DE_QUALITY_OFF;
+        if (s->gi_mode != DE_GI_STATIC_PROBES)
+            s->gi_mode = DE_GI_STATIC_PROBES;
+        s->upscaler = DE_UPSCALE_NONE;
+        s->dynamic_res_target_ms = 0.0f;
+        s->disabled_passes = (u32)DE_RENDER_PASS_OFF_ALL;
+    }
 }
 
 f32 de__render_material_aniso(const de_renderer *r) {
@@ -310,6 +331,7 @@ static const char *const k_quality_names[] = {"off", "low", "medium", "high", "u
 static const char *const k_gi_mode_names[] = {"static_probes", "screen_space", "rt"};
 static const char *const k_upscaler_names[] = {"none", "taa", "fsr", "metalfx", "auto"};
 static const char *const k_aa_names[] = {"none", "fxaa", "smaa"};
+static const char *const k_render_path_names[] = {"deferred", "forward"};
 
 _Static_assert(sizeof k_tier_names / sizeof k_tier_names[0] == DE__RENDER_TIER_SEL_COUNT,
                "r.tier names");
@@ -322,6 +344,8 @@ _Static_assert(sizeof k_upscaler_names / sizeof k_upscaler_names[0] == DE_UPSCAL
                "upscaler names follow de_upscaler");
 _Static_assert(sizeof k_aa_names / sizeof k_aa_names[0] == DE_AA_SMAA + 1,
                "aa names follow de_antialias");
+_Static_assert(sizeof k_render_path_names / sizeof k_render_path_names[0] == DE_RENDER_PATH_COUNT,
+               "render path names follow de_render_path");
 
 /* The renderer that reads and writes the cvars. */
 static de_atomic_ptr g_cvar_owner;
@@ -407,6 +431,9 @@ void de__render_cvars_init(de_renderer *r) {
         "r.disabled_passes",
         "Passes switched off for a simple scene: bit 0 contact shadows, bit 1 ReSTIR DI",
         DE_CVAR_INT, 0.0, 0.0, (f64)DE_RENDER_PASS_OFF_ALL);
+    h[DE__RCV_RENDER_PATH] =
+        reg_enum("r.render_path", "Opaque render path: deferred, forward (simple scenes, MSAA)",
+                 k_render_path_names, DE_RENDER_PATH_COUNT, "deferred");
     h[DE__RCV_DYN_RES_MIN] =
         reg_number("r.dynamic_res_min_scale",
                    "Dynamic resolution: the lowest render scale it may choose, 0.33 to 1",
@@ -500,6 +527,7 @@ static de_render_settings from_cvars(const de__render_cvar_snapshot *s, de_tier 
     o.aa = (de_antialias)(u32)s->v[DE__RCV_AA];
     o.max_anisotropy = (f32)s->v[DE__RCV_ANISOTROPY];
     o.disabled_passes = (u32)s->v[DE__RCV_DISABLED_PASSES];
+    o.render_path = (de_render_path)(u32)s->v[DE__RCV_RENDER_PATH];
     return o;
 }
 
@@ -614,5 +642,8 @@ void de__render_cvars_publish(de_renderer *r, u32 what) {
     char passes[16];
     snprintf(passes, sizeof passes, "%u", s->disabled_passes);
     put(r, DE__RCV_DISABLED_PASSES, (f64)s->disabled_passes, passes);
+    const u32 path =
+        (u32)s->render_path < (u32)DE_RENDER_PATH_COUNT ? (u32)s->render_path : 0u;
+    put(r, DE__RCV_RENDER_PATH, (f64)path, k_render_path_names[path]);
     read_snapshot(r, &r->cvars.seen);
 }

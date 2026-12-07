@@ -135,11 +135,36 @@ void de__transparent_sort(de__transparent_item *items, u32 n, de__transparent_it
  * ============================================================================================== */
 
 /* Per material slot: forward (bit 0), double-sided (bit 1), transmissive (bit 2), full model (bit
- * 3). */
-enum { MAT_FORWARD = 1u, MAT_DOUBLE_SIDED = 2u, MAT_TRANSMISSIVE = 4u, MAT_FULL_MODEL = 8u };
+ * 3), layered model (bit 4: opaque clearcoat or sheen; full wins when an instance has both). */
+enum {
+    MAT_FORWARD = 1u,
+    MAT_DOUBLE_SIDED = 2u,
+    MAT_TRANSMISSIVE = 4u,
+    MAT_FULL_MODEL = 8u,
+    MAT_LAYERED = 16u
+};
 
-u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
-                           de__transparent_item **out, de__transparent_counts *counts) {
+/* The material bits of slot `m` for the list kind: the transparent list takes forward materials,
+ * the opaque list (DENG-1311) every other READY material. 0: not listed. */
+static u8 material_bits(const de__gs_material *m, bool opaque) {
+    if (opaque) {
+        if ((m->flags & DE__GS_MATERIAL_READY) == 0u || de__forward_material(m))
+            return 0u;
+        const u32 model = de__opaque_base_material(m)      ? 0u
+                          : de__opaque_layered_material(m) ? MAT_LAYERED
+                                                           : MAT_FULL_MODEL;
+        return (u8)(MAT_FORWARD | model |
+                    ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
+    }
+    if (!de__forward_material(m))
+        return 0u;
+    return (u8)(MAT_FORWARD | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
+                ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u) |
+                ((m->features & DE__MATERIAL_FEATURE_TRANSMISSION) != 0u ? MAT_TRANSMISSIVE : 0u));
+}
+
+static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparent_item **out,
+                  de__transparent_counts *counts, bool opaque) {
     *out = NULL;
     de__transparent_counts c = {0};
     if (counts != NULL)
@@ -161,13 +186,9 @@ u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
     for (u32 s = 0; s < mt.count; ++s) {
         const de__gs_material *m =
             (const de__gs_material *)de__gpu_scene_entry(v->gs, DE__GS_MATERIALS, s);
-        if (m == NULL || !de__forward_material(m))
-            continue;
-        mat[s] =
-            (u8)(MAT_FORWARD | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
-                 ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u) |
-                 ((m->features & DE__MATERIAL_FEATURE_TRANSMISSION) != 0u ? MAT_TRANSMISSIVE : 0u));
-        c.forward_materials++;
+        mat[s] = m != NULL ? material_bits(m, opaque) : 0u;
+        if (mat[s] != 0u)
+            c.forward_materials++;
     }
     if (c.forward_materials == 0) {
         if (counts != NULL)
@@ -242,12 +263,18 @@ u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
         const de_vec3 vp = de_m4_mul_point(&v->view_matrix, centre);
         items[n] = (de__transparent_item){
             .depth = -vp.z,
-            .layer = (in->flags[s] & DE__RW_INST_SPRITE) ? in->sprite[s].layer : 0,
-            .order = (in->flags[s] & DE__RW_INST_SPRITE) ? in->sprite[s].order : 0,
+            /* Depth testing orders opaque surfaces: the authored sprite order is moot. */
+            .layer = (!opaque && (in->flags[s] & DE__RW_INST_SPRITE)) ? in->sprite[s].layer : 0,
+            .order = (!opaque && (in->flags[s] & DE__RW_INST_SPRITE)) ? in->sprite[s].order : 0,
             .instance = s,
             .entity = in->entity[s],
             .index = n,
-            .flags = ((bits & MAT_FULL_MODEL) == 0u ? (u32)DE__FWD_ITEM_BASE_STANDARD : 0u) |
+            .flags = ((bits & (MAT_FULL_MODEL | MAT_LAYERED)) == 0u
+                          ? (u32)DE__FWD_ITEM_BASE_STANDARD
+                          : 0u) |
+                     ((bits & (MAT_FULL_MODEL | MAT_LAYERED)) == MAT_LAYERED
+                          ? (u32)DE__FWD_ITEM_LAYERED
+                          : 0u) |
                      ((bits & MAT_DOUBLE_SIDED) != 0u ? (u32)DE__FWD_ITEM_DOUBLE_SIDED : 0u) |
                      ((bits & MAT_TRANSMISSIVE) != 0u ? (u32)DE__FWD_ITEM_TRANSMISSIVE : 0u),
             .meshlet_first = mesh->lods[lod].meshlet_first,
@@ -259,4 +286,14 @@ u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
         *counts = c;
     *out = n > 0 ? items : NULL;
     return n;
+}
+
+u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
+                           de__transparent_item **out, de__transparent_counts *counts) {
+    return gather(v, arena, out, counts, false);
+}
+
+u32 de__opaque_gather(const de__transparent_view *v, de_arena *arena, de__transparent_item **out,
+                      de__transparent_counts *counts) {
+    return gather(v, arena, out, counts, true);
 }

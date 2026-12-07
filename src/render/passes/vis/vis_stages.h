@@ -406,6 +406,10 @@ typedef struct de__vis_stats {
 /** One view's frame of the visibility buffer: what the stages read and publish. */
 typedef struct de__vis_context {
     bool forward_only; /**< Real empty-scene depth/lighting context for external participants. */
+    /** DENG-1311: the view renders with DE_RENDER_PATH_FORWARD. No vis-buffer stage ran:
+     * "forward.depth" fills `depth`, "forward.opaque" draws gbuffer[DE__GB_LIGHTING], and the
+     * other gbuffer entries stay invalid. forward_only is set too. */
+    bool forward_path;
     de__vis_shared *shared;
     de_rg *graph;
     de_arena *arena; /**< the graph's frame arena (pass data) */
