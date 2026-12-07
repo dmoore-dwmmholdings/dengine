@@ -158,7 +158,10 @@ FwdVertex fwd_vertex(uint vid, uint iid, ForwardParams pc, bool opaque)
                : !de_material_forward(mat))
         return o;
     bool double_sided = (mat.flags & DE_GPU_MATERIAL_DOUBLE_SIDED) != 0u;
-    if (pc.side == DE_FWD_SIDE_BACK && !double_sided)
+    // DENG-1320: ForwardParams.side = side (low 8 bits) | signed depth key << 8.
+    uint side = pc.side & 0xFFu;
+    int depth_key = int(pc.side) >> 8;
+    if (side == DE_FWD_SIDE_BACK && !double_sided)
         return o;
     uint3 lv = de_vis_meshlet_triangle(mesh, m, tri);
     uint3 vi = uint3(de_vis_meshlet_vertex(mesh, m, lv.x), de_vis_meshlet_vertex(mesh, m, lv.y),
@@ -173,12 +176,16 @@ FwdVertex fwd_vertex(uint vid, uint iid, ForwardParams pc, bool opaque)
     float3 gn = normalize(c) * (det < 0.0 ? -1.0 : 1.0);
     float3 to_eye = fwd_ortho(sc) ? sc.view[2].xyz : sc.camera_position.xyz - w0;
     bool front = dot(gn, to_eye) > 0.0;
-    if (pc.side == DE_FWD_SIDE_ANY ? !(front || double_sided)
-                                   : front != (pc.side == DE_FWD_SIDE_FRONT))
+    if (side == DE_FWD_SIDE_ANY ? !(front || double_sided)
+                                : front != (side == DE_FWD_SIDE_FRONT))
         return o;
     uint vtx = corner == 0u ? vi.x : (corner == 1u ? vi.y : vi.z);
     float3 wp = corner == 0u ? w0 : (corner == 1u ? w1 : w2);
     o.pos = de_vis_clip(sc.view_proj, wp);
+    // DENG-1320: a higher key moves the surface nearer by key * 2^-13 of its distance (reverse-Z:
+    // a larger clip z; w stays, so the depth plane stays planar). Key 0: untouched, bit for bit.
+    if (depth_key != 0)
+        o.pos.z *= 1.0 + float(depth_key) * (1.0 / 8192.0);
     o.world = wp;
     o.normal = de_vis_mesh_has_stream(mesh, DE_VIS_STREAM_NORMAL)
                    ? fwd_normal_to_world(inst.transform, de_vis_mesh_normal(mesh, vtx))

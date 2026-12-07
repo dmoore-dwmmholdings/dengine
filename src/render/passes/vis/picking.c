@@ -129,8 +129,15 @@ de_result de__vis_pick_init(de__vis_shared *s) {
     memset(st, 0, sizeof *st);
     de_mutex_init(&st->lock);
     s->pick = st;
-    if (!s->enabled)
-        return DE_OK; /* requests are taken but never rendered */
+    if (!s->enabled || s->stages_pending)
+        return DE_OK; /* requests are taken but never rendered; DENG-1322: the kernel comes later */
+    return de__vis_pick_kernel_init(s);
+}
+
+de_result de__vis_pick_kernel_init(de__vis_shared *s) {
+    pk_state *st = state_of(s);
+    if (st == NULL || DE_HANDLE_VALID(st->kernel.pipeline))
+        return DE_OK;
     static const char *const k_entries[1] = {"cs_pick"};
     de__engine_shader_code code;
     de_result r = de__vis_shader_load(s, "vis_pick", k_entries, 1, &code);

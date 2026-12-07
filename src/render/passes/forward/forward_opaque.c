@@ -276,7 +276,7 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         }
         pc.instance = d->instance;
         pc.meshlet_first = d->meshlet_first;
-        pc.side = DE__FWD_SIDE_ANY;
+        pc.side = de__fwd_side_key(DE__FWD_SIDE_ANY, d->depth_key);
         memcpy(push, &pc, sizeof pc);
         de_gpu_cmd_push_constants(cmd, push, p->fo->push_bytes);
         de_gpu_cmd_draw_indexed_indirect(cmd, de_rg_buffer(pass, p->f->indirect), (u64)i * 20u,
@@ -355,6 +355,7 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
         const de__transparent_item *it = &items[n - 1u - i];
         draws[i] = (de__forward_draw){.instance = it->instance,
                                       .side = DE__FWD_SIDE_ANY,
+                                      .depth_key = it->depth_key,
                                       .meshlet_first = it->meshlet_first,
                                       .meshlet_count = it->meshlet_count,
                                       .base_standard =

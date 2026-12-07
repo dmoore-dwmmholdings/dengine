@@ -641,12 +641,30 @@ endif()
 #     uptime; build/<preset>/tests/unit/render/bench_table_frame
 if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     add_executable(bench_table_frame bench_table_frame.c render_d3d12_test.c)
-    target_link_libraries(bench_table_frame PRIVATE de_test_framework de_build_flags ${_de_vis_libs} de_ui)
+    target_link_libraries(bench_table_frame PRIVATE de_test_framework de_build_flags ${_de_vis_libs} de_ui de_image)
     target_include_directories(bench_table_frame PRIVATE "${DE_ROOT_DIR}/src")
     set_target_properties(bench_table_frame PROPERTIES FOLDER "dengine/tests")
     add_test(NAME perf.render_table_frame COMMAND bench_table_frame)
     set_tests_properties(perf.render_table_frame PROPERTIES
         LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
+    # DENG-1316: the card-table report (acceptance harness of DENG-1314). The smoke runs the three
+    # workloads for 1 s each offscreen and writes benchmark.txt, frames.csv and one PNG per
+    # workload to the test's directory; the full run (3 s warm-up, 10 s sample) is
+    # tools/diagnostics/card_table_bench.sh.
+    set(_tf_report_dir "${CMAKE_CURRENT_BINARY_DIR}/card_table_report")
+    file(MAKE_DIRECTORY "${_tf_report_dir}")
+    add_test(NAME perf.render_card_table_smoke
+             COMMAND bench_table_frame --filter=table_frame.report_card_table_metal)
+    set_tests_properties(perf.render_card_table_smoke PROPERTIES
+        LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0;BENCH_REPORT=${_tf_report_dir};BENCH_REPORT_SMOKE=1")
+    # DENG-1320: a stack of near-coplanar cards keeps a stable draw order in the forward path
+    # (sort_key, 120 frames of camera motion, MSAA 1 and 4; Metal only).
+    add_test(NAME render.forward_card_stack
+             COMMAND bench_table_frame --filter=table_frame.forward_card_stack*)
+    set_tests_properties(render.forward_card_stack PROPERTIES
+        LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
         ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
@@ -1446,6 +1464,14 @@ de_add_test(NAME render_sprite_unlit SOURCES test_sprite_unlit.c render_d3d12_te
     LIBS ${_de_vis_libs} LABELS unit gpu render TIMEOUT 300)
 if(TARGET test_render_sprite_unlit)
     target_include_directories(test_render_sprite_unlit PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
+# DENG-1318 a sprite in the forward path at native resolution (scale 1, MSAA 4x): static frames,
+# ink about cos(pitch), an edge band about one pixel (Metal only).
+de_add_test(NAME render_sprite_forward SOURCES test_sprite_forward.c render_d3d12_test.c
+    LIBS ${_de_vis_libs} LABELS unit gpu render TIMEOUT 300)
+if(TARGET test_render_sprite_forward)
+    target_include_directories(test_render_sprite_forward PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
 # DENG-322 bounded public forward-participant provider contract.

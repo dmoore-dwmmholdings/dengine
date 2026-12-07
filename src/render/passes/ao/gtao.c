@@ -393,6 +393,39 @@ static void stage(de__view_frame *vf, void *user) {
     if (result != DE_OK)
         vf->graph->oom = true;
 }
+/* DENG-1322: the kernels; made at create, or later for a forward renderer. */
+de_result de__gtao_pipelines(de__gtao *s) {
+    de__vis_shared *vis = s != NULL ? s->vis : NULL;
+    if (vis == NULL || !vis->enabled || vis->stages_pending || DE_HANDLE_VALID(s->fast.pipeline))
+        return DE_OK;
+    const char *files[] = {"gtao", "gtao_filter", "gtao_filter", "gtao_filter"};
+    const char *entries[] = {"cs_gtao", "cs_gtao_spatial", "cs_gtao_temporal", "cs_gtao_pack"};
+    const u32 group[] = {8, 8, 1};
+    de_result result = DE_OK;
+    for (u32 i = 0; i < 4 && result == DE_OK; ++i) {
+        de__engine_shader_code code;
+        result = de__vis_shader_load(vis, files[i], &entries[i], 1, &code);
+        if (result == DE_OK) {
+            result = de__vis_kernel_create(vis, &code, 0, entries[i], group,
+                                           sizeof(de__gtao_params), &s->kernels[i]);
+            de__engine_shader_code_free(&code);
+        }
+    }
+    const char *extra[] = {"cs_gtao_prefilter", "cs_gtao_fast"};
+    de__vis_kernel *extra_kernel[] = {&s->prefilter, &s->fast};
+    const u32 extra_push[] = {sizeof(de__gtao_prefilter_params), sizeof(de__gtao_params)};
+    for (u32 i = 0; i < 2 && result == DE_OK; ++i) {
+        de__engine_shader_code code;
+        result = de__vis_shader_load(vis, "gtao", &extra[i], 1, &code);
+        if (result == DE_OK) {
+            result = de__vis_kernel_create(vis, &code, 0, extra[i], group, extra_push[i],
+                                           extra_kernel[i]);
+            de__engine_shader_code_free(&code);
+        }
+    }
+    return result;
+}
+
 de_result de__gtao_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__vis_shared *vis,
                              de__gtao **out) {
     if (!dev || !alloc || !vis || !out)
@@ -405,31 +438,7 @@ de_result de__gtao_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__
     s->dev = dev;
     s->alloc = alloc;
     s->vis = vis;
-    const char *files[] = {"gtao", "gtao_filter", "gtao_filter", "gtao_filter"};
-    const char *entries[] = {"cs_gtao", "cs_gtao_spatial", "cs_gtao_temporal", "cs_gtao_pack"};
-    const u32 group[] = {8, 8, 1};
-    de_result result = DE_OK;
-    for (u32 i = 0; i < 4 && vis->enabled && result == DE_OK; ++i) {
-        de__engine_shader_code code;
-        result = de__vis_shader_load(vis, files[i], &entries[i], 1, &code);
-        if (result == DE_OK) {
-            result = de__vis_kernel_create(vis, &code, 0, entries[i], group,
-                                           sizeof(de__gtao_params), &s->kernels[i]);
-            de__engine_shader_code_free(&code);
-        }
-    }
-    const char *extra[] = {"cs_gtao_prefilter", "cs_gtao_fast"};
-    de__vis_kernel *extra_kernel[] = {&s->prefilter, &s->fast};
-    const u32 extra_push[] = {sizeof(de__gtao_prefilter_params), sizeof(de__gtao_params)};
-    for (u32 i = 0; i < 2 && vis->enabled && result == DE_OK; ++i) {
-        de__engine_shader_code code;
-        result = de__vis_shader_load(vis, "gtao", &extra[i], 1, &code);
-        if (result == DE_OK) {
-            result = de__vis_kernel_create(vis, &code, 0, extra[i], group, extra_push[i],
-                                           extra_kernel[i]);
-            de__engine_shader_code_free(&code);
-        }
-    }
+    const de_result result = de__gtao_pipelines(s);
     if (result != DE_OK) {
         de__gtao_destroy(s);
         return result;

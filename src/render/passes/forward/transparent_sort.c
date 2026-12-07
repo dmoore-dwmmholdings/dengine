@@ -261,11 +261,16 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
         const de_vec3 centre = {0.5f * (b->min.x + b->max.x), 0.5f * (b->min.y + b->max.y),
                                 0.5f * (b->min.z + b->max.z)};
         const de_vec3 vp = de_m4_mul_point(&v->view_matrix, centre);
+        /* DENG-1320: a mesh's DeMeshRenderer.sort_key orders its draws (sprites keep their own
+         * layer and order) and biases its depth. A fixture without the array: 0. */
+        const bool sprite = (in->flags[s] & DE__RW_INST_SPRITE) != 0u;
+        const i16 key = in->sort_key != NULL ? in->sort_key[s] : (i16)0;
         items[n] = (de__transparent_item){
             .depth = -vp.z,
             /* Depth testing orders opaque surfaces: the authored sprite order is moot. */
             .layer = (!opaque && (in->flags[s] & DE__RW_INST_SPRITE)) ? in->sprite[s].layer : 0,
-            .order = (!opaque && (in->flags[s] & DE__RW_INST_SPRITE)) ? in->sprite[s].order : 0,
+            .order = sprite ? (opaque ? 0 : in->sprite[s].order) : key,
+            .depth_key = sprite ? 0 : key,
             .instance = s,
             .entity = in->entity[s],
             .index = n,

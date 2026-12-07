@@ -330,6 +330,35 @@ void de__decal_destroy(de_renderer *r, de__decal *d) {
     DE_FREE(d->alloc, d, sizeof *d);
 }
 
+/* DENG-1322: the kernel and its sampler; made at create, or later for a forward renderer. */
+de_result de__decal_pipelines(de__decal *d) {
+    if (d == NULL || d->vis == NULL || !d->vis->enabled || d->vis->stages_pending ||
+        DE_HANDLE_VALID(d->kernel.pipeline))
+        return DE_OK;
+    static const char *const entry = "cs_decal";
+    de__engine_shader_code code;
+    de_result res = de__vis_shader_load(d->vis, "decal", &entry, 1, &code);
+    if (res == DE_OK) {
+        const u32 group[3] = {8, 8, 1};
+        res = de__vis_kernel_create(d->vis, &code, 0, entry, group, (u32)sizeof(de__decal_params),
+                                    &d->kernel);
+        de__engine_shader_code_free(&code);
+    }
+    if (res == DE_OK) {
+        d->sampler = de_gpu_sampler_create(d->dev, &(de_gpu_sampler_desc){.min = DE_FILTER_LINEAR,
+                                                                         .mag = DE_FILTER_LINEAR,
+                                                                         .mip = DE_FILTER_LINEAR,
+                                                                         .u = DE_ADDR_CLAMP,
+                                                                         .v = DE_ADDR_CLAMP,
+                                                                         .w = DE_ADDR_CLAMP});
+        if (!DE_HANDLE_VALID(d->sampler))
+            res = DE_FAIL_WRAP(DE_ERR_INTERNAL, "decals: the sampler");
+        else
+            d->sampler_bindless = de_gpu_sampler_bindless(d->dev, d->sampler);
+    }
+    return res;
+}
+
 de_result de__decal_create(de_renderer *r, de__decal **out) {
     if (out != NULL)
         *out = NULL;
@@ -343,31 +372,7 @@ de_result de__decal_create(de_renderer *r, de__decal **out) {
     d->alloc = r->alloc;
     d->dev = r->dev;
     d->vis = de__views_vis(r);
-    de_result res = DE_OK;
-    if (d->vis != NULL && d->vis->enabled) {
-        static const char *const entry = "cs_decal";
-        de__engine_shader_code code;
-        res = de__vis_shader_load(d->vis, "decal", &entry, 1, &code);
-        if (res == DE_OK) {
-            const u32 group[3] = {8, 8, 1};
-            res = de__vis_kernel_create(d->vis, &code, 0, entry, group,
-                                        (u32)sizeof(de__decal_params), &d->kernel);
-            de__engine_shader_code_free(&code);
-        }
-        if (res == DE_OK) {
-            d->sampler = de_gpu_sampler_create(
-                r->dev, &(de_gpu_sampler_desc){.min = DE_FILTER_LINEAR,
-                                               .mag = DE_FILTER_LINEAR,
-                                               .mip = DE_FILTER_LINEAR,
-                                               .u = DE_ADDR_CLAMP,
-                                               .v = DE_ADDR_CLAMP,
-                                               .w = DE_ADDR_CLAMP});
-            if (!DE_HANDLE_VALID(d->sampler))
-                res = DE_FAIL_WRAP(DE_ERR_INTERNAL, "decals: the sampler");
-            else
-                d->sampler_bindless = de_gpu_sampler_bindless(r->dev, d->sampler);
-        }
-    }
+    de_result res = de__decal_pipelines(d);
     if (res == DE_OK) {
         res = de__view_register_stage(r, DE__VIEW_SLOT_VISIBILITY, DE__DECAL_STAGE_ORDER, "decal",
                                       decal_stage, d);

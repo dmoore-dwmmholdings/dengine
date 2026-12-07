@@ -254,6 +254,7 @@ static void inst_fields(de__render_world *rw, de_asset_system *assets, u32 s,
     memcpy(&rw->inst.materials[(size_t)s * DE__RW_MATERIALS], m->materials,
            sizeof(de_material) * DE__RW_MATERIALS);
     rw->inst.layer_mask[s] = m->layer_mask;
+    rw->inst.sort_key[s] = m->sort_key;
     u8 flags = (u8)((m->cast_shadows ? DE__RW_INST_CAST_SHADOWS : 0u) |
                     (m->visible_in_rt ? DE__RW_INST_VISIBLE_IN_RT : 0u));
     if (same_mesh)

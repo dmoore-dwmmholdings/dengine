@@ -46,6 +46,8 @@ typedef struct de__gtao_info {
 de_result de__gtao_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__vis_shared *vis,
                              de__gtao **out);
 de_result de__gtao_create(de_renderer *r, de__gtao **out);
+/** DENG-1322: makes the kernels a forward renderer left out at create (a no-op when they exist). */
+de_result de__gtao_pipelines(de__gtao *s);
 void de__gtao_destroy(de__gtao *s);
 de_result de__gtao_build(de__gtao *s, const de__view_frame *vf, const de__vis_context *vc,
                          const de__gtao_config *config, de__lighting_inputs *inputs);

@@ -79,6 +79,40 @@ static u32 push_of(u32 reflected, u32 own) {
     return (b + 3u) & ~3u;
 }
 
+/* The RT refraction capture pipeline (the forward vertex shader, the capture pixel shader). */
+static de_gpu_pipeline make_capture(de__forward *fw, const de__engine_shader_code *code) {
+    return de_gpu_pipeline_create(fw->dev, &(de_gpu_pipeline_desc){.kind = DE_PIPE_GRAPHICS,
+                                                                  .vs = code->entries[0].blob,
+                                                                  .ps = code->entries[2].blob,
+                                                                  .color_formats = {DE_FMT_RGBA16_FLOAT},
+                                                                  .color_count = 1,
+                                                                  .blend = {DE_BLEND_PREMUL},
+                                                                  .depth_format = DE_FMT_D32_FLOAT,
+                                                                  .cull = DE_CULL_NONE,
+                                                                  .depth_test = true,
+                                                                  .depth_write = false,
+                                                                  .push_constant_bytes = fw->push_bytes,
+                                                                  .name = "RT refraction surface capture"});
+}
+
+de_result de__forward_pipelines(de__forward *fw) {
+    de__vis_shared *vis = fw != NULL ? fw->vis : NULL;
+    if (vis == NULL || !vis->enabled || vis->stages_pending || vis->renderer == NULL ||
+        !vis->renderer->caps.ray_query || DE_HANDLE_VALID(fw->capture) ||
+        !DE_HANDLE_VALID(fw->pipeline))
+        return DE_OK;
+    static const char *const k_entries[4] = {"vs_forward", "ps_forward", "ps_capture_refraction",
+                                             "ps_forward_base"};
+    de__engine_shader_code code;
+    de_result r = de__vis_shader_load(vis, "forward_transparent", k_entries, 4, &code);
+    if (r != DE_OK)
+        return r;
+    fw->capture = make_capture(fw, &code);
+    de__engine_shader_code_free(&code);
+    return DE_HANDLE_VALID(fw->capture) ? DE_OK
+                                        : DE_FAIL(DE_ERR_INTERNAL, "forward: RT capture pipeline");
+}
+
 de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de__forward **out) {
     *out = NULL;
     if (vis == NULL)
@@ -136,22 +170,13 @@ de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de_
             pipeline.ps = code.entries[3].blob;
             pipeline.name = "forward transparent base";
             fw->base_pipeline = de_gpu_pipeline_create(fw->dev, &pipeline);
-            if (vis->renderer && vis->renderer->caps.ray_query)
-                fw->capture = de_gpu_pipeline_create(
-                    fw->dev, &(de_gpu_pipeline_desc){.kind = DE_PIPE_GRAPHICS,
-                                                     .vs = code.entries[0].blob,
-                                                     .ps = code.entries[2].blob,
-                                                     .color_formats = {DE_FMT_RGBA16_FLOAT},
-                                                     .color_count = 1,
-                                                     .blend = {DE_BLEND_PREMUL},
-                                                     .depth_format = DE_FMT_D32_FLOAT,
-                                                     .cull = DE_CULL_NONE,
-                                                     .depth_test = true,
-                                                     .depth_write = false,
-                                                     .push_constant_bytes = fw->push_bytes,
-                                                     .name = "RT refraction surface capture"});
+            /* DENG-1322: the RT refraction capture waits for de__forward_pipelines when the vis
+             * frame defers its pipelines (a forward renderer: RT is off there). */
+            if (vis->renderer && vis->renderer->caps.ray_query && !vis->stages_pending)
+                fw->capture = make_capture(fw, &code);
             de__engine_shader_code_free(&code);
-            if (r == DE_OK && vis->renderer && vis->renderer->caps.ray_query && !fw->capture.id)
+            if (r == DE_OK && vis->renderer && vis->renderer->caps.ray_query &&
+                !vis->stages_pending && !fw->capture.id)
                 r = DE_FAIL(DE_ERR_INTERNAL, "forward: RT capture pipeline");
             if (!DE_HANDLE_VALID(fw->pipeline) || !DE_HANDLE_VALID(fw->base_pipeline)) {
                 const de_error *e = de_error_last();
@@ -256,7 +281,7 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         const de__forward_draw *d = &p->draws[i];
         pc.instance = d->instance;
         pc.meshlet_first = d->meshlet_first;
-        pc.side = d->side;
+        pc.side = de__fwd_side_key(d->side, d->depth_key);
         const de_gpu_pipeline pipeline = d->base_standard ? p->fw->base_pipeline : p->fw->pipeline;
         if (p->rt) {
             de__rt_refraction_clear(cmd, p->rt, &pc);
@@ -383,12 +408,14 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
             draws[nd++] =
                 (de__forward_draw){.instance = it->instance,
                                    .side = DE__FWD_SIDE_BACK,
+                                   .depth_key = it->depth_key,
                                    .meshlet_first = it->meshlet_first,
                                    .meshlet_count = it->meshlet_count,
                                    .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};
         draws[nd++] =
             (de__forward_draw){.instance = it->instance,
                                .side = DE__FWD_SIDE_FRONT,
+                               .depth_key = it->depth_key,
                                .meshlet_first = it->meshlet_first,
                                .meshlet_count = it->meshlet_count,
                                .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};

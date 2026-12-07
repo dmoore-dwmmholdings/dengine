@@ -53,6 +53,16 @@ struct de__lighting_context;
 
 /** Which faces a draw keeps (ForwardParams.side). */
 enum { DE__FWD_SIDE_FRONT = 0u, DE__FWD_SIDE_BACK = 1u, DE__FWD_SIDE_ANY = 2u /* DENG-1311 */ };
+
+/** DENG-1320: ForwardParams.side holds the side in its low 8 bits and the signed depth key (the
+ * clamped DeMeshRenderer.sort_key) in the bits above; the vertex shader moves the surface towards
+ * the camera by key x 2^-13 of its distance. */
+#define DE__FWD_SIDE_KEY_SHIFT 8u
+#define DE__FWD_KEY_MAX 1023
+static inline u32 de__fwd_side_key(u32 side, i32 key) {
+    key = key > DE__FWD_KEY_MAX ? DE__FWD_KEY_MAX : key < -DE__FWD_KEY_MAX ? -DE__FWD_KEY_MAX : key;
+    return (side & 0xFFu) | ((u32)key << DE__FWD_SIDE_KEY_SHIFT);
+}
 /** Vertices per meshlet instance: three per triangle slot (DE_VIS_MESHLET_MAX_TRIANGLES). */
 #define DE__FWD_VERTICES (3u * 124u)
 /** Bytes per pixel of the scene-colour copy (the RGBA16F lighting target's texels). */
@@ -96,7 +106,8 @@ typedef struct de__transparent_item {
     u32 participant, participant_item; /**< Zero participant means an ordinary mesh. */
     bool always_on_top;
     u32 meshlet_first, meshlet_count; /**< Selected LOD's meshlets (automatic forward uses LOD0). */
-    i16 layer, order;                 /**< S19: authored sprite order; meshes use zero. */
+    i16 layer, order;                 /**< S19: authored sprite order; meshes: DeMeshRenderer.sort_key */
+    i16 depth_key;                    /**< DENG-1320: the depth bias key (DE__FWD_SIDE_KEY_SHIFT) */
 } de__transparent_item;
 
 /** The C mirror of forward_routing.slang de_material_forward: material entry `m` is READY and its
@@ -191,6 +202,7 @@ typedef struct de__forward de__forward;
 /** One draw of the pass, in order. */
 typedef struct de__forward_draw {
     u32 instance, side, meshlet_first, meshlet_count;
+    i32 depth_key; /**< DENG-1320: packed above `side` into ForwardParams.side */
     u32 participant, participant_item;
     bool base_standard;
     bool layered; /**< opaque only: the clearcoat and sheen tier (when not base_standard) */
@@ -211,6 +223,9 @@ typedef struct de__forward_context {
     u32 scene_depth_pitch, scene_color_levels;
 } de__forward_context;
 
+/** DENG-1322: makes the RT refraction capture pipeline a forward renderer left out at create (a
+ * no-op when it exists, or the device has no ray queries). Main thread, render thread idle. */
+de_result de__forward_pipelines(struct de__forward *fw);
 /** Makes the pass's state on `vis`'s device: its pipeline (pre-warmed: no pipeline is made while
  * frames render) and the material sampler. Off (logged) without shader code, or with `vis` or
  * `lighting` off. Main thread. */

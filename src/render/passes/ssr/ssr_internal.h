@@ -34,6 +34,9 @@ void de__scene_history_complete(de__scene_history *h, de_view view, u64 frame, b
 de__screen_space_context *de__scene_history_context(de__scene_history *h, de_view view, de_rg *g,
                                                     u64 frame);
 de_result de__ssr_create(de_renderer *r, de__ssr **out);
+/** DENG-1322: makes the trace and resolve kernels a forward renderer left out at create (a no-op
+ * when they exist). Main thread, render thread idle. */
+de_result de__ssr_pipelines(de__ssr *s);
 void de__ssr_destroy(de__ssr *s);
 void de__ssr_view_complete(de__ssr *s, de_view view, u64 frame, bool success);
 /** Reusable even when reflections=OFF. Probe-capture views deliberately have no history. */

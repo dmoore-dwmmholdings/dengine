@@ -573,6 +573,9 @@ u32 de__gpu_deferred_pending(de__gpu_deferred *q);
 /** DENG-919: runs the OS event loop of the device's owner thread (iOS: the UIKit run loop). */
 typedef void (*de__gpu_owner_yield_fn)(void *user);
 
+/* DENG-1322: the pipeline name log (gpu.c) keeps this many names of this many bytes. */
+#define DE__GPU_PIPELINE_LOG 512
+#define DE__GPU_PIPELINE_LOG_NAME 56
 struct de_gpu_device {
     const de__gpu_backend_vtable *vt;
     const de_allocator *alloc;
@@ -608,6 +611,10 @@ struct de_gpu_device {
     u32 owner_thread;
     de_atomic_u64 pipelines_created, pipelines_owner, pipeline_owner_ns, pipeline_yields;
     de_atomic_u64 pipeline_cache_saves; /* DENG-920: de__gpu_pipeline_cache_save calls */
+    /** DENG-1322 (gpu.c): the names of the first DE__GPU_PIPELINE_LOG pipelines made, for tests.
+     * The slot is claimed by an atomic counter; read it when no thread is creating pipelines. */
+    de_atomic_u64 pipeline_log_n;
+    char pipeline_log[DE__GPU_PIPELINE_LOG][DE__GPU_PIPELINE_LOG_NAME];
     de__gpu_owner_yield_fn owner_yield;
     void *owner_yield_user;
     u64 owner_yield_budget_ns;
@@ -666,6 +673,10 @@ typedef struct de__gpu_pipeline_stats {
     u64 cache_saves; /**< DENG-920: de__gpu_pipeline_cache_save calls (requests, not writes) */
 } de__gpu_pipeline_stats;
 void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out);
+/** DENG-1322: the name of the `i`th pipeline created on the device ("(unnamed)" when its desc had
+ * none), or NULL when `i` is past the pipelines made or past the first DE__GPU_PIPELINE_LOG. Call
+ * when no other thread is creating pipelines. */
+const char *de__gpu_pipeline_log_name(de_gpu_device *d, u32 i);
 /** DENG-919: while pipelines are created on the owner thread, de_gpu_pipeline_create calls
  * `fn(user)` after a creation once `budget_ns` has passed since the last call (0 = after each
  * creation), so a long run of compiles does not stall the OS event loop of that thread. NULL

@@ -15,6 +15,8 @@
 #include "render/rt/rt_reflections.h"
 #include "render/rt/rt_refraction.h"
 #include "render/passes/ssgi/ssgi_internal.h"
+#include "render/passes/sss/sss.h"
+#include "render/passes/forward/forward.h"
 #include "render/probes/irradiance_internal.h"
 #include "render/probes/probes_internal.h"
 #include "render/passes/ssr/ssr_internal.h"
@@ -221,6 +223,8 @@ de_result de_renderer_create(const de_renderer_desc *desc, de_renderer **out) {
     de__render_cvars_publish(r, 0);
     de_mutex_unlock(&r->lock);
     r->frame = r->settings;
+    /* DENG-1322: prewarm only what the starting path uses. */
+    r->prewarm_forward = r->settings.render_path == DE_RENDER_PATH_FORWARD;
 
     de_result res = DE_OK;
     res = de__skin_init(r); /* Publish the disjoint staging/render owner before any handoff. */
@@ -550,9 +554,53 @@ void de_renderer_pump_uploads(de_renderer *r) {
 }
 
 /* Step 3 (renderer_internal.h): the main-thread part of a frame. */
+/* DENG-1322: the pipelines a forward-path create left out, for the first view that renders
+ * another path. Each *_pipelines call is a no-op once its kernels exist. A failure is logged and
+ * leaves that effect off (its stage skips without a kernel), as at create. */
+void de__renderer_prepare_deferred(de_renderer *r) {
+    if (r == NULL || !r->prewarm_forward)
+        return;
+    de_render_settings now;
+    de_mutex_lock(&r->lock);
+    (void)de__render_cvars_sync(r); /* a cvar flip the frame has not read yet */
+    now = r->settings;
+    de_mutex_unlock(&r->lock);
+    if (!de__views_any_deferred(r, &now))
+        return;
+    r->prewarm_forward = false;
+    de__gpu_pipeline_stats p0, p1;
+    de__gpu_pipeline_stats_get(r->dev, &p0);
+    de_result res = de__vis_shared_prepare(de__views_vis(r));
+    if (res == DE_OK)
+        res = de__sss_pipelines(de__views_sss(r));
+    if (res == DE_OK)
+        res = de__ssr_pipelines(r->ssr);
+    if (res == DE_OK)
+        res = de__irradiance_pipelines(r->irradiance);
+    if (res == DE_OK)
+        res = de__ssgi_pipelines(r->ssgi);
+    if (res == DE_OK)
+        res = de__gtao_pipelines(r->gtao);
+    if (res == DE_OK)
+        res = de__decal_pipelines(r->decal);
+    if (res == DE_OK)
+        res = de__forward_pipelines(de__views_forward(r));
+    de__gpu_pipeline_stats_get(r->dev, &p1);
+    const u32 made = (u32)(p1.created - p0.created);
+    r->stats.create_pipelines += made;
+    r->stats.create_pipeline_ms += (f32)((double)(p1.owner_ns - p0.owner_ns) / 1e6);
+    if (made > 0)
+        (void)de__gpu_pipeline_cache_save(r->dev, true);
+    if (res != DE_OK)
+        DE_ERROR(r->log, "renderer: the deferred-path pipelines: %s",
+                 de_error_last() != NULL ? de_error_last()->message : de_result_str(res));
+    DE_INFO(r->log, "renderer: %u deferred-path pipelines made late", made);
+}
+
 void de__renderer_kick_prepare(de_renderer *r) {
     if (r == NULL)
         return;
+    de__renderer_prepare_deferred(r);
     de__tonemappers_prepare(r);
     de__r2d_prepare(r); /* DENG-985: sort and batch the 2D draws of this frame */
     if (r->uploader != NULL) {
