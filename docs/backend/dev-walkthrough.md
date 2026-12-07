@@ -13,6 +13,25 @@ sign-in provider, tenancy and content in one process. It binds loopback only (an
 is `DE_ERR_INVALID_ARGUMENT`), keeps SQLite in memory unless you pass `db_path`, and has no TLS.
 Your program calls `de_backend_server_poll` in its loop.
 
+## Client integration: rate limits for loopback tests (DENG-1349)
+
+All clients of a dev server share one loopback IP, so the built-in limits (for example 10 burst
+for sign-in) return 429 `rate_limited` in a test with many clients. Set `desc.ratelimit` to a
+`de_backend_ratelimit_desc`: its `defaults` are the rules and its `ceiling` is the most a tenant
+config may set (a 0 field takes the built-in value, or the default for the ceiling). Leave it
+NULL for today's limits. `de_backend_dev_ratelimit(dev)` returns the limiter.
+
+```c
+de_backend_ratelimit_desc rl = {0};
+for (u32 c = 0; c < DE_BACKEND_CLASS_COUNT_; ++c)
+    for (u32 s = 0; s < DE_BACKEND_RATE_SCOPE_COUNT_; ++s) {
+        rl.defaults.rules[c][s].per_minute = DE_BACKEND_RATE_MAX / 10;
+        rl.defaults.rules[c][s].burst = DE_BACKEND_RATE_MAX / 10;
+        rl.ceiling.rules[c][s] = rl.defaults.rules[c][s];
+    }
+dev_desc.ratelimit = &rl;
+```
+
 ## Client integration: lobbies and the auth handle (DENG-1262)
 
 Dev mode also wires the lobbies module (the `lobbies/*` routes and matchmaking, with the tenant's
