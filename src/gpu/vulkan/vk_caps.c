@@ -251,6 +251,12 @@ void de__vk_fill_caps(const de__vk_device *vk, de_gpu_caps *caps) {
                                       pr->limits.framebufferDepthSampleCounts;
         caps->render_sample_counts = 1u | (u32)(ms & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT));
     }
+    /* DENG-1339: depth resolve with MAX_BIT (core in 1.2, used through dynamic rendering). A
+     * stencil format resolves its stencil with NONE, which needs independentResolveNone unless
+     * the stencil modes are the same. */
+    caps->depth_resolve = p->api_version >= VK_API_VERSION_1_3 &&
+                          (p->p12.supportedDepthResolveModes & VK_RESOLVE_MODE_MAX_BIT) != 0 &&
+                          (p->p12.independentResolve || p->p12.independentResolveNone);
     u32 push = pr->limits.maxPushConstantsSize;
     caps->max_push_constant_bytes =
         push < DE_GPU_MAX_PUSH_CONSTANT_BYTES ? push : DE_GPU_MAX_PUSH_CONSTANT_BYTES;

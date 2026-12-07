@@ -185,7 +185,8 @@ void de__vk_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
     de__vk_device *vk = de__vk(d);
     de__vk_cmd *vc = de__vk_cmd_of(c);
     VkRenderingAttachmentInfo ca[DE_GPU_MAX_COLOR_ATTACHMENTS];
-    VkRenderingAttachmentInfo da;
+    VkRenderingAttachmentInfo da, sa;
+    sa.sType = 0; /* set only when the stencil aspect needs its own (no-resolve) info */
     VkExtent2D extent = {0, 0};
     bool ok = true;
     if (color_count > DE_GPU_MAX_COLOR_ATTACHMENTS)
@@ -241,6 +242,21 @@ void de__vk_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
                 depth->store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             da.clearValue.depthStencil.depth = depth->clear_depth;
             da.clearValue.depthStencil.stencil = 0;
+            if (depth->resolve.id) { /* DENG-1339: keep the nearest sample (reverse-Z: max) */
+                de__gpu_texture *r = de__gpu_get_texture(d, depth->resolve);
+                VkImageView rv = r ? attachment_view(c, r, 0, 0) : 0;
+                if (rv != VK_NULL_HANDLE) {
+                    da.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
+                    da.resolveImageView = rv;
+                    da.resolveImageLayout = da.imageLayout;
+                    if (stencil) {
+                        sa = da;
+                        sa.resolveMode = VK_RESOLVE_MODE_NONE;
+                        sa.resolveImageView = VK_NULL_HANDLE;
+                        sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    }
+                }
+            }
         }
     }
     /* Record an empty pass on failure (the error is set): end_render stays balanced. */
@@ -253,7 +269,7 @@ void de__vk_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
         ri.colorAttachmentCount = color_count;
         ri.pColorAttachments = color_count ? ca : NULL;
         ri.pDepthAttachment = depth ? &da : NULL;
-        ri.pStencilAttachment = depth && stencil ? &da : NULL;
+        ri.pStencilAttachment = depth && stencil ? (sa.sType ? &sa : &da) : NULL;
     }
     vc->render_extent = extent;
     vk->fn.vkCmdBeginRendering(vc->cb, &ri);

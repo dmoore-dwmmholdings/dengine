@@ -12,6 +12,8 @@
  *   RENDER_TARGET  COLOR_ATTACHMENT_OUTPUT       COLOR_ATTACHMENT_OPTIMAL
  *   DEPTH_READ     early + late fragment tests   DEPTH_READ_ONLY_OPTIMAL
  *   DEPTH_WRITE    early + late fragment tests   DEPTH_ATTACHMENT_OPTIMAL
+ *                  (+ COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_WRITE on depth images: a
+ *                  depth resolve target (DENG-1339) is written by the resolve in that stage)
  *   INDIRECT       DRAW_INDIRECT                 (buffers)
  *   COPY_SRC/DST   ALL_TRANSFER                  TRANSFER_SRC/DST_OPTIMAL
  *   ACCEL_*        acceleration-structure build (and shaders, for reads)
@@ -32,6 +34,7 @@ enum {
     ST_SHADERS = 1u << 0, /* every shader stage that can read or write a resource */
     ST_FIXED = 1u << 1,   /* the row's own fixed stages only */
     ST_BUFFER = 1u << 2,  /* the row applies to buffers only */
+    ST_DEPTH_IMAGE = 1u << 3, /* the row applies to depth images only */
 };
 
 typedef struct access_row {
@@ -102,6 +105,10 @@ de__vk_access_info de__vk_access_info_of(const de__vk_barrier_ctx *ctx, u32 acce
          S2(EARLY_FRAGMENT_TESTS_BIT) | S2(LATE_FRAGMENT_TESTS_BIT),
          A2(DEPTH_STENCIL_ATTACHMENT_READ_BIT) | A2(DEPTH_STENCIL_ATTACHMENT_WRITE_BIT), 0,
          L(DEPTH_ATTACHMENT_OPTIMAL)},
+        /* DENG-1339: the depth/stencil resolve of a dynamic-rendering pass runs in the colour
+         * output stage with colour write access. Depth images only. */
+        {DE_ACCESS_DEPTH_WRITE, ST_FIXED | ST_DEPTH_IMAGE, S2(COLOR_ATTACHMENT_OUTPUT_BIT),
+         A2(COLOR_ATTACHMENT_WRITE_BIT), 0, L(DEPTH_ATTACHMENT_OPTIMAL)},
         {DE_ACCESS_INDIRECT, ST_FIXED, S2(DRAW_INDIRECT_BIT), 0, A2(INDIRECT_COMMAND_READ_BIT),
          L(GENERAL)},
         {DE_ACCESS_COPY_SRC, ST_FIXED, S2(ALL_TRANSFER_BIT), A2(TRANSFER_READ_BIT),
@@ -119,6 +126,8 @@ de__vk_access_info de__vk_access_info_of(const de__vk_barrier_ctx *ctx, u32 acce
     for (u32 i = 0; i < sizeof k_rows / sizeof k_rows[0]; ++i) {
         const access_row *r = &k_rows[i];
         if (!(access & r->bit))
+            continue;
+        if ((r->stage_set & ST_DEPTH_IMAGE) && !(image && depth))
             continue;
         if ((image && (r->stage_set & ST_BUFFER)) ||
             ((r->bit & (DE_ACCESS_ACCEL_READ | DE_ACCESS_ACCEL_WRITE)) && !ctx->accel))
