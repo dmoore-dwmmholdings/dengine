@@ -918,6 +918,13 @@ typedef struct DeMeshRenderer {
     de_material materials[8]; /* per submesh; zero = mesh default */
     u32 layer_mask;
     bool cast_shadows, visible_in_rt;
+    /** DENG-1320: the draw-order key of the mesh among near-coplanar neighbours (stacked cards). A
+     * higher key draws in front of a lower one. Forward path: the key orders the translucent
+     * draws (before depth) and biases the depth of opaque and translucent draws towards the
+     * camera by key x 2^-13 of the view distance (key clamped to +-1023), so a card with a higher
+     * key wins over a lower one that lies within that margin whatever the camera does. 0 (default)
+     * for every mesh: no bias, the draw order of before. */
+    i16 sort_key;
 } DeMeshRenderer;
 
 /**

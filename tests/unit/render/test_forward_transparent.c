@@ -1662,6 +1662,21 @@ TEST(forward, forward_sort_back_to_front) {
     free(scratch);
 }
 
+/* DENG-1320: the sort key (item.order for a mesh) comes before the depth: a higher key draws
+ * later (in front) whatever the depth, equal keys fall back to depth, then entity. */
+TEST(forward, forward_sort_key_before_depth) {
+    de__transparent_item scratch[4];
+    de__transparent_item s[4] = {{.depth = 5, .order = 2, .entity = 1, .index = 0},
+                                 {.depth = 1, .order = 1, .entity = 2, .index = 1},
+                                 {.depth = 9, .order = 1, .entity = 3, .index = 2},
+                                 {.depth = 0, .order = 3, .entity = 4, .index = 3}};
+    de__transparent_sort(s, 4, scratch);
+    EXPECT_EQ(s[0].index, 2u); /* key 1, farther */
+    EXPECT_EQ(s[1].index, 1u); /* key 1, nearer */
+    EXPECT_EQ(s[2].index, 0u); /* key 2 */
+    EXPECT_EQ(s[3].index, 3u); /* key 3: last, in front, though the nearest */
+}
+
 /* forward_sort_stable_ties: many equal depths. Equal depth and entity keep the gather order (the
  * index); with distinct entities the order is the same for 100 frames whatever order the items
  * were gathered in. */

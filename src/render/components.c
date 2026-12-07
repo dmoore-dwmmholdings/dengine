@@ -224,8 +224,11 @@ static de_result reg_mesh_renderer(de_world *w, de_component *out) {
         DE_FIELD(DeMeshRenderer, cast_shadows, DE_FK_BOOL, AUTHORED),
         DE_FIELD_EX(DeMeshRenderer, visible_in_rt, DE_FK_BOOL, AUTHORED,
                     {0, 0, 0, "Seen by ray-traced effects (RT tier)", 0, 0}),
+        DE_FIELD_EX(DeMeshRenderer, sort_key, DE_FK_I16, AUTHORED,
+                    {-1023, 1023, 0, "Draw-order key among near-coplanar meshes; higher is in front",
+                     0, 0}),
     };
-    return register_component(w, DE_TYPE_DESC(DeMeshRenderer, 1, k_fields), construct_mesh_renderer,
+    return register_component(w, DE_TYPE_DESC(DeMeshRenderer, 2, k_fields), construct_mesh_renderer,
                               out);
 }
 

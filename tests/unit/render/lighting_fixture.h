@@ -69,7 +69,7 @@ static inline f32 lcg_range(lcg *g, f32 lo, f32 hi) {
 #define PATCH_VERT (PATCH * PATCH)
 #define PATCH_TRIS 32u
 #define MAX_MESHES 4u
-#define MAX_MATS   8u
+#define MAX_MATS   32u /* DENG-1320: the card stack test uses 20 */
 #define MAX_LIGHTS 64u
 #define STREAM_AL  256u
 
@@ -263,6 +263,7 @@ static inline void world_init(world *w, u32 cap) {
     in->bounds = (de_aabb *)zalloc(cap * sizeof(de_aabb));
     in->layer_mask = (u32 *)zalloc(cap * sizeof(u32));
     in->flags = (u8 *)zalloc(cap);
+    in->sort_key = (i16 *)zalloc(cap * sizeof(i16)); /* DENG-1320 */
     de__rw_lights *li = &w->f.lights;
     li->entity = (u64 *)zalloc(MAX_LIGHTS * sizeof(u64));
     li->transform = (de_affine *)zalloc(MAX_LIGHTS * sizeof(de_affine));
@@ -283,6 +284,7 @@ static inline void world_free(world *w) {
     free(in->bounds);
     free(in->layer_mask);
     free(in->flags);
+    free(in->sort_key);
     free(w->f.lights.entity);
     free(w->f.lights.transform);
     free(w->f.lights.light);

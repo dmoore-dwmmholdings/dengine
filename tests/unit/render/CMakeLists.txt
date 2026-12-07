@@ -659,6 +659,13 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     set_tests_properties(perf.render_card_table_smoke PROPERTIES
         LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
         ENVIRONMENT "MTL_DEBUG_LAYER=0;BENCH_REPORT=${_tf_report_dir};BENCH_REPORT_SMOKE=1")
+    # DENG-1320: a stack of near-coplanar cards keeps a stable draw order in the forward path
+    # (sort_key, 120 frames of camera motion, MSAA 1 and 4; Metal only).
+    add_test(NAME render.forward_card_stack
+             COMMAND bench_table_frame --filter=table_frame.forward_card_stack*)
+    set_tests_properties(render.forward_card_stack PROPERTIES
+        LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
 # DENG-298: the BSDF modules (shaders/brdf/), the material interface and the material model
