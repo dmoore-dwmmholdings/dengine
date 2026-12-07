@@ -366,7 +366,15 @@ TEST_F(ui_world, nodes_past_max_nodes_are_counted_as_dropped, ui_fx) {
 #if DE_HAS_GPU_METAL
 #include "render/world/render_world.h"
 #include <stdlib.h>
+#include <math.h>
+static const u8 *world_native_capture_size(ui_fx *f, de_gpu_texture target, de_gpu_buffer buffer,
+                                           u32 width, u32 height);
 static const u8 *world_native_capture(ui_fx *f, de_gpu_texture target, de_gpu_buffer buffer) {
+    return world_native_capture_size(f, target, buffer, 512, 512);
+}
+static const u8 *world_native_capture_size(ui_fx *f, de_gpu_texture target, de_gpu_buffer buffer,
+                                           u32 width, u32 height) {
+    (void)height;
     ui_frame(f);
     ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
     ASSERT_EQ(de__render_extract_and_kick(f->renderer, f->world), DE_OK);
@@ -375,7 +383,7 @@ static const u8 *world_native_capture(ui_fx *f, de_gpu_texture target, de_gpu_bu
     de_gpu_barrier barrier = {
         .texture = target, .before = DE_ACCESS_SHADER_READ, .after = DE_ACCESS_COPY_SRC};
     de_gpu_cmd_barriers(cmd, &barrier, 1);
-    de_gpu_cmd_copy_texture_to_buffer(cmd, buffer, 0, 512 * 4, target, 0, 0);
+    de_gpu_cmd_copy_texture_to_buffer(cmd, buffer, 0, width * 4, target, 0, 0);
     barrier.before = DE_ACCESS_COPY_SRC;
     barrier.after = DE_ACCESS_SHADER_READ;
     de_gpu_cmd_barriers(cmd, &barrier, 1);
@@ -456,6 +464,113 @@ TEST_F(ui_world, native_actual_panel_consumer_and_large_origin_readback, ui_fx) 
     EXPECT_EQ(changed, 0u);
     free(original);
     de_gpu_buffer_destroy(f->device, buffer);
+    de_gpu_texture_destroy(f->device, target);
+    ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
+}
+/* DENG-1318: a de_ui world panel in the forward path (MSAA 4x, scale 1, no upscaler): two identical
+ * static frames are byte-identical, the edge band stays about one pixel and the ink follows
+ * cos(pitch) for a camera pitch of 0, 30 and 60 degrees. Analytic checks, no goldens. */
+static u8 *forward_panel_frames(ui_fx *f, de_gpu_texture target, de_gpu_buffer buffer, u32 w,
+                                u32 h, u8 **second) {
+    for (u32 i = 0; i < 4; ++i)
+        (void)world_native_capture_size(f, target, buffer, w, h);
+    u8 *a = malloc((size_t)w * h * 4), *b = malloc((size_t)w * h * 4);
+    *second = b;
+    if (!a || !b)
+        return NULL;
+    memcpy(a, world_native_capture_size(f, target, buffer, w, h), (size_t)w * h * 4);
+    memcpy(b, world_native_capture_size(f, target, buffer, w, h), (size_t)w * h * 4);
+    return a;
+}
+TEST_F(ui_world, native_forward_panel_is_sharp_static_and_pitch_stable, ui_fx) {
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    if (de_gpu_device_create(&(de_gpu_device_desc){.backend = DE_GPU_METAL,
+                                                   .debug_layer = true,
+                                                   .pipeline_cache_dir = ""},
+                             &f->device) != DE_OK)
+        SKIP("Metal device unavailable");
+    ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->device,
+                                                     .types = f->types,
+                                                     .msaa_samples = 4},
+                                 &f->renderer),
+              DE_OK);
+    de_renderer_attach(f->renderer, f->world);
+    ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "0"), DE_OK);
+    de_render_settings settings = de_render_settings_preset_simple();
+    settings.render_path = DE_RENDER_PATH_FORWARD;
+    de_renderer_set_settings(f->renderer, &settings);
+    const u32 w = 1280, h = 800;
+    de_gpu_texture target = de_gpu_texture_create(
+        f->device, &(de_gpu_texture_desc){.width = w,
+                                          .height = h,
+                                          .format = DE_FMT_RGBA8_UNORM,
+                                          .usage = DE_USAGE_RENDER_TARGET | DE_USAGE_SAMPLED |
+                                                   DE_USAGE_COPY_SRC});
+    de_view view = de_view_create(f->renderer,
+                                  &(de_view_desc){.target = target, .name = "world-ui-forward"});
+    de_view_set_settings(f->renderer, view, &settings);
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.renderer = f->renderer,
+                                         .view = view,
+                                         .reference_height = 800,
+                                         .max_nodes = 32},
+                           &f->ui),
+              DE_OK);
+    de_ui_attach(f->ui, f->world);
+    de_entity root = panel_root(f);
+    *(DeUiStyle *)de_entity_add(f->world, root, f->ui->ids.style) =
+        (DeUiStyle){.background = {0, 1, 0, 1}, .opacity = 1};
+    *(DeTransform *)de_entity_add(f->world, root, f->ui->hierarchy.transform) =
+        de_transform_identity();
+    de_entity camera = de_entity_spawn(f->world);
+    de_entity_add(f->world, camera, f->ui->hierarchy.transform);
+    *(DeCamera *)de_entity_add(f->world, camera, de_component_find(f->world, "DeCamera")) =
+        (DeCamera){.view = view, .near_z = .1f};
+    de_gpu_buffer buffer =
+        de_gpu_buffer_create(f->device, &(de_gpu_buffer_desc){.size = (u64)w * h * 4,
+                                                              .usage = DE_USAGE_COPY_DST,
+                                                              .memory = DE_MEM_READBACK});
+    const f32 pitches[] = {0, DE_PI / 6, DE_PI / 3};
+    double base = 0;
+    for (u32 i = 0; i < 3; ++i) {
+        DeTransform *pose = de_entity_get(f->world, camera, f->ui->hierarchy.transform);
+        *pose = de_transform_identity();
+        pose->position = (de_dvec3){0, 3.0 * sin(pitches[i]), 3.0 * cos(pitches[i])};
+        pose->rotation = de_quat_axis_angle((de_vec3){1, 0, 0}, -pitches[i]);
+        u8 *b = NULL;
+        u8 *a = forward_panel_frames(f, target, buffer, w, h, &b);
+        ASSERT_TRUE(a && b);
+        u32 lo = 255, hi = 0, max_diff = 0, ink_pixels = 0, edge_pixels = 0;
+        for (u32 k = 0; k < w * h; ++k) {
+            u32 g = a[k * 4 + 1];
+            lo = g < lo ? g : lo;
+            hi = g > hi ? g : hi;
+        }
+        double ink = 0;
+        ASSERT_TRUE(hi > lo + 32);
+        for (u32 k = 0; k < w * h * 4; ++k)
+            max_diff = (u32)abs((int)a[k] - (int)b[k]) > max_diff ? (u32)abs((int)a[k] - (int)b[k])
+                                                                   : max_diff;
+        for (u32 k = 0; k < w * h; ++k) {
+            double c = ((double)a[k * 4 + 1] - lo) / (hi - lo);
+            ink += c;
+            ink_pixels += c > .1;
+            edge_pixels += c > .1 && c < .9;
+        }
+        if (i == 0)
+            base = ink;
+        printf("forward panel pitch %.0f: ink %.1f ratio %.3f edge %u/%u diff %u\n",
+               pitches[i] * 180 / DE_PI, ink, base > 0 ? ink / base : 0, edge_pixels, ink_pixels,
+               max_diff);
+        EXPECT_EQ(max_diff, 0u);
+        ASSERT_TRUE(base > 1000.0);
+        EXPECT_FLOAT_EQ((f32)(ink / base), cosf(pitches[i]), .12f);
+        EXPECT_TRUE((double)edge_pixels / ink_pixels < .1);
+        free(a);
+        free(b);
+    }
+    de_gpu_buffer_destroy(f->device, buffer);
+    de_view_destroy(f->renderer, view);
     de_gpu_texture_destroy(f->device, target);
     ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
 }
