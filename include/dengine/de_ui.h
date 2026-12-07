@@ -454,6 +454,17 @@ DE_API bool de_ui_text_input_redo(de_ui *ui, de_entity entity);
  * Returns false when `entity` is not a text input. */
 DE_API bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity entity,
                                           const de_platform_text_options *opts);
+/** Placeholder (hint) text of a text input, single-line or multi-line (DENG-1347). The UI draws
+ * it in the input's text colour at 55% alpha, only while the committed value is empty and no IME
+ * composition is in progress; any text hides it at once, and clearing the value brings it back.
+ * It is not the value: de_ui_text_input_get() stays empty, and the accessibility tree reports it
+ * as the node's `hint`, not its label. Runtime state like the document: it is not serialized in
+ * ECS snapshots, so set it when the input is built. A NULL or empty `text` clears it, which is
+ * the default (no change to existing inputs). `text` is copied; at most 255 bytes of UTF-8, no
+ * embedded NUL. Returns false when `entity` is not a text input or `text` is too long. */
+DE_API bool de_ui_text_input_set_placeholder(de_ui *ui, de_entity entity, de_str text);
+/** Borrowed placeholder (empty when none), valid until the next set or removal. */
+DE_API de_str de_ui_text_input_get_placeholder(const de_ui *ui, de_entity entity);
 typedef struct DeUiScroll {
     de_vec2 offset;
     bool horizontal, vertical;

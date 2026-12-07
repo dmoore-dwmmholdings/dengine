@@ -17,6 +17,7 @@ typedef struct de_ui_a11y {
     de_ui *ui;
     de_component accessible;
     de_a11y_node *nodes;
+    u32 *hint_offset;        /**< per node: byte offset of the hint into `chars`, or UINT32_MAX */
     u32 *label_offset;       /**< per node: byte offset into `chars`, or UINT32_MAX */
     de_ui_a11y_item *stack;
     char *chars;

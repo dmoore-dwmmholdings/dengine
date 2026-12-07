@@ -431,8 +431,18 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
             r->widget_draw(ui, record->entity, rect, &emitter, r->widget_user);
         }
         const DeUiText *label = de_entity_get_const(ui->world, record->entity, ui->ids.text);
-        if (label)
-            text(r, node, label, style, rect, opacity);
+        if (label) {
+            /* DENG-1347: a placeholder draws muted: the text colour at 55% alpha. */
+            DeUiStyle muted;
+            const DeUiStyle *style_for_text;
+            if (de_ui__input_placeholder_shown(ui, record->entity)) {
+                muted = style ? *style : (DeUiStyle){.text_color = label->style.color};
+                muted.text_color.w *= .55f;
+                style_for_text = &muted;
+            } else
+                style_for_text = style;
+            text(r, node, label, style_for_text, rect, opacity);
+        }
         apply_masks(r, node, first_cmd);
     }
     ui->scale = screen_scale;

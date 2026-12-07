@@ -368,6 +368,7 @@ typedef struct de_a11y_node {
     const char *label; /**< UTF-8, NUL-terminated; NULL = none. Copied by the bridge. */
     f32 x, y, w, h;    /**< window pixels, origin top-left */
     f32 value, min, max;
+    const char *hint;  /**< UTF-8, NUL-terminated; NULL = none. Placeholder of a text input (DENG-1347); never the value. */
 } de_a11y_node;
 
 /** Called when the screen reader asks node `id` to do `action`. Return true when handled. */

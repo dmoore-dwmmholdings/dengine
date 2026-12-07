@@ -16,6 +16,9 @@ typedef struct de_ui_editor {
     /* DENG-934: IME composition was active this or the previous frame; editing keys wait. */
     bool composing, was_composing;
     bool keyboard_set;
+    bool placeholder_shown; /* DENG-1347: the text node currently holds the placeholder */
+    u16 placeholder_len;
+    char placeholder[256];
     de_platform_text_options keyboard;
 } de_ui_editor;
 typedef struct de_ui_scroll_state {
@@ -223,6 +226,10 @@ void de_ui__input_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
 void de_ui__input_geometry(de_ui *ui, de_entity e, de_vec2 *offset, f32 *width, void *user);
 bool de_ui__input_replace(DeUiTextInput *input, de_ui_editor *state, de_str text);
 de_platform_text_options de_ui__input_keyboard(de_ui *ui, de_entity e);
+/* DENG-1347: true while input `e` shows its placeholder in place of an empty value. */
+bool de_ui__input_placeholder_shown(const de_ui *ui, de_entity e);
+/* The placeholder text of input `e`, or an empty str. */
+de_str de_ui__input_placeholder(const de_ui *ui, de_entity e);
 u32 de_ui__input_underline(de_text_layout *l, u32 from, u32 to, f32 x, f32 y, f32 thickness,
                            de_ui_draw_emitter *em);
 void de_ui__input_move(DeUiTextInput *input, de_ui_editor *state, i32 direction, bool extend,

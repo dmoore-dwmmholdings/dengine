@@ -243,8 +243,11 @@ void de_ui__input_refresh(de_ui *ui, de_entity e) {
     }
     display[used] = 0;
     DeUiText *t = de_entity_get(ui->world, e, ui->ids.text);
+    /* DENG-1347: an empty value with no composition shows the placeholder instead. */
+    s->placeholder_shown = used == 0 && s->placeholder_len > 0;
     if (t)
-        t->literal = (de_str){display, used};
+        t->literal = s->placeholder_shown ? (de_str){s->placeholder, s->placeholder_len}
+                                          : (de_str){display, used};
     /* The ECS may move the editor storage. prepare refreshes this borrowed view every frame. */
 }
 void de_ui__input_prepare(de_ui *ui, de_entity e) {
@@ -333,6 +336,40 @@ bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity e, const de_platform_tex
     s->keyboard_set = opts != NULL;
     s->keyboard = opts ? *opts : (de_platform_text_options){0};
     return true;
+}
+bool de_ui_text_input_set_placeholder(de_ui *ui, de_entity e, de_str text) {
+    if (!ui || !ui->world || !ui->advanced || !de_entity_has(ui->world, e, ui->advanced->input))
+        return false;
+    if (text.len >= sizeof(((de_ui_editor *)0)->placeholder) || (text.len && !text.ptr) ||
+        (text.len && memchr(text.ptr, 0, text.len)))
+        return false;
+    if (!de_entity_has(ui->world, e, ui->advanced->editor))
+        de_entity_add(ui->world, e, ui->advanced->editor);
+    de_ui_editor *s = de_entity_get(ui->world, e, ui->advanced->editor);
+    if (!s)
+        return false;
+    if (text.len)
+        memcpy(s->placeholder, text.ptr, text.len);
+    s->placeholder[text.len] = 0;
+    s->placeholder_len = (u16)text.len;
+    if (!text.len)
+        s->placeholder_shown = false;
+    return true;
+}
+de_str de_ui_text_input_get_placeholder(const de_ui *ui, de_entity e) {
+    if (!ui || !ui->world || !ui->advanced || !de_entity_has(ui->world, e, ui->advanced->input))
+        return (de_str){0};
+    const de_ui_editor *s = de_entity_get_const(ui->world, e, ui->advanced->editor);
+    return s ? (de_str){s->placeholder, s->placeholder_len} : (de_str){0};
+}
+de_str de_ui__input_placeholder(const de_ui *ui, de_entity e) {
+    return de_ui_text_input_get_placeholder(ui, e);
+}
+bool de_ui__input_placeholder_shown(const de_ui *ui, de_entity e) {
+    if (!ui || !ui->world || !ui->advanced || !de_entity_has(ui->world, e, ui->advanced->input))
+        return false;
+    const de_ui_editor *s = de_entity_get_const(ui->world, e, ui->advanced->editor);
+    return s && s->placeholder_shown;
 }
 void de_ui__input_cancel(de_ui *ui, de_entity e) {
     if (ui->advanced->active_input.bits != e.bits)

@@ -33,6 +33,8 @@ void de_ui__a11y_shutdown(de_ui *ui) {
         DE_FREE(ui->alloc, a->nodes, (u64)a->node_capacity * sizeof *a->nodes);
     if (a->label_offset)
         DE_FREE(ui->alloc, a->label_offset, (u64)a->node_capacity * sizeof *a->label_offset);
+    if (a->hint_offset)
+        DE_FREE(ui->alloc, a->hint_offset, (u64)a->node_capacity * sizeof *a->hint_offset);
     if (a->stack)
         DE_FREE(ui->alloc, a->stack, (u64)a->stack_capacity * sizeof *a->stack);
     if (a->chars)
@@ -50,17 +52,24 @@ static bool grow_nodes(de_ui_a11y *a, u32 want) {
         cap *= 2;
     de_a11y_node *nodes = DE_ALLOC(al, (u64)cap * sizeof *nodes, _Alignof(de_a11y_node), DE_MEM_UI);
     u32 *offsets = DE_ALLOC(al, (u64)cap * sizeof *offsets, _Alignof(u32), DE_MEM_UI);
-    if (!nodes || !offsets) {
+    u32 *hints = DE_ALLOC(al, (u64)cap * sizeof *hints, _Alignof(u32), DE_MEM_UI);
+    if (!nodes || !offsets || !hints) {
         if (nodes)
             DE_FREE(al, nodes, (u64)cap * sizeof *nodes);
         if (offsets)
             DE_FREE(al, offsets, (u64)cap * sizeof *offsets);
+        if (hints)
+            DE_FREE(al, hints, (u64)cap * sizeof *hints);
         return false;
     }
     if (a->count) {
         memcpy(nodes, a->nodes, (size_t)a->count * sizeof *nodes);
         memcpy(offsets, a->label_offset, (size_t)a->count * sizeof *offsets);
+        memcpy(hints, a->hint_offset, (size_t)a->count * sizeof *hints);
     }
+    if (a->hint_offset)
+        DE_FREE(al, a->hint_offset, (u64)a->node_capacity * sizeof *a->hint_offset);
+    a->hint_offset = hints;
     if (a->nodes)
         DE_FREE(al, a->nodes, (u64)a->node_capacity * sizeof *a->nodes);
     if (a->label_offset)
@@ -138,6 +147,8 @@ static int role_of(const de_ui *ui, de_entity e, const DeUiAccessible *acc, bool
 
 static de_str own_text(de_ui *ui, de_entity e) {
     const DeUiText *text = de_entity_get_const(ui->world, e, ui->ids.text);
+    if (de_ui__input_placeholder_shown(ui, e))
+        return (de_str){0}; /* the placeholder is the hint, never the value (DENG-1347) */
     return text ? de_ui__text_content(ui, text) : (de_str){0};
 }
 /* First non-empty text in the subtree of record `index` (the node itself excluded). */
@@ -186,6 +197,9 @@ static bool emit(de_ui_a11y *a, u32 index, const de_ui_a11y_ctx *ctx, u64 focuse
     if (ctx->suppress_text && has_text && !(acc && (acc->role || acc->label[0])))
         return false; /* consumed as the label of the control above */
     int role = role_of(ui, e, acc, has_text);
+    de_str hint = de_ui__input_placeholder(ui, e);
+    if (role < 0 && hint.len)
+        role = DE_A11Y_ROLE_TEXT; /* an empty input with a placeholder still has a node */
     if (role < 0)
         return false;
     if (a->count >= a->node_capacity && !grow_nodes(a, a->count + 1))
@@ -253,6 +267,8 @@ static bool emit(de_ui_a11y *a, u32 index, const de_ui_a11y_ctx *ctx, u64 focuse
     if (label && length)
         offset = add_chars(a, label, length);
     a->label_offset[a->count] = offset;
+    u32 hint_at = hint.len ? add_chars(a, hint.ptr, hint.len) : NO_LABEL;
+    a->hint_offset[a->count] = hint_at;
     u64 h = *hash;
     h = mix(h, n->id);
     h = mix(h, n->parent);
@@ -261,6 +277,8 @@ static bool emit(de_ui_a11y *a, u32 index, const de_ui_a11y_ctx *ctx, u64 focuse
     h = mix_f(h, n->value), h = mix_f(h, n->min), h = mix_f(h, n->max);
     if (offset != NO_LABEL)
         h = mix(h, XXH3_64bits(a->chars + offset, length));
+    if (hint_at != NO_LABEL)
+        h = mix(h, XXH3_64bits(a->chars + hint_at, hint.len) ^ 0x4849ull);
     *hash = h;
     ++a->count;
     *emitted_id = n->id;
@@ -308,6 +326,8 @@ static de_result build(de_ui_a11y *a, u64 *hash_out) {
     for (u32 i = 0; i < a->count; ++i)
         a->nodes[i].label =
             a->label_offset[i] == NO_LABEL ? NULL : a->chars + a->label_offset[i];
+    for (u32 i = 0; i < a->count; ++i)
+        a->nodes[i].hint = a->hint_offset[i] == NO_LABEL ? NULL : a->chars + a->hint_offset[i];
     *hash_out = mix(hash, a->count);
     return DE_OK;
 }
