@@ -659,6 +659,17 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     set_tests_properties(perf.render_card_table_smoke PROPERTIES
         LABELS "perf;bench;render;gpu" TIMEOUT 300 SKIP_RETURN_CODE 77
         ENVIRONMENT "MTL_DEBUG_LAYER=0;BENCH_REPORT=${_tf_report_dir};BENCH_REPORT_SMOKE=1")
+    # DENG-1348: the card-table GPU gate (the Playfoil 21 table: 2560 x 1600, MSAA 4, 52 cards,
+    # 80 chips, the key light and 3 point lights): fails when a workload's GPU p95 is above
+    # 8.33 ms (120 Hz). Opt-in: it skips unless DE_PERF_GATE=1, and skips at a load average of 8+.
+    #     DE_PERF_GATE=1 ctest --preset dev -R perf.render_card_table_gate
+    set(_tf_gate_dir "${CMAKE_CURRENT_BINARY_DIR}/card_table_gate")
+    file(MAKE_DIRECTORY "${_tf_gate_dir}")
+    add_test(NAME perf.render_card_table_gate
+             COMMAND bench_table_frame --filter=table_frame.report_card_table_metal)
+    set_tests_properties(perf.render_card_table_gate PROPERTIES
+        LABELS "perf;bench;render;gpu" TIMEOUT 600 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0;BENCH_REPORT=${_tf_gate_dir};BENCH_W=2560;BENCH_H=1600;BENCH_MSAA=4;BENCH_CARDS=52;BENCH_CHIPS=80;BENCH_LIGHTS=3;BENCH_WARM_S=2;BENCH_SAMPLE_S=5;BENCH_GATE_P95_MS=8.33")
     # DENG-1320: a stack of near-coplanar cards keeps a stable draw order in the forward path
     # (sort_key, 120 frames of camera motion, MSAA 1 and 4; Metal only).
     # DENG-1345: the filter also runs the deferred (vis-buffer) twins.

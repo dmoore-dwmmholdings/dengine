@@ -95,6 +95,35 @@ TEST(present_stats, verdict_60hz) {
     EXPECT_FALSE(de__pace_check(&p, &c, 10000 * MS).present_ok);
 }
 
+TEST(present_stats, verdict_below_display_rate) {
+    /* DENG-1348: a 120 Hz window running at 40 Hz (25 ms intervals) reported display_hz=0. */
+    u64 t[401], iv[400];
+    u32 n = make_times(t, 401, 25 * MS, 0, 0);
+    de__pace_intervals(t, n, iv);
+    de__pace_summary p, c = {.count = 1, .p95_ms = 1.0};
+    de__pace_summarize(iv, 400, &p);
+    EXPECT_EQ(de__pace_check(&p, &c, 10000 * MS).display_hz, 0u); /* inferred: unknown */
+    de__pace_verdict v = de__pace_check_hz(&p, &c, 10000 * MS, 120);
+    EXPECT_EQ(v.display_hz, 120u);
+    EXPECT_EQ(v.paced_hz, 0u);
+    EXPECT_FALSE(v.present_ok); /* misses the 120 Hz limits */
+    EXPECT_TRUE(v.cpu_ok);
+    /* A 120 Hz display paced down to 60 Hz keeps its real rate and the 120 Hz limits. */
+    n = make_times(t, 401, 16666667ull, 0, 0);
+    de__pace_intervals(t, n, iv);
+    de__pace_summarize(iv, 400, &p);
+    v = de__pace_check_hz(&p, &c, 10000 * MS, 120);
+    EXPECT_EQ(v.display_hz, 120u);
+    EXPECT_EQ(v.paced_hz, 60u);
+    EXPECT_FALSE(v.present_ok);
+    /* A 60 Hz display at 60 Hz passes; a 144 Hz display uses the 120 Hz limits. */
+    EXPECT_TRUE(de__pace_check_hz(&p, &c, 10000 * MS, 60).present_ok);
+    EXPECT_EQ(de__pace_check_hz(&p, &c, 10000 * MS, 144).display_hz, 144u);
+    /* No presents (a backend that records none): no verdict on the interval. */
+    de__pace_summary e = {0};
+    EXPECT_FALSE(de__pace_check_hz(&e, &c, 0, 120).present_ok);
+}
+
 TEST(present_stats, ring) {
     u64 out[8];
     EXPECT_FALSE(de__present_ring_enabled());
