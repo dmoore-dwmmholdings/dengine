@@ -211,6 +211,9 @@ typedef struct de__forward_context {
     u32 scene_depth_pitch, scene_color_levels;
 } de__forward_context;
 
+/** DENG-1322: makes the RT refraction capture pipeline a forward renderer left out at create (a
+ * no-op when it exists, or the device has no ray queries). Main thread, render thread idle. */
+de_result de__forward_pipelines(struct de__forward *fw);
 /** Makes the pass's state on `vis`'s device: its pipeline (pre-warmed: no pipeline is made while
  * frames render) and the material sampler. Off (logged) without shader code, or with `vis` or
  * `lighting` off. Main thread. */

@@ -234,8 +234,21 @@ de_result de__sss_create_ex(de__vis_shared *vis, de__sss **out) {
                         .min = 1,
                         .max = 1024});
     de_error_clear();
+    const de_result r = de__sss_pipelines(ss);
+    if (r != DE_OK) {
+        de__sss_destroy(ss);
+        return r;
+    }
+    *out = ss;
+    return DE_OK;
+}
+
+/* DENG-1322: the kernels and the table; made at create, or later for a forward renderer. Without
+ * engine shaders the SSS stays off and this returns DE_OK. */
+de_result de__sss_pipelines(de__sss *ss) {
+    de__vis_shared *vis = ss != NULL ? ss->vis : NULL;
     de_result r = DE_OK;
-    if (vis->enabled) {
+    if (vis != NULL && vis->enabled && !vis->stages_pending && !ss->enabled) {
         static const char *const k_entries[SS_KERNELS] = {
             "cs_sss_clear", "cs_sss_tiles", "cs_sss_args", "cs_sss_blur_h", "cs_sss_blur_v"};
         static const char *const k_names[SS_KERNELS] = {"sss clear", "sss tiles", "sss args",
@@ -261,12 +274,7 @@ de_result de__sss_create_ex(de__vis_shared *vis, de__sss **out) {
             r = DE_OK;
         }
     }
-    if (r != DE_OK) {
-        de__sss_destroy(ss);
-        return r;
-    }
-    *out = ss;
-    return DE_OK;
+    return r;
 }
 
 void de__sss_destroy(de__sss *ss) {

@@ -498,6 +498,27 @@ static void gi_stage(de__view_frame *vf, void *user) {
             de_rg_import_buffer(vf->graph, rec->classification, DE_ACCESS_SHADER_READ);
     }
 }
+/* DENG-1322: the bake kernels; made at create, or later for a forward renderer (which draws no GI,
+ * so a volume waits: gi_prepare skips records while the integrate kernel is missing). */
+de_result de__irradiance_pipelines(struct de__irradiance *s) {
+    if (!s || !s->vis || !s->vis->enabled || s->vis->stages_pending ||
+        DE_HANDLE_VALID(s->integrate.pipeline))
+        return DE_OK;
+    const char *entries[] = {"cs_gi_distance", "cs_gi_integrate"};
+    de__engine_shader_code code;
+    de_result result = de__vis_shader_load(s->vis, "irradiance_bake", entries, 2, &code);
+    if (result == DE_OK) {
+        const u32 group[] = {8, 8, 1};
+        result = de__vis_kernel_create(s->vis, &code, 0, entries[0], group, sizeof(gi_bake_params),
+                                       &s->depth);
+        if (result == DE_OK)
+            result = de__vis_kernel_create(s->vis, &code, 1, entries[1], group,
+                                           sizeof(gi_integrate_params), &s->integrate);
+        de__engine_shader_code_free(&code);
+    }
+    return result;
+}
+
 de_result de__irradiance_create(de_renderer *r, struct de__irradiance **out) {
     *out = NULL;
     struct de__irradiance *s = DE_NEW(r->alloc, struct de__irradiance, DE_MEM_RENDER);
@@ -512,21 +533,7 @@ de_result de__irradiance_create(de_renderer *r, struct de__irradiance **out) {
                                                 .min = 1,
                                                 .max = 6,
                                                 .default_number = 6});
-    de_result result = DE_OK;
-    if (s->vis && s->vis->enabled) {
-        const char *entries[] = {"cs_gi_distance", "cs_gi_integrate"};
-        de__engine_shader_code code;
-        result = de__vis_shader_load(s->vis, "irradiance_bake", entries, 2, &code);
-        if (result == DE_OK) {
-            const u32 group[] = {8, 8, 1};
-            result = de__vis_kernel_create(s->vis, &code, 0, entries[0], group,
-                                           sizeof(gi_bake_params), &s->depth);
-            if (result == DE_OK)
-                result = de__vis_kernel_create(s->vis, &code, 1, entries[1], group,
-                                               sizeof(gi_integrate_params), &s->integrate);
-            de__engine_shader_code_free(&code);
-        }
-    }
+    de_result result = de__irradiance_pipelines(s);
     if (result == DE_OK)
         result = de__view_register_stage(r, DE__VIEW_SLOT_LIGHTING, -15, "gi.volumes", gi_stage, s);
     if (result != DE_OK) {

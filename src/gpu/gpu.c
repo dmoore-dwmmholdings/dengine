@@ -7,6 +7,7 @@
 #include "gpu/gpu_accel_internal.h"
 #include "gpu/breadcrumbs_internal.h" /* DENG-328 */
 
+#include <stdio.h> /* DENG-1322: the pipeline name log */
 #include <stdlib.h>
 #include <string.h>
 
@@ -320,6 +321,13 @@ void de__gpu_pipeline_stats_get(de_gpu_device *d, de__gpu_pipeline_stats *out) {
     out->cache_saves = de_atomic_load_u64(&d->pipeline_cache_saves, DE_ATOMIC_RELAXED);
 }
 
+const char *de__gpu_pipeline_log_name(de_gpu_device *d, u32 i) {
+    if (!d || i >= DE__GPU_PIPELINE_LOG ||
+        (u64)i >= de_atomic_load_u64(&d->pipeline_log_n, DE_ATOMIC_RELAXED))
+        return NULL;
+    return d->pipeline_log[i];
+}
+
 de__gpu_cache_save de__gpu_pipeline_cache_save(de_gpu_device *d, bool background) {
     if (!d)
         return DE__GPU_CACHE_NONE;
@@ -435,6 +443,7 @@ de_result de_gpu_device_create(const de_gpu_device_desc *desc, de_gpu_device **o
     de_atomic_init_u64(&d->pipeline_owner_ns, 0);
     de_atomic_init_u64(&d->pipeline_yields, 0);
     de_atomic_init_u64(&d->pipeline_cache_saves, 0); /* DENG-920 */
+    de_atomic_init_u64(&d->pipeline_log_n, 0);       /* DENG-1322 */
 
     /* Heaps first: the backend's device_create registers its memory classes. */
     de_result r = de__gpu_heaps_init(d);
@@ -893,8 +902,13 @@ de_gpu_pipeline de_gpu_pipeline_create(de_gpu_device *d, const de_gpu_pipeline_d
     const bool owner = de_thread_current_id() == d->owner_thread;
     const u64 t0 = owner ? de_time_now_ns() : 0;
     de_gpu_pipeline h = pipeline_create(d, desc);
-    if (h.id)
+    if (h.id) {
         (void)de_atomic_fetch_add_u64(&d->pipelines_created, 1, DE_ATOMIC_RELAXED);
+        const u64 slot = de_atomic_fetch_add_u64(&d->pipeline_log_n, 1, DE_ATOMIC_RELAXED);
+        if (slot < DE__GPU_PIPELINE_LOG)
+            snprintf(d->pipeline_log[slot], DE__GPU_PIPELINE_LOG_NAME, "%s",
+                     desc && desc->name ? desc->name : "(unnamed)");
+    }
     if (!owner)
         return h;
     const u64 t1 = de_time_now_ns();

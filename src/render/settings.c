@@ -541,6 +541,10 @@ de_render_settings de__render_cvars_initial(de_renderer *r) {
     de_render_settings s = qsel == DE__RENDER_QUALITY_CUSTOM
                                ? from_cvars(&snap, t)
                                : de_render_settings_preset(t, resolve_quality(r, qsel));
+    /* DENG-1322: a startup r.render_path ("forward" in game.toml [cvars]) selects the path from the
+     * first frame, with a preset too (from_cvars already carries it); it is what lets the renderer
+     * skip the pipelines of the other path. */
+    s.render_path = (de_render_path)(u32)snap.v[DE__RCV_RENDER_PATH];
     de__render_settings_clamp(&r->caps, &r->report, &s);
     return s;
 }

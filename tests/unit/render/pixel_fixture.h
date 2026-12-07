@@ -24,6 +24,10 @@ typedef struct pixel_fixture {
     de_gpu_texture target, pattern;
     de_gpu_buffer readback;
     bool native;
+    /** DENG-1318: set before start_pixel. `plain` leaves the view a plain full-resolution view (no
+     * pixel-art mode, render scale 1, no test stages); `msaa_samples` goes to the renderer. */
+    bool plain;
+    u32 msaa_samples;
     de_gpu_format target_format; /**< of the output target; DE_FMT_UNKNOWN: RGBA8_UNORM */
     u8 *packed_readback;
     u32 iw, ih, ow, oh, internal_seen, ui_seen;
@@ -112,7 +116,8 @@ static void start_pixel(pixel_fixture *f, de_gpu_backend backend, u32 iw, u32 ih
     ASSERT_EQ(de_renderer_create(&(de_renderer_desc){.device = f->d,
                                                      .types = f->types,
                                                      .allocator = de_heap_allocator(),
-                                                     .frames_in_flight = 2},
+                                                     .frames_in_flight = 2,
+                                                     .msaa_samples = f->msaa_samples},
                                  &f->r),
               DE_OK);
     de_renderer_attach(f->r, f->world);
@@ -138,8 +143,10 @@ static void start_pixel(pixel_fixture *f, de_gpu_backend backend, u32 iw, u32 ih
                                       .snap_camera = true,
                                       .smooth_subpixel_scroll = smooth,
                                       .letterbox_color = {.125f, .25f, .5f, 1}};
-    de_view_set_pixel_art(f->r, f->view, &settings);
-    de_view_set_render_scale(f->r, f->view, .33f);
+    if (!f->plain) {
+        de_view_set_pixel_art(f->r, f->view, &settings);
+        de_view_set_render_scale(f->r, f->view, .33f);
+    }
     const de_builtin_component_ids bi = de_builtin_components(f->world);
     const DeRenderComponents *ids = de__render_components(f->world);
     de_component sprite_components[] = {bi.transform, ids->sprite};
@@ -159,6 +166,8 @@ static void start_pixel(pixel_fixture *f, de_gpu_backend backend, u32 iw, u32 ih
                    .projection = DE_PROJ_ORTHOGRAPHIC,
                    .ortho_height = (f32)ih,
                    .near_z = .1f};
+    if (f->plain)
+        return;
     ASSERT_EQ(de__view_register_stage(f->r, DE__VIEW_SLOT_POST, INT32_MAX - 2,
                                       "pixel.test.internal", observe_internal, f),
               DE_OK);

@@ -132,6 +132,10 @@ struct de_renderer {
     u32 frames_in_flight;
     bool hdr_output;
     u32 msaa_samples; /**< DENG-1265: de_renderer_desc.msaa_samples clamped to the device (1 = off) */
+    /** DENG-1322: the renderer started on the forward path (r.render_path), so it made no vis-buffer,
+     * screen-space AO, reflection or GI pipeline. They are made by de__renderer_prepare_deferred
+     * before the first frame of a view that does not take the forward path. */
+    bool prewarm_forward;
 
     de_gpu_caps caps;          /**< a copy (pure functions take it) */
     de_gpu_tier_report report; /**< de_gpu_evaluate_tier of `caps` */
@@ -289,6 +293,10 @@ void de__render_cvars_publish(de_renderer *r, u32 what);
  * through the kick.
  */
 void de__renderer_kick_prepare(de_renderer *r);
+/** DENG-1322: makes the pipelines a forward-path create left out, when a live view needs them (the
+ * cvar changes are read first). A no-op for a deferred renderer and once done. Main thread, render
+ * thread idle (the kick calls it). */
+void de__renderer_prepare_deferred(de_renderer *r);
 
 /* ---------- Test hooks (renderer.c) ---------- */
 

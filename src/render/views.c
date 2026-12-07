@@ -2217,6 +2217,27 @@ u32 de__views_last_order(const de_renderer *r, de_view *out, u32 cap) {
     return vs->last_order_count;
 }
 
+/* DENG-1322: true when a live view renders with a path other than forward, given the renderer's
+ * settings `renderer`. Main thread. */
+bool de__views_any_deferred(de_renderer *r, const de_render_settings *renderer) {
+    de__views *vs = views_of(r);
+    if (vs == NULL)
+        return false;
+    bool any = false;
+    de_mutex_lock(&vs->lock);
+    for (u32 i = 0; i < DE__VIEW_MAX && !any; ++i)
+        if (vs->main[i].alive)
+            any = effective_settings(r, &vs->main[i], renderer).render_path !=
+                  DE_RENDER_PATH_FORWARD;
+    de_mutex_unlock(&vs->lock);
+    return any;
+}
+
+struct de__sss *de__views_sss(const de_renderer *r) {
+    const de__views *vs = views_of(r);
+    return vs != NULL ? vs->sss : NULL;
+}
+
 struct de__vis_shared *de__views_vis(const de_renderer *r) {
     const de__views *vs = views_of(r);
     return vs != NULL ? vs->vis : NULL;

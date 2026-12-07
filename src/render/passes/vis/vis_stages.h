@@ -386,6 +386,9 @@ typedef struct de__vis_shared {
      * de__vis_msaa_set_samples. */
     u32 msaa_samples;
     void *msaa; /**< msaa.c's state: the coverage pipelines (NULL when msaa_samples is 1) */
+    /* ---- DENG-1322: pipelines left to de__vis_shared_prepare ---- */
+    bool stages_pending; /**< the stages, occlusion, the pick kernel and MSAA are not made yet */
+    u32 msaa_wanted;     /**< de__vis_shared_desc.msaa_samples, for the late MSAA */
 } de__vis_shared;
 
 /** What the CPU last read back for one view (one to a few frames late). */
@@ -629,6 +632,9 @@ typedef struct de__vis_shared_desc {
     /** DENG-1265: MSAA samples of the vis buffer (0 or 1 = off, 2 or 4; already clamped to the
      * device by the renderer). Ignored for depth_only. */
     u32 msaa_samples;
+    /** DENG-1322: make no stage, occlusion, picking or MSAA pipeline now (the forward render path
+     * uses none of them); de__vis_shared_prepare makes them. Ignored for depth_only. */
+    bool defer_pipelines;
 } de__vis_shared_desc;
 
 /**
@@ -644,6 +650,13 @@ de_result de__vis_shared_create(const de__vis_shared_desc *desc, de__vis_shared 
  */
 struct de__vis_context *de__vis_frame_context(const de__vis_shared *s, de_view view, const de_rg *g,
                                               u64 frame_index);
+/**
+ * DENG-1322: makes the pipelines a de__vis_shared_desc.defer_pipelines create left out. A no-op
+ * when there are none. The renderer calls it on the main thread while the render thread is idle,
+ * before the first frame of a view that does not take the forward path. A failure turns the
+ * frame off (`enabled` false, logged) and returns the error.
+ */
+de_result de__vis_shared_prepare(de__vis_shared *s);
 /** Runs every stage's shutdown and frees `s` (GPU objects through deferred destruction). */
 void de__vis_shared_destroy(de__vis_shared *s);
 /**
@@ -915,6 +928,8 @@ DE_STATIC_ASSERT(sizeof(de__vis_pick_gpu_result) == 16, "DePickResult is 16 byte
 /** Picking's state (always made, also when the frame is off: requests then never complete). The
  * kernel is loaded when the frame is on. Called by de__vis_shared_create / _destroy. */
 de_result de__vis_pick_init(de__vis_shared *s);
+/** DENG-1322: the pick kernel, when de__vis_pick_init left it out (a deferred create). */
+de_result de__vis_pick_kernel_init(de__vis_shared *s);
 void de__vis_pick_shutdown(de__vis_shared *s);
 /**
  * The pick stage (vis_frame.c, after phase 2's alpha raster, before classify): takes the view's

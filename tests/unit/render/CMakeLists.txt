@@ -1448,6 +1448,14 @@ if(TARGET test_render_sprite_unlit)
     target_include_directories(test_render_sprite_unlit PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-1318 a sprite in the forward path at native resolution (scale 1, MSAA 4x): static frames,
+# ink about cos(pitch), an edge band about one pixel (Metal only).
+de_add_test(NAME render_sprite_forward SOURCES test_sprite_forward.c render_d3d12_test.c
+    LIBS ${_de_vis_libs} LABELS unit gpu render TIMEOUT 300)
+if(TARGET test_render_sprite_forward)
+    target_include_directories(test_render_sprite_forward PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # DENG-322 bounded public forward-participant provider contract.
 if(DE_BUILD_TOOLS)
     de_add_test(NAME render_forward_participants SOURCES test_forward_participants.c

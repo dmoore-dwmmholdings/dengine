@@ -495,6 +495,9 @@ static void reset_cvars(void) {
         if (DE_HANDLE_VALID(cv))
             (void)de_cvar_set(cv, "auto");
     }
+    const de_cvar path = de_cvar_find("r.render_path"); /* DENG-1322 */
+    if (DE_HANDLE_VALID(path))
+        (void)de_cvar_set(path, "deferred");
 }
 
 static void rfx_setup(rfx *f) {
@@ -1397,6 +1400,104 @@ TEST_F(renderer, settings_render_path_cvar, rfx) {
     EXPECT_STREQ(cvar_text("r.render_path"), "deferred");
     ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
     EXPECT_EQ(de_renderer_get_settings(r).render_path, DE_RENDER_PATH_DEFERRED);
+}
+
+/* DENG-1322: forward-path prewarm. `r.render_path` as a startup value (game.toml [cvars], or
+ * "+r.render_path forward") makes de_renderer_create prewarm only what the forward path uses. The
+ * device logs the name of every pipeline it makes (de__gpu_pipeline_log_name). */
+static bool prewarm_has(rfx *f, const char *prefix) {
+    for (u32 i = 0; de__gpu_pipeline_log_name(f->d, i) != NULL; ++i)
+        if (strncmp(de__gpu_pipeline_log_name(f->d, i), prefix, strlen(prefix)) == 0)
+            return true;
+    return false;
+}
+
+static u32 prewarm_count(rfx *f) {
+    u32 n = 0;
+    while (de__gpu_pipeline_log_name(f->d, n) != NULL)
+        ++n;
+    return n;
+}
+
+/* The families the forward path never draws: the visibility buffer, screen-space AO, reflections
+ * and GI, decals, subsurface scattering, ray tracing and the path tracer. */
+static const char *const k_not_forward[] = {"vis ",   "cs_gi_",  "cs_ssgi", "cs_gtao", "cs_ssr",
+                                            "cs_decal", "sss ",  "RT ",     "rt ",     "rt_",
+                                            "cs_rt",   "restir",  "pt ",     "pt_",    "path "};
+
+static void start_with_path(rfx *f, const char *path) {
+    char a0[] = "test", a1[] = "+r.render_path", a2[16];
+    snprintf(a2, sizeof a2, "%s", path);
+    char *argv[] = {a0, a1, a2};
+    ASSERT_EQ(de_cvar_apply_args(3, argv), DE_OK);
+    start(f, DE_GPU_METAL, false);
+    ASSERT_TRUE(de_renderer_stats(f->r)->create_pipelines > 0u);
+    ASSERT_EQ((u64)prewarm_count(f), (u64)de_renderer_stats(f->r)->create_pipelines);
+}
+
+TEST_F(renderer, prewarm_forward_pipelines, rfx) {
+    start_with_path(f, "forward");
+    de_renderer *r = f->r;
+    EXPECT_EQ(de_renderer_get_settings(r).render_path, DE_RENDER_PATH_FORWARD);
+    const u32 forward_count = prewarm_count(f);
+    printf("forward prewarm: %u pipelines\n", forward_count);
+    for (u32 i = 0; i < forward_count; ++i) {
+        const char *name = de__gpu_pipeline_log_name(f->d, i);
+        EXPECT_TRUE(strcmp(name, "(unnamed)") != 0);
+        for (u32 k = 0; k < sizeof k_not_forward / sizeof k_not_forward[0]; ++k)
+            if (strncmp(name, k_not_forward[k], strlen(k_not_forward[k])) == 0)
+            {
+                snprintf(f->why, sizeof f->why, "pipeline \"%s\" is not a forward-path pipeline",
+                         name);
+                FAIL(f->why);
+            }
+    }
+    /* What the forward path draws with is made. */
+    EXPECT_TRUE(prewarm_has(f, "forward opaque depth"));
+    EXPECT_TRUE(prewarm_has(f, "forward opaque"));
+    EXPECT_TRUE(prewarm_has(f, "forward transparent"));
+    EXPECT_TRUE(prewarm_has(f, "lighting lights fill"));
+    EXPECT_TRUE(prewarm_has(f, "agx"));
+    EXPECT_TRUE(prewarm_has(f, "output basic"));
+    /* No vis-buffer, GI or RT pipeline, whichever device this is. */
+    EXPECT_FALSE(prewarm_has(f, "vis "));
+    EXPECT_FALSE(prewarm_has(f, "cs_gi_"));
+    EXPECT_FALSE(prewarm_has(f, "cs_ssgi"));
+    EXPECT_FALSE(prewarm_has(f, "RT refraction surface capture"));
+    EXPECT_FALSE(prewarm_has(f, "rt_"));
+    EXPECT_FALSE(prewarm_has(f, "restir"));
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_EQ(prewarm_count(f), forward_count); /* a forward frame makes none */
+
+    /* A view that takes the deferred path makes the rest before its first frame. */
+    de_render_settings g = de_renderer_get_settings(r);
+    g.render_path = DE_RENDER_PATH_DEFERRED;
+    de_renderer_set_settings(r, &g);
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_TRUE(prewarm_count(f) > forward_count);
+    EXPECT_TRUE(prewarm_has(f, "vis cull instances"));
+    EXPECT_TRUE(prewarm_has(f, "vis resolve clear"));
+    EXPECT_TRUE(prewarm_has(f, "cs_gtao"));
+    EXPECT_TRUE(prewarm_has(f, "cs_ssgi_trace"));
+    EXPECT_TRUE(prewarm_has(f, "cs_gi_integrate"));
+    EXPECT_TRUE(prewarm_has(f, "sss tiles"));
+    EXPECT_TRUE(prewarm_has(f, "cs_decal"));
+    EXPECT_EQ((u64)prewarm_count(f), (u64)de_renderer_stats(r)->create_pipelines);
+    set_cvar("r.render_path", "deferred");
+}
+
+/* The default path is unchanged: the visibility buffer and the deferred effects are prewarmed at
+ * create, in the same count as the forward renderer has after its first deferred frame. */
+TEST_F(renderer, prewarm_deferred_pipelines, rfx) {
+    start_with_path(f, "deferred");
+    EXPECT_EQ(de_renderer_get_settings(f->r).render_path, DE_RENDER_PATH_DEFERRED);
+    EXPECT_TRUE(prewarm_has(f, "vis cull instances"));
+    EXPECT_TRUE(prewarm_has(f, "vis resolve standard 0"));
+    EXPECT_TRUE(prewarm_has(f, "cs_gtao"));
+    EXPECT_TRUE(prewarm_has(f, "cs_ssr_trace"));
+    EXPECT_TRUE(prewarm_has(f, "sss tiles"));
+    EXPECT_TRUE(prewarm_has(f, "forward opaque"));
+    printf("deferred prewarm: %u pipelines\n", prewarm_count(f));
 }
 
 /* DENG-1114: r.anisotropy by cvar and by the API, and the material sampler rebuild. */

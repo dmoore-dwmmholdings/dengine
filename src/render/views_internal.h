@@ -324,6 +324,12 @@ void de__vis_frame_destroy(de_renderer *r, struct de__vis_shared *s);
 /** DENG-239: the renderer's visibility-buffer frame (picking reaches it); NULL before
  * de__views_create. */
 struct de__vis_shared *de__views_vis(const de_renderer *r);
+/** DENG-1322: true when a live view renders with a path other than forward, with `renderer` as the
+ * settings of the views that have none of their own. Main thread. */
+bool de__views_any_deferred(de_renderer *r, const de_render_settings *renderer);
+/** DENG-306: the renderer's subsurface scattering; NULL before de__views_create or without
+ * lighting. */
+struct de__sss *de__views_sss(const de_renderer *r);
 /** DENG-304: the renderer's lighting (render/lighting/lighting.h); NULL before de__views_create.
  * The kick snapshots the environment into it; the GPU scene's view stage asks it for exposure. */
 struct de__lighting *de__views_lighting(const de_renderer *r);

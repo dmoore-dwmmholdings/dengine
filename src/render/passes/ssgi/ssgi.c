@@ -259,6 +259,28 @@ static void ssgi_stage(de__view_frame *vf, void *user) {
                               .previous_exposure = c->previous_exposure,
                               .current_exposure = c->current_exposure};
 }
+/* DENG-1322: the trace and filter kernels; made at create, or later for a forward renderer. */
+de_result de__ssgi_pipelines(de__ssgi *s) {
+    if (!s || !s->vis || !s->vis->enabled || s->vis->stages_pending ||
+        DE_HANDLE_VALID(s->trace.pipeline))
+        return DE_OK;
+    const char *files[] = {"ssgi_trace", "ssgi_filter"},
+               *entries[] = {"cs_ssgi_trace", "cs_ssgi_filter"};
+    const u32 group[] = {8, 8, 1};
+    de__vis_kernel *kernels[] = {&s->trace, &s->resolve};
+    de_result result = DE_OK;
+    for (u32 i = 0; i < 2 && result == DE_OK; ++i) {
+        de__engine_shader_code code;
+        result = de__vis_shader_load(s->vis, files[i], &entries[i], 1, &code);
+        if (result == DE_OK) {
+            result = de__vis_kernel_create(s->vis, &code, 0, entries[i], group,
+                                           sizeof(ssgi_params), kernels[i]);
+            de__engine_shader_code_free(&code);
+        }
+    }
+    return result;
+}
+
 de_result de__ssgi_create(de_renderer *r, de__ssgi **out) {
     *out = NULL;
     de__ssgi *s = DE_NEW(r->alloc, de__ssgi, DE_MEM_RENDER);
@@ -278,22 +300,7 @@ de_result de__ssgi_create(de_renderer *r, de__ssgi **out) {
                                                     .min = 16,
                                                     .max = 2048});
     s->history = de__ssr_scene_history(r->ssr);
-    de_result result = DE_OK;
-    if (result == DE_OK && s->vis && s->vis->enabled) {
-        const char *files[] = {"ssgi_trace", "ssgi_filter"},
-                   *entries[] = {"cs_ssgi_trace", "cs_ssgi_filter"};
-        const u32 group[] = {8, 8, 1};
-        de__vis_kernel *kernels[] = {&s->trace, &s->resolve};
-        for (u32 i = 0; i < 2 && result == DE_OK; ++i) {
-            de__engine_shader_code code;
-            result = de__vis_shader_load(s->vis, files[i], &entries[i], 1, &code);
-            if (result == DE_OK) {
-                result = de__vis_kernel_create(s->vis, &code, 0, entries[i], group,
-                                               sizeof(ssgi_params), kernels[i]);
-                de__engine_shader_code_free(&code);
-            }
-        }
-    }
+    de_result result = de__ssgi_pipelines(s);
     if (result == DE_OK)
         result = de__view_register_stage(r, DE__VIEW_SLOT_LIGHTING, -5, "ssgi", ssgi_stage, s);
     if (result != DE_OK) {
