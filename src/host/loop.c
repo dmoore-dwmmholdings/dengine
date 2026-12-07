@@ -19,6 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS /* strtoull is fine; MSVC wants the _s forms otherwise */
 #include "host/host_internal.h"
 #include "host/timing.h"
+#include "platform/present_stats.h"
 #include "host/startup_trace.h" /* DENG-1322 */
 #include "host/window_log.h" /* DENG-1000 */
 
@@ -348,6 +349,41 @@ static void loop_note_drop(de__host *h, loop_drop_warn *dw, const de__timing_sta
     dw->frames = 0;
 }
 
+/* DENG-1321: the PACING report. The first PACE_SKIP frames (warm-up) are dropped. The present
+ * times are taken from the ring (empty on a backend that records none: then only the CPU part
+ * is reported). Appends one line to `path` and logs it. */
+#define LOOP_PACE_SKIP 120u
+static void loop_pacing_report(de__host *h, const char *path, u64 *cpu, u32 cpu_n) {
+    u64 *times = (u64 *)malloc((size_t)DE__PRESENT_RING_CAP * 2u * sizeof *times);
+    if (!times)
+        return;
+    u64 *iv = times + DE__PRESENT_RING_CAP;
+    u32 tn = de__present_ring_copy(times, DE__PRESENT_RING_CAP);
+    const u32 ts = tn > LOOP_PACE_SKIP + 2u ? LOOP_PACE_SKIP : 0u;
+    u32 ivn = de__pace_intervals(times + ts, tn - ts, iv);
+    const u64 span_ns = tn > ts + 1u ? times[tn - 1] - times[ts] : 0;
+    de__pace_summary ps, cs;
+    de__pace_summarize(iv, ivn, &ps);
+    const u32 cs0 = cpu_n > LOOP_PACE_SKIP + 2u ? LOOP_PACE_SKIP : 0u;
+    de__pace_summarize(cpu + cs0, cpu_n - cs0, &cs);
+    const de__pace_verdict v = de__pace_check(&ps, &cs, span_ns);
+    char line[512];
+    snprintf(line, sizeof line,
+             "PACING display_hz=%u present_n=%u present_p50_ms=%.3f present_p95_ms=%.3f "
+             "present_p99_ms=%.3f present_max_ms=%.3f over_16_7=%u span_s=%.2f "
+             "cpu_n=%u cpu_p95_ms=%.3f cpu_p99_ms=%.3f present_ok=%d cpu_ok=%d",
+             v.display_hz, ps.count, ps.p50_ms, ps.p95_ms, ps.p99_ms, ps.max_ms, ps.over_16_7,
+             (double)span_ns * 1e-9, cs.count, cs.p95_ms, cs.p99_ms, (int)v.present_ok,
+             (int)v.cpu_ok);
+    DE_LOG(DE_LOG_INFO, h->log, "%s", line);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s\n", line);
+        fclose(f);
+    }
+    free(times);
+}
+
 static void loop_pacer_desc(u32 cap_hz, de_frame_pacer_desc *out) {
     memset(out, 0, sizeof *out);
     out->target_hz = cap_hz;
@@ -438,6 +474,18 @@ de_result de__loop_run(de__host *h) {
               "kick_ns,last_ns,pace_ns\n",
               phase_trace);
     }
+    /* DENG-1321: DE_PACING_REPORT=<file> appends one PACING line at exit: present intervals
+     * (the GPU backend's presented times) and the main thread's CPU frame time. Off: no clock
+     * reads, no allocation, no handler. */
+    const char *pacing_path = getenv("DE_PACING_REPORT");
+    u64 *pace_cpu = NULL;
+    u32 pace_cpu_n = 0;
+    const u32 pace_cpu_cap = DE__PRESENT_RING_CAP;
+    if (pacing_path && *pacing_path) {
+        pace_cpu = (u64 *)malloc((size_t)pace_cpu_cap * sizeof *pace_cpu);
+        if (pace_cpu)
+            de__present_ring_enable(true);
+    }
     de_platform_set_app_event_callback(loop_app_event_now, h);
     r = loop_schedule(w, DE_SCHEDULE_STARTUP, 0.0f, 0.0f, 0);
 
@@ -446,6 +494,7 @@ de_result de__loop_run(de__host *h) {
     while (r == DE_OK && !de_engine_quit_requested(e) &&
            (max_frames == 0 || h->loop_frames < max_frames)) {
         u64 phase[9] = {0};
+        const u64 pace_t0 = pace_cpu ? de_time_now_ns() : 0;
         if (phase_trace)
             phase[0] = de_time_now_ns();
         /* 0. Frame start. */
@@ -577,6 +626,11 @@ de_result de__loop_run(de__host *h) {
             phase[6] = de_time_now_ns();
         const bool last_frame =
             de_engine_quit_requested(e) || (max_frames != 0 && h->loop_frames >= max_frames);
+        if (pace_cpu) {
+            /* Every frame is kept; the report drops the first LOOP_PACE_SKIP (warm-up). */
+            if (pace_cpu_n < pace_cpu_cap)
+                pace_cpu[pace_cpu_n++] = de_time_now_ns() - pace_t0;
+        }
         if (!last_frame) {
             DE_PROFILE_ZONE_BEGIN(z_pace, "FramePacing");
             de_frame_pacer_wait(&pacer);
@@ -600,6 +654,11 @@ de_result de__loop_run(de__host *h) {
     }
 
     de_platform_set_app_event_callback(NULL, NULL);
+    if (pace_cpu) {
+        loop_pacing_report(h, pacing_path, pace_cpu, pace_cpu_n);
+        free(pace_cpu);
+        de__present_ring_enable(false);
+    }
     if (phase_trace)
         fclose(phase_trace);
     if (tc_own)

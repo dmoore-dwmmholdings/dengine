@@ -327,3 +327,34 @@ appended, so scenes saved before it load with no overrides.
 
 There is no 3D particle simulation yet (`src/world/vfx` is a stub). The simulation calls
 `de_particle_resolve_params` once per instance when it is built.
+
+## Frame pacing (DENG-1321)
+
+Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
+8.8 ms and p99 under 9.5 ms, at most 1 frame over 16.67 ms per 10 s sample, main-thread CPU frame
+time p95 under 3 ms. On a 60 Hz display: present interval p99 under 17.5 ms.
+
+The swapchain uses `displaySyncEnabled` (VSYNC) with 3 drawables and the loop's pacer sleeps only
+when `timing.frame_cap_hz` is set (otherwise it never waits), so with no cap the display clock sets
+the rate and the engine adds no sleep of its own. The offscreen card-table bench has no present interval, so the pacing is
+measured with a separate path in a running game:
+
+    DE_PACING_REPORT=/absolute/pacing.txt <game> ...
+
+With the variable set, the Metal swapchain records `CAMetalDrawable.presentedTime` of every frame
+(the time the frame was on screen, not the time the CPU called present; mapped to the
+`de_time_now_ns()` timebase) and the loop records the CPU time of each frame (frame begin to the
+pacer wait). On exit the loop appends one line, after dropping the first 120 frames:
+
+    PACING display_hz=120 present_n=... present_p50_ms=... present_p95_ms=... present_p99_ms=...
+           present_max_ms=... over_16_7=... span_s=... cpu_n=... cpu_p95_ms=... cpu_p99_ms=...
+           present_ok=1 cpu_ok=1
+
+`display_hz` is read from the median interval (under 12.5 ms: 120, under 25 ms: 60), so a game
+paced down to 60 Hz on a ProMotion panel is judged as 60 Hz. `present_ok` and `cpu_ok` apply the
+numbers above. Unset, the feature costs nothing: no clock read, no handler, no allocation. A
+backend without presented times (everything but Metal on macOS) gives `present_n=0` and only the
+CPU part. Take the measurement with a load average below 8 and the display at its native 120 Hz
+mode; otherwise call it UNVERIFIED. The statistics and the verdict are in
+`src/platform/present_stats.[ch]` and are tested with a fake clock
+(`tests/unit/platform/test_present_stats.c`).

@@ -29,6 +29,7 @@
 #import <QuartzCore/CATransaction.h>
 
 #include "gpu/metal/mtl_internal.h"
+#include "platform/present_stats.h"
 
 #include <TargetConditionals.h>
 
@@ -215,6 +216,20 @@ de_result de__mtl_swapchain_present(de_gpu_device *d, de__gpu_swapchain *s) {
                               (unsigned long long)layer_id, (unsigned long long)ident,
                               (unsigned long long)queued, (unsigned long long)de_time_now_ns(),
                               drawable.presentedTime);
+                    }];
+            }
+            if (de__present_ring_enabled()) {
+                /* DENG-1321: present intervals for the pacing report. presentedTime is in the
+                 * CACurrentMediaTime() timebase (0 when the drawable was dropped); map it to
+                 * de_time_now_ns() with an offset taken inside the handler. The handler
+                 * captures nothing. */
+                [(__bridge id<CAMetalDrawable>)ms->drawable
+                    addPresentedHandler:^(id<MTLDrawable> drawable) {
+                      const CFTimeInterval shown = drawable.presentedTime;
+                      if (shown <= 0.0)
+                          return;
+                      const u64 off_ns = de_time_now_ns() - (u64)(CACurrentMediaTime() * 1e9);
+                      de__present_ring_push((u64)(shown * 1e9) + off_ns);
                     }];
             }
 #endif

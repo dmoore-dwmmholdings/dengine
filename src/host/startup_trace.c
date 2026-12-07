@@ -1,6 +1,10 @@
 /*
  * startup_trace.c: startup phase timing (DENG-1322). See startup_trace.h.
  */
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS /* getenv, fopen (DENG-1321: the windows-xwin-dev build) */
+#endif
+
 #include "startup_trace.h"
 
 #include <dengine/de_platform.h>

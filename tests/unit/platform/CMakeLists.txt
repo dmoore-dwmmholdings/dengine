@@ -176,3 +176,9 @@ de_add_test(NAME motion SOURCES test_motion.c LIBS de_platform)
 if(TARGET test_motion)
     target_include_directories(test_motion PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# Frame pacing statistics and the present time ring (DENG-1321): fake-clock timestamps, no waits.
+de_add_test(NAME present_stats SOURCES test_present_stats.c LIBS de_platform LABELS unit timing)
+if(TARGET test_present_stats)
+    target_include_directories(test_present_stats PRIVATE "${DE_ROOT_DIR}/src")
+endif()
