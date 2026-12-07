@@ -74,10 +74,12 @@ static de_result resize(void *state, de__upscale_size size, de__upscale_history 
                                 .height = size.output_height,
                                 .usage = DE_USAGE_STORAGE | DE_USAGE_SAMPLED | DE_USAGE_COPY_SRC};
     for (u32 i = 0; i < 2; ++i) {
-        desc.format = DE_FMT_RGBA32_FLOAT;
+        /* DENG-1300: half precision halves the history bytes read (16 taps) and written. The
+         * alpha channel is the age (at most 64), exact in half; colour is scene-linear. */
+        desc.format = DE_FMT_RGBA16_FLOAT;
         desc.name = "taa.history_color";
         h.color[i] = de_gpu_texture_create(s->renderer->dev, &desc);
-        desc.format = DE_FMT_RG32_FLOAT;
+        desc.format = DE_FMT_RG16_FLOAT; /* DENG-1300 */
         desc.name = "taa.history_depth";
         h.depth[i] = de_gpu_texture_create(s->renderer->dev, &desc);
         if (!h.color[i].id || !h.depth[i].id) {

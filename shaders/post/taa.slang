@@ -21,11 +21,16 @@ float3 current_at(int2 q,TaaPush p) { return finite_color(de_tex2d(p.color).Load
 float catmull(float x) {
     x=abs(x);return x<1?1.5*x*x*x-2.5*x*x+1:x<2?-.5*x*x*x+2.5*x*x-4*x+2:0;
 }
+// Separable Catmull-Rom: four x weights and four y weights (8 evaluations, not 32), then 16 loads.
 float4 history_at(float2 uv,TaaPush p) {
-    float2 xy=uv*float2(p.ow,p.oh)-.5;int2 base=int2(floor(xy));float4 sum=0;
-    for(int y=-1;y<=2;++y)for(int x=-1;x<=2;++x){int2 q=base+int2(x,y);
-        float w=catmull(xy.x-q.x)*catmull(xy.y-q.y);
-        sum+=de_tex2d(p.previous_color).Load(int3(clamp(q,int2(0),int2(p.ow,p.oh)-1),0))*w;
+    float2 xy=uv*float2(p.ow,p.oh)-.5;int2 base=int2(floor(xy));float2 f=xy-float2(base);
+    float4 wx=float4(catmull(f.x+1),catmull(f.x),catmull(1-f.x),catmull(2-f.x));
+    float4 wy=float4(catmull(f.y+1),catmull(f.y),catmull(1-f.y),catmull(2-f.y));
+    float4 sum=0;int2 hi=int2(p.ow,p.oh)-1;
+    [unroll]for(int y=0;y<4;++y){float4 row=0;
+        [unroll]for(int x=0;x<4;++x)
+            row+=de_tex2d(p.previous_color).Load(int3(clamp(base+int2(x-1,y-1),int2(0),hi),0))*wx[x];
+        sum+=row*wy[y];
     }return sum;
 }
 float linear_depth(float z,TaaPush p) {
@@ -118,8 +123,10 @@ void cs_taa(uint3 id:SV_DispatchThreadID,uniform TaaPush p) {
     float wc=alpha/(1+max(dn_luma(current)*exposure-1,0));
     float wh=(1-alpha)/(1+max(dn_luma(old.rgb)*exposure-1,0));
     float3 color=finite_color((current*wc+old.rgb*wh)/max(wc+wh,1e-8));
-    de_rwtex2d(p.history_color)[id.xy]=float4(color,min(age+confidence,64));
-    de_rwtex2d(p.history_depth)[id.xy]=float4(storedDepth,uncertainFrames,0,0);
+    // RGBA16F history: colour is scene-linear (finite, clamped to the half range); age is at most 64.
+    de_rwtex2d(p.history_color)[id.xy]=float4(min(color,65504),min(age+confidence,64));
+    // RG16F: linear depth (relative test, 2% tolerance) and the uncertain-frame count (0..3).
+    de_rwtex2d(p.history_depth)[id.xy]=float4(min(storedDepth,65504),uncertainFrames,0,0);
     float3 sharp=finite_color(color+p.sharpen*(color-dn_rgb(m1)));
     de_rwtex2d(p.output)[id.xy]=float4(min(sharp,65504),1);
 }
