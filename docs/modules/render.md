@@ -230,6 +230,17 @@ smooth scroll residuals use the same fitted content rectangle.
 `DE_HOOK_PIXEL_UI` runs on tonemapped internal pixels immediately before palette
 conversion and the existing upscale. This allows pixel UI to share scene scale,
 letterbox and palette. `DE_HOOK_UI` keeps its existing output-resolution stage.
+DENG-1304, 2D order against the UI: `DE_HOOK_BEFORE_UI` and `DE_HOOK_AFTER_UI` run at
+output resolution before and after every `DE_HOOK_UI` hook (the retained UI draws at
+`DE_HOOK_UI`), whatever order the hooks were added in. `de_draw_2d.stage` of
+`DE_2D_STAGE_BELOW_UI` / `DE_2D_STAGE_ABOVE_UI` draws there, so a game puts a 2D layer between the
+scene and the UI, or a drag ghost above it, on purpose; `layer` still orders draws inside a stage.
+`DE_2D_STAGE_OVERLAY` keeps its old position (against the UI it depends on creation order).
+`DeUiWorldPanel.layer` goes to `de_forward_item.layer`, so a world panel sorts by layer, then
+depth, like a sprite (`DeSprite.layer`) and `DeMeshRenderer.sort_key`.
+DENG-1346: `DeUiWorldPanel.sort_key` (clamped to +-1023) is the panel's `de_forward_item.order` and
+takes the same depth bias as `DeMeshRenderer.sort_key` (ui_world.slang), so a panel keyed above a
+keyed stack draws over it. Key 0 changes nothing.
 A participant's callback/data must remain valid through the submission fence;
 the metadata and graph context are immutable until that frame retires.
 

@@ -851,6 +851,12 @@ static bool hook_position(de_rg_hook at, u32 *slot, i32 *order, u32 *phase) {
     case DE_HOOK_UI:
         *slot = DE__VIEW_SLOT_OUTPUT, *order = DE__VIEW_ORDER_UI, *phase = 2;
         return true;
+    case DE_HOOK_BEFORE_UI: /* DENG-1304: ahead of every DE_HOOK_UI hook */
+        *slot = DE__VIEW_SLOT_OUTPUT, *order = DE__VIEW_ORDER_UI, *phase = 0;
+        return true;
+    case DE_HOOK_AFTER_UI: /* DENG-1304: behind every DE_HOOK_UI hook */
+        *slot = DE__VIEW_SLOT_OUTPUT, *order = DE__VIEW_ORDER_UI, *phase = 3;
+        return true;
     }
     return false;
 }

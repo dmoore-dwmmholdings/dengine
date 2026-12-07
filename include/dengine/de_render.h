@@ -758,7 +758,12 @@ typedef enum de_rg_hook {
     DE_HOOK_BEFORE_TONEMAP,
     DE_HOOK_AFTER_TONEMAP,
     DE_HOOK_UI,
-    DE_HOOK_PIXEL_UI /**< Internal tonemapped pixels, before palette and upscale. */
+    DE_HOOK_PIXEL_UI, /**< Internal tonemapped pixels, before palette and upscale. */
+    /** DENG-1304: output pixels, before every DE_HOOK_UI hook (the engine's retained UI draws at
+     * DE_HOOK_UI), whatever order the hooks were added in. */
+    DE_HOOK_BEFORE_UI,
+    /** DENG-1304: output pixels, after every DE_HOOK_UI hook. */
+    DE_HOOK_AFTER_UI
 } de_rg_hook;
 typedef void (*de_rg_hook_fn)(de_rg *g, de_view v, void *user);
 /**
@@ -1280,7 +1285,12 @@ typedef enum de_blend_2d {
 /** Where 2D quads draw in the view's frame. */
 typedef enum de_2d_stage {
     DE_2D_STAGE_SCENE,   /**< DE_HOOK_AFTER_TRANSPARENT: scene colour, tonemapped with the scene */
-    DE_2D_STAGE_OVERLAY, /**< DE_HOOK_UI: the output, at ui_white_multiplier */
+    DE_2D_STAGE_OVERLAY, /**< DE_HOOK_UI: the output, at ui_white_multiplier. Against the retained
+                              UI this order depends on which was created first; prefer BELOW_UI or
+                              ABOVE_UI. */
+    DE_2D_STAGE_BELOW_UI, /**< DENG-1304: the output at DE_HOOK_BEFORE_UI: always under the UI */
+    DE_2D_STAGE_ABOVE_UI, /**< DENG-1304: the output at DE_HOOK_AFTER_UI: always over the UI (drag
+                               ghosts) */
     DE_2D_STAGE_COUNT
 } de_2d_stage;
 

@@ -185,6 +185,8 @@ static de_result custom_pipeline(de__r2d *s, de_shader shader, const char *ps_en
 /* The lazily created part: samplers, the copy pipeline, buffers, lists and the hooks. */
 static void hook_scene(de_rg *g, de_view view, void *user);
 static void hook_overlay(de_rg *g, de_view view, void *user);
+static void hook_below_ui(de_rg *g, de_view view, void *user);
+static void hook_above_ui(de_rg *g, de_view view, void *user);
 
 static void *alloc_array(de_renderer *r, u64 bytes) {
     void *p = DE_ALLOC(r->alloc, bytes, 16, DE_MEM_RENDER);
@@ -257,6 +259,8 @@ static de_result setup(de__r2d *s) {
     de_error_clear();
     de_render_add_hook(r, DE_HOOK_AFTER_TRANSPARENT, hook_scene, s);
     de_render_add_hook(r, DE_HOOK_UI, hook_overlay, s);
+    de_render_add_hook(r, DE_HOOK_BEFORE_UI, hook_below_ui, s);
+    de_render_add_hook(r, DE_HOOK_AFTER_UI, hook_above_ui, s);
     if (de_error_last() && de_error_last()->result != DE_OK)
         return DE_FAIL_WRAP(de_error_last()->result, "2D materials: hooks");
     s->ready = true;
@@ -734,7 +738,7 @@ static void hook(de_rg *g, de_view view, de__r2d *s, de_2d_stage stage) {
                       .target_h = info.height,
                       .out_w = out_w,
                       .out_h = out_h,
-                      .white = stage == DE_2D_STAGE_OVERLAY ? info.ui_white_multiplier : 1.0f};
+                      .white = stage != DE_2D_STAGE_SCENE ? info.ui_white_multiplier : 1.0f};
     u32 draws = 0;
     for (u32 i = lo; i < hi;) {
         const de__r2d_batch *b = &s->batches[i];
@@ -779,4 +783,14 @@ static void hook_scene(de_rg *g, de_view view, void *user) {
 
 static void hook_overlay(de_rg *g, de_view view, void *user) {
     hook(g, view, user, DE_2D_STAGE_OVERLAY);
+}
+
+/* DENG-1304: the same overlay draws, placed against the retained UI by hook point, not by which of
+ * the two registered first. */
+static void hook_below_ui(de_rg *g, de_view view, void *user) {
+    hook(g, view, user, DE_2D_STAGE_BELOW_UI);
+}
+
+static void hook_above_ui(de_rg *g, de_view view, void *user) {
+    hook(g, view, user, DE_2D_STAGE_ABOVE_UI);
 }
