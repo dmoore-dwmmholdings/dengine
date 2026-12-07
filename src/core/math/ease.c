@@ -58,8 +58,18 @@ f32 de_ease(de_ease_curve curve, f32 t) {
     case DE_EASE_SPRING:
         /* 1 - e^(-5t) cos(3.5 pi t): cos(3.5 pi) = 0, so it lands on 1 and overshoots on the way. */
         return t >= 1 ? 1 : 1 - expf(-5 * t) * cosf(3.5f * EASE_PI * t);
+    case DE_EASE_SMOOTHSTEP:
+        return t * t * (3 - 2 * t);
     case DE_EASE_LINEAR:
     default:
         return t;
     }
+}
+
+f32 de_ease_range(de_ease_curve curve, f32 a, f32 b, f32 x) {
+    if (isnan(a) || isnan(b) || isnan(x))
+        return 0;
+    if (a == b)
+        return x >= a ? 1.0f : 0.0f;
+    return de_ease(curve, (x - a) / (b - a));
 }

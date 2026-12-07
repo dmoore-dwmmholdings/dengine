@@ -48,7 +48,8 @@ bool de__splash_enabled(const de__host *h) {
     if (!h || !h->engine || !DE_HANDLE_VALID(h->engine->window) || h->desc.headless ||
         h->desc.offscreen || de_engine_editor_session(h->engine))
         return false;
-    bool enabled = !h->desc.skip_splash;
+    /* skip_splash: de_host_desc, or [window] skip_splash in game.toml (DENG-1340). */
+    bool enabled = !h->desc.skip_splash && !h->config.window_skip_splash;
     bool bounded = h->loop_max_frames != 0;
     for (int i = 1; h->desc.argv && i < h->desc.argc; ++i) {
         const char *s = h->desc.argv[i];

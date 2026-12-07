@@ -485,6 +485,7 @@ typedef struct rfx {
     de_load_handle isolation_load;
     char upload_pack_path[160];
     char why[1200];
+    u32 msaa_samples; /**< de_renderer_desc.msaa_samples for start() (DENG-1343) */
 } rfx;
 
 /* Puts the selection cvars back to "auto", so tests do not see each other's choices. */
@@ -595,7 +596,11 @@ static void start(rfx *f, de_gpu_backend b, bool with_assets) {
     }
     const de_result r = de_renderer_create(
         &(de_renderer_desc){
-            .device = f->d, .assets = f->assets, .types = f->types, .allocator = &f->alloc},
+            .device = f->d,
+            .assets = f->assets,
+            .types = f->types,
+            .allocator = &f->alloc,
+            .msaa_samples = f->msaa_samples},
         &f->r);
     if (r == DE_ERR_UNSUPPORTED) {
         char err[900];
@@ -1484,6 +1489,20 @@ TEST_F(renderer, prewarm_forward_pipelines, rfx) {
     EXPECT_TRUE(prewarm_has(f, "cs_decal"));
     EXPECT_EQ((u64)prewarm_count(f), (u64)de_renderer_stats(r)->create_pipelines);
     set_cvar("r.render_path", "deferred");
+}
+
+/* DENG-1343: de_renderer_msaa_samples is the count in use on the active path, also on a renderer
+ * started on the forward path (no vis-buffer state). */
+TEST_F(renderer, msaa_samples_reported_on_forward_start, rfx) {
+    f->msaa_samples = 4;
+    start_with_path(f, "forward");
+    EXPECT_EQ(de_renderer_get_settings(f->r).render_path, DE_RENDER_PATH_FORWARD);
+    EXPECT_EQ(de_renderer_msaa_samples(f->r), de__renderer_msaa_clamp(4, de_gpu_get_caps(f->d)));
+    EXPECT_EQ(de_renderer_msaa_samples(NULL), 1u);
+}
+TEST_F(renderer, msaa_samples_forward_start_off, rfx) {
+    start_with_path(f, "forward"); /* no MSAA requested */
+    EXPECT_EQ(de_renderer_msaa_samples(f->r), 1u);
 }
 
 /* The default path is unchanged: the visibility buffer and the deferred effects are prewarmed at

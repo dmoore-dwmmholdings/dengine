@@ -72,6 +72,7 @@ typedef struct de__game_config {
     u32 window_width, window_height;       /**< [window] width, height; 1280 x 720 */
     de_window_mode window_mode;            /**< [window] mode; DE_WINDOW_WINDOWED */
     bool window_high_dpi;                  /**< [window] high_dpi; true */
+    bool window_skip_splash;               /**< [window] skip_splash (DENG-1340); false */
     de_window_surface window_surface;      /**< [window] surface when explicitly selected */
     bool window_surface_auto;              /**< Default: match the platform GPU backend */
     /* DENG-888, iOS and iPadOS (ignored on desktop). */

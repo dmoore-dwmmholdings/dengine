@@ -754,11 +754,17 @@ typedef enum de_ease_curve {
     DE_EASE_ELASTIC_OUT,
     DE_EASE_ELASTIC_IN_OUT,
     DE_EASE_SPRING, /**< damped spring step response: overshoots, settles at 1 */
+    DE_EASE_SMOOTHSTEP, /**< 3t^2 - 2t^3 (DENG-1341); not CUBIC_IN_OUT */
     DE_EASE_CURVE_COUNT
 } de_ease_curve;
 /** The curve value at progress `t`. `t` is clamped to [0, 1]; NaN gives 0. An unknown `curve` is
  * LINEAR. Pure and thread-safe. */
 DE_API f32 de_ease(de_ease_curve curve, f32 t);
+/** DENG-1341: `curve` over the range [a, b]: de_ease(curve, (x - a) / (b - a)), so 0 at or before
+ * `a` and 1 at or after `b` (smoothstep(a, b, x) is de_ease_range(DE_EASE_SMOOTHSTEP, a, b, x)).
+ * `b` < `a` runs the range backwards. `a` == `b` is a step: 0 below `a`, 1 at and above it. NaN
+ * `x`, `a` or `b` gives 0. */
+DE_API f32 de_ease_range(de_ease_curve curve, f32 a, f32 b, f32 x);
 
 DE_EXTERN_C_END
 #endif

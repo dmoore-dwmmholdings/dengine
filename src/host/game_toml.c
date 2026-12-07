@@ -273,6 +273,8 @@ static de_result gt_window(gt_parser *p, const toml_datum_t *t) {
                                     : (m == 1 ? DE_WINDOW_BORDERLESS : DE_WINDOW_WINDOWED);
         } else if (gt_key_is(t, i, "high_dpi")) {
             r = gt_bool(p, v, path, &c->window_high_dpi);
+        } else if (gt_key_is(t, i, "skip_splash")) {
+            r = gt_bool(p, v, path, &c->window_skip_splash);
         } else if (gt_key_is(t, i, "surface")) {
             u32 surface = 0;
             r = gt_enum(p, v, path, k_window_surfaces, 4, &surface);

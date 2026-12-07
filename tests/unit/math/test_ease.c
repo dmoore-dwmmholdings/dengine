@@ -10,7 +10,7 @@
 static const char *const k_names[DE_EASE_CURVE_COUNT] = {
     "linear",     "quad_in",    "quad_out",   "quad_in_out", "cubic_in",    "cubic_out",
     "cubic_in_out", "quint_in", "quint_out",  "quint_in_out", "back_in",    "back_out",
-    "back_in_out", "elastic_in", "elastic_out", "elastic_in_out", "spring"};
+    "back_in_out", "elastic_in", "elastic_out", "elastic_in_out", "spring", "smoothstep"};
 
 /* Per curve: value at the ends, at .25, .5 and .75 (reference values from the closed forms). */
 TEST(ease, endpoints_and_finite_for_every_curve) {
@@ -95,4 +95,32 @@ TEST(ease, monotonic_for_non_overshooting_curves) {
             prev = v;
         }
     }
+}
+
+/* DENG-1341 */
+TEST(ease, smoothstep) {
+    EXPECT_FLOAT_EQ(de_ease(DE_EASE_SMOOTHSTEP, .25f), .15625f, EPS);
+    EXPECT_FLOAT_EQ(de_ease(DE_EASE_SMOOTHSTEP, .5f), .5f, EPS);
+    EXPECT_FLOAT_EQ(de_ease(DE_EASE_SMOOTHSTEP, .75f), .84375f, EPS);
+    EXPECT_TRUE(fabsf(de_ease(DE_EASE_SMOOTHSTEP, .25f) - de_ease(DE_EASE_CUBIC_IN_OUT, .25f)) > .01f);
+    f32 prev = 0;
+    for (u32 i = 1; i <= 100; ++i) {
+        f32 v = de_ease(DE_EASE_SMOOTHSTEP, (f32)i / 100);
+        EXPECT_TRUE(v >= prev && v <= 1);
+        prev = v;
+    }
+}
+TEST(ease, range) {
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 2, 6, 1), 0, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 2, 6, 3), .15625f, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 2, 6, 4), .5f, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 2, 6, 9), 1, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_LINEAR, 0, 10, 2.5f), .25f, EPS);
+    /* Reversed range: 1 at or before a... runs backwards. */
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_LINEAR, 10, 0, 7.5f), .25f, EPS);
+    /* Degenerate range is a step. */
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 3, 3, 2.9f), 0, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 3, 3, 3), 1, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, NAN, 3, 3), 0, EPS);
+    EXPECT_FLOAT_EQ(de_ease_range(DE_EASE_SMOOTHSTEP, 0, 1, NAN), 0, EPS);
 }
