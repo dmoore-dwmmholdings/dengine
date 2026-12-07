@@ -516,3 +516,24 @@ PreUpdate/PostUpdate; integration coverage also omits FixedUpdate while editing.
 The example demonstrates editor integration, not a scripting-language runtime or
 the game's full aircraft simulation. A new candidate pin does not change the
 game project's accepted submodule revision automatically.
+
+### Accessibility tree and VoiceOver (DENG-1327)
+
+`src/ui/a11y/` keeps a platform-neutral accessibility tree (`de_a11y_node`, in `de_platform.h`).
+`src/platform/a11y_appkit.m` is the macOS bridge: NSAccessibilityElement objects in a transparent
+view over the window's content view. Other platforms use `a11y_stub.c` (`DE_ERR_UNSUPPORTED`); the
+tree still works there.
+
+- Roles: `DeUiButton` button, `DeUiToggle` checkbox, `DeUiSlider` slider, `DeUiList` list,
+  `DeUiText` text. A node without one of these is left out, and its children go to the nearest
+  node above that is in the tree. `DeUiAccessible` forces a role, gives a label or hides a subtree.
+- Labels: `DeUiAccessible.label`, else the node's own text (localised as drawn), else for a button,
+  checkbox or slider the first text below it. That text is not a node of its own.
+- State: disabled (inherited), checked, slider value and range, and `DE_A11Y_FOCUSED` on
+  `de_ui_focused()`, so the tree follows focus.
+- Use: `de_ui_a11y_attach_window(ui, window)` once (a no-op error where there is no backend).
+  `de_ui_a11y_enable()` runs the "ui.a11y" PostUpdate system; without it call `de_ui_a11y_update()`.
+- Dirty tracking: the tree is rebuilt into buffers that only grow; an equal tree is not sent to the
+  platform and allocates nothing. VoiceOver press, increment and decrement call
+  `de_ui_a11y_action()`, which focuses the node and activates it like input does.
+- Test: `ui_a11y` queries the bridge through NSAccessibility on a plain NSView, so it runs headless.

@@ -60,6 +60,18 @@ if(TARGET de_ui)
  target_compile_definitions(test_ui_focus PRIVATE "DE_UI_REPLAY_DIR=\"${CMAKE_CURRENT_BINARY_DIR}/menu_replay\"")
 endif()
 
+# DENG-1327 accessibility tree; on macOS the NSAccessibility query runs on a plain NSView, so it
+# needs no window server and runs in headless ctest.
+if(TARGET de_ui)
+ de_add_test(NAME ui_a11y SOURCES test_a11y.c LIBS de_ui de_input de_platform de_ecs de_reflect de_test_support LABELS ui)
+ target_include_directories(test_ui_a11y PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
+ if(APPLE AND NOT DE_HEADLESS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  target_sources(test_ui_a11y PRIVATE a11y_cocoa.m)
+  set_source_files_properties(a11y_cocoa.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(test_ui_a11y PRIVATE "$<LINK_LIBRARY:FRAMEWORK,AppKit>")
+ endif()
+endif()
+
 # DENG-321 reflection paths, generic CHANGED writeback and idle HUD costs.
 if(TARGET de_ui)
  de_add_test(NAME ui_binding SOURCES test_binding.c LIBS de_ui de_platform de_ecs de_reflect de_test_support de_tp_tomlc17 LABELS ui)

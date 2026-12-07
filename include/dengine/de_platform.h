@@ -328,6 +328,66 @@ typedef struct de_native_window {
  * and when the Metal view cannot be created (the error context then says why). */
 DE_API de_native_window de_window_native(de_window w);
 
+/* ---- Accessibility bridge (DENG-1327) ----
+ * A flat, platform-neutral accessibility tree that a UI layer (de_ui) fills and the OS reads
+ * through its screen-reader API. macOS: NSAccessibilityElement objects in a transparent view
+ * added to the window's content view (VoiceOver). Other platforms: de_platform_a11y_create*()
+ * returns DE_ERR_UNSUPPORTED and callers keep working without a bridge. Main thread only. */
+
+typedef enum de_a11y_role {
+    DE_A11Y_ROLE_GROUP, /**< container; also what an unknown value becomes */
+    DE_A11Y_ROLE_BUTTON,
+    DE_A11Y_ROLE_TEXT,
+    DE_A11Y_ROLE_LIST,
+    DE_A11Y_ROLE_SLIDER,
+    DE_A11Y_ROLE_CHECKBOX
+} de_a11y_role;
+
+/** What a screen reader can ask a node to do (bit mask in de_a11y_node.actions). */
+typedef enum de_a11y_action {
+    DE_A11Y_ACTION_PRESS = 1u << 0,
+    DE_A11Y_ACTION_INCREMENT = 1u << 1,
+    DE_A11Y_ACTION_DECREMENT = 1u << 2
+} de_a11y_action;
+
+typedef enum de_a11y_flags {
+    DE_A11Y_DISABLED = 1u << 0,
+    DE_A11Y_FOCUSED = 1u << 1,
+    DE_A11Y_CHECKED = 1u << 2,   /**< checkbox state */
+    DE_A11Y_HAS_VALUE = 1u << 3  /**< `value`, `min` and `max` are set (slider) */
+} de_a11y_flags;
+
+/** One node. Nodes come in pre-order: a node's `parent` appears before it. */
+typedef struct de_a11y_node {
+    u64 id;     /**< unique and stable while the thing exists; never 0 */
+    u64 parent; /**< id of the parent node; 0 = top level */
+    de_a11y_role role;
+    u32 actions; /**< de_a11y_action bits */
+    u32 flags;   /**< de_a11y_flags bits */
+    const char *label; /**< UTF-8, NUL-terminated; NULL = none. Copied by the bridge. */
+    f32 x, y, w, h;    /**< window pixels, origin top-left */
+    f32 value, min, max;
+} de_a11y_node;
+
+/** Called when the screen reader asks node `id` to do `action`. Return true when handled. */
+typedef bool (*de_a11y_action_fn)(void *user, u64 id, de_a11y_action action);
+
+typedef struct de_platform_a11y de_platform_a11y;
+
+/** A bridge for window `w`. DE_ERR_UNSUPPORTED where there is no screen-reader backend (or no
+ * native window); DE_ERR_INVALID_ARGUMENT for a null `out` or `action`. */
+DE_API de_result de_platform_a11y_create(de_window w, de_a11y_action_fn action, void *user,
+                                         de_platform_a11y **out);
+/** macOS: a bridge on an existing NSView (`ns_view`), which needs no window server. */
+DE_API de_result de_platform_a11y_create_view(void *ns_view, de_a11y_action_fn action, void *user,
+                                              de_platform_a11y **out);
+/** Replaces the tree. `pixels_per_point` converts node rects to points (<= 0: 1). A tree equal
+ * to the last one does nothing. The labels are copied. */
+DE_API de_result de_platform_a11y_set(de_platform_a11y *a11y, const de_a11y_node *nodes,
+                                      u32 count, f32 pixels_per_point);
+/** Removes the bridge and its elements. NULL is fine. */
+DE_API void de_platform_a11y_destroy(de_platform_a11y *a11y);
+
 /**
  * The instance extensions Vulkan needs to present to a window on this platform (for example
  * VK_KHR_surface and VK_EXT_metal_surface on macOS, VK_KHR_win32_surface on Windows). Writes up
