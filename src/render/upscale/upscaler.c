@@ -263,7 +263,9 @@ static void stage(de__view_frame *f, void *user) {
         g, &(de_gpu_texture_desc){.width = f->output_width,
                                   .height = f->output_height,
                                   .format = DE_FMT_RGBA16_FLOAT,
-                                  .usage = DE_USAGE_STORAGE | DE_USAGE_SAMPLED | DE_USAGE_COPY_SRC,
+                                  /* Render target: world text is drawn over the result (DENG-1299). */
+                                  .usage = DE_USAGE_STORAGE | DE_USAGE_SAMPLED | DE_USAGE_COPY_SRC |
+                                           DE_USAGE_RENDER_TARGET,
                                   .name = v->implementation->kind == DE_UPSCALE_METALFX
                                               ? "post.metalfx"
                                               : "post.taa"});

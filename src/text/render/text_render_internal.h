@@ -62,7 +62,7 @@ typedef struct de__text_page {
 typedef struct de__text_push {
     u32 data, first, view_offset, lighting_view, lighting_entry;
     u32 lights, dir_lights, grid, list, counters, ltc1, ltc2, ltc_sampler;
-    u32 world;
+    u32 world, depth;
 } de__text_push;
 typedef struct de__text_view {
     de_mat4 view_proj, view;
@@ -86,7 +86,7 @@ struct de__text_render {
     u32 cursor[3];
     de_gpu_sampler linear, nearest;
     u32 linear_index, nearest_index;
-    de_gpu_pipeline ui_pipeline, world_pipeline, upload_pipeline;
+    de_gpu_pipeline ui_pipeline, world_pipeline, overlay_pipeline, upload_pipeline;
     de__engine_shader_code code, upload_code;
     de_cvar white_nits;
     de_text_render_stats stats;
@@ -99,7 +99,11 @@ void de__text_atlas_sync(struct de__text_render *r, de__view_frame *vf);
 de_result de__text_world_attach(struct de__text_render *r, de_world *w);
 void de__text_world_detach(struct de__text_render *r);
 void de__text_world_stage(de__view_frame *vf, void *user);
+void de__text_world_overlay_stage(de__view_frame *vf, void *user);
+/** Order of the temporal-view world text overlay in DE__VIEW_SLOT_POST: after post.taa (10). */
+#define DE__TEXT_OVERLAY_ORDER 11
 void de__text_ui_stage(de__view_frame *vf, void *user);
-void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool world);
+void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool world,
+                         bool overlay);
 #endif
 #endif

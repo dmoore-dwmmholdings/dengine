@@ -3,7 +3,7 @@ import push_constants;
 import text_common;
 import "../lighting/lighting_common";
 import "../materials/standard/standard";
-struct TextPush {uint data,first,view_offset,lighting_view,lighting_entry;uint lights,dir_lights,grid,list,counters,ltc1,ltc2,ltc_sampler;uint world;};
+struct TextPush {uint data,first,view_offset,lighting_view,lighting_entry;uint lights,dir_lights,grid,list,counters,ltc1,ltc2,ltc_sampler;uint world,depth;};
 struct TextVertex {float4 position:SV_Position;float2 uv:TEXCOORD0;nointerpolation uint record:TEXCOORD1;float3 world:TEXCOORD2;};
 float4 read4(TextPush pc,uint offset){return asfloat(de_bytes(pc.data).load4(offset));}
 float4 transform_point(TextPush pc,uint offset,float4 p){return read4(pc,offset)*p.x+read4(pc,offset+16)*p.y+read4(pc,offset+32)*p.z+read4(pc,offset+48)*p.w;}
@@ -17,3 +17,12 @@ float4 ps_main(TextVertex v,uniform TextPush pc):SV_Target{return color_text(v,p
 struct WorldOutput {float4 color:SV_Target;float depth:SV_Depth;};
 [shader("fragment")]
 WorldOutput ps_world(TextVertex v,uniform TextPush pc){WorldOutput o;o.color=color_text(v,pc);uint flags=de_bytes(pc.data).load(v.record+156);o.depth=(flags&4)!=0?v.position.z:1.0;return o;}
+// DENG-1299: world text drawn after temporal reconstruction, unjittered and at output size. The
+// scene depth is the input-sized visibility depth, so the occlusion test is a manual load.
+[shader("fragment")]
+float4 ps_overlay(TextVertex v,uniform TextPush pc):SV_Target{
+ uint flags=de_bytes(pc.data).load(v.record+156);
+ if((flags&4)!=0&&pc.depth!=0){uint w,h;de_tex2d(pc.depth).GetDimensions(w,h);float2 vp=read4(pc,pc.view_offset+144).xy;
+  int2 q=clamp(int2(v.position.xy*float2(w,h)/vp),int2(0),int2(w,h)-1);
+  if(v.position.z<de_tex2d(pc.depth).Load(int3(q,0)).x)discard;}
+ return color_text(v,pc);}

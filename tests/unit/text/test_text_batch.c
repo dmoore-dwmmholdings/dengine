@@ -1096,4 +1096,5 @@ TEST_F(text_batch, metal_public_material_monitor_feed_and_resize, text_render_fx
 
 #include "small_text_quality.h"
 #include "world_text_forward.h"
+#include "world_text_taa.h"
 #endif
