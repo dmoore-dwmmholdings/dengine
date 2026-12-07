@@ -18,7 +18,7 @@ void world_basis(WorldRoot root,DeSceneConstants sc,out float3 cx,out float3 cy,
  cx=float3(root.rows[0].x,root.rows[1].x,root.rows[2].x);
  cy=float3(root.rows[0].y,root.rows[1].y,root.rows[2].y);
  cz=float3(root.rows[0].z,root.rows[1].z,root.rows[2].z);
- uint mode=((uint)root.panel.w)>>1;
+ uint mode=(((uint)root.panel.w)>>1)&3u;
  if(mode==0||mode>2)return;
  float3 s=float3(length(cx),length(cy),length(cz));
  float3 fx,fy,fz;
@@ -43,7 +43,7 @@ WorldVertex vs_world(uint vertex:SV_VertexID,uint instance:SV_InstanceID,uniform
  // Same arithmetic as before billboards for a flat panel, so its output does not change.
  float3 offset=float3(dot(root.rows[0].xyz,local.xyz),dot(root.rows[1].xyz,local.xyz),dot(root.rows[2].xyz,local.xyz));
  WorldVertex v;v.world=float3(dot(root.rows[0],local),dot(root.rows[1],local),dot(root.rows[2],local));
- if((((uint)root.panel.w)>>1)!=0){
+ if(((((uint)root.panel.w)>>1)&3u)!=0){
   float3 bx,by,bz;world_basis(root,sc,bx,by,bz);
   offset=bx*local.x+by*local.y;v.world=center+offset;
  }
@@ -53,6 +53,10 @@ WorldVertex vs_world(uint vertex:SV_VertexID,uint instance:SV_InstanceID,uniform
  relative+=offset;
  float4 view=float4(dot(sc.view[0].xyz,relative),dot(sc.view[1].xyz,relative),dot(sc.view[2].xyz,relative),1);
  v.position=float4(dot(sc.proj[0],view),dot(sc.proj[1],view),dot(sc.proj[2],view),dot(sc.proj[3],view));
+ // DENG-1346: panel.w bits 3+ hold the sort key as key+1024 (0: no key). The same bias as
+ // DeMeshRenderer.sort_key in forward_transparent.slang; key 0 leaves the position untouched.
+ uint key_bits=((uint)root.panel.w)>>3;
+ if(key_bits!=0u)v.position.z*=1.0+float((int)key_bits-1024)*(1.0/8192.0);
  v.uv=lerp(q.quad.uv.xy,q.quad.uv.zw,c);v.local=c*q.quad.rect.zw;v.panel=pixel;v.index=index;return v;
 }
 [shader("fragment")]
