@@ -5,17 +5,19 @@
 #include "render/passes/vis/vis_stages.h"
 #include <string.h>
 #include <math.h>
-static de_gpu_pipeline graphics(struct de__text_render *r, bool world) {
+static de_gpu_pipeline graphics(struct de__text_render *r, bool world, bool overlay) {
     de_gpu_pipeline_desc p = {.kind = DE_PIPE_GRAPHICS,
                               .vs = r->code.entries[0].blob,
-                              .ps = r->code.entries[world ? 2 : 1].blob,
+                              .ps = r->code.entries[overlay ? 3 : world ? 2 : 1].blob,
                               .color_formats = {DE_FMT_RGBA16_FLOAT},
                               .color_count = 1,
                               .blend = {DE_BLEND_PREMUL},
                               .cull = DE_CULL_NONE,
                               .push_constant_bytes = sizeof(de__text_push),
-                              .name = world ? "world text" : "screen text"};
-    if (world) {
+                              .name = overlay ? "world text overlay"
+                                      : world ? "world text"
+                                              : "screen text"};
+    if (world && !overlay) {
         p.depth_format = DE_FMT_D32_FLOAT;
         p.depth_test = true;
         p.depth_write = false;
@@ -29,6 +31,7 @@ void de_text__render_destroy(de_text_system *t) {
     de__render_world_wait_idle(r->renderer);
     de__view_unregister_stage(r->renderer, de__text_ui_stage, r);
     de__view_unregister_stage(r->renderer, de__text_world_stage, r);
+    de__view_unregister_stage(r->renderer, de__text_world_overlay_stage, r);
     de__text_world_detach(r);
     de_gpu_wait_idle(r->device);
     for (u32 i = 0; i < r->page_count; ++i)
@@ -49,6 +52,8 @@ void de_text__render_destroy(de_text_system *t) {
         de_gpu_pipeline_destroy(r->device, r->ui_pipeline);
     if (r->world_pipeline.id)
         de_gpu_pipeline_destroy(r->device, r->world_pipeline);
+    if (r->overlay_pipeline.id)
+        de_gpu_pipeline_destroy(r->device, r->overlay_pipeline);
     if (r->upload_pipeline.id)
         de_gpu_pipeline_destroy(r->device, r->upload_pipeline);
     if (r->linear.id)
@@ -83,9 +88,9 @@ de_result de_text_attach(de_text_system *t, de_renderer *renderer, de_world *wor
                                                      .default_number = 200,
                                                      .min = 1,
                                                      .max = 10000});
-    static const char *const entries[] = {"vs_main", "ps_main", "ps_world"};
+    static const char *const entries[] = {"vs_main", "ps_main", "ps_world", "ps_overlay"};
     char why[768];
-    de_result result = de__engine_shader_load(r->device, t->alloc, "text_msdf", 0, entries, 3,
+    de_result result = de__engine_shader_load(r->device, t->alloc, "text_msdf", 0, entries, 4,
                                               &r->code, why, sizeof why);
     if (result != DE_OK)
         goto fail;
@@ -94,15 +99,17 @@ de_result de_text_attach(de_text_system *t, de_renderer *renderer, de_world *wor
                                     &r->upload_code, why, sizeof why);
     if (result != DE_OK)
         goto fail;
-    r->ui_pipeline = graphics(r, false);
-    r->world_pipeline = graphics(r, true);
+    r->ui_pipeline = graphics(r, false, false);
+    r->world_pipeline = graphics(r, true, false);
+    r->overlay_pipeline = graphics(r, true, true);
     de_gpu_pipeline_desc cp = {.kind = DE_PIPE_COMPUTE,
                                .cs = r->upload_code.entries[0].blob,
                                .push_constant_bytes = 32,
                                .threadgroup_size = {8, 8, 1},
                                .name = "text dirty upload"};
     r->upload_pipeline = de_gpu_pipeline_create(r->device, &cp);
-    if (!r->ui_pipeline.id || !r->world_pipeline.id || !r->upload_pipeline.id) {
+    if (!r->ui_pipeline.id || !r->world_pipeline.id || !r->overlay_pipeline.id ||
+        !r->upload_pipeline.id) {
         result = DE_ERR_INTERNAL;
         goto fail;
     }
@@ -151,6 +158,11 @@ de_result de_text_attach(de_text_system *t, de_renderer *renderer, de_world *wor
     r->queues[r->current_frame % 3].frame = r->current_frame;
     result = de__view_register_stage(renderer, DE__VIEW_SLOT_TRANSPARENT, 100, "text.world",
                                      de__text_world_stage, r);
+    if (result != DE_OK)
+        goto fail;
+    /* DENG-1299: with a temporal upscaler the world text is drawn after it (see below). */
+    result = de__view_register_stage(renderer, DE__VIEW_SLOT_POST, DE__TEXT_OVERLAY_ORDER,
+                                     "text.world_overlay", de__text_world_overlay_stage, r);
     if (result != DE_OK)
         goto fail;
     result = de__view_register_stage(renderer, DE__VIEW_SLOT_OUTPUT, DE__VIEW_ORDER_UI + 1,
@@ -267,7 +279,7 @@ de_text_render_stats de_text_get_render_stats(const de_text_system *t) {
 }
 typedef struct text_pass {
     struct de__text_render *r;
-    de_rg_resource target, depth, data;
+    de_rg_resource target, depth, scene_depth, data;
     de_gpu_pipeline pipeline;
     de__text_push pc;
     u32 count, width, height;
@@ -288,6 +300,9 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     de_gpu_cmd_viewport(cmd, 0, 0, (f32)p->width, (f32)p->height);
     de_gpu_cmd_scissor(cmd, 0, 0, p->width, p->height);
     de__text_push pc = p->pc;
+    if (p->scene_depth.id)
+        pc.depth = de_gpu_texture_bindless(p->r->device, de_rg_texture(pass, p->scene_depth), 0,
+                                           false);
     if (p->lighting[0].id) {
         pc.lights = de_gpu_buffer_bindless(p->r->device, de_rg_buffer(pass, p->lighting[0]));
         pc.dir_lights = de_gpu_buffer_bindless(p->r->device, de_rg_buffer(pass, p->lighting[1]));
@@ -326,8 +341,17 @@ static void lighting_reads(de_rg_pass *p, de__lighting_context *lc) {
     for (u32 i = 0; i < lc->probe_texture_count; ++i)
         de_rg_read(p, lc->probe_textures[i], DE_ACCESS_SHADER_READ);
 }
-void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool world) {
+void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool world, bool overlay) {
     de_text_system *t = r->text;
+    de__lighting_context *lc =
+        world ? de__lighting_frame_context(de__views_lighting(r->renderer), vf->view, vf->graph,
+                                           vf->frame_index)
+              : NULL;
+    /* A lit view with a temporal upscaler draws its world text in the overlay stage. A text-only
+     * view has no lit scene: its text stays in the input, so the upscaler still runs on it. */
+    const bool deferred = world && vf->temporal_enabled && lc && lc->target.id;
+    if (world && overlay != deferred)
+        return;
     de__text_lock(t->runtime);
     de_mutex_lock(&r->mutex);
     u32 slot = (u32)(vf->frame_index % 3);
@@ -357,7 +381,7 @@ void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool wor
     u32 first = offset, count = 0;
     u32 width = world ? vf->width : vf->output_width;
     u32 height = world ? vf->height : vf->output_height;
-    de__text_view view = {.view_proj = vf->view_proj,
+    de__text_view view = {.view_proj = overlay ? vf->unjittered_view_proj : vf->view_proj,
                           .view = vf->view_matrix,
                           .viewport = {(f32)width, (f32)height, 0, 0}};
     de__vis_context *vc =
@@ -427,12 +451,11 @@ void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool wor
         text_pass *p = de_arena_push_zero(vf->graph->arena, sizeof *p, 16);
         if (p) {
             p->r = r;
-            de__lighting_context *lc =
-                world ? de__lighting_frame_context(de__views_lighting(r->renderer), vf->view,
-                                                   vf->graph, vf->frame_index)
-                      : NULL;
-            p->target = lc && lc->target.id ? lc->target : vf->color;
-            p->pipeline = world ? r->world_pipeline : r->ui_pipeline;
+            /* After temporal reconstruction `vf->color` is the resolved scene, not the lit target. */
+            p->target = lc && lc->target.id && !(overlay && vf->color_is_scene_linear)
+                            ? lc->target
+                            : vf->color;
+            p->pipeline = overlay ? r->overlay_pipeline : world ? r->world_pipeline : r->ui_pipeline;
             p->count = count;
             p->width = width;
             p->height = height;
@@ -441,9 +464,11 @@ void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool wor
                                     .first = first,
                                     .view_offset = start,
                                     .world = world};
-            if (world && vc)
+            if (overlay && vc && vc->depth.id)
+                p->scene_depth = vc->depth;
+            if (world && !overlay && vc)
                 p->depth = vc->depth;
-            if (world && !p->depth.id) {
+            if (world && !overlay && !p->depth.id) {
                 /* Text does not enter the opaque scene, so a text-only view has no
                  * visibility depth. Keep the world pipeline's reverse-Z contract valid. */
                 p->depth = de_rg_create_texture(
@@ -468,6 +493,8 @@ void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool wor
                 de_rg_read(pass, p->data, DE_ACCESS_SHADER_READ);
                 de_rg_read(pass, p->target, DE_ACCESS_RENDER_TARGET);
                 de_rg_write(pass, p->target, DE_ACCESS_RENDER_TARGET);
+                if (p->scene_depth.id)
+                    de_rg_read(pass, p->scene_depth, DE_ACCESS_SHADER_READ);
                 if (p->clear_depth)
                     de_rg_write(pass, p->depth, DE_ACCESS_DEPTH_WRITE);
                 else if (p->depth.id)
@@ -506,10 +533,17 @@ void de__text_draw_stage(struct de__text_render *r, de__view_frame *vf, bool wor
 void de__text_ui_stage(de__view_frame *vf, void *user) {
     if (vf->display.disabled_features & DE_VIEW_HIDE_UI)
         return;
-    de__text_draw_stage(user, vf, false);
+    de__text_draw_stage(user, vf, false, false);
 }
+/* DENG-1299: a temporal upscaler (TAA) accumulates jittered input samples, which blurs fine text
+ * and smears it while the camera moves. Text drawn before it is also rasterised at the input
+ * size. So a temporal view draws its world text after the upscaler instead: unjittered, at output
+ * size, occluded by a manual test against the input-sized depth, and outside the history. */
 void de__text_world_stage(de__view_frame *vf, void *user) {
-    de__text_draw_stage(user, vf, true);
+    de__text_draw_stage(user, vf, true, false);
+}
+void de__text_world_overlay_stage(de__view_frame *vf, void *user) {
+    de__text_draw_stage(user, vf, true, true);
 }
 #else
 #include <string.h>
