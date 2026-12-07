@@ -232,7 +232,7 @@ void de__lighting_destroy(de__lighting *lt) {
 /* The kernels of the three engine shaders. */
 static de_result kernels_load(de__lighting *lt) {
     de__vis_shared *s = lt->vis;
-    static const u32 g64[3] = {64u, 1u, 1u}, g8[3] = {8u, 8u, 1u}, g1024[3] = {1024u, 1u, 1u};
+    static const u32 g64[3] = {64u, 1u, 1u}, g1024[3] = {1024u, 1u, 1u};
     de__engine_shader_code code;
     static const char *const k_build[1] = {"cs_cluster_build"};
     de_result r = de__vis_shader_load(s, "lighting_clusters", k_build, 1, &code);
@@ -261,6 +261,17 @@ static de_result kernels_load(de__lighting *lt) {
     if (r != DE_OK)
         return r;
 
+    return DE_OK;
+}
+
+/* DENG-1342: the deferred lighting kernels (the resolve variants, the split clear, the material
+ * records, the heatmap and the cascade view). The forward path never dispatches them, so a
+ * forward-path create leaves them to de__lighting_pipelines. */
+static de_result kernels_load_deferred(de__lighting *lt) {
+    de__vis_shared *s = lt->vis;
+    static const u32 g64[3] = {64u, 1u, 1u}, g8[3] = {8u, 8u, 1u};
+    de__engine_shader_code code;
+    de_result r;
     static const char *const k_def[8] = {"cs_lighting_standard",
                                          "cs_lighting_clear_split",
                                          "cs_cluster_heatmap",
@@ -319,6 +330,22 @@ static de_result kernels_load(de__lighting *lt) {
                                       &lt->deferred_bucket[v][b]);
         }
     de__engine_shader_code_free(&code);
+    return r;
+}
+
+/* DENG-1342: makes the kernels a forward-path create left out. A no-op once they exist. A failure
+ * turns the deferred lighting off (deferred_off); the forward path keeps its kernels. */
+de_result de__lighting_pipelines(de__lighting *lt) {
+    if (lt == NULL || !lt->deferred_pending)
+        return DE_OK;
+    lt->deferred_pending = false;
+    const de_result r = kernels_load_deferred(lt);
+    if (r != DE_OK) {
+        const de_error *e = de_error_last();
+        snprintf(lt->why, sizeof lt->why, "%.250s", e != NULL ? e->message : de_result_str(r));
+        lt->deferred_off = true;
+        DE_ERROR(lt->log, "lighting: the deferred lighting is off: %s", lt->why);
+    }
     return r;
 }
 
@@ -419,6 +446,14 @@ de_result de__lighting_create_ex(const de__lighting_desc *desc, de__lighting **o
         return DE_OK;
     }
     de_result r = kernels_load(lt);
+    /* DENG-1342: a forward-path renderer (the vis stages are pending) makes the deferred kernels
+     * late; see de__lighting_pipelines. */
+    if (r == DE_OK) {
+        if (lt->vis->stages_pending)
+            lt->deferred_pending = true;
+        else
+            r = kernels_load_deferred(lt);
+    }
     if (r == DE_OK)
         r = ltc_create(lt);
     if (r == DE_OK)
@@ -846,6 +881,12 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
     const bool heatmap = cluster_debug || in.debug_view == 1u;
     const bool readback = lt->debug.readback || cluster_debug;
     const bool sss = in.subsurface; /* DENG-306 */
+    /* DENG-1342: the net for a caller that did not prepare the renderer; the passes below that
+     * dispatch the deferred kernels need them. */
+    if (lt->deferred_pending && (!vc->forward_only || heatmap || cascades || split))
+        DE_TRY(de__lighting_pipelines(lt));
+    if (lt->deferred_off)
+        return DE_OK;
     fill_view(lt, vc, &in, split, sss, lc);
     lc->shadow_records = in.shadow_records;
     lc->cloud_shadow = in.cloud_shadow; /* DENG-208 */
@@ -1189,7 +1230,7 @@ de__lighting_context *de__lighting_frame_context(const de__lighting *lt, de_view
 
 static void lighting_stage(de__view_frame *vf, void *user) {
     de__lighting *lt = (de__lighting *)user;
-    if (!lt->enabled)
+    if (!lt->enabled || lt->deferred_off)
         return;
     de__vis_context *vc = de__vis_frame_context(lt->vis, vf->view, vf->graph, vf->frame_index);
     if (vc == NULL)

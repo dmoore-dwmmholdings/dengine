@@ -47,6 +47,8 @@ typedef struct de__contact de__contact;
 de_result de__contact_create_ex(de_gpu_device *dev, const de_allocator *alloc, de__vis_shared *vis,
                                 de__contact **out);
 de_result de__contact_create(de_renderer *r, de__contact **out);
+/** DENG-1342: makes the kernel a forward-path create left out; a no-op once made. */
+de_result de__contact_pipelines(de__contact *s);
 void de__contact_destroy(de__contact *s);
 de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__vis_context *vc,
                             const de__contact_config *config, u64 directional,

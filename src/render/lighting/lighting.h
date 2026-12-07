@@ -180,6 +180,9 @@ typedef struct de__lighting_desc {
  * blocking upload). Without shader code for the backend the state is made but off (logged). */
 de_result de__lighting_create_ex(const de__lighting_desc *desc, de__lighting **out);
 void de__lighting_destroy(de__lighting *lt);
+/** DENG-1342: makes the deferred-only kernels a forward-path create left out (the vis stages were
+ * pending). A no-op once made. A failure turns the deferred lighting off, not the forward path. */
+de_result de__lighting_pipelines(de__lighting *lt);
 /** True when the kernels exist (engine shaders built for this backend). */
 bool de__lighting_enabled(const de__lighting *lt);
 
@@ -442,6 +445,8 @@ struct de__lighting {
     struct de__vis_shared *vis;
     u32 brdf_lut; /**< de__lighting_desc.brdf_lut */
     bool enabled;
+    bool deferred_pending; /**< DENG-1342: the deferred kernels are not made yet */
+    bool deferred_off;     /**< DENG-1342: making them failed */
     char why[256];
     de__vis_kernel cluster_build; /* lighting_clusters */
     de__vis_kernel light_clear, light_prep, light_count, light_scan, light_fill; /* lighting_cull */

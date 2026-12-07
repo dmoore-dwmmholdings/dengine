@@ -123,7 +123,15 @@ typedef struct de_render_settings {
     /** (DENG-1311) How the view lights its opaque surfaces. DE_RENDER_PATH_DEFERRED (0, every
      * preset) is the visibility buffer and deferred lighting. DE_RENDER_PATH_FORWARD is one MSAA
      * forward pass for simple scenes (see de_render_path). Set it per view with
-     * de_view_set_settings. Unknown values are clamped to DE_RENDER_PATH_DEFERRED. */
+     * de_view_set_settings. Unknown values are clamped to DE_RENDER_PATH_DEFERRED.
+     *
+     * (DENG-1322, DENG-1342) Startup cost: de_renderer_create prewarms only the pipelines of the
+     * path it starts on. To start on the forward path, set the r.render_path cvar before create
+     * (game.toml [cvars] or "+r.render_path forward"). A renderer created on the deferred path
+     * has already made the deferred pipelines; switching it to forward afterwards with
+     * de_renderer_set_settings works but does not take them back. Starting on forward and
+     * switching to deferred later makes the deferred-only pipelines (vis, screen-space effects,
+     * deferred lighting, contact shadows) before the first deferred frame, on the main thread. */
     de_render_path render_path;
 } de_render_settings;
 

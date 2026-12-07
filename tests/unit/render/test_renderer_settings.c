@@ -1428,7 +1428,11 @@ static u32 prewarm_count(rfx *f) {
  * and GI, decals, subsurface scattering, ray tracing and the path tracer. */
 static const char *const k_not_forward[] = {"vis ",   "cs_gi_",  "cs_ssgi", "cs_gtao", "cs_ssr",
                                             "cs_decal", "sss ",  "RT ",     "rt ",     "rt_",
-                                            "cs_rt",   "restir",  "pt ",     "pt_",    "path "};
+                                            "cs_rt",   "restir",  "pt ",     "pt_",    "path ",
+                                            /* DENG-1342 */
+                                            "lighting deferred", "lighting clear split",
+                                            "lighting cluster heatmap", "lighting shadow cascades",
+                                            "lighting material records", "cs_contact"};
 
 static void start_with_path(rfx *f, const char *path) {
     char a0[] = "test", a1[] = "+r.render_path", a2[16];
@@ -1487,6 +1491,12 @@ TEST_F(renderer, prewarm_forward_pipelines, rfx) {
     EXPECT_TRUE(prewarm_has(f, "cs_gi_integrate"));
     EXPECT_TRUE(prewarm_has(f, "sss tiles"));
     EXPECT_TRUE(prewarm_has(f, "cs_decal"));
+    /* DENG-1342: the deferred lighting kernels and the contact-shadow kernel. */
+    EXPECT_TRUE(prewarm_has(f, "lighting deferred standard"));
+    EXPECT_TRUE(prewarm_has(f, "lighting deferred standard b3"));
+    EXPECT_TRUE(prewarm_has(f, "lighting clear split"));
+    EXPECT_TRUE(prewarm_has(f, "lighting material records"));
+    EXPECT_TRUE(prewarm_has(f, "cs_contact_shadows"));
     EXPECT_EQ((u64)prewarm_count(f), (u64)de_renderer_stats(r)->create_pipelines);
     set_cvar("r.render_path", "deferred");
 }
@@ -1516,6 +1526,9 @@ TEST_F(renderer, prewarm_deferred_pipelines, rfx) {
     EXPECT_TRUE(prewarm_has(f, "cs_ssr_trace"));
     EXPECT_TRUE(prewarm_has(f, "sss tiles"));
     EXPECT_TRUE(prewarm_has(f, "forward opaque"));
+    EXPECT_TRUE(prewarm_has(f, "lighting deferred standard"));
+    EXPECT_TRUE(prewarm_has(f, "lighting shadow cascades"));
+    EXPECT_TRUE(prewarm_has(f, "cs_contact_shadows"));
     printf("deferred prewarm: %u pipelines\n", prewarm_count(f));
 }
 
