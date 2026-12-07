@@ -160,7 +160,13 @@ u32 de__renderer_msaa_clamp(u32 want, const de_gpu_caps *caps) {
 }
 
 u32 de_renderer_msaa_samples(const de_renderer *r) {
-    const de__vis_shared *s = r != NULL ? de__views_vis(r) : NULL;
+    if (r == NULL)
+        return 1u;
+    /* DENG-1343: the forward path renders with the renderer's own clamped count (r->msaa_samples);
+     * the vis-buffer state, which a forward start does not make or prepare, reports 1 there. */
+    if (de_renderer_get_settings(r).render_path == DE_RENDER_PATH_FORWARD)
+        return r->msaa_samples > 1u ? r->msaa_samples : 1u;
+    const de__vis_shared *s = de__views_vis(r);
     return s != NULL && s->msaa_samples > 1u ? s->msaa_samples : 1u;
 }
 
