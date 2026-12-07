@@ -286,6 +286,41 @@ TEST(renderer, settings_disabled_passes_clamp) {
     EXPECT_EQ(clamped(&caps, simple).disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
 }
 
+/* DENG-1311: render_path is deferred in every preset, clamped to the known paths, part of equality,
+ * and the forward path turns off every effect that reads the G-buffer or motion vectors. */
+TEST(renderer, settings_render_path_clamp) {
+    const de_gpu_caps caps = base_caps(0x10DEu, 0x1C03u, "NVIDIA GeForce GTX 1060");
+    for (u32 t = 0; t <= (u32)DE_TIER_RT; ++t)
+        for (u32 q = 0; q <= (u32)DE_QUALITY_ULTRA; ++q)
+            EXPECT_EQ(de_render_settings_preset((de_tier)t, (de_quality)q).render_path,
+                      DE_RENDER_PATH_DEFERRED);
+    EXPECT_EQ(de_render_settings_preset_simple().render_path, DE_RENDER_PATH_DEFERRED);
+    const de_render_settings s = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_HIGH);
+    de_render_settings a = s;
+    a.render_path = (de_render_path)7;
+    EXPECT_EQ(clamped(&caps, a).render_path, DE_RENDER_PATH_DEFERRED);
+    a.render_path = DE_RENDER_PATH_FORWARD;
+    EXPECT_FALSE(de__render_settings_equal(&s, &a));
+    EXPECT_FALSE(de_render_settings_is_preset(&a));
+    a = de_render_settings_preset(DE_TIER_BASE, DE_QUALITY_ULTRA);
+    a.render_path = DE_RENDER_PATH_FORWARD;
+    a.upscaler = DE_UPSCALE_TAA;
+    a.dynamic_res_target_ms = 8.0f;
+    const de_render_settings c = clamped(&caps, a);
+    EXPECT_EQ(c.render_path, DE_RENDER_PATH_FORWARD);
+    EXPECT_EQ(c.tier, DE_TIER_BASE);
+    EXPECT_EQ(c.ao, DE_QUALITY_OFF);
+    EXPECT_EQ(c.sss, DE_QUALITY_OFF);
+    EXPECT_EQ(c.gi_mode, DE_GI_STATIC_PROBES);
+    EXPECT_EQ(c.upscaler, DE_UPSCALE_NONE);
+    EXPECT_FLOAT_EQ(c.dynamic_res_target_ms, 0.0f, 0.0);
+    EXPECT_EQ(c.disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+    EXPECT_FALSE(c.path_tracer);
+    /* Clamping is stable: a clamped forward setting clamps to itself. */
+    const de_render_settings c2 = clamped(&caps, c);
+    EXPECT_TRUE(de__render_settings_equal(&c, &c2));
+}
+
 TEST(renderer, settings_render_scale_budget) {
     /* At or below 1: unchanged, bit for bit. */
     EXPECT_FLOAT_EQ(de__render_supersample_scale(NULL, 3840, 2160, 0.67f), 0.67f, 0.0);
@@ -1341,6 +1376,27 @@ TEST_F(renderer, settings_disabled_passes_cvar, rfx) {
     EXPECT_EQ(de_cvar_int(de_cvar_find("r.disabled_passes")), (i64)DE_RENDER_PASS_OFF_ALL);
     ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
     EXPECT_EQ(de_renderer_get_settings(r).disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+}
+
+/* DENG-1311: r.render_path by cvar and by the API. */
+TEST_F(renderer, settings_render_path_cvar, rfx) {
+    start(f, DE_GPU_NULL, false);
+    de_renderer *r = f->r;
+    ASSERT_TRUE(r->cvars.owner);
+    EXPECT_STREQ(cvar_text("r.render_path"), "deferred");
+    EXPECT_EQ(de_renderer_get_settings(r).render_path, DE_RENDER_PATH_DEFERRED);
+    set_cvar("r.render_path", "forward");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    de_render_settings g = de_renderer_get_settings(r);
+    EXPECT_EQ(g.render_path, DE_RENDER_PATH_FORWARD);
+    EXPECT_EQ(g.upscaler, DE_UPSCALE_NONE);
+    EXPECT_EQ(g.disabled_passes, (u32)DE_RENDER_PASS_OFF_ALL);
+    /* Through the API: written back to the cvar. */
+    g.render_path = DE_RENDER_PATH_DEFERRED;
+    de_renderer_set_settings(r, &g);
+    EXPECT_STREQ(cvar_text("r.render_path"), "deferred");
+    ASSERT_EQ(de_renderer_render_frame(r), DE_OK);
+    EXPECT_EQ(de_renderer_get_settings(r).render_path, DE_RENDER_PATH_DEFERRED);
 }
 
 /* DENG-1114: r.anisotropy by cvar and by the API, and the material sampler rebuild. */

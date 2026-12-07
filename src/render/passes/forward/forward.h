@@ -5,6 +5,10 @@
  *   transparent_sort.c     the per-view transparent list: which materials are forward (the C
  *                          mirror of shaders/forward/forward_routing.slang), the gather from the
  *                          render world and the GPU scene, and the back-to-front sort. Pure.
+ *   forward_opaque.c       DENG-1311: the opaque draws of DE_RENDER_PATH_FORWARD views: stages
+ *                          "forward.depth" (a depth prepass) and "forward.opaque" (one shading
+ *                          pass, MSAA resolved into the lighting target). Its file comment has
+ *                          the order and the limits.
  *   forward_transparent.c  the stage "forward.transparent" at (DE__VIEW_SLOT_TRANSPARENT, 0): the
  *                          pipeline (made, so pre-warmed, at renderer creation), the optional
  *                          scene-colour snapshot/pyramid and the draws, blended into the view's HDR
@@ -48,7 +52,7 @@ struct de__lighting_context;
  * ============================================================================================== */
 
 /** Which faces a draw keeps (ForwardParams.side). */
-enum { DE__FWD_SIDE_FRONT = 0u, DE__FWD_SIDE_BACK = 1u };
+enum { DE__FWD_SIDE_FRONT = 0u, DE__FWD_SIDE_BACK = 1u, DE__FWD_SIDE_ANY = 2u /* DENG-1311 */ };
 /** Vertices per meshlet instance: three per triangle slot (DE_VIS_MESHLET_MAX_TRIANGLES). */
 #define DE__FWD_VERTICES (3u * 124u)
 /** Bytes per pixel of the scene-colour copy (the RGBA16F lighting target's texels). */
@@ -112,6 +116,18 @@ static inline bool de__forward_base_material(const de__gs_material *m) {
            (m->features & ~allowed) == 0u;
 }
 
+/** DENG-1311: the opaque forward path's base specialization: a READY, non-forward material of a
+ * standard, unlit or sprite model with no feature past double-sided, unlit and alpha mask. Others
+ * take the full Standard shader. */
+static inline bool de__opaque_base_material(const de__gs_material *m) {
+    const u32 allowed = DE__MATERIAL_FEATURE_DOUBLE_SIDED | DE__MATERIAL_FEATURE_UNLIT |
+                        DE__MATERIAL_FEATURE_ALPHA_MASK;
+    return (m->flags & DE__GS_MATERIAL_READY) != 0u && !de__forward_material(m) &&
+           (m->model == DE__GS_MATERIAL_MODEL_STANDARD || m->model == DE__GS_MATERIAL_MODEL_UNLIT ||
+            m->model == DE__GS_MATERIAL_MODEL_SPRITE) &&
+           (m->features & ~allowed) == 0u;
+}
+
 /** True when `a` draws before `b`: farther first, then the smaller entity, then the smaller index
  * (a total order on distinct indices). NaN depths count as the farthest. */
 bool de__transparent_before(const de__transparent_item *a, const de__transparent_item *b);
@@ -145,6 +161,14 @@ typedef struct de__transparent_counts {
  */
 u32 de__transparent_gather(const de__transparent_view *v, de_arena *arena,
                            de__transparent_item **out, de__transparent_counts *counts);
+
+/**
+ * DENG-1311: the opaque list of the forward render path: as de__transparent_gather, but every live
+ * instance with a READY non-forward material on one of its submeshes (counts.forward_materials
+ * counts those materials). Sprite layer and order are zero: depth testing orders opaque surfaces.
+ */
+u32 de__opaque_gather(const de__transparent_view *v, de_arena *arena, de__transparent_item **out,
+                      de__transparent_counts *counts);
 
 /* =================================================================================================
  * The pass (forward_transparent.c)
@@ -199,6 +223,34 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
  * (DE__VIEW_SLOT_TRANSPARENT, 0). Main thread, from de__views_create. */
 de_result de__forward_create(de_renderer *r, de__vis_shared *vis, struct de__lighting *lighting,
                              de__forward **out);
+
+/* =================================================================================================
+ * The forward render path's opaque draws (forward_opaque.c; DENG-1311)
+ * ============================================================================================== */
+
+/** "forward.depth": DE__VIEW_SLOT_VISIBILITY, after vis.frame (0), before the depth's readers. */
+#define DE__FWD_OPAQUE_DEPTH_ORDER 1
+/** "forward.opaque": DE__VIEW_SLOT_LIGHTING, after the lighting stage (0) published its inputs. */
+#define DE__FWD_OPAQUE_ORDER 1
+
+typedef struct de__forward_opaque de__forward_opaque;
+
+/** Makes the opaque path's state on `vis`'s device: the depth prepass pipelines (single-sample,
+ * and `samples` when the device has that raster count), the shading pipelines at that count and
+ * the material sampler. All are made here (pre-warmed). Off (logged) without shader code, or with
+ * `vis` or `lighting` off. Main thread. */
+de_result de__forward_opaque_create_ex(de__vis_shared *vis, struct de__lighting *lighting,
+                                       u32 samples, de__forward_opaque **out);
+void de__forward_opaque_destroy(de__forward_opaque *fo);
+bool de__forward_opaque_enabled(const de__forward_opaque *fo);
+/** The colour pass's samples per pixel (1: no MSAA). */
+u32 de__forward_opaque_samples(const de__forward_opaque *fo);
+
+/** Creates the opaque path with the renderer's MSAA count and registers its view stages
+ * "forward.depth" and "forward.opaque". Both do nothing for a view that is not on
+ * DE_RENDER_PATH_FORWARD (de__vis_context.forward_path). Main thread, from de__views_create. */
+de_result de__forward_opaque_create(de_renderer *r, de__vis_shared *vis,
+                                    struct de__lighting *lighting, de__forward_opaque **out);
 
 DE_EXTERN_C_END
 

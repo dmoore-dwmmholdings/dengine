@@ -98,6 +98,7 @@ typedef enum de__render_cvar_id {
     DE__RCV_AA, /**< r.aa (DENG-1113) */
     DE__RCV_ANISOTROPY, /**< r.anisotropy (DENG-1114) */
     DE__RCV_DISABLED_PASSES, /**< r.disabled_passes (DENG-1276) */
+    DE__RCV_RENDER_PATH,     /**< r.render_path (DENG-1311) */
     DE__RCV_COUNT
 } de__render_cvar_id;
 
