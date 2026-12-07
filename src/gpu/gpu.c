@@ -1400,6 +1400,19 @@ void de_gpu_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u32
               c->name, t->name);
         CHECK(depth->mip < t->mip_count && depth->layer < t->depth_or_layers,
               "%s(\"%s\"): depth mip/layer is outside \"%s\"", F, c->name, t->name);
+        if (depth->resolve.id) { /* DENG-1336 */
+            CHECK(c->device->caps.depth_resolve,
+                  "%s(\"%s\"): depth resolve without de_gpu_caps.depth_resolve", F, c->name);
+            CMD_RESOLVE(r, de__gpu_texture, DE__GPU_TEXTURE, depth->resolve.id, F);
+            CHECK(t->sample_count > 1,
+                  "%s(\"%s\"): depth (\"%s\") has a resolve target but one sample", F, c->name,
+                  t->name);
+            CHECK(r->sample_count == 1 && (r->usage & DE_USAGE_DEPTH) && r->format == t->format &&
+                      r->width == t->width && r->height == t->height,
+                  "%s(\"%s\"): depth resolve target \"%s\" must be a single-sample depth of the "
+                  "same format and size",
+                  F, c->name, r->name);
+        }
     }
 #endif
     c->in_render = true;

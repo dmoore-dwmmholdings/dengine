@@ -65,6 +65,9 @@ void de__mtl_caps_fill(void *device, de_gpu_caps *caps) {
             caps->render_sample_counts |= 2u;
         if ([dev supportsTextureSampleCount:4])
             caps->render_sample_counts |= 4u;
+        /* DENG-1336: the min/max depth resolve filters (Apple3+ or any Mac family). */
+        caps->depth_resolve =
+            [dev supportsFamily:MTLGPUFamilyApple3] || [dev supportsFamily:MTLGPUFamilyMac2];
 
         /* EDR is the macOS HDR path (CAMetalLayer, DENG-288); whether the display shows it is a
          * swapchain question. VRR (ProMotion / adaptive sync) is driven by the display link. */

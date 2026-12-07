@@ -255,8 +255,17 @@ void de__mtl_cmd_begin_render(de_gpu_cmd *c, const de_gpu_attachment *colors, u3
             if (tex != nil) {
                 set_attachment(rp.depthAttachment, tex, depth);
                 rp.depthAttachment.clearDepth = depth->clear_depth;
-                if (!depth->store)
+                id<MTLTexture> rtex =
+                    depth->resolve.id ? texture_of(c->device, depth->resolve) : nil;
+                if (rtex != nil) {
+                    /* DENG-1336: keep the nearest sample (reverse-Z: the maximum). The samples
+                     * are stored too, as for a colour resolve. */
+                    rp.depthAttachment.resolveTexture = rtex;
+                    rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMax;
+                    rp.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                } else if (!depth->store) {
                     deferred |= DE__MTL_STORE_DEPTH;
+                }
                 if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
                     set_attachment(rp.stencilAttachment, tex, depth);
                     rp.stencilAttachment.clearStencil = 0;
