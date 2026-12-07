@@ -366,15 +366,20 @@ static void loop_pacing_report(de__host *h, const char *path, u64 *cpu, u32 cpu_
     de__pace_summarize(iv, ivn, &ps);
     const u32 cs0 = cpu_n > LOOP_PACE_SKIP + 2u ? LOOP_PACE_SKIP : 0u;
     de__pace_summarize(cpu + cs0, cpu_n - cs0, &cs);
-    const de__pace_verdict v = de__pace_check(&ps, &cs, span_ns);
+    /* DENG-1348: the display's real rate, so a window below the display rate is not reported 0. */
+    const u32 hz = h->engine && DE_HANDLE_VALID(h->engine->window)
+                       ? de_window_display(h->engine->window).refresh_hz
+                       : 0u;
+    const de__pace_verdict v = de__pace_check_hz(&ps, &cs, span_ns, hz);
     char line[512];
-    snprintf(line, sizeof line,
-             "PACING display_hz=%u present_n=%u present_p50_ms=%.3f present_p95_ms=%.3f "
-             "present_p99_ms=%.3f present_max_ms=%.3f over_16_7=%u span_s=%.2f "
-             "cpu_n=%u cpu_p95_ms=%.3f cpu_p99_ms=%.3f present_ok=%d cpu_ok=%d",
-             v.display_hz, ps.count, ps.p50_ms, ps.p95_ms, ps.p99_ms, ps.max_ms, ps.over_16_7,
-             (double)span_ns * 1e-9, cs.count, cs.p95_ms, cs.p99_ms, (int)v.present_ok,
-             (int)v.cpu_ok);
+    snprintf(
+        line, sizeof line,
+        "PACING display_hz=%u paced_hz=%u present_n=%u present_p50_ms=%.3f present_p95_ms=%.3f "
+        "present_p99_ms=%.3f present_max_ms=%.3f over_16_7=%u span_s=%.2f "
+        "cpu_n=%u cpu_p95_ms=%.3f cpu_p99_ms=%.3f present_ok=%d cpu_ok=%d",
+        v.display_hz, v.paced_hz, ps.count, ps.p50_ms, ps.p95_ms, ps.p99_ms, ps.max_ms,
+        ps.over_16_7, (double)span_ns * 1e-9, cs.count, cs.p95_ms, cs.p99_ms, (int)v.present_ok,
+        (int)v.cpu_ok);
     DE_LOG(DE_LOG_INFO, h->log, "%s", line);
     FILE *f = fopen(path, "a");
     if (f) {

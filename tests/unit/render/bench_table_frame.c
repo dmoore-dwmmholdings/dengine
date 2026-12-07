@@ -263,6 +263,9 @@ static void tf_open(tfx *f, de_gpu_backend backend) {
                                                                 .material = fake_material,
                                                                 .texture_bindless = tf_texture},
                                                    .staging_bytes = 16u << 20,
+                                                   /* DENG-1348: the layered card backs pack as
+                                                    * layered (the finish tier), as in the game. */
+                                                   .material_models = f->r->material_models,
                                                    .views_in_view_graphs = true,
                                                    .initial_capacity[DE__GS_VIEWS] = DE__VIEW_MAX},
                              &f->r->gpu_scene),
@@ -2343,16 +2346,22 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
     const char *dir = getenv("BENCH_REPORT");
     if (!dir || !*dir)
         SKIP("BENCH_REPORT=<dir> not set");
+    /* DENG-1348: opt-in: the gate runs only with DE_PERF_GATE=1 in the caller's environment. */
+    if (tfr_env_f("BENCH_GATE_P95_MS", 0.0) > 0.0 &&
+        !(getenv("DE_PERF_GATE") && strcmp(getenv("DE_PERF_GATE"), "1") == 0))
+        SKIP("BENCH_GATE_P95_MS: set DE_PERF_GATE=1 to run the GPU p95 gate");
     const bool smoke = getenv("BENCH_REPORT_SMOKE") && *getenv("BENCH_REPORT_SMOKE") == '1';
     const f64 warm_s = tfr_env_f("BENCH_WARM_S", smoke ? 0.3 : 3.0);
     const f64 sample_s = tfr_env_f("BENCH_SAMPLE_S", smoke ? 1.0 : 10.0);
     g_tfb.width = tfb_u32("BENCH_W", 1280u);
     g_tfb.height = tfb_u32("BENCH_H", 800u);
-    g_tfb.cards = 52u;
-    g_tfb.chips = 24u;
-    g_tfb.msaa = 4u;
+    /* DENG-1348: BENCH_CARDS, BENCH_CHIPS and BENCH_LIGHTS (extra point lights) size the table;
+     * the defaults are the DENG-1316 report's. */
+    g_tfb.cards = tfb_u32("BENCH_CARDS", 52u);
+    g_tfb.chips = tfb_u32("BENCH_CHIPS", 24u);
+    g_tfb.msaa = tfb_u32("BENCH_MSAA", 4u);
     g_tfb.fif = 2u;
-    g_tfb.extra_lights = 0u;
+    g_tfb.extra_lights = tfb_u32("BENCH_LIGHTS", 0u);
     g_tfb.pipelined = false;
     g_tfb.scale = 1.0f;
     /* r.render_path=forward from the start, as game.toml [cvars] sets it for Playfoil. */
@@ -2366,6 +2375,8 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
     st.render_scale = 1.0f;
     st.upscaler = DE_UPSCALE_NONE;
     de_renderer_set_settings(f->r, &st);
+    if (getenv("BENCH_CVARS")) /* DENG-1348: engine cvars, as perf_render takes them */
+        tfb_apply_cvars(getenv("BENCH_CVARS"));
     tf_scene(f);
     tf_env(f);
     tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
@@ -2377,11 +2388,14 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
     EXPECT_EQ((u32)st.render_path, (u32)DE_RENDER_PATH_FORWARD);
     /* r->msaa_samples, not de_renderer_msaa_samples: a forward-at-create renderer has no vis buffer
      * to ask, and the forward pass draws with r->msaa_samples. */
-    EXPECT_EQ(f->r->msaa_samples, 4u);
+    EXPECT_EQ(f->r->msaa_samples, g_tfb.msaa);
     const f64 load = tfr_load();
     f64 *scratch = (f64 *)malloc(sizeof(f64) * TFR_FRAMES_MAX);
     ASSERT_TRUE(scratch != NULL);
     tfr_stats iv[TFR_COUNT], cpu[TFR_COUNT], gpu[TFR_COUNT];
+    /* DENG-1348: the per-pass GPU breakdown of each workload. */
+    static tf_pass_sum psum[TFR_COUNT];
+    memset(psum, 0, sizeof psum);
     char png_dir[512];
     snprintf(png_dir, sizeof png_dir, "%s", dir);
     for (u32 w = 0; w < TFR_COUNT; ++w) {
@@ -2400,6 +2414,7 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
             tf_frame(f);
             const u64 n = de_time_now_ns();
             const de_render_stats *rs = de_renderer_stats(f->r);
+            tf_pass_add(&psum[w], rs);
             g_tfr_fr[w][g_tfr_n[w]++] = (tfr_frame){(f32)((f64)(n - last) * 1e-6),
                                                     rs->cpu_record_ms, rs->gpu_ms};
             last = n;
@@ -2460,6 +2475,16 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
         fprintf(fp, "  gpu: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, worst %.2f ms, >16.67 ms %u, "
                     ">20 ms %u\n",
                 gpu[w].p50, gpu[w].p95, gpu[w].p99, gpu[w].worst, gpu[w].over_16, gpu[w].over_20);
+        fprintf(fp, "  passes (mean ms):");
+        for (u32 i = 0; i < psum[w].count; ++i)
+            if (psum[w].ms[i] / (f64)g_tfr_n[w] >= 0.05)
+                fprintf(fp, " %s=%.2f", psum[w].name[i], psum[w].ms[i] / (f64)g_tfr_n[w]);
+        fprintf(fp, "\n");
+        printf("REPORT workload=%s %ux%u cards=%u chips=%u lights=%u load=%.2f gpu_p50=%.2f "
+               "gpu_p95=%.2f\n",
+               g_tfr_name[w], g_tfb.width, g_tfb.height, g_tfb.cards, g_tfb.chips,
+               1u + g_tfb.extra_lights, load, gpu[w].p50, gpu[w].p95);
+        tf_pass_top(g_tfr_name[w], &psum[w], (f64)g_tfr_n[w], 0.0, psum[w].count, 0u);
     }
     fclose(fp);
     snprintf(path, sizeof path, "%s/frames.csv", dir);
@@ -2474,6 +2499,19 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
     printf("perf note: card-table report written to %s (startup %.0f ms, load %.1f)\n", dir,
            startup_ms, load);
     ASSERT_EQ(de_render_remove_hook(f->r, DE_HOOK_UI, tf_ui_hook, f), DE_OK);
+    /* DENG-1348: the opt-in gate. With BENCH_GATE_P95_MS set, a workload whose GPU p95 is above it
+     * fails; at a load average of 8 or more the gate cannot be trusted and the test skips. */
+    const f64 gate = tfr_env_f("BENCH_GATE_P95_MS", 0.0);
+    if (gate > 0.0) {
+        if (load >= 8.0)
+            SKIP("BENCH_GATE_P95_MS: load average >= 8, UNVERIFIED");
+        for (u32 w = 0; w < TFR_COUNT; ++w) {
+            if (gpu[w].p95 > gate)
+                printf("GATE FAIL workload=%s gpu_p95=%.2f > %.2f ms\n", g_tfr_name[w], gpu[w].p95,
+                       gate);
+            EXPECT_TRUE(gpu[w].p95 <= gate);
+        }
+    }
 }
 
 /* ---- DENG-1320: a stack of near-coplanar cards keeps a stable draw order ------------------------

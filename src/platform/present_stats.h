@@ -40,8 +40,12 @@ u32 de__pace_display_hz(const de__pace_summary *s);
 
 /** Verdict of one sample against the DENG-1321 acceptance. */
 typedef struct de__pace_verdict {
-    u32 display_hz;  /**< from de__pace_display_hz; 0: no verdict on the present interval */
-    bool present_ok; /**< 120 Hz: p95 < 8.8 ms, p99 < 9.5 ms, over_16_7 per 10 s <= 1; 60 Hz: p99 < 17.5 ms */
+    u32 display_hz;  /**< the display's refresh rate (DENG-1348: from the window when known, else
+                      * de__pace_display_hz); 0: unknown, no verdict on the present interval */
+    u32 paced_hz;    /**< the rate the presents show (de__pace_display_hz); below display_hz when
+                      * the window runs slower than the display */
+    bool present_ok; /**< 120 Hz: p95 < 8.8 ms, p99 < 9.5 ms, over_16_7 per 10 s <= 1; 60 Hz: p99
+                        < 17.5 ms */
     bool cpu_ok;     /**< CPU frame time p95 < 3 ms */
 } de__pace_verdict;
 
@@ -51,6 +55,14 @@ typedef struct de__pace_verdict {
  */
 de__pace_verdict de__pace_check(const de__pace_summary *present, const de__pace_summary *cpu,
                                 u64 sample_ns);
+
+/**
+ * As de__pace_check, with the display's real refresh rate `display_hz` (0: unknown, infer it from
+ * the intervals). A window that runs below the display rate keeps the display's rate and its
+ * limits (DENG-1348): 100 Hz and above use the 120 Hz limits, 50 Hz and above the 60 Hz limits.
+ */
+de__pace_verdict de__pace_check_hz(const de__pace_summary *present, const de__pace_summary *cpu,
+                                   u64 sample_ns, u32 display_hz);
 
 /* ---- Present time ring (the producer is a GPU backend, the reader is the main loop) ---- */
 

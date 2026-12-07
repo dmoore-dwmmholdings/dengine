@@ -56,16 +56,25 @@ u32 de__pace_display_hz(const de__pace_summary *s) {
 
 de__pace_verdict de__pace_check(const de__pace_summary *present, const de__pace_summary *cpu,
                                 u64 sample_ns) {
+    return de__pace_check_hz(present, cpu, sample_ns, 0);
+}
+
+de__pace_verdict de__pace_check_hz(const de__pace_summary *present, const de__pace_summary *cpu,
+                                   u64 sample_ns, u32 display_hz) {
     de__pace_verdict v = {0};
-    v.display_hz = de__pace_display_hz(present);
-    if (v.display_hz == 120) {
+    v.paced_hz = de__pace_display_hz(present);
+    v.display_hz = display_hz ? display_hz : v.paced_hz;
+    const u32 cls = v.display_hz >= 100 ? 120 : v.display_hz >= 50 ? 60 : 0;
+    if (!present || present->count == 0) {
+        /* no presents recorded: no verdict on the interval */
+    } else if (cls == 120) {
         /* 1 frame over 16.67 ms per 10 s, scaled to the sample (at least 1). */
         u64 allowed = sample_ns / 10000000000ull;
         if (allowed < 1)
             allowed = 1;
         v.present_ok =
             present->p95_ms < 8.8 && present->p99_ms < 9.5 && present->over_16_7 <= allowed;
-    } else if (v.display_hz == 60) {
+    } else if (cls == 60) {
         v.present_ok = present->p99_ms < 17.5;
     }
     v.cpu_ok = cpu && cpu->count > 0 && cpu->p95_ms < 3.0;

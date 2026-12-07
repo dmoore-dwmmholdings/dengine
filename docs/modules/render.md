@@ -383,6 +383,21 @@ appended, so scenes saved before it load with no overrides.
 There is no 3D particle simulation yet (`src/world/vfx` is a stub). The simulation calls
 `de_particle_resolve_params` once per instance when it is built.
 
+## Card-table GPU gate (DENG-1348)
+
+`bench_table_frame --filter=table_frame.report_card_table_metal` (the DENG-1316 report) sizes the
+table with `BENCH_CARDS` (52), `BENCH_CHIPS` (24), `BENCH_LIGHTS` (extra point lights, 0) and
+`BENCH_MSAA` (4), applies `BENCH_CVARS` after the settings, and writes the mean GPU time of every
+pass (0.05 ms or more) per workload to `benchmark.txt`. The opt-in ctest
+`perf.render_card_table_gate` runs the Playfoil 21 table (2560 x 1600, MSAA 4, 52 cards, 80 chips,
+the key light and 3 point lights) and fails when a workload's GPU p95 is above
+`BENCH_GATE_P95_MS` (8.33 ms):
+
+    DE_PERF_GATE=1 ctest --preset dev -R perf.render_card_table_gate
+
+Without `DE_PERF_GATE=1` it skips, and at a load average of 8 or more it skips as UNVERIFIED. Run
+it on an idle GPU: other GPU work on the machine can double `forward.opaque`.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
@@ -401,12 +416,16 @@ With the variable set, the Metal swapchain records `CAMetalDrawable.presentedTim
 `de_time_now_ns()` timebase) and the loop records the CPU time of each frame (frame begin to the
 pacer wait). On exit the loop appends one line, after dropping the first 120 frames:
 
-    PACING display_hz=120 present_n=... present_p50_ms=... present_p95_ms=... present_p99_ms=...
+    PACING display_hz=120 paced_hz=120 present_n=... present_p50_ms=... present_p95_ms=... present_p99_ms=...
            present_max_ms=... over_16_7=... span_s=... cpu_n=... cpu_p95_ms=... cpu_p99_ms=...
            present_ok=1 cpu_ok=1
 
-`display_hz` is read from the median interval (under 12.5 ms: 120, under 25 ms: 60), so a game
-paced down to 60 Hz on a ProMotion panel is judged as 60 Hz. `present_ok` and `cpu_ok` apply the
+`display_hz` is the refresh rate of the window's display (`de_window_display().refresh_hz`,
+DENG-1348); only when that is unknown is it read from the median interval. `paced_hz` is the rate
+the intervals show (under 12.5 ms: 120, under 25 ms: 60, else 0), so a window running below the
+display rate shows `display_hz=120 paced_hz=0` and fails the 120 Hz limits, instead of reporting
+`display_hz=0` with no verdict. A display of 100 Hz or more uses the 120 Hz limits, 50 Hz or more
+the 60 Hz limits. `present_ok` and `cpu_ok` apply the
 numbers above. Unset, the feature costs nothing: no clock read, no handler, no allocation. A
 backend without presented times (everything but Metal on macOS) gives `present_n=0` and only the
 CPU part. Take the measurement with a load average below 8 and the display at its native 120 Hz
