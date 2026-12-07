@@ -107,6 +107,14 @@ within each view. One instanced draw handles mixed fonts/pages and bitmap/MSDF g
 initialized pages upload only dirty regions through renderer staging and a bounded
 compute region copy. `de_text_get_render_stats` returns per-frame counters.
 
+Small-text quality (DENG-1315) is measured by `metal_small_text_matches_coretext_reference`:
+it renders NotoSans (TrueType) and SourceCodePro (CFF) at 10, 12, 14, 16, 24 and 48 pt at UI
+scale 1.0, 1.5 and 2.0, and compares the line box against a CoreText grayscale reference drawn
+at test time (never stored). Measured MAE is at most 3.3/255 at 12-16 pt, at most 4.1/255 at
+10 pt, 0.7/255 at 48 pt, with no vanished stems, so the 48 px atlas, range 6 and the
+unsnapped coverage ramp below stay as they are. Rounding glyph quads (`pixel_snap`) raised the
+error to 9-29/255 for outline fonts: use it for bitmap/pixel fonts only.
+
 MSDF coverage uses median RGB distance and derivative-based pixel range clamped to
 one pixel. MTSDF alpha supplies shadows. Bitmap fonts use nearest sampling. Screen
 text uses final output dimensions at the UI stage after pixel upscaling; world text

@@ -1082,4 +1082,5 @@ TEST_F(text_batch, metal_public_material_monitor_feed_and_resize, text_render_fx
 #endif
 }
 
+#include "small_text_quality.h"
 #endif
