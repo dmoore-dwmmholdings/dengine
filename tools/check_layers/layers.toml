@@ -41,7 +41,7 @@ headers = ["de_base.h", "de_memory.h", "de_math.h", "de_debug.h", "de_json.h"]  
 name = "platform"
 band = "foundation"
 paths = ["src/platform"]
-headers = ["de_platform.h", "de_notify.h", "de_haptics.h", "de_share.h", "de_native.h", "de_mdns.h"]  # DENG-982 notifications, DENG-983 haptics, DENG-984 share, DENG-988 native modules, DENG-1088 mDNS
+headers = ["de_platform.h", "de_notify.h", "de_haptics.h", "de_share.h", "de_filepick.h", "de_native.h", "de_mdns.h"]  # DENG-982 notifications, DENG-983 haptics, DENG-984 share, DENG-1352 file picker, DENG-988 native modules, DENG-1088 mDNS
 
 # ---------------------------------------------------------------- runtime
 
