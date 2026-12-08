@@ -569,6 +569,60 @@ TEST_F(ui_data_grid, double_click_edits_on_release, grid_fx) {
     EXPECT_STREQ(f->data.last_text, "Beta");
     EXPECT_FALSE(de_ui_data_grid_editing(f->base.ui, f->grid, NULL));
 }
+/* DENG-1350: moving focus with code (de_ui_set_focus) commits the open cell edit like a click. */
+TEST_F(ui_data_grid, set_focus_elsewhere_commits_the_open_edit, grid_fx) {
+    de_ui *ui = f->base.ui;
+    de_entity other = ui_node(&f->base, de_entity_parent(f->base.world, f->grid));
+    de_entity_add(f->base.world, other, ui->widgets->focusable);
+    frame(f);
+    ASSERT_EQ(de_ui_data_grid_begin_edit(ui, f->grid, (de_ui_data_grid_cell){2, 0}), DE_OK);
+    frame(f);
+    frame(f);
+    ASSERT_TRUE(editor(f).bits);
+    type_into(f, editor(f), "Delta");
+    de_ui_set_focus(ui, other);
+    frame(f);
+    frame(f);
+    EXPECT_EQ(f->data.commits, 1u);
+    EXPECT_STREQ(f->data.last_text, "Delta");
+    EXPECT_EQ(f->data.last_row, 2u);
+    EXPECT_FALSE(de_ui_data_grid_editing(ui, f->grid, NULL));
+    EXPECT_EQ(de_ui_focused(ui).bits, other.bits);
+    /* With no input device the text input never sees the blur; the grid still does. */
+    ASSERT_EQ(de_ui_data_grid_begin_edit(ui, f->grid, (de_ui_data_grid_cell){3, 1}), DE_OK);
+    frame(f);
+    frame(f);
+    ASSERT_TRUE(editor(f).bits);
+    type_into(f, editor(f), "Eps");
+    de_input *saved = ui->desc.input;
+    ui->desc.input = NULL;
+    de_ui_set_focus(ui, DE_ENTITY_NULL);
+    ui_frame(&f->base);
+    ui_frame(&f->base);
+    ui->desc.input = saved;
+    EXPECT_EQ(f->data.commits, 2u);
+    EXPECT_STREQ(f->data.last_text, "Eps");
+    EXPECT_FALSE(de_ui_data_grid_editing(ui, f->grid, NULL));
+}
+/* DENG-1350: a column title loc id with no translation falls back to the header text. */
+TEST_F(ui_data_grid, untranslated_title_falls_back_to_header_text, grid_fx) {
+    de_ui *ui = f->base.ui;
+    de_text_system *text = NULL;
+    ASSERT_EQ(de_text_create(NULL, NULL, &text), DE_OK);
+    ui->desc.text = text;
+    grid_edit(f)->column_titles[0] = de_name_from("grid.missing_title");
+    de_ui_data_grid_invalidate(ui, f->grid);
+    frame(f);
+    frame(f);
+    de_entity h = de_entity_children_first(f->base.world, state(f)->header);
+    const DeUiText *t = de_entity_get_const(f->base.world, h, ui->ids.text);
+    ASSERT_TRUE(t);
+    EXPECT_FALSE(t->loc_id.hash);
+    de_str shown = de_ui__text_content(ui, t);
+    EXPECT_TRUE(de_str_eq(shown, DE_STR("Col 0")));
+    ui->desc.text = NULL;
+    de_text_destroy(text);
+}
 TEST_F(ui_data_grid, edit_rules_and_scroll_away_commits, grid_fx) {
     de_ui *ui = f->base.ui;
     EXPECT_EQ(de_ui_data_grid_begin_edit(ui, f->grid, (de_ui_data_grid_cell){0, 2}),

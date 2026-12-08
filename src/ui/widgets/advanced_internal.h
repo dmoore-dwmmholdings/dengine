@@ -73,6 +73,7 @@ typedef struct de_ui_grid_state {
     f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
     u32 edit_row, edit_column;
     bool edit_pending, edit_live, edit_error;
+    bool edit_focused; /* DENG-1350: the editor has held focus; losing it again is a blur */
     char edit_seed[32]; /* DENG-965: text typed to open the editor; replaces the cell text */
     /* Pointer press. zone: 0 none, 1 header, 2 body. */
     de_vec2 press_at;
@@ -116,6 +117,7 @@ typedef struct de_ui_graph_label {
 /* Forms (DENG-934): validation, context menu, modal sheet and autocomplete. */
 typedef struct de_ui_field_state {
     de_entity message, marked; /* the inline message node; the node that carries the mark */
+    char literal[DE_UI_FORM_LITERAL_MAX]; /* DENG-1350: literal message; wins over the loc id */
 } de_ui_field_state;
 typedef struct de_ui_field_mark {
     de_entity owner; /* the DeUiFormField whose state this node's border shows */
@@ -256,6 +258,9 @@ void de_ui__color_decrement(de_ui *ui, de_entity e);
 bool de_ui__color_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
 void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__grid_prepare(de_ui *ui, de_entity e);
+/* DENG-1351: scroll track and thumb colours and a validation mark colour, after style classes. */
+void de_ui__scroll_colors(de_ui *ui, de_vec4 *track, de_vec4 *thumb);
+de_vec4 de_ui__field_mark_color(de_ui *ui, de_ui_validation state);
 void de_ui__grid_frame(de_ui *ui, de_entity e);
 void de_ui__grid_event(de_ui *ui, const de_ui_event *event);
 void de_ui__grid_submit(de_ui *ui, de_entity e);

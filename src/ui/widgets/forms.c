@@ -87,6 +87,25 @@ bool de_ui_form_field_set(de_ui *ui, de_entity e, de_ui_validation state, de_nam
         return false;
     f->state = (u32)state;
     f->message = message;
+    de_ui_field_state *fs = de_entity_get(ui->world, e, a->field_state);
+    if (fs)
+        fs->literal[0] = 0;
+    return true;
+}
+bool de_ui_form_field_set_text(de_ui *ui, de_entity e, de_ui_validation state,
+                               const char *message) {
+    if (!de_ui_form_field_set(ui, e, state, (de_name){0}))
+        return false;
+    de_ui_advanced *a = ui->advanced;
+    de_ui_field_state *fs = de_entity_get(ui->world, e, a->field_state);
+    if (!fs)
+        fs = de_entity_add(ui->world, e, a->field_state);
+    if (!fs)
+        return false;
+    size_t n = message ? strnlen(message, sizeof fs->literal - 1) : 0;
+    if (n)
+        memcpy(fs->literal, message, n);
+    fs->literal[n] = 0;
     return true;
 }
 de_ui_validation de_ui_form_field_get(const de_ui *ui, de_entity e) {
@@ -140,7 +159,16 @@ void de_ui__field_prepare(de_ui *ui, de_entity e) {
     if (de_entity_children_next(ui->world, message).bits)
         (void)de_entity_set_parent_at(ui->world, message, e, UINT32_MAX);
     DeUiText *text = de_entity_get(ui->world, message, ui->ids.text);
-    if (text && text->loc_id.hash != field.message.hash) {
+    bool literal = s->literal[0] != 0;
+    if (text && literal) {
+        /* DENG-1350: a literal message replaces the loc id. */
+        if (text->loc_id.hash || strcmp(text->text, s->literal)) {
+            text->loc_id = (de_name){0};
+            text->literal = (de_str){0};
+            memcpy(text->text, s->literal, sizeof s->literal);
+        }
+    } else if (text && (text->loc_id.hash != field.message.hash ||
+                        (!field.message.hash && text->text[0]))) {
         text->loc_id = field.message;
         text->literal = (de_str){0};
         text->text[0] = 0;
@@ -151,8 +179,9 @@ void de_ui__field_prepare(de_ui *ui, de_entity e) {
     de_name cls = de_name_from(classes[field.state]);
     if (mn->style_class.hash != cls.hash)
         mn->style_class = cls;
-    de_ui_display display =
-        field.state != DE_UI_VALIDATION_NONE && field.message.hash ? DE_UI_FLEX : DE_UI_NONE;
+    de_ui_display display = field.state != DE_UI_VALIDATION_NONE && (field.message.hash || literal)
+                                ? DE_UI_FLEX
+                                : DE_UI_NONE;
     if (mn->display != display)
         mn->display = display;
     de_entity target = de_entity_alive(ui->world, field.control) &&
@@ -173,21 +202,33 @@ void de_ui__field_prepare(de_ui *ui, de_entity e) {
         s->marked = target;
     }
 }
+/* DENG-1351: "panel.ui_field_mark_valid|warning|error" border_color override the default. */
+de_vec4 de_ui__field_mark_color(de_ui *ui, de_ui_validation state) {
+    static const de_vec4 colors[] = {{0, 0, 0, 0},
+                                     {.30f, .69f, .31f, 1},
+                                     {.88f, .63f, .19f, 1},
+                                     {.90f, .28f, .30f, 1}};
+    static const char *const classes[] = {"", "ui_field_mark_valid", "ui_field_mark_warning",
+                                          "ui_field_mark_error"};
+    if ((u32)state >= 4u || state == DE_UI_VALIDATION_NONE)
+        return colors[0];
+    de_vec4 color = colors[state];
+    (void)de_ui__style_class_colors_only(ui, DE_UI_WIDGET_PANEL, classes[state], NULL, &color,
+                                         NULL);
+    return color;
+}
 void de_ui__field_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em) {
     de_ui_advanced *a = ui->advanced;
     const de_ui_field_mark *mark = de_entity_get_const(ui->world, e, a->field_mark);
     if (!mark)
         return;
     de_ui_validation state = de_ui_form_field_get(ui, mark->owner);
-    static const de_vec4 colors[] = {{0, 0, 0, 0},
-                                     {.30f, .69f, .31f, 1},
-                                     {.88f, .63f, .19f, 1},
-                                     {.90f, .28f, .30f, 1}};
     if (state == DE_UI_VALIDATION_NONE)
         return;
+    de_vec4 color = de_ui__field_mark_color(ui, state);
     const DeUiStyle *style = de_entity_get_const(ui->world, e, ui->ids.style);
     f32 radius = style ? style->corner_radius * ui->scale : 0;
-    de_ui__emit_rect(em, r, (de_vec4){0}, colors[state], fmaxf(1, 2 * ui->scale), radius);
+    de_ui__emit_rect(em, r, (de_vec4){0}, color, fmaxf(1, 2 * ui->scale), radius);
 }
 
 /* ---------- Context menu ---------- */

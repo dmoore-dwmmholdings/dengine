@@ -261,7 +261,7 @@ static void close_edit(de_ui *ui, de_entity e, bool refocus) {
     de_ui_grid_state *s = state_of(ui, e);
     de_entity editor = s->editor;
     s->editor = (de_entity){0};
-    s->edit_live = s->edit_pending = s->edit_error = false;
+    s->edit_live = s->edit_pending = s->edit_error = s->edit_focused = false;
     s->edit_seed[0] = '\0';
     if (editor.bits && de_entity_alive(ui->world, editor)) {
         de_ui__input_cancel(ui, editor);
@@ -444,6 +444,21 @@ static void build(de_ui *ui, de_entity e, const DeUiDataGrid *g) {
     s->body = body;
     s->built_columns = NONE;
 }
+/* DENG-1350: de_loc() answers "[[id]]" for an id with no translation. That is not a title: the
+ * header then falls back to the source's header text or the id's string. */
+static bool title_translated(de_ui *ui, de_name id) {
+    if (!id.hash || !ui->desc.text)
+        return false;
+    de_str s = de_loc(ui->desc.text, id);
+    if (!s.ptr)
+        return false;
+    const char *name = de_name_str(id);
+    if (name && s.len == strlen(name) + 4 && !memcmp(s.ptr, "[[", 2) &&
+        !memcmp(s.ptr + 2, name, s.len - 4) && !memcmp(s.ptr + s.len - 2, "]]", 2))
+        return false;
+    return !(s.len >= 4 && !memcmp(s.ptr, "[[", 2) && !memcmp(s.ptr + s.len - 2, "]]", 2) &&
+             !name);
+}
 static void header_text(de_ui *ui, de_entity e, const DeUiDataGrid *g) {
     const de_ui_grid_state *s = state_const(ui, e);
     de_ui_data_grid_source source = s->source;
@@ -468,7 +483,8 @@ static void header_text(de_ui *ui, de_entity e, const DeUiDataGrid *g) {
         }
         DeUiText *t = de_entity_get(ui->world, c, ui->ids.text);
         if (t) {
-            t->loc_id = g->column_titles[column];
+            t->loc_id = title_translated(ui, g->column_titles[column]) ? g->column_titles[column]
+                                                                      : (de_name){0};
             memcpy(t->text, text, strlen(text) + 1);
         }
     }
@@ -692,7 +708,13 @@ void de_ui__grid_prepare(de_ui *ui, de_entity e) {
     if (s->edit_live) {
         if (!de_entity_alive(ui->world, s->editor))
             state_of(ui, e)->edit_live = false;
-        else if (a->active_input.bits != s->editor.bits) {
+        else if (de_ui_focused(ui).bits == s->editor.bits)
+            state_of(ui, e)->edit_focused = true;
+        /* DENG-1350: a focus change made in code (de_ui_set_focus) is a blur too, even when the
+         * text input never sees it (no input device attached). */
+        if (de_entity_alive(ui->world, s->editor) &&
+            (a->active_input.bits != s->editor.bits ||
+             (s->edit_focused && de_ui_focused(ui).bits != s->editor.bits))) {
             if (ui->desc.input && de_key_pressed(ui->desc.input, DE_KEY_ESCAPE))
                 close_edit(ui, e, true);
             else

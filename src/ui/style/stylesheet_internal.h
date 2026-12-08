@@ -166,4 +166,8 @@ void de_ui__style_tween_sample(de_ui_style_system *state, de_entity entity, de_c
  * was set. */
 bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de_vec4 *background,
                                de_vec4 *border_color, de_vec4 *text_color);
+/* DENG-1350: as above, but only rules that name the class (no bare widget rules, no states). */
+bool de_ui__style_class_colors_only(de_ui *ui, u32 widget, const char *class_name,
+                                    de_vec4 *background, de_vec4 *border_color,
+                                    de_vec4 *text_color);
 #endif

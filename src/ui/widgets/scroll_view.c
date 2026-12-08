@@ -1,4 +1,5 @@
 #include "advanced_internal.h"
+#include "ui/style/stylesheet_internal.h"
 #include <math.h>
 static f32 clamp(f32 x, f32 hi) {
     return isfinite(x) ? fmaxf(0, fminf(x, fmaxf(0, hi))) : 0;
@@ -150,11 +151,22 @@ void de_ui__scroll_frame(de_ui *ui, de_entity e, f32 dt) {
     de_ui_scroll_offset(ui, e, offset);
     (void)dt;
 }
+/* DENG-1351: "scroll.ui_scroll_track" and "scroll.ui_scroll_thumb" background override these
+ * defaults. */
+void de_ui__scroll_colors(de_ui *ui, de_vec4 *track, de_vec4 *thumb) {
+    *track = (de_vec4){.08f, .1f, .15f, 1};
+    *thumb = (de_vec4){.35f, .42f, .55f, 1};
+    (void)de_ui__style_class_colors_only(ui, DE_UI_WIDGET_SCROLL, "ui_scroll_track", track, NULL,
+                                         NULL);
+    (void)de_ui__style_class_colors_only(ui, DE_UI_WIDGET_SCROLL, "ui_scroll_thumb", thumb, NULL,
+                                         NULL);
+}
 void de_ui__scroll_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em) {
     const DeUiScroll *v = de_entity_get_const(ui->world, e, ui->advanced->scroll);
     if (!v || !de_entity_has(ui->world, e, ui->advanced->scroll_state))
         return;
-    de_vec4 track = {.08f, .1f, .15f, 1}, thumb = {.35f, .42f, .55f, 1};
+    de_vec4 track, thumb;
+    de_ui__scroll_colors(ui, &track, &thumb);
     f32 g = 10 * ui->scale;
     if (v->vertical) {
         de_ui__emit_rect(em, (de_vec4){r.x + r.z - g, r.y, g, r.w}, track, (de_vec4){0}, 0, 0);
