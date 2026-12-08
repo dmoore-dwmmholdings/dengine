@@ -264,6 +264,35 @@ if(TARGET de_platform)
     endif()
 endif()
 
+# ---- File picker (DENG-1352) ----
+# filepick_common.c (argument checks, request and completion state machine) on every platform. The
+# backend is filepick_uikit.m (PHPicker, UIDocumentPicker) on iOS and iPadOS, filepick_appkit.m
+# (NSOpenPanel) on macOS and filepick_stub.c (DE_ERR_UNSUPPORTED after the same checks) everywhere
+# else. Tests inject their own backend.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE filepick_internal.h filepick_common.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(de_platform PRIVATE filepick_apple.h filepick_uikit.m)
+        set_source_files_properties(filepick_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_filepick_frameworks "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
+                                    "$<LINK_LIBRARY:FRAMEWORK,PhotosUI>"
+                                    "$<LINK_LIBRARY:WEAK_FRAMEWORK,UniformTypeIdentifiers>"
+                                    "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+    elseif(APPLE)
+        target_sources(de_platform PRIVATE filepick_apple.h filepick_appkit.m)
+        set_source_files_properties(filepick_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_filepick_frameworks "$<LINK_LIBRARY:FRAMEWORK,AppKit>"
+                                    "$<LINK_LIBRARY:WEAK_FRAMEWORK,UniformTypeIdentifiers>"
+                                    "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+    else()
+        target_sources(de_platform PRIVATE filepick_stub.c)
+    endif()
+    if(_de_filepick_frameworks)
+        target_link_libraries(de_platform PRIVATE ${_de_filepick_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_filepick_frameworks})
+    endif()
+endif()
+
 # ---- DNS-SD service discovery (DENG-1088) ----
 # mdns_common.c (name and type checks, TXT helpers) on every platform. The system backend is
 # mdns_dnssd.c (dns_sd in libSystem, no extra link) on Apple platforms, mdns_win32.c (dnsapi) on

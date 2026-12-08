@@ -9,6 +9,7 @@
 #include "de_notify.h"
 #include "de_haptics.h"
 #include "de_share.h"
+#include "de_filepick.h"
 #include "de_native.h"
 #include "de_task.h"
 #include "de_reflect.h"

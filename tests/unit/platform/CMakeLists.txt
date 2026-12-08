@@ -94,6 +94,13 @@ if(TARGET test_share)
     target_include_directories(test_share PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# File picker (DENG-1352): argument checks and the request and completion state machine with a
+# mocked backend. Headless.
+de_add_test(NAME filepick SOURCES test_filepick.c LIBS de_platform)
+if(TARGET test_filepick)
+    target_include_directories(test_filepick PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 # Game native modules (DENG-988): the registry, lookup, the generic call, lifecycle and URL
 # dispatch, late-registration replay and DE_NATIVE_MODULE. Headless; the iOS observers need a
 # device check.
