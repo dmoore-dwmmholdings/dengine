@@ -340,6 +340,51 @@ bool de_ui__style_class_colors(de_ui *ui, u32 widget, const char *class_name, de
     }
     return any;
 }
+/* DENG-1350: like de_ui__style_class_colors, but only rules that name `class_name` count. A bare
+ * widget rule (for example the sheet's "scroll" surface) is left out, so a part that has its own
+ * default colour keeps it until a sheet styles the class. Rules with a state are left out. */
+bool de_ui__style_class_colors_only(de_ui *ui, u32 widget, const char *class_name,
+                                    de_vec4 *background, de_vec4 *border_color,
+                                    de_vec4 *text_color) {
+    if (!ui || !ui->style || !class_name)
+        return false;
+    de_ui_style_system *state = ui->style;
+    const de_name cls = de_name_from(class_name);
+    const de_name widget_name =
+        de_name_from(widget_names[widget < DE_UI_STYLE_COUNT(widget_names) ? widget : 0]);
+    static const char *const names[] = {"background", "border_color", "text_color"};
+    de_vec4 *outs[] = {background, border_color, text_color};
+    i32 best[3] = {-1, -1, -1};
+    bool any = false;
+    DeUiNode node = {0};
+    DeUiStyle style = {.opacity = 1, .text_color = {1, 1, 1, 1}};
+    de_text_style text = {0};
+    for (u32 sh = 0; sh < state->sheet_count; ++sh) {
+        const de_ui_style_sheet_slot *slot = &state->sheets[sh];
+        for (u32 r = 0; r < slot->sheet->rule_count; ++r) {
+            const de_ui_style_rule *rule = &slot->sheet->rules[r];
+            if (rule->class_name.hash != cls.hash || rule->state ||
+                (rule->widget.hash && rule->widget.hash != widget_name.hash))
+                continue;
+            for (u32 pending = slot->compiled[r].mask; pending; pending &= pending - 1u) {
+                const u32 p = de__bitset_ctz64(pending);
+                const de_ui_style_property *property = &de_ui__style_properties[p];
+                if (property->target != DE_UI_TARGET_STYLE || property->kind != DE_UI_PROP_COLOR)
+                    continue;
+                for (u32 k = 0; k < 3; ++k) {
+                    if (!outs[k] || strcmp(property->name, names[k]) ||
+                        (i32)rule->specificity < best[k])
+                        continue;
+                    best[k] = (i32)rule->specificity;
+                    apply_value(ui, property, &slot->compiled[r].values[p], &node, &style, &text);
+                    memcpy(outs[k], target(property, &node, &style, &text), sizeof *outs[k]);
+                    any = true;
+                }
+            }
+        }
+    }
+    return any;
+}
 static bool property_index(const char *name, u32 *out) {
     for (u32 p = 0; name && p < de_ui__style_property_count; ++p)
         if (!strcmp(de_ui__style_properties[p].name, name)) {

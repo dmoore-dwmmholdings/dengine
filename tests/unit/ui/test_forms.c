@@ -2,6 +2,7 @@
  * composition guard of text inputs. All driven by synthetic input (headless). */
 #include "nav_test_util.h"
 #include "ui/widgets/advanced_internal.h"
+#include "style_test_util.h"
 
 static de_vec2 center(nav_fx *f, de_entity e) {
     de_vec4 r = ui_rect(&f->base, e);
@@ -105,6 +106,66 @@ TEST_F(ui_forms, validation_states_show_message_last_with_class_and_mark, nav_fx
     EXPECT_TRUE(de_entity_has(f->base.world, field, a->field_mark));
     mn = de_entity_get_const(f->base.world, s->message, ui->ids.node);
     EXPECT_EQ(mn->display, DE_UI_NONE);
+}
+
+/* DENG-1350: a literal (non-loc) error message, and a cleared literal on the next plain set. */
+TEST_F(ui_forms, literal_message_shows_without_a_loc_id_and_clears, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_ui_advanced *a = ui->advanced;
+    de_entity field = ui_node(&f->base, f->root), control = ui_node(&f->base, field);
+    (void)control;
+    ui_node_edit(&f->base, field)->direction = DE_UI_COLUMN;
+    EXPECT_FALSE(de_ui_form_field_set_text(ui, (de_entity){0}, DE_UI_VALIDATION_ERROR, "x"));
+    ASSERT_TRUE(de_ui_form_field_set_text(ui, field, DE_UI_VALIDATION_ERROR, "Name is taken"));
+    nav_frame(f);
+    const de_ui_field_state *s = de_entity_get_const(f->base.world, field, a->field_state);
+    ASSERT_TRUE(s);
+    const DeUiText *t = de_entity_get_const(f->base.world, s->message, ui->ids.text);
+    const DeUiNode *mn = de_entity_get_const(f->base.world, s->message, ui->ids.node);
+    EXPECT_EQ(mn->display, DE_UI_FLEX);
+    EXPECT_FALSE(t->loc_id.hash);
+    EXPECT_STREQ(t->text, "Name is taken");
+    EXPECT_EQ(mn->style_class.hash, de_name_from("ui_field_error").hash);
+    EXPECT_STREQ(de_ui__text_content(ui, t).ptr, "Name is taken");
+    /* A new literal replaces the text. */
+    ASSERT_TRUE(de_ui_form_field_set_text(ui, field, DE_UI_VALIDATION_WARNING, "Too short"));
+    nav_frame(f);
+    s = de_entity_get_const(f->base.world, field, a->field_state);
+    t = de_entity_get_const(f->base.world, s->message, ui->ids.text);
+    EXPECT_STREQ(t->text, "Too short");
+    /* An empty literal shows no message; the plain setter keeps the old behavior. */
+    ASSERT_TRUE(de_ui_form_field_set_text(ui, field, DE_UI_VALIDATION_ERROR, ""));
+    nav_frame(f);
+    mn = de_entity_get_const(f->base.world, s->message, ui->ids.node);
+    EXPECT_EQ(mn->display, DE_UI_NONE);
+    ASSERT_TRUE(de_ui_form_field_set_text(ui, field, DE_UI_VALIDATION_ERROR, "Again"));
+    ASSERT_TRUE(de_ui_form_field_set(ui, field, DE_UI_VALIDATION_ERROR, de_name_from("bad")));
+    nav_frame(f);
+    s = de_entity_get_const(f->base.world, field, a->field_state);
+    t = de_entity_get_const(f->base.world, s->message, ui->ids.text);
+    EXPECT_EQ(t->loc_id.hash, de_name_from("bad").hash);
+    EXPECT_EQ(s->literal[0], 0);
+}
+/* DENG-1351: the validation marks default to green/amber/red and a sheet can retheme them. */
+TEST_F(ui_forms, validation_mark_colors_default_and_follow_style_classes, nav_fx) {
+    de_ui *ui = f->base.ui;
+    de_vec4 c = de_ui__field_mark_color(ui, DE_UI_VALIDATION_VALID);
+    EXPECT_FLOAT_EQ(c.x, .30f, 1e-4f);
+    EXPECT_FLOAT_EQ(c.y, .69f, 1e-4f);
+    c = de_ui__field_mark_color(ui, DE_UI_VALIDATION_WARNING);
+    EXPECT_FLOAT_EQ(c.x, .88f, 1e-4f);
+    c = de_ui__field_mark_color(ui, DE_UI_VALIDATION_ERROR);
+    EXPECT_FLOAT_EQ(c.x, .90f, 1e-4f);
+    EXPECT_FLOAT_EQ(de_ui__field_mark_color(ui, DE_UI_VALIDATION_NONE).w, 0, 0);
+    ASSERT_EQ(style_install(ui, "[style.\"panel.ui_field_mark_error\"]\n"
+                                "border_color = \"#ff8800\"\n"),
+              DE_OK);
+    c = de_ui__field_mark_color(ui, DE_UI_VALIDATION_ERROR);
+    EXPECT_FLOAT_EQ(c.x, 1.f, 1e-3f);
+    EXPECT_FLOAT_EQ(c.y, .2462f, 1e-3f); /* sheet colours are linear: sRGB 0x88 */
+    EXPECT_FLOAT_EQ(c.z, 0.f, 1e-3f);
+    c = de_ui__field_mark_color(ui, DE_UI_VALIDATION_VALID); /* other states keep the default */
+    EXPECT_FLOAT_EQ(c.x, .30f, 1e-4f);
 }
 
 /* ---------- Context menu ---------- */

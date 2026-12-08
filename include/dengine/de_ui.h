@@ -465,6 +465,9 @@ DE_API bool de_ui_text_input_set_keyboard(de_ui *ui, de_entity entity,
 DE_API bool de_ui_text_input_set_placeholder(de_ui *ui, de_entity entity, de_str text);
 /** Borrowed placeholder (empty when none), valid until the next set or removal. */
 DE_API de_str de_ui_text_input_get_placeholder(const de_ui *ui, de_entity entity);
+/** A scroll container. The scrollbar track and thumb are drawn by the UI. Style them with the
+ * classes "scroll.ui_scroll_track" and "scroll.ui_scroll_thumb" (the `background` colour of each).
+ * With no such rule the colours stay the built-in dark blue-grey ones. (DENG-1351) */
 typedef struct DeUiScroll {
     de_vec2 offset;
     bool horizontal, vertical;
@@ -736,7 +739,8 @@ typedef enum de_ui_grid_cell_flags {
 /** Data grid widget. Give the root a DeUiNode with a size (and a DeUiText for the cells' font).
  * The grid spawns and owns its header, body, row and cell nodes as children. Column i is
  * described by column_ids[i] (sent back in events), column_titles[i] (a localization id; the
- * header shows its translation, else the source's header text, else the id's string),
+ * header shows its translation, else the source's header text, else the id's string; an id with
+ * no translation counts as missing, so the header never shows "[[id]]", DENG-1350),
  * column_widths[i] (reference pixels; 0 shares the free width) and column_flags[i]. */
 typedef struct DeUiDataGrid {
     u32 row_count;
@@ -1027,7 +1031,10 @@ typedef enum de_ui_validation {
  * `message` (a loc id) when the state is not NONE and the message is set, else it is hidden.
  * The message node has the style class "ui_field_valid", "ui_field_warning" or
  * "ui_field_error". The UI draws a state border around `control` (the container when `control`
- * is null). The app runs the validation itself and writes the result here or with
+ * is null). The border colour is green, amber or red; a sheet changes it with the border_color of
+ * "panel.ui_field_mark_valid", "panel.ui_field_mark_warning" or "panel.ui_field_mark_error"
+ * (DENG-1351). For an error text built at run time use de_ui_form_field_set_text(). The app runs
+ * the validation itself and writes the result here or with
  * de_ui_form_field_set(). */
 typedef struct DeUiFormField {
     u32 state;          /**< de_ui_validation */
@@ -1038,6 +1045,13 @@ typedef struct DeUiFormField {
  * `entity` is not a UI node or `state` is out of range. */
 DE_API bool de_ui_form_field_set(de_ui *ui, de_entity entity, de_ui_validation state,
                                  de_name message);
+#define DE_UI_FORM_LITERAL_MAX 160
+/** Like de_ui_form_field_set(), but the inline message is the literal text `message` (not a loc
+ * id; copied, at most DE_UI_FORM_LITERAL_MAX - 1 bytes). Use it for an error that is built at
+ * run time. A null or empty `message` shows no message. The literal wins over
+ * DeUiFormField.message until the next de_ui_form_field_set(), which clears it. (DENG-1350) */
+DE_API bool de_ui_form_field_set_text(de_ui *ui, de_entity entity, de_ui_validation state,
+                                      const char *message);
 /** The state of a field; NONE when `entity` has no DeUiFormField. */
 DE_API de_ui_validation de_ui_form_field_get(const de_ui *ui, de_entity entity);
 

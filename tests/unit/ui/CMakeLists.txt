@@ -155,7 +155,7 @@ endif()
 # DENG-934 form validation, context menu, modal sheet, autocomplete and the IME composition
 # guard under synthetic keyboard, mouse and touch input. Headless.
 if(TARGET de_ui)
- de_add_test(NAME ui_forms SOURCES test_forms.c LIBS de_ui de_input de_platform de_ecs de_reflect LABELS unit ui)
+ de_add_test(NAME ui_forms SOURCES test_forms.c LIBS de_ui de_input de_platform de_ecs de_reflect de_tp_tomlc17 LABELS unit ui)
  if(TARGET test_ui_forms)
   target_include_directories(test_ui_forms PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
  endif()
