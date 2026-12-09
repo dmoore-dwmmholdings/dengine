@@ -686,6 +686,22 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
         ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
+# DENG-1321: bench_table_pacing, the three card-table workloads on screen through the host loop, for
+# DE_PACING_REPORT's verdict (docs/modules/render.md, frame pacing). Opt-in at run time (it opens a
+# window): a plain run skips. The scene is table_scene.h's, shared with bench_table_frame.
+if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal AND TARGET de_host)
+    add_executable(bench_table_pacing bench_table_pacing.c render_d3d12_test.c)
+    target_link_libraries(bench_table_pacing PRIVATE de_test_framework de_build_flags ${_de_vis_libs} de_ui de_image de_host)
+    target_include_directories(bench_table_pacing PRIVATE "${DE_ROOT_DIR}/src")
+    target_compile_definitions(bench_table_pacing PRIVATE
+        "TABLE_PACING_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/table_pacing\"")
+    set_target_properties(bench_table_pacing PROPERTIES FOLDER "dengine/tests")
+    add_test(NAME perf.render_table_pacing COMMAND bench_table_pacing)
+    set_tests_properties(perf.render_table_pacing PROPERTIES
+        LABELS "perf;bench;render;gpu" TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
+endif()
+
 # DENG-298: the BSDF modules (shaders/brdf/), the material interface and the material model
 # registry, executable test_render_brdf; CTest names render_brdf.<suite>.<test>. brdf.* check the C
 # reference (brdf_ref.c, test-only: not part of de_render): the VNDF pdf integrates to 1, the
