@@ -609,9 +609,11 @@ TEST_F(editor_foliage, bad_ops_are_refused, foliage_fx) {
     op = (de_ep_edit_op){
         .op = de_ep_cstr("foliage.restore"), .has_entity = true, .entity = f->layer.bits};
     EXPECT_EQ(edit(f, &op, NULL), DE_EP_ERR_INVALID_PARAMS);
-    static const char junk[] = {(char)0x81, (char)0xa5, 'c', 'e', 'l', 'l', 's', 0x01};
+    /* 8 bytes plus the terminator (not passed); a string literal avoids the char casts (C4310). */
+    static const char junk[] = "\x81\xa5"
+                                "cells\x01";
     op.has_value = true;
-    op.value = (de_ep_raw){junk, sizeof junk};
+    op.value = (de_ep_raw){junk, sizeof junk - 1};
     EXPECT_EQ(edit(f, &op, NULL), DE_EP_ERR_INVALID_PARAMS);
     op.op = de_ep_cstr("foliage.grow");
     EXPECT_EQ(edit(f, &op, NULL), DE_EP_ERR_INVALID_PARAMS);

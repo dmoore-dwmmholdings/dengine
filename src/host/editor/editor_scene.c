@@ -5895,13 +5895,13 @@ static bool save_structure(de__editor *ed, const de_ep_request *req, de_ep_arena
             if (v->path[0] != '\0' || session_has(s, tree, n, v->sid) ||
                 !def_parent(d, v->sid, &dp) || !session_has(s, tree, n, dp))
                 continue;
-            u64 sub[ED_SUB_MAX];
-            const u32 m = def_subtree(d, v->sid, sub, ED_SUB_MAX);
+            u64 rsub[ED_SUB_MAX];
+            const u32 m = def_subtree(d, v->sid, rsub, ED_SUB_MAX);
             for (u32 k = 0; k < m; ++k)
-                if (session_has(s, tree, n, sub[k])) {
+                if (session_has(s, tree, n, rsub[k])) {
                     prefab_error(w, req->id, DE_EP_ERR_UNSUPPORTED, "kind",
                                  "entity 0x%llx was removed but 0x%llx under it was not",
-                                 (unsigned long long)v->sid, (unsigned long long)sub[k]);
+                                 (unsigned long long)v->sid, (unsigned long long)rsub[k]);
                     return false;
                 }
             pf_ereq es;

@@ -365,6 +365,21 @@ TEST_F(gpu_heap, threads, heap_fx) {
 
 /* ---------- Transient regions ---------- */
 
+/* DENG-1362 round 2: small regions share a block heap, so every region base must be a multiple of
+ * the largest placement alignment (4 MiB for a D3D12 MSAA target), or an aligned region offset
+ * lands on a misaligned heap offset. */
+TEST_F(gpu_heap, transient_region_base_aligned, heap_fx) {
+    const u32 G = DE__GPU_MEM_CLASS_GPU_ONLY;
+    de__gpu_transient_region *r[4] = {0};
+    const u64 sizes[] = {64 * 1024, 3 * MIB + 64 * 1024, 9 * MIB, 128 * 1024};
+    for (u32 i = 0; i < 4; ++i) {
+        ASSERT_EQ(de__gpu_transient_region_create(f->d, G, sizes[i], &r[i]), DE_OK);
+        EXPECT_EQ(de__gpu_transient_region_alloc(r[i])->offset % ((u64)4 << 20), (u64)0);
+    }
+    for (u32 i = 0; i < 4; ++i)
+        de__gpu_transient_region_destroy(r[i]);
+}
+
 TEST_F(gpu_heap, transient_place_null, heap_fx) {
     const u32 G = DE__GPU_MEM_CLASS_GPU_ONLY;
     de__gpu_transient_region *r = NULL;

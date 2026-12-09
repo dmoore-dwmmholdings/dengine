@@ -21,6 +21,14 @@ static px read_px(const u8 *pixels, u32 x, u32 y) {
     return (px){p[0], p[1], p[2]};
 }
 #endif
+#if !DE_HAS_GPU_METAL
+/* A run-time answer: SKIP does not return, and an unconditional one leaves the caller's checks
+ * (and a function's return) as unreachable code (MSVC C4702). */
+static bool no_metal_backend(void) {
+    volatile int v = 1;
+    return v != 0;
+}
+#endif
 static bool is_green(px p) {
     return p.g > 150 && p.r < 40 && p.b < 40;
 }
@@ -132,8 +140,11 @@ static void scenario(ui_fx *f, bool material_first, de_2d_stage stage, px *centr
     de_gpu_texture_destroy(f->device, target);
     ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
 #else
-    (void)f, (void)material_first, (void)stage, (void)centre, (void)corner;
-    SKIP("needs the Metal backend");
+    (void)f, (void)material_first, (void)stage;
+    *centre = (px){0};
+    *corner = (px){0};
+    if (no_metal_backend())
+        SKIP("needs the Metal backend");
 #endif
 }
 
@@ -226,7 +237,8 @@ static px panels(ui_fx *f, i16 near_layer, i16 far_layer) {
     ASSERT_EQ(de_cvar_set(de_cvar_find("r.pipelined"), "1"), DE_OK);
 #else
     (void)f, (void)near_layer, (void)far_layer;
-    SKIP("needs the Metal backend");
+    if (no_metal_backend())
+        SKIP("needs the Metal backend");
 #endif
     return out;
 }
