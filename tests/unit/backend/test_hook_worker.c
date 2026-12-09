@@ -235,7 +235,9 @@ static int post_version(stack *s, hw_mode mode, const char *b64) {
     return st;
 }
 
-#if !defined(_WIN32)
+/* On Windows de__hook_worker_available() is a stub returning false (DENG-922 follow-up), so the
+ * run-time check skips there. It stays a run-time check on every platform: an unconditional
+ * return would leave the rest of each test as unreachable code (MSVC C4702). */
 #define NEED_WORKER()                                                                              \
     do {                                                                                           \
         if (!de__hook_worker_available()) {                                                        \
@@ -243,13 +245,6 @@ static int post_version(stack *s, hw_mode mode, const char *b64) {
             return;                                                                                \
         }                                                                                          \
     } while (0)
-#else
-#define NEED_WORKER()                                                                              \
-    do {                                                                                           \
-        SKIP("no hook worker on Windows yet (DENG-922 follow-up)");                                \
-        return;                                                                                    \
-    } while (0)
-#endif
 
 /* A well-behaved hook answers the same in a worker as in-process: ALLOW, and DENY with the same
  * reasons (DBE-R25). */

@@ -135,8 +135,8 @@ TEST(input_inject_public, text) {
     /* 40 two-byte code points are split between code points, not inside one. */
     char big[81];
     for (int i = 0; i < 40; ++i) {
-        big[i * 2] = (char)0xC3;
-        big[i * 2 + 1] = (char)0xA9;
+        big[i * 2] = '\xC3';
+        big[i * 2 + 1] = '\xA9';
     }
     big[80] = '\0';
     de_input_inject_text(in, big);

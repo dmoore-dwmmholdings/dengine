@@ -91,7 +91,7 @@ bool de__foliage_parse_type(const char *id, const char *text, size_t n, de_folia
     }
     const toml_datum_t *t = &tr.toptab;
     const char *missing = NULL, *bad = NULL;
-    const toml_datum_t *d;
+    const toml_datum_t *d = NULL;
 #define REQUIRE(key) \
     if (missing == NULL && bad == NULL && (d = tab_get(t, key)) == NULL) \
         missing = key;
@@ -744,7 +744,7 @@ de_foliage_error de__foliage_scatter(de_foliage_store *st,
         de_foliage_error e = type_of(env, r->type, &ft, msg, cap);
         if (e != DE_FOLIAGE_OK)
             return e;
-        de_foliage_surface surf;
+        de_foliage_surface surf = {0};
         char sub[192];
         sub[0] = '\0';
         e = env != NULL && env->surface_of != NULL

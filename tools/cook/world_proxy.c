@@ -675,6 +675,7 @@ de_result de__wproxy_bake(de__wproxy *b, const de__wproxy_item *items, u32 n,
     de_result res = DE_OK;
     u32 *remap = NULL, *idx = NULL, *dst = NULL;
     f32 *verts = NULL, *src = NULL, *res_pos = NULL, *tcol = NULL;
+    u32 terr_tris = 0; /* declared before any goto done: done frees tcol by it */
     u32 index_count = 0;
     size_t res_cap = 0;
     for (u32 i = 0; i < n; ++i)
@@ -684,7 +685,6 @@ de_result de__wproxy_bake(de__wproxy *b, const de__wproxy_item *items, u32 n,
         }
     /* Terrain (DENG-871): counted first, so the result has room for it. */
     const u32 step = de__wproxy_terrain_step(ratio);
-    u32 terr_tris = 0;
     for (u32 i = 0; i < tile_n; ++i) {
         f64 area;
         terr_tris += wp_terrain_tris(&tiles[i], step, NULL, NULL, &area);
