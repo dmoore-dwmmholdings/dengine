@@ -782,10 +782,13 @@ static void quantizer_boundary(gifx *f, de_gpu_backend backend) {
     values[93][0] = values[93][1] = values[93][2] = 100000;
     values[94][0] = values[94][1] = values[94][2] = 0.f;
     values[95][0] = values[95][1] = values[95][2] = 1.f;
-    de_gpu_buffer input = upload_buf(f->dev, values, sizeof values);
+    /* DENG-1369: cs_gi_quantize reads de_robuffer<float4> and writes de_buffer<uint>; D3D12 picks
+     * structured views from the strides, so give the input stride 16 and the output stride 4. */
+    de_gpu_buffer input = upload_buf_stride(f->dev, values, sizeof values, 16);
     de_gpu_buffer out = de_gpu_buffer_create(
-        f->dev,
-        &(de_gpu_buffer_desc){.size = 192 * 4, .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC});
+        f->dev, &(de_gpu_buffer_desc){.size = 192 * 4,
+                                      .stride = 4,
+                                      .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC});
     de_gpu_buffer readback = de_gpu_buffer_create(
         f->dev, &(de_gpu_buffer_desc){
                     .size = 192 * 4, .usage = DE_USAGE_COPY_DST, .memory = DE_MEM_READBACK});
