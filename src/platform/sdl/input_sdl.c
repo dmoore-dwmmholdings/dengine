@@ -200,6 +200,28 @@ static bool de__touch_event(de__platform_sdl_state *st, const SDL_TouchFingerEve
     return true;
 }
 
+/* DENG-961: fills a DE_RAW_PEN event from the common fields of SDL's pen events. */
+static void de__pen_common(de__platform_sdl_state *st, de_raw_input_event *e, SDL_WindowID wid,
+                           SDL_PenID which, SDL_PenInputFlags state, float x, float y) {
+    e->kind = DE_RAW_PEN;
+    e->window = de__platform_sdl_window_from_id(st, wid);
+    e->device = (u32)which;
+    e->pen.x = x;
+    e->pen.y = y;
+    u32 flags = 0;
+    if (state & SDL_PEN_INPUT_ERASER_TIP)
+        flags |= DE_PEN_FLAG_ERASER;
+    if (state & SDL_PEN_INPUT_BUTTON_1)
+        flags |= DE_PEN_FLAG_BUTTON1;
+    if (state & SDL_PEN_INPUT_BUTTON_2)
+        flags |= DE_PEN_FLAG_BUTTON2;
+    if (state & SDL_PEN_INPUT_BUTTON_3)
+        flags |= DE_PEN_FLAG_BUTTON3;
+    e->pen.flags = flags;
+    SDL_Window *win = wid ? SDL_GetWindowFromID(wid) : NULL;
+    e->pen.pixel_density = win ? SDL_GetWindowPixelDensity(win) : 0.0f;
+}
+
 void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
     de__platform_sdl_state *st = (de__platform_sdl_state *)user;
     de__platform_sdl_devices *dv = st->devices;
@@ -236,7 +258,7 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
-        if (ev->motion.which == SDL_TOUCH_MOUSEID)
+        if (ev->motion.which == SDL_TOUCH_MOUSEID || ev->motion.which == SDL_PEN_MOUSEID)
             return; /* a touch SDL turned into a mouse: de_input emulates the pointer itself */
         e.kind = DE_RAW_MOUSE_MOVE;
         e.window = de__platform_sdl_window_from_id(st, ev->motion.windowID);
@@ -248,7 +270,7 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (ev->button.which == SDL_TOUCH_MOUSEID)
+        if (ev->button.which == SDL_TOUCH_MOUSEID || ev->button.which == SDL_PEN_MOUSEID)
             return;
         e.kind = DE_RAW_MOUSE_BUTTON;
         e.window = de__platform_sdl_window_from_id(st, ev->button.windowID);
@@ -260,7 +282,7 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         e.mouse_button.clicks = ev->button.clicks;
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
-        if (ev->wheel.which == SDL_TOUCH_MOUSEID)
+        if (ev->wheel.which == SDL_TOUCH_MOUSEID || ev->wheel.which == SDL_PEN_MOUSEID)
             return;
         e.kind = DE_RAW_MOUSE_WHEEL;
         e.window = de__platform_sdl_window_from_id(st, ev->wheel.windowID);
@@ -340,6 +362,48 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
             return;
         break;
 
+    case SDL_EVENT_PEN_PROXIMITY_IN:
+    case SDL_EVENT_PEN_PROXIMITY_OUT:
+        de__pen_common(st, &e, ev->pproximity.windowID, ev->pproximity.which,
+                       ev->pproximity.pen_state, 0.0f, 0.0f);
+        e.pen.kind = ev->type == SDL_EVENT_PEN_PROXIMITY_IN ? (u8)DE_PEN_RAW_PROXIMITY_IN
+                                                            : (u8)DE_PEN_RAW_PROXIMITY_OUT;
+        break;
+    case SDL_EVENT_PEN_DOWN:
+    case SDL_EVENT_PEN_UP:
+        de__pen_common(st, &e, ev->ptouch.windowID, ev->ptouch.which, ev->ptouch.pen_state,
+                       ev->ptouch.x, ev->ptouch.y);
+        e.pen.kind = ev->ptouch.down ? (u8)DE_PEN_RAW_DOWN : (u8)DE_PEN_RAW_UP;
+        if (ev->ptouch.eraser)
+            e.pen.flags |= DE_PEN_FLAG_ERASER;
+        break;
+    case SDL_EVENT_PEN_MOTION:
+        de__pen_common(st, &e, ev->pmotion.windowID, ev->pmotion.which, ev->pmotion.pen_state,
+                       ev->pmotion.x, ev->pmotion.y);
+        e.pen.kind = DE_PEN_RAW_MOTION;
+        break;
+    case SDL_EVENT_PEN_BUTTON_DOWN:
+    case SDL_EVENT_PEN_BUTTON_UP:
+        de__pen_common(st, &e, ev->pbutton.windowID, ev->pbutton.which, ev->pbutton.pen_state,
+                       ev->pbutton.x, ev->pbutton.y);
+        e.pen.kind = DE_PEN_RAW_BUTTON;
+        e.pen.button = ev->pbutton.button;
+        break;
+    case SDL_EVENT_PEN_AXIS:
+        de__pen_common(st, &e, ev->paxis.windowID, ev->paxis.which, ev->paxis.pen_state,
+                       ev->paxis.x, ev->paxis.y);
+        e.pen.kind = DE_PEN_RAW_AXIS;
+        e.pen.value = ev->paxis.value;
+        switch (ev->paxis.axis) {
+        case SDL_PEN_AXIS_PRESSURE: e.pen.axis = DE_PEN_AXIS_PRESSURE; break;
+        case SDL_PEN_AXIS_XTILT: e.pen.axis = DE_PEN_AXIS_XTILT; break;
+        case SDL_PEN_AXIS_YTILT: e.pen.axis = DE_PEN_AXIS_YTILT; break;
+        case SDL_PEN_AXIS_DISTANCE: e.pen.axis = DE_PEN_AXIS_DISTANCE; break;
+        case SDL_PEN_AXIS_ROTATION: e.pen.axis = DE_PEN_AXIS_ROTATION; break;
+        default: return; /* slider, tangential pressure: not reported */
+        }
+        break;
+
     case SDL_EVENT_SENSOR_UPDATE:
         /* Device sensors are not part of the raw stream: keep the sample and its times for
          * de_platform_sensor_read_ex() and the motion fusion (DENG-1004). */
@@ -347,7 +411,7 @@ void de__platform_sdl_devices_route(const SDL_Event *ev, void *user) {
         return;
 
     default:
-        /* Joystick (non-gamepad), pinch, pen, clipboard, device-sensor and
+        /* Joystick (non-gamepad), pinch, clipboard, device-sensor and
          * keyboard/mouse hot-plug events are not part of the raw stream. Device sensors are read
          * with de_platform_sensor_read(). */
         return;
@@ -368,6 +432,8 @@ de_result de__platform_sdl_devices_init(de__platform_sdl_state *st) {
      * does pointer emulation itself, so one finger never arrives twice. */
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    /* DENG-961: pens arrive as DE_RAW_PEN; de_input emulates the mouse from them. */
+    SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS, "0");
     if (!st->headless) {
         /* Missing gamepad or sensor support is not fatal: those calls then report nothing. */
         dv->pads_ok = SDL_InitSubSystem(SDL_INIT_GAMEPAD);

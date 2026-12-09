@@ -4,6 +4,7 @@
 #include "ui/render/draw_list.h"
 #include "ui/world/world_internal.h"
 #include <math.h>
+#include <string.h>
 static bool contains(de_vec4 r, de_vec2 p) {
     return r.z > 0 && r.w > 0 && p.x >= r.x && p.y >= r.y && p.x < r.x + r.z && p.y < r.y + r.w;
 }
@@ -183,9 +184,60 @@ static void route_window(de_ui *ui, de_vec2 point, bool pressed, bool released, 
     point = de_ui__screen_pointer(ui, point);
     de_ui__pointer_route(ui, (de_entity){0}, point, pressed, released, down);
 }
+static bool inject_event(de_ui *ui, const de_ui_pointer_input *input);
+/* The frame's native pen events, routed as PEN pointer events. */
+static bool pen_route(de_ui *ui) {
+    de_ui_pointer_state *pointer = &ui->widgets->pointer;
+    const de_pen_event *events = NULL;
+    const u32 count = de_pen_events(ui->desc.input, &events);
+    if (count == 0 || pointer->pen_off)
+        return false;
+    for (u32 i = 0; i < count; ++i) {
+        const de_pen *p = &events[i].pen;
+        de_ui_pointer_input in;
+        memset(&in, 0, sizeof in);
+        in.kind = DE_UI_POINTER_PEN;
+        in.position = p->position_pt;
+        in.pressure = p->pressure;
+        const de_ui_pen_info info = {.valid = true,
+                                     .eraser = p->eraser,
+                                     .buttons = p->buttons,
+                                     .tilt_x = p->tilt_x,
+                                     .tilt_y = p->tilt_y,
+                                     .altitude = p->altitude,
+                                     .azimuth = p->azimuth,
+                                     .distance = p->distance};
+        switch (events[i].phase) {
+        case DE_PEN_HOVER_ENTER:
+        case DE_PEN_HOVER_MOVE:
+            in.phase = DE_UI_POINTER_MOVE;
+            break;
+        case DE_PEN_HOVER_LEAVE:
+            in.phase = DE_UI_POINTER_LEAVE;
+            break;
+        case DE_PEN_DOWN: in.phase = DE_UI_POINTER_DOWN; break;
+        case DE_PEN_MOVE: in.phase = DE_UI_POINTER_MOVE; break;
+        case DE_PEN_UP: in.phase = DE_UI_POINTER_UP; break;
+        case DE_PEN_CANCEL: in.phase = DE_UI_POINTER_CANCEL; break;
+        }
+        (void)inject_event(ui, &in);
+        pointer->pen_info = info;
+        pointer->pen_info.hover = events[i].phase == DE_PEN_HOVER_ENTER ||
+                                  events[i].phase == DE_PEN_HOVER_MOVE;
+        if (in.phase == DE_UI_POINTER_DOWN)
+            pointer->pen_native = true;
+        if (in.phase == DE_UI_POINTER_LEAVE) {
+            pointer->pen_idle = true;
+            pointer->pen_idle_pos = de_mouse_position(ui->desc.input);
+        }
+    }
+    return true;
+}
 void de_ui__pointer_system(de_system_ctx *ctx) {
     de_ui_widgets *widgets = ctx->user;
     de_ui *ui = widgets->ui;
+    if (ui->desc.input && pen_route(ui))
+        return; /* The pen is active this frame: the emulated mouse is not routed again. */
     if (widgets->pointer.external) {
         /* An injected touch or pen owns the capture until its UP or CANCEL. */
         widgets->pointer.consumed = widgets->pointer.captured.bits != 0;
@@ -194,6 +246,15 @@ void de_ui__pointer_system(de_system_ctx *ctx) {
     widgets->pointer.consumed = false;
     if (!ui->desc.input)
         return;
+    if (widgets->pointer.pen_idle) {
+        /* After a pen left range, its emulated mouse sits where it was: not a new hover. */
+        const de_vec2 at = de_mouse_position(ui->desc.input);
+        if (at.x == widgets->pointer.pen_idle_pos.x && at.y == widgets->pointer.pen_idle_pos.y &&
+            !de_mouse_down(ui->desc.input, DE_MOUSE_LEFT) &&
+            !de_mouse_released(ui->desc.input, DE_MOUSE_LEFT))
+            return;
+        widgets->pointer.pen_idle = false;
+    }
     route_window(ui, de_mouse_position(ui->desc.input),
                  de_mouse_pressed(ui->desc.input, DE_MOUSE_LEFT),
                  de_mouse_released(ui->desc.input, DE_MOUSE_LEFT),
@@ -202,15 +263,30 @@ void de_ui__pointer_system(de_system_ctx *ctx) {
 bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input) {
     if (!ui || !ui->world || !ui->widgets || !input)
         return false;
+    /* A host that injects the pen by hand owns it: the native route would route it twice. */
+    if (input->kind == DE_UI_POINTER_PEN)
+        ui->widgets->pointer.pen_off = true;
+    return inject_event(ui, input);
+}
+static bool inject_event(de_ui *ui, const de_ui_pointer_input *input) {
     de_ui_pointer_state *pointer = &ui->widgets->pointer;
     pointer->last = *input;
-    if (!isfinite(input->position.x) || !isfinite(input->position.y))
+    pointer->pen_info = (de_ui_pen_info){0}; /* the native route sets it after this call */
+    if (input->phase != DE_UI_POINTER_LEAVE &&
+        (!isfinite(input->position.x) || !isfinite(input->position.y)))
         return false;
     switch (input->phase) {
+    case DE_UI_POINTER_LEAVE:
+        if (pointer->captured.bits)
+            return pointer->consumed; /* a held pointer does not leave */
+        route_window(ui, (de_vec2){-1.0e7f, -1.0e7f}, false, false, false);
+        pointer->consumed = false;
+        return false;
     case DE_UI_POINTER_CANCEL: {
         bool held = pointer->captured.bits != 0;
         de_ui__pointer_cancel(ui);
         pointer->external = false;
+        pointer->pen_native = false;
         pointer->consumed = held;
         return held;
     }
@@ -221,6 +297,7 @@ bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input) {
     case DE_UI_POINTER_UP:
         route_window(ui, input->position, false, pointer->external, false);
         pointer->external = false;
+        pointer->pen_native = false;
         break;
     default:
         route_window(ui, input->position, false, false, pointer->external);
@@ -230,4 +307,22 @@ bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input) {
 }
 de_ui_pointer_input de_ui_pointer_last(const de_ui *ui) {
     return ui && ui->widgets ? ui->widgets->pointer.last : (de_ui_pointer_input){0};
+}
+void de_ui_set_pen_native(de_ui *ui, bool on) {
+    if (!ui || !ui->widgets)
+        return;
+    de_ui_pointer_state *pointer = &ui->widgets->pointer;
+    if (!on && pointer->pen_native && pointer->external) {
+        de_ui__pointer_cancel(ui);
+        pointer->external = false;
+        pointer->pen_native = false;
+        pointer->consumed = false;
+    }
+    pointer->pen_off = !on;
+}
+de_ui_pen_info de_ui_pen_last(const de_ui *ui) {
+    return ui && ui->widgets ? ui->widgets->pointer.pen_info : (de_ui_pen_info){0};
+}
+bool de_ui_pen_native(const de_ui *ui) {
+    return ui && ui->widgets && !ui->widgets->pointer.pen_off;
 }

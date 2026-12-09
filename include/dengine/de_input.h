@@ -702,6 +702,87 @@ DE_API void de_gesture_config_set(de_input *in, const de_gesture_config *cfg);
  * de_input_begin_frame(). Returns how many. */
 DE_API u32 de_gestures(const de_input *in, const de_gesture **out);
 
+/* ---------- Pen (DENG-961) ----------
+ * A pressure-sensitive pen: Apple Pencil on iPad (with hover on a Pencil that supports it),
+ * a tablet on macOS, Windows Ink on Windows. Each de_input_begin_frame() applies the frame's
+ * DE_RAW_PEN events (the platform makes them from SDL's pen events; tests inject them with
+ * de_input_inject_raw()). One pen is tracked: the one that last sent an event.
+ *
+ * de_pen_get() is the pen as it is now. de_pen_events() lists what happened this frame, in order,
+ * each with the pen's state at that moment (so a stroke keeps every sample, and a hover that ends
+ * in the same frame is not lost). The phases:
+ *   HOVER_ENTER (came into range) -> HOVER_MOVE* -> DOWN -> MOVE* -> UP -> HOVER_MOVE* ->
+ *   HOVER_LEAVE (left range). CANCEL replaces UP when the OS or a focus loss takes the pen away.
+ * A pen without hover support sends DOWN with no HOVER_ENTER before it: the HOVER_ENTER is made
+ * up, so a stroke always starts inside a hover.
+ *
+ * Fields. `pressure` is 0..1 (1 while down on a pen that reports no pressure, 0 when up).
+ * `tilt_x` / `tilt_y` are degrees, -90..90 (+x right, +y down; 0 = perpendicular).
+ * `altitude` is radians from the surface (0 flat, pi/2 perpendicular; pi/2 when the pen reports
+ * no tilt) and `azimuth` is radians in [0, 2 pi), the direction the pen leans towards in window
+ * space (0 = +x, pi/2 = +y down); both are derived from the tilt. `distance` is the 0..1 hover
+ * height, `rotation` the barrel roll in degrees.
+ *
+ * Pointer emulation (on by default): the pen also drives the mouse, as DE_RAW_MOUSE_MOVE and
+ * left-button DE_RAW_MOUSE_BUTTON events from device DE_INPUT_PEN_MOUSE_DEVICE (a hover moves the
+ * cursor, DOWN presses, UP releases), so hosts that only read the mouse keep working. de_ui reads
+ * the pen itself and does not use that mouse while the pen is active.
+ */
+
+/** Most pen events listed in one frame. Events beyond it still update the state, and are counted
+ * in de_pen_events_dropped(). */
+#define DE_INPUT_MAX_PEN_EVENTS 64
+/** The `device` of the mouse events that pen pointer emulation synthesizes. */
+#define DE_INPUT_PEN_MOUSE_DEVICE 0xFFFFFFFEu
+
+/** What a pen event reports. */
+typedef enum de_pen_phase {
+    DE_PEN_HOVER_ENTER = 0, /**< the pen came into range */
+    DE_PEN_HOVER_MOVE,      /**< it is in range, not touching, and moved or changed */
+    DE_PEN_HOVER_LEAVE,     /**< it left range */
+    DE_PEN_DOWN,            /**< the tip (or eraser) touched */
+    DE_PEN_MOVE,            /**< it moved or changed while touching */
+    DE_PEN_UP,              /**< it lifted */
+    DE_PEN_CANCEL           /**< the OS or a focus loss took the pen: do not act on the stroke */
+} de_pen_phase;
+
+/** The pen's state. */
+typedef struct de_pen {
+    u32 device;       /**< platform pen id */
+    de_window window; /**< window the pen is over */
+    bool in_range;    /**< hovering or touching */
+    bool down;        /**< touching the surface */
+    bool eraser;      /**< the eraser end is in use */
+    u32 buttons;      /**< barrel buttons held: bit 0 is button 1 */
+    de_vec2 position;    /**< window pixels */
+    de_vec2 position_pt; /**< logical points, the space of de_mouse_position() */
+    f32 pressure;     /**< 0..1 */
+    f32 tilt_x, tilt_y; /**< degrees, -90..90 */
+    f32 altitude;     /**< radians, 0 flat .. pi/2 perpendicular */
+    f32 azimuth;      /**< radians, [0, 2 pi) */
+    f32 distance;     /**< 0..1 hover height; 0 when touching or unknown */
+    f32 rotation;     /**< barrel roll, degrees */
+} de_pen;
+
+/** One pen event: the phase and the pen's state right after it. */
+typedef struct de_pen_event {
+    de_pen_phase phase;
+    de_pen pen;
+} de_pen_event;
+
+/** The pen as it is now. True while it is in range. `*out` (may be NULL) always gets the last
+ * state (zeroed before any pen was seen; `in_range` false after it left). */
+DE_API bool de_pen_get(const de_input *in, de_pen *out);
+/** This frame's pen events, in order; `*out` (may be NULL) points at them until the next
+ * de_input_begin_frame(). Returns how many. */
+DE_API u32 de_pen_events(const de_input *in, const de_pen_event **out);
+/** Pen events of this frame that did not fit (DE_INPUT_MAX_PEN_EVENTS). */
+DE_API u32 de_pen_events_dropped(const de_input *in);
+/** Turns pen pointer emulation on or off. Turning it off while the pen holds the left button
+ * releases the button. */
+DE_API void de_pen_set_pointer_emulation(de_input *in, bool on);
+DE_API bool de_pen_pointer_emulation(const de_input *in);
+
 /* ---------- Haptics and sensors ----------
  * Haptics (DENG-87). The engine owns effect durations: de_input_begin_frame() counts them down
  * in frame time and stops an effect when it ends. A new call on the same pad replaces the

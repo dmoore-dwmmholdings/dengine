@@ -73,6 +73,7 @@ de_result de_input_create(const de_input_desc *desc, de_input **out) {
     in->comp_cursor = -1;
     in->comp_length = -1;
     de__touch_init(in, d.touch_pointer);
+    de__pen_init(in);
 
     de_result r = de__actions_init(in);
     if (r == DE_OK) {
@@ -421,6 +422,7 @@ void de__input_begin_frame_dt(de_input *in, f32 dt) {
         in->focus_lost_pending = false;
         de__input_release_all(in);
         de__touch_cancel_all(in);
+        de__pen_cancel_all(in);
     }
     if (in->relative_dirty)
         apply_relative(in);

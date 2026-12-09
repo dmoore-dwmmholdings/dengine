@@ -1207,10 +1207,18 @@ DE_API bool de_ui_autocomplete_set(de_ui *ui, de_entity input, const de_str *ite
 /** The highlighted suggestion, or UINT32_MAX when there is none or the list is closed. */
 DE_API u32 de_ui_autocomplete_highlight(const de_ui *ui, de_entity input);
 
-/* ---------- Host pointer injection (DENG-931, PFL-R85) ----------
+/* ---------- Pointer input: host injection (DENG-931, PFL-R85) and native pen (DENG-961) ----------
  * The UI routes the mouse (and touch through de_input pointer emulation) by itself each
- * PreUpdate. A host with its own touch or pen (Apple Pencil) source injects events here instead;
- * a host that injects touch should turn pointer emulation off so a touch is not routed twice. */
+ * PreUpdate. A pen (Apple Pencil, tablet, Windows Ink) needs no host code either: when the
+ * de_input in de_ui_desc.input reports pen events (de_pen_events()), the PreUpdate pass routes
+ * them here as kind PEN, with pressure, tilt, hover and the eraser, and leaves the mouse alone
+ * while the pen is active. de_ui_pointer_last() then reports the pen's latest event (kind PEN, pressure) and de_ui_pen_last()
+ * its tilt, hover, eraser and buttons.
+ *
+ * A host with its own touch or pen source can still inject events here instead; a host that
+ * injects touch should turn pointer emulation off so a touch is not routed twice. Once a host
+ * injects a PEN event, the native pen route turns itself off (de_ui_pen_native() is false), so a
+ * host that injected by hand keeps working without a change. */
 typedef enum de_ui_pointer_kind {
     DE_UI_POINTER_MOUSE,
     DE_UI_POINTER_TOUCH,
@@ -1220,7 +1228,8 @@ typedef enum de_ui_pointer_phase {
     DE_UI_POINTER_MOVE,
     DE_UI_POINTER_DOWN,
     DE_UI_POINTER_UP,
-    DE_UI_POINTER_CANCEL /**< Release without activation; a drag restores its start value. */
+    DE_UI_POINTER_CANCEL, /**< Release without activation; a drag restores its start value. */
+    DE_UI_POINTER_LEAVE   /**< The pointer left range (a hovering pen): clears the hover. */
 } de_ui_pointer_phase;
 typedef struct de_ui_pointer_input {
     de_ui_pointer_kind kind;
@@ -1229,11 +1238,33 @@ typedef struct de_ui_pointer_input {
     f32 pressure;     /**< 0..1 for a pen; 0 when unknown. Recorded, not used for routing. */
 } de_ui_pointer_input;
 /** Route one pointer event now, as the PreUpdate pointer pass does. While an injected pointer is
- * down, the PreUpdate mouse pass leaves the capture alone. Main thread, outside a running
- * schedule. @return true when the UI consumed the event (it hit UI or UI holds the capture). */
+ * down, the PreUpdate mouse pass leaves the capture alone. Injecting a PEN event turns the native
+ * pen route off for this UI (see above). Main thread, outside a running schedule. @return true
+ * when the UI consumed the event (it hit UI or UI holds the capture). */
 DE_API bool de_ui_pointer_inject(de_ui *ui, const de_ui_pointer_input *input);
 /** The most recent injected pointer event (kind, phase, position, pressure); zero before any. */
 DE_API de_ui_pointer_input de_ui_pointer_last(const de_ui *ui);
+/** What the pen reports beyond a de_ui_pointer_input: tilt, hover, eraser and barrel buttons. Set
+ * by the native pen route with every pen event; a host that injects by hand has none (`valid`
+ * false). */
+typedef struct de_ui_pen_info {
+    bool valid;         /**< The latest pen event came from the native route. */
+    bool hover;         /**< In range and not touching. */
+    bool eraser;        /**< The eraser end is in use. */
+    u32 buttons;        /**< Barrel buttons held, bit 0 = button 1. */
+    f32 tilt_x, tilt_y; /**< Degrees, -90..90 (+x right, +y down). */
+    f32 altitude;       /**< Radians from the surface, 0 flat .. pi/2 upright. */
+    f32 azimuth;        /**< Radians [0, 2 pi): the direction the pen leans towards (0 = +x). */
+    f32 distance;       /**< Hover height 0..1. */
+} de_ui_pen_info;
+/** The latest native pen event's detail; zero (`valid` false) before one, and after a host
+ * injected a pointer event by hand. */
+DE_API de_ui_pen_info de_ui_pen_last(const de_ui *ui);
+/** Turns the native pen route (de_input pen events into the pointer pass) on or off. On by
+ * default. A host that injects PEN events itself need not call this: the first injection turns it
+ * off. Turning it off while a native pen is down cancels that pointer. */
+DE_API void de_ui_set_pen_native(de_ui *ui, bool on);
+DE_API bool de_ui_pen_native(const de_ui *ui);
 
 /**
  * UI navigation and action context policy. de_ui reads its "ui" action map in FixedUpdate and

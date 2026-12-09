@@ -112,6 +112,21 @@ typedef struct de__touch_state {
     de__touch_pair pair;
 } de__touch_state;
 
+/* ---------- Pen (DENG-961, pen.c) ---------- */
+
+typedef struct de__pen_state {
+    de_pen cur;
+    bool seen;          /**< a pen event arrived once */
+    bool pressure_seen; /**< the pen reported a pressure axis */
+    f32 raw_pressure;   /**< the last pressure value, also while hovering */
+    bool emulation;     /**< the pen drives the mouse */
+    bool mouse_down;    /**< emulation holds DE_MOUSE_LEFT */
+    f32 density;        /**< pixels per point of the last event */
+    de_pen_event events[DE_INPUT_MAX_PEN_EVENTS];
+    u32 count;
+    u32 dropped;
+} de__pen_state;
+
 struct de_input {
     de_allocator alloc;
     u32 mem_tag;
@@ -197,6 +212,7 @@ struct de_input {
     bool glyph_family_changed; /**< the family changed in this frame */
 
     de__touch_state touch; /* DENG-887 */
+    de__pen_state pen;     /* DENG-961 */
 };
 
 /* ---------- Pads ---------- */
@@ -264,6 +280,15 @@ void de__touch_clear_frame(de_input *in);
 void de__touch_cancel_all(de_input *in);
 /** touch.c: advance hold times and recognize gestures (de_input_begin_frame, after events). */
 void de__touch_update(de_input *in, f32 dt);
+
+/** pen.c (DENG-961): set up pen state at create. */
+void de__pen_init(de_input *in);
+/** pen.c: apply one DE_RAW_PEN event (from de__input_apply). */
+void de__pen_event(de_input *in, const de__input_event *ev);
+/** pen.c: drop last frame's pen events (clear_frame). */
+void de__pen_clear_frame(de_input *in);
+/** pen.c: cancel a touching pen (focus loss). */
+void de__pen_cancel_all(de_input *in);
 
 /** glyphs.c (DENG-88): set this frame's glyph family and its change flag, from the last used
  * device (end of de_input_begin_frame, after the events are applied). */

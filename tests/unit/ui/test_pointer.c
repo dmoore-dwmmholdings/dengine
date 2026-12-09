@@ -206,3 +206,107 @@ TEST_F(ui_pointer, activate_refuses_disabled_hidden_stale_and_slider, pointer_fx
         ++count;
     EXPECT_EQ(count, 0u);
 }
+/* DENG-961: the native pen route. Synthetic pen events go into de_input; de_ui routes them. */
+static void pen_ev(pointer_fx *f, de_raw_pen_kind kind, f32 x, f32 y) {
+    de__input_event e = input_test_event(DE_RAW_PEN);
+    e.device = 7;
+    e.pen.kind = (u8)kind;
+    e.pen.x = x;
+    e.pen.y = y;
+    de__input_inject(f->input, &e);
+}
+static void pen_axis(pointer_fx *f, de_raw_pen_axis axis, f32 value, f32 x, f32 y) {
+    de__input_event e = input_test_event(DE_RAW_PEN);
+    e.device = 7;
+    e.pen.kind = (u8)DE_PEN_RAW_AXIS;
+    e.pen.axis = (u8)axis;
+    e.pen.value = value;
+    e.pen.x = x;
+    e.pen.y = y;
+    de__input_inject(f->input, &e);
+}
+TEST_F(ui_pointer, native_pen_hover_click_and_pointer_type, pointer_fx) {
+    ui_fx *b = &f->base;
+    de_entity root = ui_node(b, (de_entity){0}), a = pointer_button(b, root, 80, 40);
+    ui_frame(b);
+    de_event_reader reader = de_event_reader_create(b->world, b->ui->event);
+    EXPECT_TRUE(de_ui_pen_native(b->ui));
+
+    /* Hover: no press, the button is hovered, the pointer type is PEN with hover set. */
+    pen_ev(f, DE_PEN_RAW_PROXIMITY_IN, 20, 20);
+    pen_axis(f, DE_PEN_AXIS_XTILT, 30.0f, 20, 20);
+    pen_ev(f, DE_PEN_RAW_MOTION, 20, 20);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.hovered.bits, a.bits);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, 0u);
+    de_ui_pointer_input last = de_ui_pointer_last(b->ui);
+    EXPECT_EQ((int)last.kind, (int)DE_UI_POINTER_PEN);
+    de_ui_pen_info info = de_ui_pen_last(b->ui);
+    EXPECT_TRUE(info.valid);
+    EXPECT_TRUE(info.hover);
+    EXPECT_FLOAT_EQ(info.tilt_x, 30.0, 1e-3);
+
+    /* Touch down with pressure, then lift on the button: one click, pressure and tilt reported. */
+    pen_ev(f, DE_PEN_RAW_DOWN, 20, 20);
+    pen_axis(f, DE_PEN_AXIS_PRESSURE, 0.6f, 20, 20);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, a.bits);
+    EXPECT_TRUE(de_ui_pointer_consumed(b->ui));
+    last = de_ui_pointer_last(b->ui);
+    info = de_ui_pen_last(b->ui);
+    EXPECT_FALSE(info.hover);
+    EXPECT_FLOAT_EQ(last.pressure, 0.6, 1e-3);
+    EXPECT_FLOAT_EQ(info.tilt_x, 30.0, 1e-3);
+    pointer_frame(f); /* a held pen keeps the capture across idle frames */
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, a.bits);
+    pen_ev(f, DE_PEN_RAW_UP, 20, 20);
+    pointer_frame(f);
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 1u);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, 0u);
+
+    /* Leaving range clears the hover, and the emulated mouse left behind does not bring it back. */
+    pen_ev(f, DE_PEN_RAW_PROXIMITY_OUT, 0, 0);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.hovered.bits, 0u);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.hovered.bits, 0u);
+
+    /* A moved real mouse is routed again. */
+    input_test_mouse_move(f->input, 25, 25, 5, 5);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.hovered.bits, a.bits);
+}
+TEST_F(ui_pointer, native_pen_cancel_does_not_click, pointer_fx) {
+    ui_fx *b = &f->base;
+    de_entity root = ui_node(b, (de_entity){0}), a = pointer_button(b, root, 80, 40);
+    ui_frame(b);
+    de_event_reader reader = de_event_reader_create(b->world, b->ui->event);
+    pen_ev(f, DE_PEN_RAW_DOWN, 20, 20);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, a.bits);
+    pen_ev(f, DE_PEN_RAW_PROXIMITY_OUT, 0, 0);
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, 0u);
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 0u);
+}
+TEST_F(ui_pointer, host_pen_injection_turns_the_native_route_off, pointer_fx) {
+    ui_fx *b = &f->base;
+    de_entity root = ui_node(b, (de_entity){0}), a = pointer_button(b, root, 80, 40);
+    ui_frame(b);
+    de_event_reader reader = de_event_reader_create(b->world, b->ui->event);
+    /* An old host: it injects PEN by hand (with the old four fields) and the pen also reaches
+     * de_input. The native route must not route the same pen a second time. */
+    de_ui_pointer_input down = {DE_UI_POINTER_PEN, DE_UI_POINTER_DOWN, {20, 20}, 0.5f};
+    EXPECT_TRUE(de_ui_pointer_inject(b->ui, &down));
+    EXPECT_FALSE(de_ui_pen_native(b->ui));
+    pen_ev(f, DE_PEN_RAW_DOWN, 20, 20);
+    pen_ev(f, DE_PEN_RAW_UP, 20, 20); /* would release the capture if it were routed */
+    pointer_frame(f);
+    EXPECT_EQ(b->ui->widgets->pointer.captured.bits, a.bits);
+    de_ui_pointer_input up = {DE_UI_POINTER_PEN, DE_UI_POINTER_UP, {20, 20}, 0.0f};
+    EXPECT_TRUE(de_ui_pointer_inject(b->ui, &up));
+    EXPECT_EQ(clicks(b, &reader, a, de_name_from("activate")), 1u);
+    EXPECT_FALSE(de_ui_pen_last(b->ui).valid);
+    de_ui_set_pen_native(b->ui, true);
+    EXPECT_TRUE(de_ui_pen_native(b->ui));
+}

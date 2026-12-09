@@ -57,3 +57,6 @@ target_sources(de_input PRIVATE
 
 # DENG-887: touchscreen touches, pointer emulation and gestures.
 target_sources(de_input PRIVATE touch.c)
+
+# DENG-961: native pen (Apple Pencil, tablets, Windows Ink): state, hover, tilt, pointer emulation.
+target_sources(de_input PRIVATE pen.c)
