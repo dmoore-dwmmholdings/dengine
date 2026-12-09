@@ -328,7 +328,7 @@ static de_result load_enum(dump_load *L, toml_datum_t t) {
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "registry dump: enum %s", L->where);
     de_result res = DE_OK;
     for (u32 i = 0; i < n && res == DE_OK; ++i) {
-        toml_datum_t e = vals.u.arr.elem[i], vn, vv;
+        toml_datum_t e = vals.u.arr.elem[i], vn = {0}, vv = {0};
         res = e.type == TOML_TABLE
                   ? need(L, e, "name", TOML_STRING, &vn)
                   : DE_FAIL(DE_ERR_PARSE, "registry dump: %s: bad value", L->where);

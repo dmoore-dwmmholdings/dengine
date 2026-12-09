@@ -265,9 +265,9 @@ static de_result gc_backend(gc_parser *p, const toml_datum_t *b) {
             DE_TRY(gc_dev(p, v));
         } else {
             const gc_json_cap *k = NULL;
-            for (size_t c = 0; c < GC_JSON_CAPS; ++c) {
-                if (key_is(b, i, k_json_caps[c].server_key))
-                    k = &k_json_caps[c];
+            for (size_t ci = 0; ci < GC_JSON_CAPS; ++ci) {
+                if (key_is(b, i, k_json_caps[ci].server_key))
+                    k = &k_json_caps[ci];
             }
             if (!k)
                 return gc_fail(p, v, path, "unknown key");

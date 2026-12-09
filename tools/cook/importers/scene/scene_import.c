@@ -551,7 +551,7 @@ static de_result imp_load_chain(imp *m, const toml_result_t *tr, toml_result_t *
         files[n] = d;
     }
     /* Deepest base first; each file above it overlays the result. */
-    imp_layer acc;
+    imp_layer acc = {0};
     for (u32 i = n + 1u; i-- > 0;) {
         const char *keep = m->source;
         m->source = i == 0 ? keep : paths[i];

@@ -52,7 +52,7 @@ void de__nav_update_obstacles(de_nav *n) {
     bool drop_any = false;
     for (; visited < count && queued < DE__NAV_OBSTACLE_BUDGET; ++visited) {
         de__nav_obstacle *o = &n->obstacles[(n->obstacle_cursor + visited) % count];
-        de__nav_pose p;
+        de__nav_pose p = {0};
         const bool has = !o->removed && n->world != NULL &&
                          de__nav_entity_pose(n->world, o->entity, &p);
         bool need;

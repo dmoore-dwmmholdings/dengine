@@ -474,7 +474,7 @@ static void lan_generator(u8 g[32], const char *code, const de_session_lan_reque
 }
 
 static bool all_zero(const u8 k[32]) {
-    static const u8 zero[32];
+    static const u8 zero[32] = {0};
     return crypto_verify32(k, zero) == 0;
 }
 

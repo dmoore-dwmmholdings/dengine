@@ -13,7 +13,7 @@
 typedef struct lb_msg {
     struct lb_msg *next;
     u32 size;
-    u8 data[]; /* flexible array member */
+    u8 data[1]; /* payload; the allocation adds `size` bytes to sizeof (sized storage) */
 } lb_msg;
 
 typedef struct lb_conn {

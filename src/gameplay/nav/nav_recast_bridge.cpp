@@ -306,8 +306,8 @@ de_result de__nav_rc_build_tile(const de_allocator *a, const de__nav_rc_tile_con
         w.offmesh = rcAlloc(bytes + 16, RC_ALLOC_TEMP);
         if (w.offmesh == nullptr)
             return DE_ERR_OUT_OF_MEMORY;
-        float *verts = static_cast<float *>(w.offmesh);
-        float *rad = verts + n * 6;
+        float *ocVerts = static_cast<float *>(w.offmesh);
+        float *rad = ocVerts + n * 6;
         unsigned int *ids = reinterpret_cast<unsigned int *>(rad + n);
         unsigned short *flags = reinterpret_cast<unsigned short *>(ids + n);
         unsigned char *dirs = reinterpret_cast<unsigned char *>(flags + n);
@@ -318,14 +318,14 @@ de_result de__nav_rc_build_tile(const de_allocator *a, const de__nav_rc_tile_con
             // drops a link whose start is more than the climb below it. Endpoints authored on the
             // geometry are lifted by one voxel, so ones on the geometry or on the mesh both fit.
             for (int k = 0; k < 6; ++k)
-                verts[i * 6 + k] = o[k] + ((k == 1 || k == 4) ? cfg.ch : 0.0f);
+                ocVerts[i * 6 + k] = o[k] + ((k == 1 || k == 4) ? cfg.ch : 0.0f);
             rad[i] = o[6];
             dirs[i] = o[7] != 0.0f ? DT_OFFMESH_CON_BIDIR : 0;
             areas[i] = (unsigned char)o[8];
             flags[i] = (unsigned short)(1u << areas[i]);
             ids[i] = (unsigned int)o[9];
         }
-        p.offMeshConVerts = verts;
+        p.offMeshConVerts = ocVerts;
         p.offMeshConRad = rad;
         p.offMeshConDir = dirs;
         p.offMeshConAreas = areas;
