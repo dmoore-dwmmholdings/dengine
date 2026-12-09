@@ -53,10 +53,12 @@ enum {
 /** Defaults of a class desc whose field is 0. */
 #define DE__GPU_HEAP_DEFAULT_BLOCK_SIZE     ((u64)256 << 20)
 #define DE__GPU_HEAP_DEFAULT_DEDICATED_SIZE ((u64)64 << 20)
-/** Alignment of a transient region, and the largest placement alignment backends need
- * (D3D12 and Vulkan: 64 KiB for textures; MSAA textures need 4 MiB on D3D12 and fall back to a
- * dedicated region). */
-#define DE__GPU_TRANSIENT_REGION_ALIGN ((u64)64 << 10)
+/** Alignment of a transient region: the largest placement alignment backends need (D3D12 and
+ * Vulkan: 64 KiB for textures; MSAA textures need 4 MiB on D3D12). Placement offsets are relative
+ * to the region and the resource alignment is checked on the heap offset (region base plus
+ * offset), so the base must be a multiple of the largest alignment (DENG-1362 round 2: a region
+ * at a 64 KiB-aligned base rejected an offset of 4 MiB for an MSAA target). */
+#define DE__GPU_TRANSIENT_REGION_ALIGN ((u64)4 << 20)
 
 typedef struct de__gpu_mem_class_desc {
     /** Which de_gpu_memory the class serves: the per-kind totals and profiler plots add it in. */

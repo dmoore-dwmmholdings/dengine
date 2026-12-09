@@ -55,3 +55,19 @@ TEST(d3d12_heap_plan, impossible_placements_are_named) {
     EXPECT_EQ(de__d3d12_plan_place(8 * MIB, 0, 0, MIB, 64 * KIB), DE__D3D12_PLACE_OK);
     EXPECT_TRUE(de__d3d12_place_result_name(DE__D3D12_PLACE_HEAP_ALIGNMENT)[0] != 0);
 }
+
+/* DENG-1362 round 2: offset == alignment, offset == k * alignment, truly misaligned. */
+TEST(d3d12_heap_plan, aligned_offsets_are_accepted) {
+    EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, 4 * MIB, MIB, 4 * MIB), DE__D3D12_PLACE_OK);
+    for (uint64_t k = 0; k < 15; ++k)
+        EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, k * 4 * MIB, MIB, 4 * MIB), DE__D3D12_PLACE_OK);
+    EXPECT_EQ(de__d3d12_plan_place(8 * MIB, 64 * KIB, 64 * KIB, KIB, 64 * KIB), DE__D3D12_PLACE_OK);
+    EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, 4 * MIB, MIB, 0), DE__D3D12_PLACE_OK);
+}
+
+TEST(d3d12_heap_plan, misaligned_offsets_fail_loudly) {
+    EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, 4 * MIB + 64 * KIB, MIB, 4 * MIB),
+              DE__D3D12_PLACE_OFFSET_MISALIGNED);
+    EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, 2 * MIB, MIB, 4 * MIB), DE__D3D12_PLACE_OFFSET_MISALIGNED);
+    EXPECT_EQ(de__d3d12_plan_place(64 * MIB, 4 * MIB, 1, MIB, 64 * KIB), DE__D3D12_PLACE_OFFSET_MISALIGNED);
+}

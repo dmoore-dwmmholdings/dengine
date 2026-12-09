@@ -192,7 +192,7 @@ static bool inv_inertia_world(const de_mat3 *local, de_quat q, m3d *out) {
         return false;
     de_vec3 col[3];
     for (int c = 0; c < 3; ++c)
-        col[c] = de_quat_rotate(q, v3(c == 0, c == 1, c == 2)); /* R's columns */
+        col[c] = de_quat_rotate(q, v3(c == 0 ? 1.0f : 0.0f, c == 1 ? 1.0f : 0.0f, c == 2 ? 1.0f : 0.0f)); /* R's columns */
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c) {
             f64 s = 0;
@@ -233,7 +233,7 @@ static void spring_apply(de_physics_world *p, const phys_drag *d, f32 dt) {
     /* K = I/m - [r]x I^-1 [r]x + gamma I: the change of the grab point's velocity per impulse. */
     m3d K;
     for (int col = 0; col < 3; ++col) {
-        const de_vec3 e = v3(col == 0, col == 1, col == 2);
+        const de_vec3 e = v3(col == 0 ? 1.0f : 0.0f, col == 1 ? 1.0f : 0.0f, col == 2 ? 1.0f : 0.0f);
         const de_vec3 rxe = v3_cross(r, e);
         const f64 a[3] = {rxe.x, rxe.y, rxe.z};
         f64 ia[3];
