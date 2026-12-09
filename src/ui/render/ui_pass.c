@@ -169,6 +169,8 @@ de_result de_ui__pass_init(struct de_ui_render *r) {
         r->upload_frame[i] = UINT64_MAX;
         r->buffers[i] = de_gpu_buffer_create(
             r->device, &(de_gpu_buffer_desc){.size = (u64)(r->capacity + DE_UI_MASK_SLOTS) * sizeof(de_ui_gpu_quad),
+                                             /* DENG-1368: ui.slang reads de_robuffer<UiQuad>; D3D12 needs a stride for a structured view. */
+                                             .stride = sizeof(de_ui_gpu_quad),
                                              .usage = DE_USAGE_STORAGE,
                                              .memory = DE_MEM_UPLOAD,
                                              .name = "retained UI frame quads"});

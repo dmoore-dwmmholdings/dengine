@@ -353,11 +353,14 @@ de_result de_ui__world_init(struct de_ui_render *r) {
     for (u32 i = 0; i < DE_UI_RENDER_GPU_SLOTS; ++i) {
         s->quads[i] = de_gpu_buffer_create(
             r->device, &(de_gpu_buffer_desc){.size = (u64)(r->capacity + DE_UI_MASK_SLOTS) * sizeof(world_gpu_quad),
+                                             /* DENG-1368: ui_world.slang reads de_robuffer<WorldQuad/WorldRoot>; D3D12 needs a stride. */
+                                             .stride = sizeof(world_gpu_quad),
                                              .usage = DE_USAGE_STORAGE,
                                              .memory = DE_MEM_UPLOAD,
                                              .name = "world UI quads"});
         s->roots[i] = de_gpu_buffer_create(
             r->device, &(de_gpu_buffer_desc){.size = (u64)r->ui->capacity * sizeof(world_gpu_root),
+                                             .stride = sizeof(world_gpu_root),
                                              .usage = DE_USAGE_STORAGE,
                                              .memory = DE_MEM_UPLOAD,
                                              .name = "world UI roots"});
