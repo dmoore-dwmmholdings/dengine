@@ -151,3 +151,11 @@ if(TARGET de_input)
         target_include_directories(test_input_inject_public PRIVATE "${DE_ROOT_DIR}/src")
     endif()
 endif()
+
+# DENG-961: native pen (pressure, tilt, hover, pointer emulation); synthetic DE_RAW_PEN events.
+if(TARGET de_input)
+    de_add_test(NAME input_pen SOURCES test_pen.c LIBS de_input de_test_support)
+    if(TARGET test_input_pen)
+        target_include_directories(test_input_pen PRIVATE "${DE_ROOT_DIR}/src")
+    endif()
+endif()

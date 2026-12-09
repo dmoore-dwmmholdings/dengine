@@ -583,8 +583,9 @@ typedef enum de_raw_input_kind {
                           */
     DE_RAW_PAD_SENSOR,   /**< `sensor`: gyro or accelerometer sample of gamepad `device` */
     DE_RAW_TEXT_EDIT,    /**< `text`: IME composition (pre-edit) text, with the edit cursor */
-    DE_RAW_TOUCH         /**< `touch`: a finger on a touchscreen (DENG-887); `device` is the
+    DE_RAW_TOUCH,        /**< `touch`: a finger on a touchscreen (DENG-887); `device` is the
                               touch device */
+    DE_RAW_PEN           /**< `pen`: a pen or Apple Pencil (DENG-961); `device` is the pen id */
 } de_raw_input_kind;
 
 /** Keyboard modifier flags in de_raw_key.mods. */
@@ -705,6 +706,49 @@ typedef struct de_raw_touch {
     u8 phase;       /**< de_touch_phase */
 } de_raw_touch;
 
+/** What a DE_RAW_PEN event reports (de_raw_pen.kind). */
+typedef enum de_raw_pen_kind {
+    DE_PEN_RAW_PROXIMITY_IN,  /**< the pen came into range (hover begins) */
+    DE_PEN_RAW_PROXIMITY_OUT, /**< the pen left range */
+    DE_PEN_RAW_DOWN,          /**< the tip (or eraser) touched the surface */
+    DE_PEN_RAW_UP,            /**< it lifted off */
+    DE_PEN_RAW_MOTION,        /**< it moved (touching or hovering) */
+    DE_PEN_RAW_AXIS,          /**< one axis changed: `axis` and `value` */
+    DE_PEN_RAW_BUTTON         /**< a barrel button changed (`flags` has the new state) */
+} de_raw_pen_kind;
+
+/** The axis of a DE_PEN_RAW_AXIS event. Units are the ones SDL reports. */
+typedef enum de_raw_pen_axis {
+    DE_PEN_AXIS_PRESSURE = 0, /**< 0..1 */
+    DE_PEN_AXIS_XTILT,        /**< degrees, -90..90, positive towards +x (right) */
+    DE_PEN_AXIS_YTILT,        /**< degrees, -90..90, positive towards +y (down) */
+    DE_PEN_AXIS_DISTANCE,     /**< 0..1 hover distance to the surface */
+    DE_PEN_AXIS_ROTATION      /**< barrel rotation, degrees -180..180 */
+} de_raw_pen_axis;
+
+/** de_raw_pen.flags bits: the pen's state at the time of the event. */
+enum {
+    DE_PEN_FLAG_ERASER = 1u << 0,   /**< the eraser end is in use */
+    DE_PEN_FLAG_BUTTON1 = 1u << 1,  /**< barrel button 1 held (BUTTON2 = 1 << 2, BUTTON3 = 1 << 3) */
+    DE_PEN_FLAG_BUTTON2 = 1u << 2,
+    DE_PEN_FLAG_BUTTON3 = 1u << 3
+};
+
+/** DE_RAW_PEN payload (DENG-961): a pressure-sensitive pen. On Apple platforms it is the Apple
+ * Pencil (touches and the hover recognizer, through SDL), on macOS a tablet, on Windows Ink
+ * (WM_POINTER). The platform turns SDL's pen-to-mouse and pen-to-touch events off; de_input does
+ * the pointer emulation (de_pen_set_pointer_emulation()). Axis events carry one changed axis;
+ * de_input keeps the others. */
+typedef struct de_raw_pen {
+    f32 x, y;          /**< window logical points, origin top left */
+    f32 value;         /**< DE_PEN_RAW_AXIS: the new value of `axis` */
+    f32 pixel_density; /**< pixels per logical point of `window` (0 when unknown: 1) */
+    u32 flags;         /**< DE_PEN_FLAG_* */
+    u8 kind;           /**< de_raw_pen_kind */
+    u8 axis;           /**< de_raw_pen_axis, for DE_PEN_RAW_AXIS */
+    u8 button;         /**< barrel button index (1..3), for DE_PEN_RAW_BUTTON */
+} de_raw_pen;
+
 /** Motion sensor types (gamepad and device sensors). Units: accelerometers m/s² (gravity
  * included), gyroscopes rad/s. Axes for a gamepad held level: +x right, +y up, +z towards the
  * player; a gyro reports positive rotation counter-clockwise around each axis. */
@@ -752,6 +796,7 @@ typedef struct de_raw_input_event {
         de_raw_pad_touch pad_touch;
         de_raw_sensor sensor;
         de_raw_touch touch;
+        de_raw_pen pen;
     };
 } de_raw_input_event;
 
@@ -759,11 +804,13 @@ typedef struct de_raw_input_event {
  * Pops up to `max` raw input events, oldest first, into `out` and returns how many.
  *
  * de_platform_pump() fills the ring; call this after each pump until it returns less than
- * `max`. No allocation. Direct touchscreens are reported (DE_RAW_TOUCH); pens and joysticks that
- * are not gamepads are not. SDL's own touch-to-mouse and mouse-to-touch synthesis is turned off
- * at init (SDL_HINT_TOUCH_MOUSE_EVENTS and SDL_HINT_MOUSE_TOUCH_EVENTS are "0"), and mouse
- * events that SDL marks as coming from a touch are dropped, so one finger never arrives twice.
- * Pointer emulation is de_input's job (de_touch_set_pointer_emulation()).
+ * `max`. No allocation. Direct touchscreens (DE_RAW_TOUCH) and pens (DE_RAW_PEN, DENG-961) are
+ * reported; joysticks that are not gamepads are not. SDL's own touch-to-mouse, mouse-to-touch and
+ * pen-to-touch synthesis is turned off at init (SDL_HINT_TOUCH_MOUSE_EVENTS,
+ * SDL_HINT_MOUSE_TOUCH_EVENTS and SDL_HINT_PEN_TOUCH_EVENTS are "0"), and mouse events that SDL
+ * marks as coming from a touch or a pen are dropped, so one finger or pen never arrives twice.
+ * Pointer emulation is de_input's job (de_touch_set_pointer_emulation(),
+ * de_pen_set_pointer_emulation()).
  * Returns 0 when the platform is not initialised or `out` is NULL.
  */
 DE_API u32 de_platform_input_events(de_raw_input_event *out, u32 max);

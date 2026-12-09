@@ -32,6 +32,11 @@ typedef struct de_ui_pointer_state {
     bool down, consumed;
     bool external; /**< An injected pointer is down: the PreUpdate mouse pass leaves capture. */
     de_ui_pointer_input last;
+    de_ui_pen_info pen_info; /**< Detail of the latest native pen event. */
+    bool pen_off;       /**< The native pen route is off (set by the host, or by its PEN injection). */
+    bool pen_native;    /**< The external pointer that is down came from the native pen route. */
+    bool pen_idle;      /**< A pen left range: the mouse at `pen_idle_pos` is not a new hover. */
+    de_vec2 pen_idle_pos;
 } de_ui_pointer_state;
 typedef struct de_ui_widgets {
     de_ui *ui;

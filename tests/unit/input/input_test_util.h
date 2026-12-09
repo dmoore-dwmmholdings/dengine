@@ -188,4 +188,31 @@ static inline void input_test_touch(de_input *in, u64 finger, de_touch_phase pha
     de__input_inject(in, &ev);
 }
 
+/* DENG-961: pen helpers. Pen 7 over window 1, 2 pixels per point. */
+static inline void input_test_pen(de_input *in, de_raw_pen_kind kind, f32 x_pt, f32 y_pt,
+                                  u32 flags) {
+    de__input_event ev = input_test_event(DE_RAW_PEN);
+    ev.window = (de_window){1};
+    ev.device = 7;
+    ev.pen.kind = (u8)kind;
+    ev.pen.x = x_pt;
+    ev.pen.y = y_pt;
+    ev.pen.pixel_density = INPUT_TEST_TOUCH_DENSITY;
+    ev.pen.flags = flags;
+    de__input_inject(in, &ev);
+}
+static inline void input_test_pen_axis(de_input *in, de_raw_pen_axis axis, f32 value, f32 x_pt,
+                                       f32 y_pt) {
+    de__input_event ev = input_test_event(DE_RAW_PEN);
+    ev.window = (de_window){1};
+    ev.device = 7;
+    ev.pen.kind = (u8)DE_PEN_RAW_AXIS;
+    ev.pen.axis = (u8)axis;
+    ev.pen.value = value;
+    ev.pen.x = x_pt;
+    ev.pen.y = y_pt;
+    ev.pen.pixel_density = INPUT_TEST_TOUCH_DENSITY;
+    de__input_inject(in, &ev);
+}
+
 #endif
