@@ -143,12 +143,14 @@ static const char k_alpha_cfg[] =
 
 /* DENG-1356: the saves ceilings env_open passes (zeroed = the defaults). */
 static de_backend_saves_limits g_limits;
+static const de_allocator *g_srv_alloc; /* the server's allocator (DENG-1359); NULL = the heap */
 
 static void env_open(env *e) {
     memset(e, 0, sizeof *e);
     g_now = T0;
     g_pick = 0;
     de_backend_server_desc d = {0};
+    d.allocator = g_srv_alloc;
     ASSERT_EQ(de_backend_server_create(&d, &e->srv), DE_OK);
     de_backend_ratelimit_desc rd = {0};
     for (u32 c = 0; c < DE_BACKEND_CLASS_COUNT_; ++c)
@@ -811,7 +813,7 @@ TEST(backend_play, export_and_purge) {
     de_backend_db *db = de_backend_server_db(e.srv);
     static const char *const k_tables[] = {"lobby",       "lobby_seat",   "lobby_queue",
                                            "lobby_config", "lb_score",     "lb_board",
-                                           "save_slot",   "save_config"};
+                                           "save_slot",   "save_config", "save_chunk", "save_upload", "save_upload_part"};
     for (u32 i = 0; i < sizeof k_tables / sizeof k_tables[0]; ++i) {
         char sql[96];
         snprintf(sql, sizeof sql, "SELECT COUNT(*) FROM %s WHERE tenant = 'alpha'", k_tables[i]);
@@ -823,6 +825,313 @@ TEST(backend_play, export_and_purge) {
         de_backend_stmt_finalize(st);
     }
     env_close(&e);
+}
+
+/* ---------- chunked saves (DENG-1359) ---------- */
+
+#define CHUNK 16384u /* the test server's chunk_bytes (the test client's reply buffer is 32 KiB) */
+
+/* An allocator that counts live and peak bytes of the server. */
+static size_t g_live, g_peak;
+static const de_allocator *g_base;
+
+static void *ta_alloc(void *user, size_t size, size_t align, u32 tag) {
+    (void)user;
+    void *p = DE_ALLOC(g_base, size, align, tag);
+    if (p && (g_live += size) > g_peak)
+        g_peak = g_live;
+    return p;
+}
+
+static void *ta_realloc(void *user, void *ptr, size_t old_size, size_t new_size, size_t align,
+                        u32 tag) {
+    (void)user;
+    void *p = DE_REALLOC(g_base, ptr, old_size, new_size, align, tag);
+    if (p) {
+        g_live = g_live - old_size + new_size;
+        if (g_live > g_peak)
+            g_peak = g_live;
+    }
+    return p;
+}
+
+static void ta_free(void *user, void *ptr, size_t size) {
+    (void)user;
+    if (ptr)
+        g_live -= size;
+    DE_FREE(g_base, ptr, size);
+}
+
+static de_allocator g_ta = {ta_alloc, ta_realloc, ta_free, NULL};
+
+static void chunked_open(env *e, u32 ttl, const char *saves) {
+    g_base = de_heap_allocator();
+    g_live = g_peak = 0;
+    g_srv_alloc = &g_ta;
+    g_limits = (de_backend_saves_limits){.max_bytes_ceiling = 33554432,
+                                         .max_slots_ceiling = 16,
+                                         .chunk_bytes = CHUNK,
+                                         .upload_ttl_s = ttl};
+    env_open(e);
+    char errs[256];
+    ASSERT_EQ(apply_saves(e, "alpha", saves, errs), DE_OK);
+}
+
+static void chunked_close(env *e) {
+    env_close(e);
+    g_srv_alloc = NULL;
+    g_limits = (de_backend_saves_limits){0};
+}
+
+static u8 pat(size_t i) {
+    return (u8)((i * 31u + 7u) ^ (i >> 8));
+}
+
+static int up_start(env *e, const char *slot, int base, size_t size, char uid[40]) {
+    char path[96], body[128];
+    snprintf(path, sizeof path, "/v1/alpha/saves/%s/uploads", slot);
+    snprintf(body, sizeof body, "{\"schema\":\"s\",\"base_version\":%d,\"size\":%zu}", base, size);
+    ASSERT_TRUE(at_request(e->srv, "POST", path, e->tok[0], body, &e->r));
+    if (e->r.status == 201 && uid)
+        at_str(e->r.body, "upload_id", uid, 40);
+    return e->r.status;
+}
+
+/* Sends bytes pat(off..off+n) as part `idx`; `n` may be wrong on purpose. */
+static int up_part(env *e, const char *slot, const char *uid, int idx, size_t off, size_t n) {
+    u8 *raw = (u8 *)malloc(n + 1);
+    char *body = (char *)malloc(de__b64url_encoded_len(n) + 64);
+    ASSERT_TRUE(raw && body);
+    for (size_t i = 0; i < n; ++i)
+        raw[i] = pat(off + i);
+    int w = snprintf(body, 16, "{\"data\":\"");
+    w += (int)de__b64url_encode(raw, n, body + w);
+    memcpy(body + w, "\"}", 3);
+    char path[160];
+    snprintf(path, sizeof path, "/v1/alpha/saves/%s/uploads/%s/parts/%d", slot, uid, idx);
+    const bool ok = at_request_raw(e->srv, "PUT", path, e->tok[0], "application/json", body,
+                                   (size_t)w + 2, &e->r);
+    free(raw);
+    free(body);
+    ASSERT_TRUE(ok);
+    return e->r.status;
+}
+
+static int up_call(env *e, const char *method, const char *slot, const char *uid,
+                   const char *tail, int who) {
+    char path[160];
+    snprintf(path, sizeof path, "/v1/alpha/saves/%s/uploads/%s%s", slot, uid, tail);
+    ASSERT_TRUE(at_request(e->srv, method, path, e->tok[who], "{}", &e->r));
+    return e->r.status;
+}
+
+/* Sends all `total` bytes of pat() as parts, in order. */
+static void up_all(env *e, const char *slot, const char *uid, size_t total) {
+    int idx = 0;
+    for (size_t off = 0; off < total; off += CHUNK, ++idx) {
+        const size_t n = total - off < CHUNK ? total - off : CHUNK;
+        ASSERT_EQ(up_part(e, slot, uid, idx, off, n), 200);
+    }
+}
+
+static i64 count_rows(env *e, const char *sql) {
+    de_backend_stmt *st = NULL;
+    ASSERT_EQ(de_backend_db_prepare(de_backend_server_db(e->srv), sql, &st), DE_OK);
+    bool row = false;
+    ASSERT_EQ(de_backend_stmt_step(st, &row), DE_OK);
+    const i64 n = de_backend_stmt_column_i64(st, 0);
+    de_backend_stmt_finalize(st);
+    return n;
+}
+
+TEST(backend_play, chunked_save_16mib_is_bounded_and_round_trips) {
+    env e;
+    chunked_open(&e, 0, "{\"max_bytes\":20971520,\"max_slots\":3}");
+    const size_t total = 16u * 1024u * 1024u + 5u; /* 16 MiB and a short last part */
+    char uid[40];
+    g_peak = g_live; /* the baseline of the server; the save must not add its size to it */
+    const size_t base_live = g_live;
+    ASSERT_EQ(up_start(&e, "big", 0, total, uid), 201);
+    EXPECT_EQ(at_int(e.r.body, "chunk_bytes"), CHUNK);
+    EXPECT_EQ(at_int(e.r.body, "chunks"), (i64)((total + CHUNK - 1) / CHUNK));
+    up_all(&e, "big", uid, total);
+    ASSERT_EQ(up_call(&e, "POST", "big", uid, "/commit", 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "version"), 1);
+    EXPECT_EQ(at_int(e.r.body, "size"), (i64)total);
+    char hash[80];
+    at_str(e.r.body, "hash", hash, sizeof hash);
+    /* The server never held the save: its peak is near one chunk, far under 16 MiB. */
+    EXPECT_LT(g_peak - base_live, (size_t)(2u * 1024u * 1024u));
+
+    /* The hash is the SHA-256 of the whole save. */
+    u8 *all = (u8 *)malloc(total);
+    ASSERT_TRUE(all != NULL);
+    for (size_t i = 0; i < total; ++i)
+        all[i] = pat(i);
+    u8 h[32];
+    char hex[65];
+    de__sha256(all, total, h);
+    for (u32 i = 0; i < 32; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    EXPECT_STREQ(hash, hex);
+
+    /* Download part by part and compare. */
+    g_peak = g_live;
+    const size_t base2 = g_live;
+    const int chunks = (int)((total + CHUNK - 1) / CHUNK);
+    for (int i = 0; i < chunks; ++i) {
+        char path[96];
+        snprintf(path, sizeof path, "/v1/alpha/saves/big/chunks/%d?version=1", i);
+        ASSERT_TRUE(at_request(e.srv, "GET", path, e.tok[0], NULL, &e.r));
+        ASSERT_EQ(e.r.status, 200);
+        const char *d = strstr(e.r.body, "\"data\":\"");
+        ASSERT_TRUE(d != NULL);
+        d += 8;
+        const char *end = strchr(d, '"');
+        const size_t off = (size_t)i * CHUNK;
+        const size_t want = total - off < CHUNK ? total - off : CHUNK;
+        u8 out[CHUNK + 4];
+        size_t got = 0;
+        ASSERT_TRUE(de__b64url_decode((de_str){d, (size_t)(end - d)}, out, sizeof out, &got));
+        ASSERT_EQ(got, want);
+        ASSERT_TRUE(memcmp(out, all + off, want) == 0);
+    }
+    EXPECT_LT(g_peak - base2, (size_t)(2u * 1024u * 1024u));
+    free(all);
+
+    /* GET of the slot is the metadata: no inline data. */
+    ASSERT_EQ(req(&e, 0, "GET", "saves/big", NULL), 200);
+    EXPECT_TRUE(strstr(e.r.body, "\"data\":null") != NULL);
+    EXPECT_EQ(at_int(e.r.body, "chunk_bytes"), CHUNK);
+    EXPECT_EQ(req(&e, 0, "GET", "saves/big/chunks/0?version=9", NULL), 409);
+    /* The session is gone and its parts with it. */
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 0);
+    chunked_close(&e);
+}
+
+TEST(backend_play, chunked_commit_is_compare_and_set) {
+    env e;
+    char uid[40], code[64];
+    chunked_open(&e, 0, "{\"max_bytes\":65536,\"max_slots\":3}");
+    /* Another writer saves version 1 while this upload is in flight. */
+    ASSERT_EQ(up_start(&e, "cas", 0, 20000, uid), 201);
+    up_all(&e, "cas", uid, 20000);
+    EXPECT_EQ(put_zeros(&e, "cas", 3, 0), 200);
+    ASSERT_EQ(up_call(&e, "POST", "cas", uid, "/commit", 0), 409);
+    EXPECT_STREQ(code_of(&e.r, code), "version_conflict");
+    EXPECT_EQ(at_int(e.r.body, "current_version"), 1);
+    /* The stored save did not change and the session is gone. */
+    ASSERT_EQ(req(&e, 0, "GET", "saves/cas", NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "size"), 3);
+    EXPECT_EQ(up_call(&e, "GET", "cas", uid, "", 0), 404);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 0);
+    /* A stale base is refused at the start, before any part is sent. */
+    EXPECT_EQ(up_start(&e, "cas", 0, 20000, uid), 409);
+    /* The same upload on the current version commits and replaces the inline save. */
+    ASSERT_EQ(up_start(&e, "cas", 1, 20000, uid), 201);
+    up_all(&e, "cas", uid, 20000);
+    ASSERT_EQ(up_call(&e, "POST", "cas", uid, "/commit", 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    /* A single-body write over a chunked save removes its chunks. */
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_chunk"), 2);
+    EXPECT_EQ(put_zeros(&e, "cas", 3, 2), 200);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_chunk"), 0);
+    EXPECT_EQ(req(&e, 0, "GET", "saves/cas/chunks/0", NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "chunks"), 1);
+    chunked_close(&e);
+}
+
+TEST(backend_play, chunked_upload_abort_and_expiry_clean_up) {
+    env e;
+    char uid[40], uid2[40];
+    chunked_open(&e, 60, "{\"max_bytes\":65536,\"max_slots\":2}");
+    ASSERT_EQ(up_start(&e, "a", 0, 40000, uid), 201);
+    ASSERT_EQ(up_part(&e, "a", uid, 0, 0, CHUNK), 200);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 1);
+    ASSERT_EQ(up_call(&e, "GET", "a", uid, "", 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "received"), 1);
+    EXPECT_EQ(at_int(e.r.body, "next_missing"), 1);
+    /* Another player cannot use or abort it. */
+    EXPECT_EQ(up_call(&e, "DELETE", "a", uid, "", 1), 404);
+    /* Abort removes the session and its parts. */
+    EXPECT_EQ(up_call(&e, "DELETE", "a", uid, "", 0), 204);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 0);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload"), 0);
+    EXPECT_EQ(up_call(&e, "DELETE", "a", uid, "", 0), 404);
+
+    /* An abandoned upload expires; its parts are removed when the tenant next opens an upload. */
+    ASSERT_EQ(up_start(&e, "a", 0, 40000, uid), 201);
+    ASSERT_EQ(up_part(&e, "a", uid, 0, 0, CHUNK), 200);
+    /* A pending upload does not use a slot (max_slots 2): two other slots still save. */
+    EXPECT_EQ(put_zeros(&e, "b", 3, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "c", 3, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "d", 3, 0), 422); /* the limit still applies to saved slots */
+    advance_to(&e, g_now + 30);
+    ASSERT_EQ(up_part(&e, "a", uid, 1, CHUNK, CHUNK), 200); /* activity extends the session */
+    advance_to(&e, g_now + 61);
+    ASSERT_EQ(up_call(&e, "GET", "a", uid, "", 0), 404);
+    EXPECT_EQ(up_part(&e, "a", uid, 2, 2 * CHUNK, 40000 - 2 * CHUNK), 404);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload"), 0);
+    ASSERT_EQ(up_start(&e, "b", 1, 40000, uid), 201);
+    ASSERT_EQ(up_part(&e, "b", uid, 0, 0, CHUNK), 200);
+    advance_to(&e, g_now + 61);
+    /* Opening the next upload sweeps the expired one, parts included. */
+    ASSERT_EQ(up_start(&e, "c", 1, 100, uid2), 201);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 0);
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload"), 1);
+    chunked_close(&e);
+}
+
+TEST(backend_play, chunked_limit_is_enforced_at_the_start_and_mid_stream) {
+    env e;
+    char uid[40], errs[256];
+    chunked_open(&e, 0, "{\"max_bytes\":20000,\"max_slots\":3}");
+    /* Declared size over max_bytes: refused at the start, with the limit. */
+    EXPECT_EQ(up_start(&e, "x", 0, 20001, uid), 413);
+    EXPECT_TRUE(strstr(e.r.body, "save_too_large") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":20000") != NULL);
+    /* Actual size over the limit mid-stream: the last part is longer than declared. */
+    ASSERT_EQ(up_start(&e, "x", 0, 20000, uid), 201);
+    ASSERT_EQ(up_part(&e, "x", uid, 0, 0, CHUNK), 200);
+    EXPECT_EQ(up_part(&e, "x", uid, 1, CHUNK, 4000), 413); /* 16384 + 4000 > 20000 */
+    EXPECT_TRUE(strstr(e.r.body, "save_too_large") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":20000") != NULL);
+    EXPECT_EQ(up_call(&e, "GET", "x", uid, "", 0), 404); /* the session is dropped */
+    EXPECT_EQ(count_rows(&e, "SELECT COUNT(*) FROM save_upload_part"), 0);
+    /* A part of the wrong length that stays under the limit is 422. */
+    ASSERT_EQ(up_start(&e, "x", 0, 20000, uid), 201);
+    EXPECT_EQ(up_part(&e, "x", uid, 0, 0, 100), 422);
+    EXPECT_TRUE(strstr(e.r.body, "\"expected\":16384") != NULL);
+    /* The tenant lowers max_bytes during the upload: the next part is refused. */
+    ASSERT_EQ(up_part(&e, "x", uid, 0, 0, CHUNK), 200);
+    ASSERT_EQ(apply_saves(&e, "alpha", "{\"max_bytes\":16384,\"max_slots\":3}", errs), DE_OK);
+    EXPECT_EQ(up_part(&e, "x", uid, 1, CHUNK, 3616), 413);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":16384") != NULL);
+    EXPECT_EQ(up_call(&e, "POST", "x", uid, "/commit", 0), 404);
+    chunked_close(&e);
+}
+
+TEST(backend_play, chunked_commit_needs_every_part) {
+    env e;
+    char uid[40];
+    chunked_open(&e, 0, "{\"max_bytes\":65536,\"max_slots\":3}");
+    ASSERT_EQ(up_start(&e, "p", 0, 20000, uid), 201);
+    ASSERT_EQ(up_part(&e, "p", uid, 1, CHUNK, 20000 - CHUNK), 200);
+    EXPECT_EQ(up_call(&e, "POST", "p", uid, "/commit", 0), 409);
+    EXPECT_TRUE(strstr(e.r.body, "upload_incomplete") != NULL);
+    EXPECT_TRUE(strstr(e.r.body, "\"missing\":0") != NULL);
+    EXPECT_EQ(req(&e, 0, "GET", "saves/p", NULL), 404);
+    EXPECT_EQ(up_part(&e, "p", uid, 2, 0, 1), 400); /* index out of range */
+    ASSERT_EQ(up_part(&e, "p", uid, 0, 0, CHUNK), 200);
+    ASSERT_EQ(up_part(&e, "p", uid, 0, 0, CHUNK), 200); /* a part may be sent again */
+    ASSERT_EQ(up_call(&e, "POST", "p", uid, "/commit", 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "chunks"), 2);
+    /* A save of the single-body API is readable in parts, too. */
+    EXPECT_EQ(put_zeros(&e, "small", 100, 0), 200);
+    EXPECT_EQ(req(&e, 0, "GET", "saves/small/chunks/0", NULL), 200);
+    EXPECT_EQ(at_int(e.r.body, "size"), 100);
+    EXPECT_EQ(req(&e, 0, "GET", "saves/small/chunks/1", NULL), 400);
+    chunked_close(&e);
 }
 
 /* ---------- session-host service routes (DENG-1035) ---------- */

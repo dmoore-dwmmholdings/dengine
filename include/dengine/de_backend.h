@@ -2224,8 +2224,36 @@ DE_API de_result de_backend_leaderboards_period(de_backend_leaderboards *lb, con
  *   DELETE saves/{slot}?version=n  204; 409 version_conflict
  *
  * Tenant config section "saves": {"max_bytes": 1048576 (at most the ceiling), "max_slots": 16
- * (at most the ceiling)}. The save is one request body, so memory per request is bounded by the
+ * (at most the ceiling)}. A single-body PUT is one request body, so its memory is bounded by the
  * byte ceiling (base64 text plus the decoded copy), not by a tenant's choice.
+ *
+ * Chunked saves (DENG-1359): a large save is uploaded as an upload session of parts and read back
+ * part by part, so the memory of one request is bounded by the chunk size (chunk_bytes, 256 KiB
+ * by default), not by the save. Every part is chunk_bytes long except the last.
+ *   POST   saves/{slot}/uploads  {"schema","base_version","size"}  201 {"upload_id","slot","size",
+ *                                "chunk_bytes","chunks","expires_at"}. A size over max_bytes is
+ *                                413 save_too_large {"limit"}; a stale base_version is 409
+ *                                version_conflict; 422 too_many_slots, 409 too_many_uploads
+ *                                {"limit":4}. A new session for a slot replaces the older one.
+ *   PUT    saves/{slot}/uploads/{id}/parts/{idx}  {"data": base64url}  200 {"index","received",
+ *                                "chunks"}. Send a part again to replace it (resume). Over the
+ *                                limit by the bytes received so far, or after the tenant lowered
+ *                                max_bytes: 413 save_too_large and the session is dropped. 422
+ *                                invalid_chunk_size {"expected"} for a wrong length.
+ *   GET    saves/{slot}/uploads/{id}  {"received","next_missing","chunks","expires_at",...}
+ *   POST   saves/{slot}/uploads/{id}/commit  the compare-and-set of the whole save against the
+ *                                base_version, atomic: 200 slot ({"chunk_bytes","chunks"} added);
+ *                                409 version_conflict (the session is dropped); 409
+ *                                upload_incomplete {"missing":idx} (the session stays); 400 invalid_chunk.
+ *   DELETE saves/{slot}/uploads/{id}  204, drops the session and its parts.
+ *   GET    saves/{slot}/chunks/{idx}[?version=n]  {"version","size","hash","chunk_bytes",
+ *                                "chunks","index","data"}; with ?version, a save that changed
+ *                                is 409 version_conflict. Works for every save (a single-body
+ *                                one is cut into parts of the server's chunk size).
+ * A session lives upload_ttl_s (default 1 h) after its last part, then it and its parts are
+ * deleted (when the tenant next opens an upload, or when the session is used). Parts waiting in
+ * a session are not a slot: only a committed save counts against max_slots. GET saves/{slot} of a
+ * chunked save returns the metadata with "chunk_bytes", "chunks" and "data": null.
  */
 
 typedef struct de_backend_saves de_backend_saves;
@@ -2238,12 +2266,20 @@ typedef struct de_backend_saves de_backend_saves;
 /** The default ceiling of a tenant's max_slots, and the most a ceiling may be. */
 #define DE_BACKEND_SAVE_SLOTS_MAX      256u
 #define DE_BACKEND_SAVE_SLOTS_HARD_MAX 4096u
+/** Chunked saves (DENG-1359): the raw bytes of one part (default 256 KiB, range 4 KiB..1 MiB) and
+ * how long an unfinished upload lives after its last part (default one hour). */
+#define DE_BACKEND_SAVE_CHUNK_DEFAULT  262144u
+#define DE_BACKEND_SAVE_CHUNK_MIN      4096u
+#define DE_BACKEND_SAVE_CHUNK_MAX      1048576u
+#define DE_BACKEND_SAVE_UPLOAD_TTL_S   3600u
 
 /** Server-wide ceilings for the per-tenant save limits (DENG-1356). Zero fields are the defaults
  * above, so a zeroed struct keeps today's behaviour. A tenant config over a ceiling is refused. */
 typedef struct de_backend_saves_limits {
     u32 max_bytes_ceiling; /**< 0 = DE_BACKEND_SAVE_BYTES_MAX; at most ..._HARD_MAX */
     u32 max_slots_ceiling; /**< 0 = DE_BACKEND_SAVE_SLOTS_MAX; at most ..._HARD_MAX */
+    u32 chunk_bytes;       /**< 0 = DE_BACKEND_SAVE_CHUNK_DEFAULT; ..._CHUNK_MIN..._CHUNK_MAX */
+    u32 upload_ttl_s;      /**< 0 = DE_BACKEND_SAVE_UPLOAD_TTL_S */
 } de_backend_saves_limits;
 
 typedef struct de_backend_saves_desc {
