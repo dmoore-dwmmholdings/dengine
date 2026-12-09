@@ -75,14 +75,23 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
         if (found)
             break;
     }
-    CsmCascade primary = de_robuffer<CsmCascade>(metadata)[selected];
-    CsmCascade secondary = de_robuffer<CsmCascade>(metadata)[following];
     // Both records are read from bounded indices outside the divergent search, so every lane holds
     // a defined map. DENG-1172: the second PCF evaluation runs only for receivers in a blend band
     // (following != selected). Elsewhere blend is 0, so lerp(a, a, 0) == a: the result is the
-    // same as evaluating both, at half the filter cost for most receivers.
-    float a = csm_one(primary, p, n);
-    float value = following != selected ? lerp(a, csm_one(secondary, p, n), blend) : a;
+    // same as evaluating both, at half the filter cost for most receivers. DENG-1348: both
+    // evaluations go through one csm_one call site (a loop of one or two passes), so the shader
+    // carries one inlined copy of the filter instead of two; each pass reads its record in full.
+    uint passes = following != selected ? 2u : 1u;
+    float a = 1.0, b = 1.0;
+    for (uint k = 0u; k < passes; ++k)
+    {
+        float v = csm_one(de_robuffer<CsmCascade>(metadata)[k == 0u ? selected : following], p, n);
+        if (k == 0u)
+            a = v;
+        else
+            b = v;
+    }
+    float value = passes == 2u ? lerp(a, b, blend) : a;
     return found && distance >= 0.0 && distance <= head.sphere.w ? value : 1.0;
 }
 
