@@ -49,7 +49,10 @@ float sheen_l(float x, float a)
 /// The sheen Lambda of cos(theta) `mu` (Estevez and Kulla's fit, made symmetric about 0.5).
 public float de_sheen_lambda(float mu, float a)
 {
-    return mu < 0.5 ? exp(sheen_l(mu, a)) : exp(2.0 * sheen_l(0.5, a) - sheen_l(1.0 - mu, a));
+    // One fit evaluation for the mu side (both branches used to be evaluated and selected).
+    bool low = mu < 0.5;
+    float l = sheen_l(low ? mu : 1.0 - mu, a);
+    return low ? exp(l) : exp(2.0 * sheen_l(0.5, a) - l);
 }
 
 /// The sheen visibility term (clamped to [0, 1]).
