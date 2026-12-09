@@ -449,9 +449,9 @@ TEST_F(editor_nav, wall_move_rebakes_tiles, nav_fx) {
     mpack_node_t m = result_of(call(f, DE_EP_METHOD_NAV_TILE_MESH, &mq));
     mpack_node_t pos = mpack_node_map_cstr(m, "positions");
     ASSERT_GT(mpack_node_array_length(pos), 0u);
-    const f64 x = mpack_node_float(mpack_node_array_at(pos, 0));
-    const f64 y = mpack_node_float(mpack_node_array_at(pos, 1));
-    EXPECT_TRUE(x >= 7.9 && x <= 16.1 && y >= 7.9 && y <= 16.1);
+    const f64 vx = mpack_node_float(mpack_node_array_at(pos, 0));
+    const f64 vy = mpack_node_float(mpack_node_array_at(pos, 1));
+    EXPECT_TRUE(vx >= 7.9 && vx <= 16.1 && vy >= 7.9 && vy <= 16.1);
     EXPECT_EQ(mpack_node_array_length(mpack_node_map_cstr(m, "triangles")) * 3,
               mpack_node_array_length(pos));
 

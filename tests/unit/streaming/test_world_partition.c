@@ -47,6 +47,12 @@
 #ifndef DE_HAS_COOKER
 #define DE_HAS_COOKER 0
 #endif
+/* A run-time answer: SKIP does not return, so an unconditional one under #if leaves the rest of
+ * the test as unreachable code (MSVC C4702). */
+static bool cooker_linked(void) {
+    volatile int v = DE_HAS_COOKER;
+    return v != 0;
+}
 
 #define FIXTURE DE_STREAMING_FIXTURE_DIR
 #define TMP DE_STREAMING_TMP_DIR
@@ -203,9 +209,8 @@ TEST_F(streaming, world_partition_open, wp_fx) {
 /* ---- test_world_partition_hysteresis --------------------------------------------------------- */
 
 TEST_F(streaming, world_partition_hysteresis, wp_fx) {
-#if !DE_HAS_COOKER
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!cooker_linked())
+        SKIP(NO_COOKER_MSG);
     small_open(f, 0);
     /* Middle of cell (0, 0): (0, 0) and (1, 0) (128 m away) load; (-1, -3) is 652 m away. */
     set_camera(f, 128.0, 128.0);
@@ -278,9 +283,8 @@ static f64 nearest_global(de_world *w, de_entity e, de_dvec3 want, de_component 
 }
 
 TEST_F(streaming, world_partition_far_origin, wp_fx) {
-#if !DE_HAS_COOKER
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!cooker_linked())
+        SKIP(NO_COOKER_MSG);
     small_open(f, 0);
     set_camera(f, 100000.0, 100000.0);
     de_world_partition_stats st = settle(f, 0.016f);
@@ -319,9 +323,8 @@ TEST_F(streaming, world_partition_far_origin, wp_fx) {
 /* ---- far proxies ----------------------------------------------------------------------------- */
 
 TEST_F(streaming, world_partition_proxy_fade, wp_fx) {
-#if !DE_HAS_COOKER
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!cooker_linked())
+        SKIP(NO_COOKER_MSG);
     small_open(f, 0);
     bool vis = false;
     f32 alpha = 0.0f;
@@ -1024,9 +1027,8 @@ TEST_F(streaming, world_partition_xref, wp_fx) {
 /* ---- no per-frame allocation ----------------------------------------------------------------- */
 
 TEST_F(streaming, world_partition_no_alloc, wp_fx) {
-#if !DE_HAS_COOKER
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!cooker_linked())
+        SKIP(NO_COOKER_MSG);
     small_open(f, 0);
     set_camera(f, 128.0, 128.0);
     settle(f, 0.016f);
@@ -1060,9 +1062,8 @@ static de__wp_cell_info cell_at(wp_fx *f, i32 cx, i32 cy) {
 }
 
 TEST_F(streaming, world_partition_editor, wp_fx) {
-#if !DE_HAS_COOKER
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!cooker_linked())
+        SKIP(NO_COOKER_MSG);
     small_open(f, 0);
     ASSERT_EQ(de__wp_cell_count(f->p), 4u);
     u32 i = 0;

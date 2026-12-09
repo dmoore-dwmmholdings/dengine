@@ -22,6 +22,12 @@
 #ifndef DE_HAS_COOKER
 #define DE_HAS_COOKER 0
 #endif
+/* A run-time answer: SKIP does not return, so an unconditional one under #if leaves the rest of
+ * the test as unreachable code (MSVC C4702). */
+static bool cooker_linked(void) {
+    volatile int v = DE_HAS_COOKER;
+    return v != 0;
+}
 
 #define STORAGE  (4u << 20)
 #define RESPONSE (1u << 20)
@@ -316,9 +322,8 @@ TEST_F(editor_stream, info_and_errors, st_fx) {
 }
 
 TEST_F(editor_stream, open_force_preview, st_fx) {
-#if !DE_HAS_COOKER
-    SKIP("this build does not link the cooker (DE_HAS_COOKER: Debug and Dev with tools)");
-#endif
+    if (!cooker_linked())
+        SKIP("this build does not link the cooker (DE_HAS_COOKER: Debug and Dev with tools)");
     st_fx_assets(f);
     de__ed_stream_register(&f->editor);
     mpack_node_t r = info(f);
