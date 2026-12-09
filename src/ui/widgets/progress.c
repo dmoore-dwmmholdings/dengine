@@ -24,7 +24,11 @@ static void widget_draw(de_ui *ui, de_entity entity, de_vec4 rect, de_ui_draw_em
     f32 border = style ? style->border_width * ui->scale : 0,
         radius = style ? style->corner_radius * ui->scale : 0;
     rect = inset(rect, border);
+    /* DENG-1355: under RTL, progress and horizontal sliders fill from the right and toggles are
+     * on at the left. */
+    const bool mirror = de_ui_node_is_mirrored(ui, entity);
     if (progress) {
+        const de_vec4 track = rect;
         f32 value = isfinite(progress->value) ? fmaxf(0, fminf(1, progress->value)) : 0;
         if (progress->indeterminate) {
             f32 width = rect.z * .25f,
@@ -34,6 +38,8 @@ static void widget_draw(de_ui *ui, de_entity entity, de_vec4 rect, de_ui_draw_em
             rect.z = fmaxf(0, end - start);
         } else
             rect.z *= value;
+        if (mirror)
+            rect.x = 2 * track.x + track.z - rect.x - rect.z;
         if (rect.z > 0)
             de_ui__emit_rect(emitter, rect, color, (de_vec4){0}, 0, radius);
         return;
@@ -41,8 +47,8 @@ static void widget_draw(de_ui *ui, de_entity entity, de_vec4 rect, de_ui_draw_em
     if (toggle) {
         f32 diameter = fmaxf(0, rect.w - 4 * ui->scale),
             travel = fmaxf(0, rect.z - diameter - 4 * ui->scale);
-        de_vec4 knob = {rect.x + 2 * ui->scale + (toggle->on ? travel : 0), rect.y + 2 * ui->scale,
-                        diameter, diameter};
+        de_vec4 knob = {rect.x + 2 * ui->scale + (toggle->on != mirror ? travel : 0),
+                        rect.y + 2 * ui->scale, diameter, diameter};
         if (!toggle->on)
             color = (de_vec4){.55f, .61f, .7f, 1};
         de_ui__emit_rect(emitter, knob, color, (de_vec4){0}, 0, diameter * .5f);
@@ -56,6 +62,8 @@ static void widget_draw(de_ui *ui, de_entity entity, de_vec4 rect, de_ui_draw_em
         bool vertical = node->direction == DE_UI_COLUMN || node->direction == DE_UI_COLUMN_REVERSE,
              reverse =
                  node->direction == DE_UI_ROW_REVERSE || node->direction == DE_UI_COLUMN_REVERSE;
+        if (!vertical && mirror)
+            reverse = !reverse;
         de_vec4 fill = rect;
         if (vertical) {
             fill.w *= ratio;

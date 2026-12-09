@@ -31,6 +31,21 @@ void de_ui__arrange(de_ui_layout *layout, u32 index, de_vec4 rect, bool force) {
         hide(layout, index);
         return;
     }
+    /* DENG-1355: the parent laid this rect out left to right; under a mirrored parent it moves to
+     * the other side of the parent's rect. Then the node resolves its own direction. */
+    if (layout->flip)
+        rect.x = 2 * layout->flip_box.x + layout->flip_box.z - rect.x - fmaxf(0, rect.z);
+    const u8 authored = record->direction_bits & 3u;
+    const bool rtl = authored == DE_UI_DIRECTION_INHERIT ? layout->rtl
+                                                         : authored == DE_UI_DIRECTION_RTL;
+    const bool no_mirror = (record->direction_bits & 4u) != 0;
+    const bool keep = authored == DE_UI_DIRECTION_INHERIT ? layout->keep || no_mirror : no_mirror;
+    if (rtl != record->rtl || keep != record->keep) {
+        record->rtl = rtl;
+        record->keep = keep;
+        record->mirror = rtl && !keep;
+        force = true;
+    }
     if (node->safe_area && !layout->world_root) {
         f32 x = fmaxf(rect.x, (f32)ui->safe.left), y = fmaxf(rect.y, (f32)ui->safe.top),
             right = fminf(rect.x + rect.z, (f32)ui->width - ui->safe.right),
@@ -61,8 +76,18 @@ void de_ui__arrange(de_ui_layout *layout, u32 index, de_vec4 rect, bool force) {
                        fmaxf(0, rect.w - top - pb)};
     if (ui->content_geometry)
         ui->content_geometry(ui, record->entity, &content);
+    const bool parent_rtl = layout->rtl, parent_keep = layout->keep, parent_flip = layout->flip;
+    const de_vec4 parent_box = layout->flip_box;
+    layout->rtl = rtl;
+    layout->keep = keep;
+    layout->flip = record->mirror;
+    layout->flip_box = rect;
     if (node->display == DE_UI_GRID)
         de_ui__grid(layout, index, content);
     else
         de_ui__flex(layout, index, content);
+    layout->rtl = parent_rtl;
+    layout->keep = parent_keep;
+    layout->flip = parent_flip;
+    layout->flip_box = parent_box;
 }

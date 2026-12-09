@@ -4,6 +4,7 @@
 #include "style_test_util.h"
 #include "ui/widgets/advanced_internal.h"
 #include "ui/widgets/widgets_internal.h"
+#include "ui/render/draw_list.h"
 #include "../input/input_test_util.h"
 #include <stdio.h>
 #define NONE_ROW 0xFFFFFFFFu
@@ -370,6 +371,44 @@ TEST_F(ui_data_grid, column_selection, grid_fx) {
     EXPECT_EQ(de_ui_data_grid_selected_columns(f->base.ui, f->grid), 0x7u);
     ASSERT_EQ(de_ui_data_grid_select_columns(f->base.ui, f->grid, 0, 1, DE_UI_GRID_REMOVE), DE_OK);
     EXPECT_EQ(de_ui_data_grid_selected_columns(f->base.ui, f->grid), 0x6u);
+}
+
+/* DENG-1355: under RTL the columns run right to left, and the sort zone and its arrow sit at
+ * the column's left (end) edge. */
+TEST_F(ui_data_grid, rtl_columns_and_sort_zone_mirror, grid_fx) {
+    de_ui_set_direction(f->base.ui, DE_UI_DIRECTION_RTL);
+    grid_edit(f)->select |= DE_UI_GRID_SELECT_COLUMNS;
+    frame(f);
+    frame(f);
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->base.ui, f->grid));
+    de_vec4 h = ui_rect(&f->base, state(f)->header);
+    f32 w = state(f)->widths[0];
+    drain(f);
+    /* Logical u maps to the physical x mirrored inside the header. */
+    de_vec2 p = header_at(f, 1, .5f);
+    p.x = 2 * h.x + h.z - p.x;
+    click(f, p, 0);
+    EXPECT_TRUE(de_ui_data_grid_column_selected(f->base.ui, f->grid, 1));
+    p = header_at(f, 0, .95f); /* the end 24 px: physically the column's left side */
+    p.x = 2 * h.x + h.z - p.x;
+    EXPECT_TRUE(p.x > h.x + h.z - w && p.x < h.x + h.z - w + 24);
+    click(f, p, 0);
+    EXPECT_EQ(drain(f).sort, 1u);
+    DeUiDataGrid *g = grid_edit(f);
+    g->sort_column = 0;
+    g->sort = DE_UI_GRID_SORT_ASCENDING;
+    frame(f);
+    /* The arrow's bars are centred 12 px in from the column's left edge. */
+    const struct de_ui_render *r = f->base.ui->render;
+    bool near_left = false;
+    for (u32 i = 0; i < r->build.count; ++i) {
+        de_vec4 q = r->build.commands[i].gpu.rect;
+        f32 cx = q.x + q.z * .5f;
+        if (q.w < 4 && q.z < 14 && q.y >= h.y && q.y < h.y + h.w &&
+            fabsf(cx - (h.x + h.z - w + 12)) < 1)
+            near_left = true;
+    }
+    EXPECT_TRUE(near_left);
 }
 
 /* ---------- Keyboard ---------- */

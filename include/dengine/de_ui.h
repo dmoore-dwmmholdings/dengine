@@ -252,6 +252,55 @@ typedef struct DeUiStyle {
 typedef struct DeUiInteractionState {
     bool hovered, pressed, focused, disabled;
 } DeUiInteractionState;
+/* ---- Layout direction and RTL mirroring (DENG-1355) ----
+ * Each UI node has a layout direction, left-to-right or right-to-left. Roots take the UI's
+ * direction (de_ui_set_direction; by default from the de_text locale, see
+ * de_ui_locale_is_rtl). Other nodes take their parent's direction unless they have a
+ * DeUiDirection component. Under RTL a node is first laid out as for LTR and then its
+ * children are mirrored horizontally inside the node's rect: flex rows run right to left,
+ * start/end justify and alignment, left/right padding, margins, the scroll gutter, grid columns
+ * and DeUiAnchor anchors and offsets mirror, and BOTTOM, TOP and OVERLAY popups align to the
+ * anchor's right edge while LEFT and RIGHT swap. Text in an RTL node uses an RTL paragraph
+ * direction, so START alignment is the right edge. Widgets mirror: scroll bars are on the left,
+ * horizontal sliders and progress bars fill from the right, toggles are on at the left, text
+ * inputs align right with arrow keys in visual order, and indicators such as the data grid sort
+ * arrow move to the start edge. DeUiNode.computed_rect is always the physical (mirrored) rect,
+ * so hit tests and the accessibility frames follow it. With LTR nothing changes. */
+typedef enum de_ui_layout_direction {
+    DE_UI_DIRECTION_INHERIT = 0, /**< The parent's direction; for de_ui_set_direction, the locale */
+    DE_UI_DIRECTION_LTR = 1,
+    DE_UI_DIRECTION_RTL = 2
+} de_ui_layout_direction;
+/** Per-node direction override (optional component). `direction` INHERIT keeps the parent's
+ * direction. `no_mirror` opts the node's content out of mirroring: its children are laid out and
+ * its widget drawn left to right (media controls, clocks, game boards), while text keeps the
+ * RTL paragraph direction. The opt-out holds for the whole subtree, except below a node whose
+ * DeUiDirection sets LTR or RTL explicitly (that node uses its own `no_mirror`). The node's own
+ * position is set by its parent, so an opted-out node still sits at the mirrored place. */
+typedef struct DeUiDirection {
+    u8 direction; /**< de_ui_layout_direction */
+    bool no_mirror;
+} DeUiDirection;
+/** Sets the direction of the UI roots. INHERIT (the default) follows the active locale of
+ * de_ui_desc.text: RTL when de_ui_locale_is_rtl(de_loc_locale()), else LTR, and LTR without a
+ * text system. A change lays every node out again on the next layout pass. Main thread. */
+DE_API void de_ui_set_direction(de_ui *ui, de_ui_layout_direction direction);
+/** The direction set with de_ui_set_direction (INHERIT when none). */
+DE_API de_ui_layout_direction de_ui_get_direction(const de_ui *ui);
+/** The resolved root direction now: LTR or RTL, never INHERIT. */
+DE_API de_ui_layout_direction de_ui_resolved_direction(const de_ui *ui);
+/** True when the node's resolved direction was RTL at the last layout pass (text direction).
+ * False for an unknown entity or before its first layout. */
+DE_API bool de_ui_node_is_rtl(const de_ui *ui, de_entity entity);
+/** True when the node's children and widget drawing were mirrored at the last layout pass: the
+ * node is RTL and not opted out with DeUiDirection.no_mirror. */
+DE_API bool de_ui_node_is_mirrored(const de_ui *ui, de_entity entity);
+/** True for a BCP 47 tag (case-insensitive, '-' or '_' separators) of a right-to-left locale.
+ * A script subtag decides when present: Arab, Hebr, Thaa, Syrc, Nkoo and Adlm are RTL, other
+ * scripts are LTR ("az-Arab" is RTL, "sd-Deva" is LTR). Without one, the language decides: ar,
+ * arc, ckb, dv, fa, he, iw, ks, ps, sd, ug, ur and yi are RTL. The RTL pseudo-locale region XB
+ * is always RTL ("en-XB", "ar-XB"). NULL or "" is false. Any thread. */
+DE_API bool de_ui_locale_is_rtl(const char *locale);
 /** Override physical output dimensions and safe insets (also usable without a window/GPU). */
 DE_API void de_ui_set_viewport(de_ui *ui, u32 width, u32 height, de_window_insets safe);
 typedef struct de_ui_layout_stats {

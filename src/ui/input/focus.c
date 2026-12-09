@@ -186,12 +186,17 @@ static de_ui_widget_entry *entry(de_ui *ui) {
 void de_ui__focus_move(de_ui *ui, de_ui_nav_dir direction) {
     ring(ui, true);
     de_ui_widget_entry *widget = entry(ui);
-    /* Adjusters consume horizontal navigation; all other controls use the same spatial graph. */
-    if (widget && direction == DE_UI_NAV_RIGHT && widget->increment) {
+    /* Adjusters consume horizontal navigation; all other controls use the same spatial graph.
+     * Under RTL (DENG-1355) the adjuster's start is on the right, so left increments. */
+    de_ui_nav_dir adjust = direction;
+    if (widget && de_ui_node_is_mirrored(ui, ui->focus->focused) &&
+        (direction == DE_UI_NAV_LEFT || direction == DE_UI_NAV_RIGHT))
+        adjust = direction == DE_UI_NAV_LEFT ? DE_UI_NAV_RIGHT : DE_UI_NAV_LEFT;
+    if (widget && adjust == DE_UI_NAV_RIGHT && widget->increment) {
         widget->increment(ui, ui->focus->focused);
         return;
     }
-    if (widget && direction == DE_UI_NAV_LEFT && widget->decrement) {
+    if (widget && adjust == DE_UI_NAV_LEFT && widget->decrement) {
         widget->decrement(ui, ui->focus->focused);
         return;
     }

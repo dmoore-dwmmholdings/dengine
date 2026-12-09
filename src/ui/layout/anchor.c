@@ -48,20 +48,35 @@ void de_ui__popups(de_ui_layout *layout) {
         de_vec2 size = de_ui__measure(layout, i, (de_vec2){safe.z, safe.w});
         size.x = fminf(size.x, safe.z);
         size.y = fminf(size.y, safe.w);
-        de_vec4 rect = {a.x, a.y + a.w, size.x, size.y};
-        if (popup->placement == DE_UI_POPUP_TOP)
+        /* DENG-1355: a popup takes its parent's direction (the UI's for a parentless popup).
+         * Under a mirrored parent it aligns to the anchor's right edge and LEFT and RIGHT swap. */
+        u32 owner = de_ui__find(ui, r->parent);
+        bool rtl = owner == DE_UI_NONE_INDEX ? ui->default_rtl : ui->records[owner].rtl,
+             keep = owner != DE_UI_NONE_INDEX && ui->records[owner].keep;
+        bool mirror = rtl && !keep;
+        u8 placement = popup->placement;
+        if (mirror && placement == DE_UI_POPUP_LEFT)
+            placement = DE_UI_POPUP_RIGHT;
+        else if (mirror && placement == DE_UI_POPUP_RIGHT)
+            placement = DE_UI_POPUP_LEFT;
+        de_vec4 rect = {mirror ? a.x + a.z - size.x : a.x, a.y + a.w, size.x, size.y};
+        if (placement == DE_UI_POPUP_TOP)
             rect.y = a.y - size.y;
-        else if (popup->placement == DE_UI_POPUP_LEFT) {
+        else if (placement == DE_UI_POPUP_LEFT) {
             rect.x = a.x - size.x;
             rect.y = a.y;
-        } else if (popup->placement == DE_UI_POPUP_RIGHT) {
+        } else if (placement == DE_UI_POPUP_RIGHT) {
             rect.x = a.x + a.z;
             rect.y = a.y;
-        } else if (popup->placement == DE_UI_POPUP_OVERLAY)
+        } else if (placement == DE_UI_POPUP_OVERLAY)
             rect.y = a.y;
         rect.x = fmaxf(safe.x, fminf(rect.x, safe.x + safe.z - rect.z));
         rect.y = fmaxf(safe.y, fminf(rect.y, safe.y + safe.w - rect.w));
+        layout->rtl = rtl;
+        layout->keep = keep;
+        layout->flip = false;
         de_ui__arrange(layout, i, rect, false);
+        layout->rtl = layout->keep = false;
         ui->scale = previous_scale;
         layout->world_root = previous_world_root;
     }

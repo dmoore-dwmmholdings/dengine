@@ -843,3 +843,14 @@ TEST_F(ui_floating_panel, restores_saved_size_across_viewports_and_scales, nav_f
     EXPECT_FLOAT_EQ(r.z, PANEL_W * 2, .5f);
     EXPECT_FLOAT_EQ(r.w, PANEL_H * 2, .5f);
 }
+/* DENG-1355: under RTL the panel starts at the safe area's right (start) edge, and a drag still
+ * follows the pointer. The written anchor is logical, so the layout mirrors it back. */
+TEST_F(ui_floating_panel, rtl_starts_at_the_right_and_drags_follow_the_pointer, nav_fx) {
+    de_ui_set_direction(f->base.ui, DE_UI_DIRECTION_RTL);
+    panel_parts p = make_panel(f);
+    settle(f);
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){600 - PANEL_W, 0, PANEL_W, PANEL_H});
+    drag_to(f, &p, (de_vec2){100, 50});
+    rect_is(ui_rect(&f->base, p.panel), (de_vec4){100, 50, PANEL_W, PANEL_H});
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->base.ui, p.title));
+}

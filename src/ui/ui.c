@@ -116,6 +116,8 @@ static void gather(const de_query_chunk *chunk, void *user) {
     for (u32 measure = 0; measure < ui->measure_count; ++measure)
         if (de_entity_has(ui->world, chunk->entities[0], ui->measures[measure].component))
             measure_mask |= 1u << measure;
+    const bool has_direction =
+        ui->ids.direction.id && de_entity_has(ui->world, chunk->entities[0], ui->ids.direction);
     for (u32 i = 0; i < chunk->count; ++i) {
         de_entity entity = chunk->entities[i];
         u32 index = de_ui__find(ui, entity);
@@ -147,6 +149,18 @@ static void gather(const de_query_chunk *chunk, void *user) {
         if (parent.bits != record->parent.bits) {
             de_ui__dirty(ui, de_ui__find(ui, record->parent));
             record->parent = parent;
+            record->dirty = record->measure_dirty = true;
+        }
+        /* DENG-1355: a direction change lays the node (and so its subtree) out again. */
+        u8 direction_bits = 0;
+        if (has_direction) {
+            const DeUiDirection *d = de_entity_get_const(ui->world, entity, ui->ids.direction);
+            if (d)
+                direction_bits = (u8)((d->direction <= DE_UI_DIRECTION_RTL ? d->direction : 0) |
+                                      (d->no_mirror ? 4u : 0u));
+        }
+        if (direction_bits != record->direction_bits) {
+            record->direction_bits = direction_bits;
             record->dirty = record->measure_dirty = true;
         }
         record->first_child = record->next_sibling = DE_UI_NONE_INDEX;
@@ -485,6 +499,11 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
         ui->viewport_dirty = true;
     ui->scale = scale;
     ui->stats.scale = scale;
+    /* DENG-1355: a new root direction (de_ui_set_direction or a locale change) lays out all. */
+    const bool default_rtl = de_ui_resolved_direction(ui) == DE_UI_DIRECTION_RTL;
+    if (default_rtl != ui->default_rtl)
+        ui->viewport_dirty = true;
+    ui->default_rtl = default_rtl;
     de_query_each(ui->world, all, gather, ui);
     for (u32 i = 0; i < ui->record_count; ++i) {
         de_ui_record *r = &ui->records[i];
@@ -557,6 +576,11 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
             layout.world_root = world_root;
             if (world_root)
                 ui->scale = 1;
+            /* Roots mirror inside the viewport; a world panel's extent is its own space. */
+            layout.rtl = default_rtl;
+            layout.keep = false;
+            layout.flip = default_rtl && !world_root;
+            layout.flip_box = rect;
             if (!world_root && de_ui__absolute(&layout, i, rect, &absolute))
                 rect = absolute;
             de_ui__arrange(&layout, i, rect, ui->viewport_dirty);
@@ -566,6 +590,75 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
     }
     de_ui__popups(&layout);
     ui->viewport_dirty = false;
+}
+/* ---- Layout direction (DENG-1355) ---- */
+static bool ascii_ieq(const char *a, size_t n, const char *b) {
+    for (size_t i = 0; i < n; ++i) {
+        char c = a[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c != b[i])
+            return false;
+    }
+    return b[n] == 0;
+}
+static bool in_list(const char *s, size_t n, const char *const *list, size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (ascii_ieq(s, n, list[i]))
+            return true;
+    return false;
+}
+bool de_ui_locale_is_rtl(const char *locale) {
+    static const char *const languages[] = {"ar", "arc", "ckb", "dv", "fa", "he", "iw",
+                                            "ks", "ps",  "sd",  "ug", "ur", "yi"};
+    static const char *const scripts[] = {"arab", "hebr", "thaa", "syrc", "nkoo", "adlm"};
+    if (!locale || !locale[0])
+        return false;
+    const char *language = locale;
+    size_t language_len = 0, index = 0;
+    int script = -1; /* -1 none, 0 LTR, 1 RTL */
+    for (const char *p = locale; *p;) {
+        const char *start = p;
+        while (*p && *p != '-' && *p != '_')
+            ++p;
+        size_t n = (size_t)(p - start);
+        if (index == 0)
+            language_len = n;
+        else if (n == 4 && script < 0)
+            script = in_list(start, n, scripts, sizeof scripts / sizeof scripts[0]) ? 1 : 0;
+        else if (n == 2 && ascii_ieq(start, n, "xb"))
+            return true;
+        ++index;
+        if (*p)
+            ++p;
+    }
+    if (script >= 0)
+        return script == 1;
+    return in_list(language, language_len, languages, sizeof languages / sizeof languages[0]);
+}
+void de_ui_set_direction(de_ui *ui, de_ui_layout_direction direction) {
+    if (ui && (u32)direction <= DE_UI_DIRECTION_RTL)
+        ui->direction = (u8)direction;
+}
+de_ui_layout_direction de_ui_get_direction(const de_ui *ui) {
+    return ui ? (de_ui_layout_direction)ui->direction : DE_UI_DIRECTION_INHERIT;
+}
+de_ui_layout_direction de_ui_resolved_direction(const de_ui *ui) {
+    if (!ui)
+        return DE_UI_DIRECTION_LTR;
+    if (ui->direction != DE_UI_DIRECTION_INHERIT)
+        return (de_ui_layout_direction)ui->direction;
+    return ui->desc.text && de_ui_locale_is_rtl(de_loc_locale(ui->desc.text))
+               ? DE_UI_DIRECTION_RTL
+               : DE_UI_DIRECTION_LTR;
+}
+bool de_ui_node_is_rtl(const de_ui *ui, de_entity entity) {
+    u32 index = ui ? de_ui__find(ui, entity) : DE_UI_NONE_INDEX;
+    return index != DE_UI_NONE_INDEX && ui->records[index].rtl;
+}
+bool de_ui_node_is_mirrored(const de_ui *ui, de_entity entity) {
+    u32 index = ui ? de_ui__find(ui, entity) : DE_UI_NONE_INDEX;
+    return index != DE_UI_NONE_INDEX && ui->records[index].mirror;
 }
 void de_ui__layout_system(de_system_ctx *ctx) {
     de_ui *ui = ctx->user;

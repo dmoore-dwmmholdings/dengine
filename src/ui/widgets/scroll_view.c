@@ -7,6 +7,11 @@ static f32 clamp(f32 x, f32 hi) {
 static bool inside(de_vec4 r, de_vec2 p) {
     return p.x >= r.x && p.y >= r.y && p.x < r.x + r.z && p.y < r.y + r.w;
 }
+/* DENG-1355: under RTL the content and the offset mirror (a larger x offset shows content further
+ * left) and the vertical bar is on the left. */
+static bool mirrored(const de_ui *ui, de_entity e) {
+    return de_ui_node_is_mirrored(ui, e);
+}
 static de_vec2 limit(de_ui *ui, de_entity e) {
     const DeUiNode *n = de_entity_get_const(ui->world, e, ui->ids.node);
     const de_ui_scroll_state *s = de_entity_get_const(ui->world, e, ui->advanced->scroll_state);
@@ -59,6 +64,7 @@ void de_ui__scroll_prepare(de_ui *ui, de_entity e, f32 dt) {
     const DeUiScroll *v = de_entity_get_const(ui->world, e, a->scroll);
     de_vec2 offset = v->offset, extent = {0};
     const DeUiList *list = de_entity_get_const(ui->world, e, a->list);
+    const bool mirror = mirrored(ui, e);
     if (list)
         extent.y = (f32)list->item_count * fmaxf(1, list->item_height) * ui->scale;
     else
@@ -67,8 +73,10 @@ void de_ui__scroll_prepare(de_ui *ui, de_entity e, f32 dt) {
             const DeUiNode *child = de_entity_get_const(ui->world, c, ui->ids.node);
             if (!child || child->display == DE_UI_NONE)
                 continue;
-            extent.x = fmaxf(extent.x, child->computed_rect.x + child->computed_rect.z -
-                                           n->computed_rect.x + offset.x);
+            extent.x = fmaxf(extent.x, mirror ? n->computed_rect.x + n->computed_rect.z -
+                                                    child->computed_rect.x + offset.x
+                                              : child->computed_rect.x + child->computed_rect.z -
+                                                    n->computed_rect.x + offset.x);
             extent.y = fmaxf(extent.y, child->computed_rect.y + child->computed_rect.w -
                                            n->computed_rect.y + offset.y);
             if (child->shrink != 0) {
@@ -99,8 +107,10 @@ static de_vec4 bar(de_ui *ui, de_entity e, bool vertical) {
         size = fminf(track, fmaxf(16 * ui->scale, track * view / fmaxf(view, extent)));
     f32 max = vertical ? limit(ui, e).y : limit(ui, e).x,
         pos = max > 0 ? offset / max * (track - size) : 0;
-    return vertical ? (de_vec4){r.x + r.z - gutter, r.y + pos, gutter, size}
-                    : (de_vec4){r.x + pos, r.y + r.w - gutter, size, gutter};
+    const bool mirror = mirrored(ui, e);
+    return vertical ? (de_vec4){mirror ? r.x : r.x + r.z - gutter, r.y + pos, gutter, size}
+                    : (de_vec4){mirror ? r.x + r.z - pos - size : r.x + pos, r.y + r.w - gutter,
+                                size, gutter};
 }
 void de_ui__scroll_frame(de_ui *ui, de_entity e, f32 dt) {
     de_input *in = ui->desc.input;
@@ -113,8 +123,10 @@ void de_ui__scroll_frame(de_ui *ui, de_entity e, f32 dt) {
     const DeUiNode *n = de_entity_get_const(ui->world, e, ui->ids.node);
     de_vec2 p = ui->widgets->pointer.position, offset = v->offset;
     de_ui_scroll_state *s = de_entity_get(ui->world, e, a->scroll_state);
+    const f32 sign = mirrored(ui, e) ? -1.f : 1.f;
     if (inside(n->computed_rect, p)) {
         de_vec2 wheel = de_mouse_wheel(in);
+        wheel.x *= sign;
         offset.x -= wheel.x * 40 * ui->scale;
         offset.y -= wheel.y * 40 * ui->scale;
         if (wheel.x || wheel.y) {
@@ -138,8 +150,9 @@ void de_ui__scroll_frame(de_ui *ui, de_entity e, f32 dt) {
         de_vec4 b = bar(ui, e, vertical);
         f32 view = vertical ? n->computed_rect.w : n->computed_rect.z, knob = vertical ? b.w : b.z,
             max = vertical ? limit(ui, e).y : limit(ui, e).x;
-        f32 value = s->offset_start +
-                    ((vertical ? p.y : p.x) - s->drag_start) * max / fmaxf(1, view - knob);
+        f32 value = s->offset_start + (vertical ? p.y - s->drag_start
+                                                : (p.x - s->drag_start) * sign) *
+                                          max / fmaxf(1, view - knob);
         if (vertical)
             offset.y = value;
         else
@@ -169,7 +182,8 @@ void de_ui__scroll_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *e
     de_ui__scroll_colors(ui, &track, &thumb);
     f32 g = 10 * ui->scale;
     if (v->vertical) {
-        de_ui__emit_rect(em, (de_vec4){r.x + r.z - g, r.y, g, r.w}, track, (de_vec4){0}, 0, 0);
+        de_ui__emit_rect(em, (de_vec4){mirrored(ui, e) ? r.x : r.x + r.z - g, r.y, g, r.w}, track,
+                         (de_vec4){0}, 0, 0);
         de_ui__emit_rect(em, bar(ui, e, true), thumb, (de_vec4){0}, 0, 3 * ui->scale);
     }
     if (v->horizontal) {
@@ -184,12 +198,17 @@ void de_ui__scroll_into_view(de_ui *ui, de_entity container, de_entity child) {
     if (!c || !n || !v)
         return;
     de_vec2 p = v->offset;
-    f32 right = c->computed_rect.x + c->computed_rect.z - (v->vertical ? 10 * ui->scale : 0),
+    const bool mirror = mirrored(ui, container);
+    const f32 gutter = v->vertical ? 10 * ui->scale : 0;
+    f32 left = c->computed_rect.x + (mirror ? gutter : 0),
+        right = c->computed_rect.x + c->computed_rect.z - (mirror ? 0 : gutter),
         bottom = c->computed_rect.y + c->computed_rect.w - (v->horizontal ? 10 * ui->scale : 0);
-    if (n->computed_rect.x < c->computed_rect.x)
-        p.x += n->computed_rect.x - c->computed_rect.x;
+    /* The offset moves content left under LTR and right under RTL. */
+    const f32 sign = mirror ? -1.f : 1.f;
+    if (n->computed_rect.x < left)
+        p.x += (n->computed_rect.x - left) * sign;
     else if (n->computed_rect.x + n->computed_rect.z > right)
-        p.x += n->computed_rect.x + n->computed_rect.z - right;
+        p.x += (n->computed_rect.x + n->computed_rect.z - right) * sign;
     if (n->computed_rect.y < c->computed_rect.y)
         p.y += n->computed_rect.y - c->computed_rect.y;
     else if (n->computed_rect.y + n->computed_rect.w > bottom)

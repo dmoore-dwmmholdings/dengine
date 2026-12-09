@@ -539,6 +539,73 @@ TEST_F(ui_text_input, public_rtl_hit_test_mouse_drag_double_word_and_horizontal_
     fonts.t = NULL;
     runtime_fx_teardown(&fonts);
 }
+/* DENG-1355: a mirrored single-line field keeps its text at the right edge, draws its caret
+ * there, and Left moves toward the end of the text. */
+TEST_F(ui_text_input, rtl_field_aligns_right_and_swaps_arrows, edit_fx) {
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    ui_fx *b = &f->base;
+    b->ui->desc.text = fonts.t;
+    de_font hebrew = de_asset_font(fonts.assets, de_asset_id_from("font/hebrew"));
+    de_load_handle load = de_asset_load(fonts.assets, de_asset_id_from("font/hebrew"), 0);
+    ASSERT_EQ(de_asset_wait(fonts.assets, load, 60ULL * 1000000000), (int)DE_LOAD_READY);
+    de_text_update(fonts.t);
+    DeUiText *text = de_entity_get(b->world, f->editor, b->ui->ids.text);
+    text->style =
+        (de_text_style){.font = hebrew, .size_px = 20, .line_height = 1, .color = {1, 1, 1, 1}};
+    de_ui_set_direction(b->ui, DE_UI_DIRECTION_RTL);
+    DeUiTextInput *in = editing(f);
+    memcpy(in->buffer, "שלום", 9);
+    in->length = 8;
+    in->caret = 0;
+    de_ui_editor *state = de_entity_get(b->world, f->editor, b->ui->advanced->editor);
+    state->anchor = 0;
+    edit_frame(f);
+    EXPECT_TRUE(de_ui_node_is_mirrored(b->ui, f->editor));
+    de_vec4 r = ui_rect(b, f->editor);
+    EXPECT_FLOAT_EQ(r.x, 200, .5f); /* the 200 wide field sits at the right of the 400 root */
+    de_text_layout *layout = NULL;
+    de_text_style style = text->style;
+    ASSERT_EQ(de_text_layout_build(fonts.t,
+                                   &(de_text_layout_desc){.utf8 = {"שלום", 8},
+                                                          .style = &style,
+                                                          .direction = DE_DIR_RTL},
+                                   NULL, &layout),
+              DE_OK);
+    f32 text_w = de_text_layout_size(layout).x;
+    de_text_layout_free(layout);
+    ASSERT_TRUE(text_w > 0);
+    /* The text's origin: the field's right edge, less the 4 px inset and the text width. */
+    de_vec2 offset = {0};
+    f32 wrap = r.z;
+    de_ui__input_geometry(b->ui, f->editor, &offset, &wrap, NULL);
+    EXPECT_FLOAT_EQ(offset.x, r.z - 4 - text_w, .5f);
+    /* The caret at offset 0 of an RTL paragraph is its right end. */
+    const struct de_ui_render *render = b->ui->render;
+    bool caret_right = false;
+    for (u32 i = 0; i < render->build.count; ++i) {
+        de_vec4 q = render->build.commands[i].gpu.rect;
+        if (q.z == 1 && fabsf(q.x - (r.x + r.z - 4)) < 1.5f)
+            caret_right = true;
+    }
+    EXPECT_TRUE(caret_right);
+    input_test_key(f->input, DE_KEY_LEFT, true);
+    edit_frame(f);
+    input_test_key(f->input, DE_KEY_LEFT, false);
+    edit_frame(f);
+    EXPECT_EQ(editing(f)->caret, 2u);
+    input_test_key(f->input, DE_KEY_RIGHT, true);
+    edit_frame(f);
+    input_test_key(f->input, DE_KEY_RIGHT, false);
+    edit_frame(f);
+    EXPECT_EQ(editing(f)->caret, 0u);
+    b->ui->desc.text = NULL;
+    de_ui_attach(b->ui, NULL);
+    de_asset_release(fonts.assets, load);
+    de_text_destroy(fonts.t);
+    fonts.t = NULL;
+    runtime_fx_teardown(&fonts);
+}
 #endif
 TEST_F(ui_text_input, escape_editor_does_not_close_parent_modal, edit_fx) {
     ui_fx *b = &f->base;
