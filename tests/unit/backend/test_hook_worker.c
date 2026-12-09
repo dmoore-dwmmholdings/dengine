@@ -1,18 +1,24 @@
-/* Content hooks in sandboxed worker processes (DENG-1043, Disegno DBE-R25.AC1, DBE-R25.AC2).
+/* Content hooks in sandboxed worker processes (DENG-1043, DENG-1157, Disegno DBE-R25.AC1,
+ * DBE-R25.AC2).
  *
- * One validator hook whose behaviour the test picks with g_mode before each request (the worker
- * is forked at the call, so it sees the value): it behaves, spins, sleeps, grows, crashes, or tries
- * to reach a file and a loopback socket. Each test runs the same requests against a stack with the
- * default isolation (a worker per call) and, where it compares, one with IN_PROCESS. POSIX only:
- * Windows has no hook worker yet, so these tests skip there. Networking is loopback only.
+ * One validator hook whose behaviour the test picks before each request: it behaves, spins,
+ * sleeps, grows, crashes, or tries to reach a file and a loopback socket. post_version() picks the
+ * mode through the data ("slp", "spn", ...), which every worker sees; a POSIX worker is forked at
+ * the call, so it sees g_mode too, but a Windows worker is a new process and sees only the data.
+ * Each test runs the same requests against a stack with the default isolation (a worker per call)
+ * and, where it compares, one with IN_PROCESS. Networking is loopback only.
  * The tenant isolation tests (DENG-1030, DBE-R12.AC1) add a second tenant and check that a hook
- * that hangs, crashes or grows in one tenant does not delay or fail the other. */
+ * that hangs, crashes or grows in one tenant does not delay or fail the other.
+ * Windows (DENG-1157): the worker is this test executable started again (the constructor below).
+ * The file and network probe and the lane-only tests stay POSIX-only (DENG-922 follow-ups). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE /* clock_gettime, nanosleep */
+#define _GNU_SOURCE /* nanosleep */
 #endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <dengine/de_platform.h>
 
 #include "auth_test_support.h"
 #include "backend/backend_internal.h"
@@ -22,10 +28,22 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <signal.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+
+#if defined(_WIN32)
+/* DENG-1157: a Windows hook worker is this test executable started again. The hook runs the
+ * worker before de_test's main() (it never returns there). In this process it leaves the
+ * out-of-process path off, so the other backend tests keep their hooks in-process; stack_open()
+ * turns it on for the tests below. */
+DE__CONSTRUCTOR(de__test_hook_worker_hook) {
+    int code = 0;
+    if (de_backend_hook_worker_main(&code))
+        exit(code);
+    de__hook_worker_set_available(false);
+}
 #endif
 
 typedef enum hw_mode {
@@ -33,7 +51,7 @@ typedef enum hw_mode {
     MODE_SLEEP,    /* waits (little CPU) for 10 s */
     MODE_SPIN,     /* burns CPU for up to 30 s */
     MODE_GROW,     /* touches memory, 1 MiB at a time, up to 512 MiB */
-    MODE_SEGV,     /* raise(SIGSEGV) */
+    MODE_SEGV,     /* writes through a NULL pointer */
     MODE_ABORT,    /* abort() */
     MODE_ESCAPE,   /* opens g_file and connects to g_port: DENY with what got through */
     MODE_COUNT     /* bumps g_calls (a side effect on the process) */
@@ -41,26 +59,26 @@ typedef enum hw_mode {
 
 static volatile hw_mode g_mode;
 static u32 g_calls;
+static int *volatile g_null; /* MODE_SEGV writes through it */
 #if !defined(_WIN32)
 static char g_file[128];
 static u16 g_port;
-
-static i64 now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 #endif
 
-/* The data picks the mode too, for calls that run while the test sends other requests
- * (DENG-1030): "slp" sleeps, "sgv" crashes, "grw" grows. */
+static i64 now_ms(void) { return (i64)(de_time_now_ns() / 1000000u); }
+
+/* The data picks the mode (DENG-1030, DENG-1157): "slp" sleeps, "spn" spins, "grw" grows, "sgv"
+ * crashes, "abt" aborts, "cnt" counts. Other data uses g_mode. */
 static hw_mode mode_of(const de_backend_content_ctx *x) {
-    if (x->data.len == 3 && memcmp(x->data.ptr, "slp", 3) == 0)
-        return MODE_SLEEP;
-    if (x->data.len == 3 && memcmp(x->data.ptr, "sgv", 3) == 0)
-        return MODE_SEGV;
-    if (x->data.len == 3 && memcmp(x->data.ptr, "grw", 3) == 0)
-        return MODE_GROW;
+    static const struct {
+        char data[4];
+        hw_mode mode;
+    } by_data[] = {{"slp", MODE_SLEEP}, {"spn", MODE_SPIN},  {"grw", MODE_GROW},
+                   {"sgv", MODE_SEGV},  {"abt", MODE_ABORT}, {"cnt", MODE_COUNT}};
+    if (x->data.len == 3)
+        for (size_t i = 0; i < sizeof by_data / sizeof by_data[0]; ++i)
+            if (memcmp(x->data.ptr, by_data[i].data, 3) == 0)
+                return by_data[i].mode;
     return g_mode;
 }
 
@@ -76,12 +94,7 @@ static de_backend_hook_result h_validate(const de_backend_content_ctx *x,
         }
         return DE_BACKEND_HOOK_ALLOW;
     case MODE_COUNT: ++g_calls; return DE_BACKEND_HOOK_ALLOW;
-#if !defined(_WIN32)
-    case MODE_SLEEP: {
-        const struct timespec ts = {10, 0};
-        (void)nanosleep(&ts, NULL);
-        return DE_BACKEND_HOOK_ALLOW;
-    }
+    case MODE_SLEEP: de_sleep_ns(10000000000ull); return DE_BACKEND_HOOK_ALLOW;
     case MODE_SPIN: {
         volatile u64 n = 0;
         const i64 end = now_ms() + 30000;
@@ -101,8 +114,9 @@ static de_backend_hook_result h_validate(const de_backend_content_ctx *x,
         }
         return DE_BACKEND_HOOK_ALLOW;
     }
-    case MODE_SEGV: (void)raise(SIGSEGV); return DE_BACKEND_HOOK_ALLOW;
+    case MODE_SEGV: *g_null = 1; return DE_BACKEND_HOOK_ALLOW;
     case MODE_ABORT: abort();
+#if !defined(_WIN32)
     case MODE_ESCAPE: {
         de_backend_hook_result res = DE_BACKEND_HOOK_ALLOW;
         const int f = open(g_file, O_RDONLY);
@@ -145,6 +159,7 @@ typedef struct stack {
 } stack;
 
 static void stack_close(stack *s) {
+    de__hook_worker_set_available(false); /* Windows: back to in-process for other tests */
     de_backend_content_destroy(s->ct);
     de_backend_tenancy_destroy(s->tc);
     de_backend_auth_destroy(s->auth);
@@ -167,6 +182,7 @@ static const char *code_of(stack *s, char *buf) { return at_str(s->r.body, "code
  * account alice signed in and one item. */
 static de_result stack_open(stack *s, de_backend_hook_isolation iso, const char *hooks) {
     memset(s, 0, sizeof *s);
+    de__hook_worker_set_available(true); /* Windows: this file's hooks run in workers */
     de_backend_server_desc sd = {0};
     sd.bind_address = "127.0.0.1";
     if (de_backend_server_create(&sd, &s->srv) != DE_OK)
@@ -224,9 +240,25 @@ static de_result stack_open(stack *s, de_backend_hook_isolation iso, const char 
     return DE_OK;
 }
 
-/* Posts a version (base64 `b64`) to the stack's item under `mode`; returns the status. */
+/* The base64 data that picks `mode` in every worker, or NULL for modes only g_mode picks. */
+static const char *mode_data(hw_mode mode) {
+    switch (mode) {
+    case MODE_SLEEP: return "c2xw"; /* "slp" */
+    case MODE_SPIN: return "c3Bu";  /* "spn" */
+    case MODE_GROW: return "Z3J3";  /* "grw" */
+    case MODE_SEGV: return "c2d2";  /* "sgv" */
+    case MODE_ABORT: return "YWJ0"; /* "abt" */
+    case MODE_COUNT: return "Y250"; /* "cnt" */
+    default: return NULL;
+    }
+}
+
+/* Posts a version to the stack's item under `mode`, with the data that picks the mode, or base64
+ * `b64` for the other modes; returns the status. */
 static int post_version(stack *s, hw_mode mode, const char *b64) {
     char path[96], body[128];
+    if (mode_data(mode))
+        b64 = mode_data(mode);
     snprintf(path, sizeof path, "items/%lld/versions", (long long)s->item);
     snprintf(body, sizeof body, "{\"data\":\"%s\"}", b64);
     g_mode = mode;
@@ -235,12 +267,20 @@ static int post_version(stack *s, hw_mode mode, const char *b64) {
     return st;
 }
 
-/* On Windows de__hook_worker_available() is a stub returning false (DENG-922 follow-up), so the
- * run-time check skips there. It stays a run-time check on every platform: an unconditional
- * return would leave the rest of each test as unreachable code (MSVC C4702). */
+/* Whether this platform has a hook worker: POSIX without seccomp has none. Windows always has
+ * one here (the constructor above ran de_backend_hook_worker_main()). A run-time check on every
+ * platform: an unconditional return would leave the rest of a test unreachable (MSVC C4702). */
+static bool have_worker(void) {
+#if defined(_WIN32)
+    return true;
+#else
+    return de__hook_worker_available();
+#endif
+}
+
 #define NEED_WORKER()                                                                              \
     do {                                                                                           \
-        if (!de__hook_worker_available()) {                                                        \
+        if (!have_worker()) {                                                                      \
             SKIP("no hook worker on this platform");                                               \
             return;                                                                                \
         }                                                                                          \
@@ -272,7 +312,6 @@ TEST(backend_hook_worker, well_behaved_hook_same_results) {
 /* A hook past its wall time is killed at timeout_ms: 503 hook_timeout, well before it ends. */
 TEST(backend_hook_worker, wall_time_kill) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     char code[64];
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":200}"), DE_OK);
@@ -284,14 +323,12 @@ TEST(backend_hook_worker, wall_time_kill) {
     EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201); /* the server goes on */
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 /* A hook past its CPU time is ended by RLIMIT_CPU: 503 hook_timeout ("CPU time limit"), while the
  * wall-time limit is far off. */
 TEST(backend_hook_worker, cpu_time_kill) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     char code[64];
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT,
@@ -306,14 +343,12 @@ TEST(backend_hook_worker, cpu_time_kill) {
     EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201);
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 /* A hook that grows past memory_bytes (with malloc, not ctx->alloc) is killed: 503
  * hook_memory_limit. */
 TEST(backend_hook_worker, memory_kill) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     char code[64];
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT,
@@ -324,7 +359,6 @@ TEST(backend_hook_worker, memory_kill) {
     EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201);
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 /* A crashing hook ends only its worker: 503 hook_failed, and the next request is served. */
@@ -422,7 +456,6 @@ TEST(backend_hook_worker, cpu_ms_config_checked) {
  * A second tenant, "arcade", on the same server: a hook that hangs, crashes or grows in tenant
  * "cards" must not delay or fail arcade's requests. */
 
-#if !defined(_WIN32) /* the tenant-isolation tests below are POSIX-only */
 static int treq(stack *s, const char *tenant, const char *token, const char *method,
                 const char *path, const char *json) {
     char full[512];
@@ -475,13 +508,11 @@ static bool send_cards_version(stack *s, bt_conn *c, const char *b64) {
         de_backend_server_poll(s->srv, 2);
     return true;
 }
-#endif
 
 /* A hook that hangs in tenant cards does not delay tenant arcade's hook calls, nor cards'
  * requests without hooks; the hung call still ends at its own timeout. */
 TEST(backend_hook_worker, hang_in_one_tenant_does_not_delay_another) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     char code[64];
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":1500}"), DE_OK);
@@ -508,14 +539,12 @@ TEST(backend_hook_worker, hang_in_one_tenant_does_not_delay_another) {
     free(hung);
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 /* A hook that crashes or grows past its memory in tenant cards fails only cards' requests:
  * arcade's same hook answers as usual, before and after. */
 TEST(backend_hook_worker, crash_and_memory_in_one_tenant_leave_another_alone) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     char code[64];
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT,
@@ -533,7 +562,6 @@ TEST(backend_hook_worker, crash_and_memory_in_one_tenant_leave_another_alone) {
     EXPECT_EQ(post_version(&s, MODE_GOOD, "YWFh"), 201); /* cards goes on too */
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 /* DENG-1154: a client that closes while its request waits for a hook call cancels the call. The
@@ -541,7 +569,6 @@ TEST(backend_hook_worker, crash_and_memory_in_one_tenant_leave_another_alone) {
  * instead of waiting behind the 10 s sleep. */
 TEST(backend_hook_worker, client_close_cancels_hook_call) {
     NEED_WORKER();
-#if !defined(_WIN32)
     stack s;
     ASSERT_EQ(stack_open(&s, DE_BACKEND_HOOK_ISOLATION_DEFAULT, "{\"timeout_ms\":20000}"), DE_OK);
     bt_conn *hung = calloc(1, sizeof *hung);
@@ -561,7 +588,6 @@ TEST(backend_hook_worker, client_close_cancels_hook_call) {
     free(hung);
     stack_close(&s);
     de_error_clear();
-#endif
 }
 
 #if !defined(_WIN32)
@@ -604,7 +630,8 @@ TEST(backend_hook_worker, lane_queue_wait_expires_busy) {
     ASSERT_EQ(de__hook_lanes_create(de_heap_allocator(), 0, &l), DE_OK);
     de__hook_lanes_set_queue_wait_ms(l, 150);
     u32 freed = 0;
-    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL};
+    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL,
+                               NULL};
     de__hook_task *running = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
     de__hook_task *waiting = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
     ASSERT_TRUE(running != NULL && waiting != NULL);
@@ -621,7 +648,8 @@ TEST(backend_hook_worker, lane_queue_wait_expires_busy) {
     EXPECT_FALSE(de__hook_task_poll(running, &o)); /* the running call is not affected */
     de__hook_task_release(waiting);
     /* Another tenant's lane is unaffected by the first one's wait. */
-    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL};
+    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL,
+                               NULL};
     de__hook_task *other = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
     ASSERT_TRUE(other != NULL);
     EXPECT_TRUE(lane_wait(other, &o, 3000));
@@ -643,7 +671,8 @@ TEST(backend_hook_worker, lanes_full_queue_is_busy_per_tenant) {
     u32 freed = 0;
     enum { N = 1 + DE__HOOK_LANE_QUEUE_MAX }; /* one running, the rest queued */
     de__hook_task *tasks[N + 1];
-    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL};
+    const de__hook_job slow = {"cards", 20000, 20000, 64u << 20, lane_sleep_body, NULL, NULL, NULL,
+                               NULL};
     for (int i = 0; i < N + 1; ++i) {
         tasks[i] = de__hook_lanes_submit(l, &slow, lane_count_free, &freed);
         ASSERT_TRUE(tasks[i] != NULL);
@@ -653,7 +682,8 @@ TEST(backend_hook_worker, lanes_full_queue_is_busy_per_tenant) {
     EXPECT_EQ((int)o.fault, (int)DE__HOOK_FAULT_BUSY);
     EXPECT_EQ(o.result, DE_BACKEND_HOOK_ERROR);
     EXPECT_FALSE(de__hook_task_poll(tasks[0], &o));
-    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL};
+    const de__hook_job good = {"arcade", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL, NULL,
+                               NULL};
     de__hook_task *b = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
     ASSERT_TRUE(b != NULL);
     const i64 t0 = now_ms();
@@ -670,7 +700,7 @@ TEST(backend_hook_worker, lanes_full_queue_is_busy_per_tenant) {
     de__hook_task *next = de__hook_lanes_submit(l, &good, lane_count_free, &freed);
     ASSERT_TRUE(next != NULL);
     const de__hook_job cards_good = {"cards", 5000, 5000, 64u << 20, lane_good_body, NULL, NULL,
-                                     NULL};
+                                     NULL, NULL};
     de__hook_task *c2 = de__hook_lanes_submit(l, &cards_good, lane_count_free, &freed);
     ASSERT_TRUE(c2 != NULL);
     const i64 t1 = now_ms();

@@ -12,7 +12,8 @@
 # a request that needs one is parked by server.c and run again when the fetch ends (DENG-1005).
 #
 # Hook isolation (DENG-1043, DENG-1030): hook_worker.c runs each content hook call in a forked,
-# sandboxed worker process (POSIX), and hook_lane.c gives each tenant its own lane thread that
+# sandboxed worker process (POSIX: fork; Windows: a low-integrity process in a Job Object,
+# DENG-1157), hook_wire.c holds the worker protocol both share, and hook_lane.c gives each tenant its own lane thread that
 # runs that tenant's calls one at a time (DBE-R12.AC1, DBE-R25). Content requests wait for their
 # call parked (DENG-1005).
 #
@@ -138,6 +139,7 @@ de_add_module(
         content.c
         hook_worker.c
         hook_lane.c
+        hook_wire.c
         play_common.h
         lobby.c
         leaderboard.c

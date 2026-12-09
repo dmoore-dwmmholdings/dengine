@@ -339,6 +339,26 @@ typedef struct de__hook_outcome {
 /* Runs the hook and fills `out` (result, fault, reasons). In the worker with PROCESS isolation. */
 typedef void (*de__hook_body_fn)(void *user, de__hook_outcome *out);
 
+/* A hook's answered lookups (DENG-1249): the snapshot a ctx points at. content.c fills it;
+ * hook_wire.c carries it to a Windows worker (DENG-1157). */
+struct de_backend_content_lookups {
+    u32 count;      /* answered refs */
+    bool final;     /* the last run: a ref not answered is UNAVAILABLE, not PENDING */
+    u32 miss_count; /* refs looked up in this run that are not answered */
+    de__hook_lookup_key keys[DE_BACKEND_CONTENT_LOOKUP_MAX];
+    de_backend_item_info info[DE_BACKEND_CONTENT_LOOKUP_MAX];
+    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
+};
+
+/* The call itself, for a worker that does not share the server's memory (Windows, DENG-1157):
+ * the hook, its `user` and its inputs. The worker finds `fn` (and `user`) again by module and
+ * offset, so `user` must be NULL or point into the module that holds `fn`. */
+typedef struct de__hook_spec {
+    de_backend_content_hook_fn fn;
+    void *user;
+    const de_backend_content_ctx *ctx; /* strings, bytes and the lookups snapshot */
+} de__hook_spec;
+
 typedef struct de__hook_job {
     /* The worker key: the tenant. Each call runs in one fresh worker; with lanes (DENG-1030,
      * DBE-R12.AC1) each key has its own lane, so one tenant's calls never wait on another's. */
@@ -351,10 +371,30 @@ typedef struct de__hook_job {
     /* Optional: polled while the worker runs; true kills it (the call answers CRASH, unused). */
     bool (*cancelled)(void *cancel_user);
     void *cancel_user;
+    /* The call as data (DENG-1157). POSIX ignores it (fork() copies `body` and `user`); the
+     * Windows worker needs it and refuses a job without it (DE__HOOK_FAULT_SANDBOX). Lives as
+     * long as `user`. */
+    const de__hook_spec *spec;
 } de__hook_job;
 
-/* Whether de__hook_worker_run() runs hooks out of process here (POSIX: yes; Windows: not yet). */
+/* Whether de__hook_worker_run() runs hooks out of process here. POSIX (macOS, Linux with
+ * seccomp): yes. Windows: once de_backend_hook_worker_main() has run in this process. */
 bool de__hook_worker_available(void);
+
+/* Whether the worker runs any job->body (POSIX: fork() copies it) or only jobs with a spec
+ * (Windows: a new process runs de__hook_exec() on the spec). */
+bool de__hook_worker_runs_bodies(void);
+
+/* Tests only. Windows: turns the out-of-process path off or back on in this process (on only
+ * takes effect once de_backend_hook_worker_main() has run), so one test executable can keep
+ * its other hooks in-process. POSIX: no effect. */
+void de__hook_worker_set_available(bool on);
+
+/* Runs `spec->fn` as content.c does in a worker: ctx->alloc capped at memory_bytes from
+ * `parent`, timed with `clock` (NULL: de_time_now_ns()), misses noted in the snapshot. */
+void de__hook_exec(const de__hook_spec *spec, u32 timeout_ms, u64 memory_bytes,
+                   const de_allocator *parent, de_backend_mono_clock_fn clock, void *clock_user,
+                   de__hook_outcome *out);
 
 /* Runs job->body in a fresh sandboxed child process (no network, no files, RLIMIT_CPU, no core
  * files, no inherited descriptors) and waits for its outcome. A worker that runs past timeout_ms,
@@ -377,11 +417,106 @@ typedef struct de__sandbox_verdict {
 void de__conformance_sandbox_probes(const char *tenant, u32 timeout_ms, u64 memory_bytes,
                                     de__sandbox_verdict out[DE__SANDBOX_CHECKS]);
 
-/* A fork-safe heap for the body in a worker child (the C library's); NULL on Windows. */
+/* The heap for the body in a worker child: the C library's (fork-safe on POSIX; on Windows the
+ * worker is a new process, so any heap would do). */
 const de_allocator *de__hook_worker_heap(void);
 
 /* Room for the worker's stack, page tables and runtime over the hook's memory_bytes. */
 #define DE__HOOK_WORKER_HEADROOM (16ull * 1024ull * 1024ull)
+
+/* ---------- Hook worker wire (hook_wire.c, DENG-1157) ----------
+ * One protocol for every hook worker. The handshake bytes and the outcome frame are the same on
+ * POSIX (a socket pair after fork()) and Windows (a named pipe to a new process):
+ *   child   writes READY (or FAILED: the call fails closed);
+ *   server  takes the baseline memory size, then writes GO;
+ *   child   runs the hook and writes one de__hook_frame, then exits;
+ *   server  checks the frame with de__hook_frame_take() (the child is untrusted).
+ * A Windows worker first reads the call (a CALL request, below), since nothing is copied into
+ * it. */
+#define DE__HOOK_WIRE_READY  0x52u      /* 'R' */
+#define DE__HOOK_WIRE_FAILED 0x46u      /* 'F' */
+#define DE__HOOK_WIRE_GO     0x47u      /* 'G' */
+#define DE__HOOK_WIRE_MAGIC  0x4B4F4F48u /* "HOOK" */
+
+typedef struct de__hook_frame {
+    u32 magic;
+    u32 result;
+    u32 fault;
+    u32 count;
+    char text[DE__HOOK_REASONS_MAX][DE__HOOK_REASON_LEN + 1];
+    u32 miss_count; /* refs the hook looked up that its snapshot did not answer (DENG-1249) */
+    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
+} de__hook_frame;
+
+/* Fills the frame the child sends for `o` (counts capped, the rest zero). */
+void de__hook_frame_put(const de__hook_outcome *o, de__hook_frame *fr);
+/* Checks a frame from the child: known values, NUL-terminated text, valid keys; the reasons run
+ * through de_backend_hook_reason() again. False (and `out` unchanged) when malformed. */
+bool de__hook_frame_take(const de__hook_frame *fr, de__hook_outcome *out);
+
+/* The CALL request (Windows worker): a u32 size, then that many bytes: a de__hook_call_head,
+ * the module path (module_len bytes, UTF-16LE on Windows; 0 = the executable), tenant and type
+ * (each with its NUL), data, changelog, text, metadata, title, description, then lookup_count
+ * keys and lookup_count answers. Both ends are the same build. */
+#define DE__HOOK_CALL_MAGIC   0x4C434B48u /* "HKCL" */
+#define DE__HOOK_CALL_VERSION 1u
+#define DE__HOOK_CALL_MAX     (1024u * 1024u * 1024u) /* a request's bytes at most */
+#define DE__HOOK_MODULE_MAX   65536u                  /* a module path's bytes at most */
+
+enum { DE__HOOK_CALL_LOOKUPS = 1u, DE__HOOK_CALL_FINAL = 2u };
+
+typedef struct de__hook_call_head {
+    u32 magic;
+    u32 version;
+    u32 head_size; /* sizeof(de__hook_call_head) */
+    u32 flags;     /* DE__HOOK_CALL_* */
+    /* Where the hook is: its offset in a module, and that module's size and link time. */
+    u64 fn_rva;
+    u64 user_rva; /* 0: user is NULL; else in the same module as fn */
+    u32 image_size;
+    u32 image_stamp;
+    /* Limits. */
+    u32 timeout_ms;
+    u32 cpu_ms;
+    u64 memory_bytes;
+    /* The ctx's numbers. */
+    i64 item_id;
+    i64 account_id;
+    i64 version_id;
+    u32 target;
+    u32 lookup_count;
+    /* Lengths of what follows the head. */
+    u32 module_len;
+    u32 tenant_len; /* with the NUL */
+    u32 type_len;   /* with the NUL */
+    u32 data_len;
+    u32 changelog_len;
+    u32 text_len;
+    u32 metadata_len;
+    u32 title_len;
+    u32 description_len;
+    u32 pad;
+} de__hook_call_head;
+
+/* A decoded CALL: `ctx` and `module` point into the request's bytes, and `ctx.lookups` (when the
+ * request has them) at `lk`. */
+typedef struct de__hook_call_view {
+    de__hook_call_head head;
+    const u8 *module;
+    de_backend_content_ctx ctx;
+    struct de_backend_content_lookups lk;
+} de__hook_call_view;
+
+/* Encodes the request: `head` gives the locator and the limits (the rest is filled here), `ctx`
+ * the inputs. `*out` (size `*out_size`, the u32 size word first) is from `a`.
+ * DE_ERR_INVALID_ARGUMENT (too large), DE_ERR_OUT_OF_MEMORY. */
+de_result de__hook_call_encode(const de__hook_call_head *head, const u8 *module,
+                               const de_backend_content_ctx *ctx, const de_allocator *a,
+                               u8 **out, size_t *out_size);
+/* Decodes the request body (the bytes after the size word) strictly: magic, version, head size,
+ * lengths that add up to `n`, NUL-terminated tenant and type, at most
+ * DE_BACKEND_CONTENT_LOOKUP_MAX valid keys. False when malformed. */
+bool de__hook_call_decode(const u8 *buf, size_t n, de__hook_call_view *out);
 
 /* ---------- Per-tenant hook lanes (hook_lane.c, DENG-1030, DBE-R12.AC1) ----------
  * Each tenant (job key) gets its own lane: a thread that supervises that tenant's hook calls, one

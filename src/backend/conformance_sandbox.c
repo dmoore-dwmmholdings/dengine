@@ -139,7 +139,7 @@ static void run_probe(const char *tenant, u32 timeout_ms, u64 memory_bytes, prob
                       de__hook_outcome *o, i64 *took_ms) {
     memset(o, 0, sizeof *o);
     const de__hook_job job = {tenant, timeout_ms, timeout_ms, memory_bytes, probe_body, p, NULL,
-                              NULL};
+                              NULL, NULL};
     const i64 t0 = now_ms();
     de__hook_worker_run(&job, o);
     *took_ms = now_ms() - t0;
