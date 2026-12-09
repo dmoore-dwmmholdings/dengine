@@ -64,6 +64,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_BODY, "invalid_body") \
     X(INVALID_CHANGELOG, "invalid_changelog") \
     X(INVALID_CHUNK, "invalid_chunk") \
+    X(INVALID_CHUNK_SIZE, "invalid_chunk_size") \
     X(INVALID_CONFIG, "invalid_config") \
     X(INVALID_CONTENT, "invalid_content") \
     X(INVALID_CREDENTIAL, "invalid_credential") \
@@ -86,6 +87,7 @@ struct de_task_system; /* de_task.h */
     X(INVALID_REFRESH_TOKEN, "invalid_refresh_token") \
     X(INVALID_REQUEST, "invalid_request") \
     X(INVALID_REVIEW, "invalid_review") \
+    X(INVALID_SIZE, "invalid_size") \
     X(INVALID_ROLE, "invalid_role") \
     X(INVALID_SCHEMA, "invalid_schema") \
     X(INVALID_SCOPE, "invalid_scope") \

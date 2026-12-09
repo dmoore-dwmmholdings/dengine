@@ -47,8 +47,9 @@ Cloud saves (`saves/{slot}` routes, compare-and-set on `base_version`) limit eac
   fail with `DE_ERR_INVALID_ARGUMENT`. Above 6 MiB, also raise `limits.max_json_string_bytes`
   (default 8 MiB) so it covers the base64url text.
 
-A save is one request body, so memory for one request is bounded by the byte ceiling, whatever
-the tenant sets. Over a limit the server answers 413 `save_too_large` or 422 `too_many_slots`;
+A single-body save is one request body, so memory for one request is bounded by the byte ceiling,
+whatever the tenant sets. Large saves should use the chunked routes below (DENG-1359).
+Over a limit the server answers 413 `save_too_large` or 422 `too_many_slots`;
 the error `details` hold `{"limit": n}` with the tenant's limit. Compare-and-set and 409
 `version_conflict` are unchanged.
 
@@ -58,6 +59,48 @@ The dev server serves the saves routes. To raise the ceilings in a test, set `de
 de_backend_saves_limits lim = {.max_bytes_ceiling = 6u << 20, .max_slots_ceiling = 512};
 dev_desc.saves = &lim;  /* then apply a tenant config with "saves":{"max_bytes":6291456} */
 ```
+
+## Client integration: chunked saves (DENG-1359)
+
+A save can be uploaded and downloaded in parts, so the memory of the server and of the client for
+one request is bounded by the part size (`chunk_bytes`, 256 KiB by default), not by the save. The
+single-body `PUT saves/{slot}` and `GET saves/{slot}` keep working, so small saves need no change.
+
+Upload (all calls need the access token; the base version works as in the single-body `PUT`):
+
+1. `POST saves/{slot}/uploads` with `{"schema","base_version","size"}` (the byte count of the
+   save). The answer is 201 with `upload_id`, `chunk_bytes` and `chunks`. A `size` over the
+   tenant's `max_bytes` is 413 `save_too_large` with `details.limit`. A stale `base_version` is 409
+   `version_conflict` at once. A new session for a slot replaces the account's older one for it;
+   an account has at most 4 open sessions (409 `too_many_uploads`).
+2. `PUT saves/{slot}/uploads/{id}/parts/{index}` with `{"data": "<base64url>"}` for index 0 to
+   `chunks - 1` (otherwise 400 `invalid_chunk`). Every part is `chunk_bytes` long except the last (422 `invalid_chunk_size`
+   with `details.expected` otherwise). Send a part again to replace it. If the bytes received
+   would pass `max_bytes`, or the tenant lowered `max_bytes` during the upload, the answer is 413
+   `save_too_large` and the session is dropped.
+3. `POST saves/{slot}/uploads/{id}/commit` makes the whole save visible in one transaction:
+   200 with the slot (`version`, `size`, `hash`, `chunk_bytes`, `chunks`). Readers see the old
+   save until then, never a partial one. A save that changed since `base_version` is 409
+   `version_conflict` (same body as today) and the session is dropped. A missing part is 409
+   `upload_incomplete` with `details.missing`; send it and commit again.
+
+To resume after a crash or a lost connection, `GET saves/{slot}/uploads/{id}` gives `received`
+and `next_missing`. To give up, `DELETE saves/{slot}/uploads/{id}` (204). A session that gets no
+part for `upload_ttl_s` (one hour by default) expires: its parts are deleted and it never counts
+against `max_slots` (only a committed save takes a slot). A request for an expired session is 404
+`upload_not_found`; start again.
+
+Download: `GET saves/{slot}` answers the metadata of a chunked save with `"data": null`,
+`chunk_bytes` and `chunks`. Read the parts with `GET saves/{slot}/chunks/{index}?version=n`, where
+`n` is the `version` from the metadata. Each answer has `data` (base64url) for that part; if the
+save changed meanwhile the answer is 409 `version_conflict`, so a client never joins parts of two
+saves. Check the SHA-256 of the joined bytes against `hash`. The chunk route also works for a
+save written with the single-body `PUT`.
+
+The server settings are `de_backend_saves_limits.chunk_bytes` (4 KiB to 1 MiB) and
+`.upload_ttl_s`; the dev server takes them through `desc.saves` like the ceilings. A part is a
+request, so a 16 MiB save at the default part size is 64 requests: raise the `saves` class rate
+rule if a game saves large files often.
 
 ## Client integration: lobbies and the auth handle (DENG-1262)
 
