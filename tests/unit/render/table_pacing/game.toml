@@ -1,0 +1,8 @@
+[game]
+name = "Table Pacing"
+
+[window]
+title = "DEngine card-table pacing (DENG-1321)"
+width = 1280
+height = 800
+surface = "auto"

@@ -583,3 +583,44 @@ CPU part. Take the measurement with a load average below 8 and the display at it
 mode; otherwise call it UNVERIFIED. The statistics and the verdict are in
 `src/platform/present_stats.[ch]` and are tested with a fake clock
 (`tests/unit/platform/test_present_stats.c`).
+
+### Measuring the card-table workloads on screen
+
+`bench_table_frame` is offscreen (no swapchain, so no present interval). `bench_table_pacing`
+(`tests/unit/render/bench_table_pacing.c`, Metal builds) runs the same three workloads
+(deck-browse, table-deal, close-up-tilt) in a window through the normal host loop (`de_host_run`),
+with the same scene, settings and scripts (`tests/unit/render/table_scene.h`, shared with
+`bench_table_frame`: simple preset, forward path, render scale 1, MSAA 4x, 52 cards, 24 chips, the
+key light and the HUD stand-in). The host's VSYNC swapchain and pacer are used and no frame cap is
+set. The scene reaches the renderer through the render world from an Extract system, in place of
+the ECS Extract. It is opt-in (it opens a window): a plain run skips. One workload per process,
+12 s by default (`BENCH_PACING_S`; the report drops the first 120 frames):
+
+    uptime    # load below 8
+    for w in deck-browse table-deal close-up-tilt; do
+      BENCH_PACING_WORKLOAD=$w DE_PACING_REPORT=/absolute/pacing.txt \
+        build/dev/tests/unit/render/bench_table_pacing
+    done
+
+Each run appends one `PACING` line with the verdict flags for that workload. Set the display to its
+native 120 Hz mode first; for the 60 Hz limits switch the display rate and repeat.
+
+Measured (M5 Pro, 120 Hz, 1280 x 800 window at scale 2, load average 6 to 7, `BENCH_PACING_S` 12;
+Playfoil processes were running, which is contention):
+
+| workload | present p95 / p99 (ms) | over 16.67 ms | CPU p95 (ms) | present_ok | cpu_ok |
+| :- | :- | :- | :- | :- | :- |
+| deck-browse | 8.334 / 8.334 | 0 | 8.95 | 1 | 0 |
+| table-deal | 8.334 / 8.334 | 0 | 8.99 | 1 | 0 |
+| close-up-tilt | 8.334 / 8.334 | 0 | 9.05 | 1 | 0 |
+
+The present interval holds 120 Hz in all three workloads. The main-thread CPU frame time does not
+meet 3 ms, and the cause is the wait, not work: the render thread blocks in `nextDrawable` for
+about 7.8 ms every frame (`DE_GPU_ACQUIRE_TRACE=1`, VSYNC with 3 drawables), and the main thread
+waits for the render thread in the Extract step (`de__rt_wait`: one frame in flight), so the
+loop's frame time (begin to pacer wait) is one display period (`DE_HOST_FRAME_TRACE`:
+extract_kick 8.3 ms, every other phase under 0.1 ms). Meeting 3 ms needs the main thread to run
+ahead of the render thread (a deeper handoff), which is an architecture change, not a small fix.
+A window behind another app has its drawables dropped (`presentedTime` 0): keep it visible. The
+60 Hz case was not run (the display rate could not be switched in this session).
+
