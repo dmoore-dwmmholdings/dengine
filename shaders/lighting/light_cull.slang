@@ -428,6 +428,9 @@ void cs_light_fill(uint3 id : SV_DispatchThreadID, uniform CullParams pc)
 // DENG-340: immutable probe records begin with world position/radius. Froxel bounds use the
 // same S14 grid as lights. Lists retain stable priority/entity order and never truncate below
 // the renderer's explicit 64-probe capacity.
+// DENG-1367: probe.records has stride 80 (a structured buffer on D3D12), so read it through
+// de_robuffer. Layout of ProbeGpu (probes/reflection_probe_sample.slang); only the sphere is used.
+struct ProbeSphereRecord { float4 sphere; float4 extent; float4 rotation; float4 blend; uint4 info; };
 struct ProbeCullParams { uint bounds; uint probes; uint list; uint count; uint clusters; uint scene; uint slot; uint entry; uint bounds_offset; uint reserved0; uint reserved1; uint reserved2; };
 [shader("compute")] [numthreads(64,1,1)]
 void cs_probe_cluster_list(uint3 id:SV_DispatchThreadID,uniform ProbeCullParams pc) {
@@ -437,7 +440,7 @@ void cs_probe_cluster_list(uint3 id:SV_DispatchThreadID,uniform ProbeCullParams 
     float3 hi=asfloat(de_bytes(pc.bounds).load4(pc.bounds_offset+id.x*32+16)).xyz;
     uint count=0;
     for(uint i=0;i<pc.count;++i) {
-        float4 sphere=asfloat(de_bytes(pc.probes).load4((pc.entry*64+i)*80));
+        float4 sphere=de_robuffer<ProbeSphereRecord>(pc.probes)[pc.entry*64+i].sphere;
         float3 center=float3(dot(sc.view[0],float4(sphere.xyz,1)),dot(sc.view[1],float4(sphere.xyz,1)),dot(sc.view[2],float4(sphere.xyz,1)));
         float3 d=center-clamp(center,lo,hi);
         if(dot(d,d)<=sphere.w*sphere.w) de_rwbytes(pc.list).store((id.x*65+1+count++)*4,i);

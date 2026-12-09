@@ -294,7 +294,8 @@ de_result de__contact_build(de__contact *s, const de__view_frame *vf, const de__
     if (!v->buffer[ring].id) {
         v->buffer[ring] =
             de_gpu_buffer_create(s->dev, &(de_gpu_buffer_desc){.size = sizeof data,
-                                                               .stride = 16,
+                                                               /* DENG-1366: no stride: every
+                                                                * reader uses de_bytes (raw). */
                                                                .memory = DE_MEM_UPLOAD,
                                                                .usage = DE_USAGE_STORAGE,
                                                                .name = "contact.metadata"});

@@ -1059,6 +1059,9 @@ de_result de__lighting_build(de__lighting *lt, de_rg *g, de__vis_context *vc,
             b.records = de_rg_create_buffer(
                 g, &(de_gpu_buffer_desc){
                        .size = (u64)vc->scene_material_count * DE__LIGHTING_MATERIAL_BYTES,
+                       /* DENG-1365: the shader reads DeLightingMaterial through de_buffer /
+                        * de_robuffer, so D3D12 needs a structured view of this stride. */
+                       .stride = DE__LIGHTING_MATERIAL_BYTES,
                        .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                        .name = "lighting.material_records"});
             if (!DE_HANDLE_VALID(b.records))
