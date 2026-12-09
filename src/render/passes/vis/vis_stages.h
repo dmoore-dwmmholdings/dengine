@@ -684,6 +684,10 @@ typedef struct de__vis_kernel {
  */
 de_result de__vis_shader_load(de__vis_shared *s, const char *name, const char *const *entries,
                               u32 count, de__engine_shader_code *out);
+/** de__vis_shader_load of permutation `permutation` (its index in shaders/engine_shaders.cmake). */
+de_result de__vis_shader_load_permutation(de__vis_shared *s, const char *name, u32 permutation,
+                                          const char *const *entries, u32 count,
+                                          de__engine_shader_code *out);
 /**
  * The compute pipeline of entry `entry` of `code`, named `name`. `threadgroup` is the entry's
  * [numthreads] (the reflection must agree); `push_bytes` the size of its push-constant struct (the

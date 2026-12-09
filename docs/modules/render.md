@@ -483,6 +483,37 @@ with other work (UNVERIFIED as idle). Each value is the mean of 2 interleaved ru
 
 The `BENCH_STILL_S` captures are bit-identical to the captures before the change.
 
+### Opaque inputs and the PCF-only shadow permutation
+
+Two compile-time changes remove code that the opaque forward pass can never run. They do not change
+any light, cascade, tap count or quality setting.
+
+- When `OPAQUE` is set, `shade_forward` (`shaders/forward/forward_shade.slang`) forces
+  `refraction`, `scene_color`, `rt_capture`, `rt_result`, `rt_path`, `aerial` and `fog` to 0.
+  `forward_opaque.c` always writes 0 to these fields, so the compiler can now remove their paths.
+- `forward_transparent` has a second permutation, `DE_SHADOW_FILTER_PCF=1`. In it,
+  `shadow_filter` (`shaders/shadows/shadow_filter.slang`) keeps only the PCF and low-dither PCF
+  paths. `csm.c` and `shadow_atlas.c` write the view's shadow quality into each map's filter
+  state, and PCSS needs quality above Low. So at shadow quality Off or Low, PCSS is never taken,
+  but its code still cost registers in every opaque shader.
+
+`forward_opaque.c` makes the color pipelines for both permutations at create time (9 more
+pipelines). Each frame it selects the PCF-only set when `settings->shadows <= DE_QUALITY_LOW`,
+otherwise the full set. The depth pipelines come only from the full set. The new helper
+`de__vis_shader_load_permutation` loads a numbered permutation.
+
+Measured on the M5 Pro card-table report (`preset_simple`, so shadows are Low), with the GPU shared
+with other work (UNVERIFIED as idle). Each value is the mean of the 4 calmer of 6 interleaved runs:
+
+| Workload | forward.opaque before -> after |
+| :- | :- |
+| deck-browse | 6.26 -> 5.29 ms |
+| table-deal | 6.01 -> 5.07 ms |
+| close-up-tilt | 6.40 -> 5.63 ms |
+
+The `BENCH_STILL_S` captures of all 3 views have 0 differing pixels against the captures before
+the change.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under

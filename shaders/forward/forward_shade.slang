@@ -278,9 +278,23 @@ float4 fwd_aerial(FwdVertex i, ForwardParams pc, DeSceneConstants sc, uint2 px, 
 /// finish tier) resolves a layered material with LayeredModel from the raw block and the rest with M,
 /// MODE 2 (a game's forward hook) resolves with M from the raw block. The lighting is always
 /// StandardModelT<FEATURES> (as deferred lighting shades every model).
+/// DENG-1348: the opaque pass (forward_opaque.c) always sets the refraction, scene colour, RT
+/// refraction, aerial and fog fields to 0 (the sky and fog stages apply over the target). OPAQUE
+/// makes them compile-time 0, so the opaque pipelines carry none of that code (same image).
 [ForceInline]
-public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : uint, M : IMaterialModel>(FwdVertex i, uniform ForwardParams pc)
+public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : uint, M : IMaterialModel>(FwdVertex i, uniform ForwardParams params)
 {
+    ForwardParams pc = params;
+    if (OPAQUE != 0u)
+    {
+        pc.refraction = 0u;
+        pc.scene_color = 0u;
+        pc.rt_capture = 0u;
+        pc.rt_result = 0u;
+        pc.rt_path = 0u;
+        pc.aerial = 0u;
+        pc.fog = 0u;
+    }
     DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
     DeLightingView lv = de_robuffer<DeLightingView>(pc.view)[pc.entry];
     // New contact masks describe the opaque G-buffer surface, not this forward receiver.
