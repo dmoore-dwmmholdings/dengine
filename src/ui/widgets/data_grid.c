@@ -769,6 +769,11 @@ static u32 row_at(de_ui *ui, de_entity e, f32 y, bool clamp) {
         return clamp ? g->row_count - 1 : NONE;
     return (u32)row;
 }
+/* DENG-1355: a mirrored grid lays its columns out right to left. Column hit tests run on the
+ * logical x, mirrored inside the header or body rect. */
+static f32 logical_x(de_ui *ui, de_entity e, de_vec4 r, f32 x) {
+    return de_ui_node_is_mirrored(ui, e) ? 2 * r.x + r.z - x : x;
+}
 static u32 locate(de_ui *ui, de_entity e, de_vec2 at, u32 *row, u32 *column, f32 *right) {
     const de_ui_grid_state *s = state_const(ui, e);
     const DeUiDataGrid *g = grid_of(ui, e);
@@ -776,12 +781,13 @@ static u32 locate(de_ui *ui, de_entity e, de_vec2 at, u32 *row, u32 *column, f32
     *row = *column = NONE;
     de_vec4 h = rect_of(ui, s->header), b = rect_of(ui, s->body);
     if (inside(h, at)) {
-        *column = column_at(s, n, h.x, at.x, ui->scale, right);
+        *column = column_at(s, n, h.x, logical_x(ui, e, h, at.x), ui->scale, right);
         return ZONE_HEADER;
     }
-    if (inside(b, at) && at.x < b.x + b.z - GUTTER * ui->scale) {
+    f32 bx = logical_x(ui, e, b, at.x);
+    if (inside(b, at) && bx < b.x + b.z - GUTTER * ui->scale) {
         *row = row_at(ui, e, at.y, false);
-        *column = column_at(s, n, b.x, at.x, ui->scale, right);
+        *column = column_at(s, n, b.x, bx, ui->scale, right);
         return ZONE_BODY;
     }
     return ZONE_NONE;
@@ -952,7 +958,7 @@ bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 at, de_ui_drag_phase phase
         }
     } else if (zone == ZONE_HEADER && now == ZONE_HEADER && column != NONE &&
                column == s->press_column)
-        header_click(ui, e, column, at.x, right);
+        header_click(ui, e, column, logical_x(ui, e, rect_of(ui, s->header), at.x), right);
     state_of(ui, e)->press_zone = ZONE_NONE;
     return true;
 }
@@ -1115,8 +1121,10 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
         if (column_selected)
             de_ui__emit_rect(em, r, select_fill, none, 0, 0);
         if (part->column == g->sort_column && g->sort != DE_UI_GRID_SORT_NONE) {
-            /* A small triangle from stacked bars: point up for ascending. */
-            f32 step = 1.5f * sc, cx = r.x + r.z - 12 * sc, cy = r.y + r.w * .5f;
+            /* A small triangle from stacked bars: point up for ascending. It sits at the end
+             * edge, which is the left edge under RTL (DENG-1355). */
+            f32 step = 1.5f * sc, cy = r.y + r.w * .5f,
+                cx = de_ui_node_is_mirrored(ui, e) ? r.x + 12 * sc : r.x + r.z - 12 * sc;
             for (u32 i = 0; i < 4; ++i) {
                 u32 k = g->sort == DE_UI_GRID_SORT_ASCENDING ? i : 3 - i;
                 f32 half = (f32)(k + 1) * step;

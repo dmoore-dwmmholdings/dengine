@@ -142,6 +142,11 @@ static const de_field_info popup_fields[] = {
       "de_ui_popup_placement", 0),
     F(DeUiPopup, modal, DE_FK_BOOL, AUTH, 0, 0, NULL,
       "Modal overlay;focus trapping is S29 focus behavior", NULL, 0)};
+static const de_field_info direction_fields[] = {
+    F(DeUiDirection, direction, DE_FK_ENUM, AUTH, 0, 2, NULL,
+      "Layout direction;INHERIT keeps the parent's", "de_ui_layout_direction", 0),
+    F(DeUiDirection, no_mirror, DE_FK_BOOL, AUTH, 0, 0, NULL,
+      "Lay out children and draw the widget left to right under RTL", NULL, 0)};
 static const de_field_info style_fields[] = {
     F(DeUiStyle, background_image, DE_FK_ASSET, AUTH | DE_FIELD_ASSET_REF, 0, 0, NULL,
       "Background image", "texture", 0),
@@ -232,6 +237,10 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
     DE_TRY(enumeration(r, "de_ui_wrap", wraps, 3));
     DE_TRY(enumeration(r, "de_ui_align", aligns, 7));
     DE_TRY(enumeration(r, "de_ui_popup_placement", placements, 5));
+    static const de_enum_value directions[] = {{"INHERIT", DE_UI_DIRECTION_INHERIT},
+                                               {"LTR", DE_UI_DIRECTION_LTR},
+                                               {"RTL", DE_UI_DIRECTION_RTL}};
+    DE_TRY(enumeration(r, "de_ui_layout_direction", directions, 3));
     DE_TRY(enumeration(r, "de_text_align", text_aligns, 4));
     DE_TRY(enumeration(r, "de_ui_valign", valigns, 4));
     DE_TRY(enumeration(r, "de_ui_event_kind", events, 10));
@@ -248,10 +257,12 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
                                          DESC(DeUiStyle, style_fields, style_construct),
                                          DESC(DeUiInteractionState, state_fields, NULL),
                                          DESC(DeUiImage, image_fields, image_construct),
-                                         DESC(DeUiText, text_fields, text_construct)};
+                                         DESC(DeUiText, text_fields, text_construct),
+                                         DESC(DeUiDirection, direction_fields, NULL)};
     de_component *components[] = {&ui->ids.node,      &ui->ids.anchor, &ui->ids.grid,
                                   &ui->ids.grid_item, &ui->ids.popup,  &ui->ids.style,
-                                  &ui->ids.state,     &ui->ids.image,  &ui->ids.text};
+                                  &ui->ids.state,     &ui->ids.image,  &ui->ids.text,
+                                  &ui->ids.direction};
     for (u32 i = 0; i < DE_UI_COMPONENTS; ++i) {
         DE_TRY(type(r, &descriptions[i], &id));
         *components[i] = de_component_register(world, id, DE_COMP_SNAPSHOT | DE_COMP_SERIALIZE);

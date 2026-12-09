@@ -44,7 +44,10 @@ void de_ui__slider_drag(de_ui *ui, de_entity entity, de_vec2 position) {
     f32 ratio =
         (vertical ? position.y - node->computed_rect.y : position.x - node->computed_rect.x) /
         extent;
-    if (node->direction == DE_UI_ROW_REVERSE || node->direction == DE_UI_COLUMN_REVERSE)
+    bool reverse = node->direction == DE_UI_ROW_REVERSE || node->direction == DE_UI_COLUMN_REVERSE;
+    if (!vertical && de_ui_node_is_mirrored(ui, entity)) /* DENG-1355: fills from the right */
+        reverse = !reverse;
+    if (reverse)
         ratio = 1 - ratio;
     value_set(ui, entity, slider->min + fmaxf(0, fminf(1, ratio)) * (slider->max - slider->min));
 }

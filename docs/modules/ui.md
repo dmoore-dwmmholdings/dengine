@@ -537,3 +537,30 @@ tree still works there.
   platform and allocates nothing. VoiceOver press, increment and decrement call
   `de_ui_a11y_action()`, which focuses the node and activates it like input does.
 - Test: `ui_a11y` queries the bridge through NSAccessibility on a plain NSView, so it runs headless.
+
+### Right-to-left layout (DENG-1355)
+
+Every UI root has a layout direction. Children inherit it; a `DeUiDirection` component overrides it
+per node.
+
+- Default: `de_ui_set_direction(ui, DE_UI_DIRECTION_INHERIT)` (the start value) takes the direction
+  from the de_text locale through `de_ui_locale_is_rtl()`: the preview locale while one is
+  active, else the `de_loc_set_locale()` choice (even with no table of its own), else
+  `de_loc_locale()`. A script subtag decides when there
+  is one (Arab, Hebr, Thaa, Syrc, Nkoo, Adlm are RTL). Otherwise the language decides (ar, arc, ckb,
+  dv, fa, he, iw, ks, ps, sd, ug, ur, yi). Region `XB` (the RTL pseudo-locale) is always RTL. Set
+  `DE_UI_DIRECTION_LTR` or `_RTL` to force one. `de_ui_resolved_direction()` returns the result.
+- Mirroring: a node is laid out as for LTR, then each child rect is mirrored inside its parent's
+  content box. So flex rows reverse, start and end alignment swap, and left and right padding,
+  margins, borders, radii and anchor insets swap. Roots mirror inside the viewport; world roots do
+  not. LTR output is unchanged.
+- Opt-out: `DeUiDirection.no_mirror` keeps a node's content in LTR order (for example a media
+  transport bar or a graph). `de_ui_node_is_rtl()` and `de_ui_node_is_mirrored()` query a node.
+- Widgets: scroll bars move to the left and scrolled content starts at the right; single-line text
+  inputs align right, shape as RTL and swap the arrow keys; sliders, progress bars and toggles fill
+  from the right, and slider arrow keys swap; data grid columns and the sort arrow mirror; popups
+  align to the anchor's end; floating panels start at the right and store logical anchor offsets.
+- Accessibility: the AppKit and UIKit bridges get mirrored frames, because they read computed rects.
+- Text: text nodes in an RTL node shape with `DE_DIR_RTL`; alignment left and right swap.
+- Tests: `tests/unit/ui/test_rtl.c` plus RTL cases in the data grid, text input, floating panel and
+  a11y tests.

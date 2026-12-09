@@ -10,6 +10,7 @@
  * the callback runs on the main thread. */
 #import <PhotosUI/PhotosUI.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "platform/filepick_apple.h"
 
@@ -35,13 +36,14 @@ static DEFilePickDelegate *g_delegate; /* alive while a picker is open; main thr
                               completionHandler:^(NSURL *url, NSError *error) {
                                 (void)error;
                                 if (url == nil) {
-                                    de__fp_on_main(^{
+                                    dispatch_async(dispatch_get_main_queue(), ^{
                                       de__filepick_finish(DE_FILEPICK_FAILED, DE_ERR_IO, NULL, 0,
                                                           NULL, NULL);
                                     });
                                     return;
                                 }
-                                de__fp_deliver(url, job); /* before the OS removes the file */
+                                /* before the OS removes the file */
+                                de__fp_deliver((__bridge void *)url, job);
                               }];
     (void)picker;
 }
@@ -55,7 +57,7 @@ static DEFilePickDelegate *g_delegate; /* alive while a picker is open; main thr
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      de__fp_deliver(url, job);
+      de__fp_deliver((__bridge void *)url, job);
     });
 }
 
@@ -89,11 +91,11 @@ static UIViewController *de__fp_top(void) {
 static de_result de__fp_present(void *user, const de_filepick_request *req) {
     (void)user;
     de_filepick_source source = req->source;
-    NSArray<UTType *> *types = de__fp_types(req);
+    NSArray<UTType *> *types = (__bridge_transfer NSArray<UTType *> *)de__fp_types(req);
     if (source == DE_FILEPICK_FILES && types.count == 0)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_filepick_present: no known content type");
     de__fp_job job = {.delivery = req->delivery, .limit = de__filepick_limit(req)};
-    de__fp_on_main(^{
+    dispatch_async(dispatch_get_main_queue(), ^{
       UIViewController *top = de__fp_top();
       if (top == nil) {
           de__filepick_finish(DE_FILEPICK_FAILED, DE_ERR_NOT_FOUND, NULL, 0, NULL, NULL);

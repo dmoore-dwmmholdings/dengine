@@ -296,6 +296,10 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
         return;
     f32 scale = ui->scale > 0 ? ui->scale : 1;
     de_vec4 b = safe_bounds(ui);
+    /* DENG-1355: a panel is a root, and roots mirror inside the viewport under RTL. The panel
+     * state stays physical (drags, docks, arrow keys); only the authored and written anchor
+     * offsets are logical. */
+    bool flip = de_ui_resolved_direction(ui) == DE_UI_DIRECTION_RTL, first = !s->placed;
     if (!s->placed) {
         /* Start where the authored anchor put the panel, else at the safe-area origin. */
         s->position = (de_vec2){b.x + anchor->offset_min.x * scale,
@@ -310,6 +314,10 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
         s->bounds = b;
     }
     de_vec2 size = panel_size(ui, e, fp, s, b);
+    if (first && flip) {
+        s->position.x = (f32)ui->width - s->position.x - size.x;
+        remember(s, b);
+    }
     DeUiNode *node = de_entity_get(ui->world, e, ui->ids.node);
     if (node) {
         own_axis(&node->width, &s->authored_width, &s->own_width,
@@ -320,7 +328,8 @@ void de_ui__panel_prepare(de_ui *ui, de_entity e) {
                      fp->resizable && s->wanted.y > 0, size.y, scale);
     }
     place(s, size, b);
-    de_vec2 offset = {s->position.x / scale, s->position.y / scale};
+    f32 left = flip ? (f32)ui->width - s->position.x - size.x : s->position.x;
+    de_vec2 offset = {left / scale, s->position.y / scale};
     if (anchor->anchor_min.x != 0 || anchor->anchor_min.y != 0 || anchor->anchor_max.x != 0 ||
         anchor->anchor_max.y != 0 || anchor->offset_min.x != offset.x ||
         anchor->offset_min.y != offset.y || anchor->offset_max.x != offset.x ||

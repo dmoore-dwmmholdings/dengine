@@ -183,10 +183,27 @@ static de_text_layout *layout(de_ui *ui, de_entity e, const char *s, u32 n, f32 
     style.size_px *= input_scale(ui, e);
     style.letter_spacing *= input_scale(ui, e);
     de_text_layout *l = NULL;
-    de_text_layout_build(
-        ui->desc.text, &(de_text_layout_desc){.utf8 = {s, n}, .style = &style, .max_width = width},
-        ui->alloc, &l);
+    /* DENG-1355: an RTL node edits an RTL paragraph, so its lines start at the right edge. */
+    de_text_layout_build(ui->desc.text,
+                         &(de_text_layout_desc){.utf8 = {s, n},
+                                                .style = &style,
+                                                .max_width = width,
+                                                .direction = de_ui_node_is_rtl(ui, e)
+                                                                 ? DE_DIR_RTL
+                                                                 : DE_DIR_AUTO},
+                         ui->alloc, &l);
     return l;
+}
+/* DENG-1355: a mirrored single-line input keeps its text against the right edge. scroll_x then
+ * counts from the right end of the text. */
+static bool right_aligned(de_ui *ui, de_entity e, const DeUiTextInput *in) {
+    return !in->multiline && de_ui_node_is_mirrored(ui, e);
+}
+/* The x of the text origin, relative to the node's left edge. text_w is the laid-out width. */
+static f32 text_origin_x(de_ui *ui, de_entity e, const DeUiTextInput *in, const de_ui_editor *s,
+                         f32 rect_w, f32 text_w) {
+    f32 pad = 4 * input_scale(ui, e);
+    return right_aligned(ui, e, in) ? rect_w - pad - text_w + s->scroll_x : pad - s->scroll_x;
 }
 void de_ui__input_refresh(de_ui *ui, de_entity e) {
     de_ui_advanced *a = ui->advanced;
@@ -404,6 +421,14 @@ void de_ui__input_geometry(de_ui *ui, de_entity e, de_vec2 *offset, f32 *width, 
     if (!in || !s)
         return;
     offset->x = 4 * input_scale(ui, e) - s->scroll_x;
+    const DeUiNode *node = de_entity_get_const(ui->world, e, ui->ids.node);
+    if (node && right_aligned(ui, e, in)) {
+        const char *text = de_ui__input_display(s);
+        de_text_layout *l = layout(ui, e, text, (u32)strlen(text), 0);
+        f32 w = l ? de_text_layout_size(l).x : 0;
+        de_text_layout_free(l);
+        offset->x = text_origin_x(ui, e, in, s, node->computed_rect.z, w);
+    }
     offset->y = 4 * input_scale(ui, e) - s->scroll_y;
     *width = in->multiline ? fmaxf(1, *width - 8 * input_scale(ui, e)) : 0;
 }
@@ -506,7 +531,8 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
                 }
             }
             de_vec2 point = {
-                physical.x - node->computed_rect.x - 4 * input_scale(ui, e) + s->scroll_x,
+                physical.x - node->computed_rect.x -
+                    text_origin_x(ui, e, in, s, node->computed_rect.z, de_text_layout_size(l).x),
                 physical.y - node->computed_rect.y - 4 * input_scale(ui, e) + s->scroll_y};
             u32 byte = de_text_layout_hit_test(l, point);
             de_text_layout_free(l);
@@ -523,10 +549,12 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
     }
     if (!de_mouse_down(input, DE_MOUSE_LEFT))
         s->dragging = false;
+    /* DENG-1355: in an RTL field, Left moves toward the end of the text. */
+    i32 forward = de_ui_node_is_rtl(ui, e) ? -1 : 1;
     if (keys && de_key_pressed(input, DE_KEY_LEFT))
-        de_ui__input_move(in, s, -1, shift, word);
+        de_ui__input_move(in, s, -forward, shift, word);
     if (keys && de_key_pressed(input, DE_KEY_RIGHT))
-        de_ui__input_move(in, s, 1, shift, word);
+        de_ui__input_move(in, s, forward, shift, word);
     if (keys && !completing && in->multiline &&
         (de_key_pressed(input, DE_KEY_UP) || de_key_pressed(input, DE_KEY_DOWN))) {
         de_text_layout *l = layout(ui, e, de_ui__input_data(in, s), in->length, width);
@@ -649,17 +677,21 @@ void de_ui__input_frame(de_ui *ui, de_entity e, f32 dt) {
                 s->scroll_y = c.y + c.w - room;
             s->scroll_y = fmaxf(0, s->scroll_y);
         }
+        f32 text_w = de_text_layout_size(l).x;
         de_text_layout_free(l);
         if (!in->multiline) {
             f32 room = fmaxf(1, node->computed_rect.z - 10 * input_scale(ui, e));
-            if (c.x - s->scroll_x > room)
-                s->scroll_x = c.x - room;
-            if (c.x - s->scroll_x < 0)
-                s->scroll_x = c.x;
+            /* The caret's distance from the scroll edge: the left edge, or the right under RTL. */
+            f32 u = right_aligned(ui, e, in) ? text_w - c.x : c.x;
+            if (u - s->scroll_x > room)
+                s->scroll_x = u - room;
+            if (u - s->scroll_x < 0)
+                s->scroll_x = u;
             s->scroll_x = fmaxf(0, s->scroll_x);
         }
         de_platform_text_area area = {
-            (i32)(node->computed_rect.x + c.x - s->scroll_x + 4 * input_scale(ui, e)),
+            (i32)(node->computed_rect.x + c.x +
+                  text_origin_x(ui, e, in, s, node->computed_rect.z, text_w)),
             (i32)(node->computed_rect.y + c.y - s->scroll_y + 4 * input_scale(ui, e)), 2, (i32)c.w,
             0};
         if (ui->desc.window.id) {
@@ -712,7 +744,7 @@ void de_ui__input_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
                                in->multiline ? fmaxf(1, r.z - 8 * input_scale(ui, e)) : 0);
     if (!l)
         return;
-    f32 x = r.x + 4 * input_scale(ui, e) - s->scroll_x,
+    f32 x = r.x + text_origin_x(ui, e, in, s, r.z, de_text_layout_size(l).x),
         y = r.y + 4 * input_scale(ui, e) - s->scroll_y;
     if (in->caret != s->anchor) {
         u32 lo = in->caret < s->anchor ? in->caret : s->anchor,

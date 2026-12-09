@@ -232,6 +232,21 @@ TEST_F(ui_a11y, system_keeps_the_tree_current_after_enable, nav_fx) {
     nav_frame(f);
     EXPECT_TRUE(find(ui, a)->flags & DE_A11Y_FOCUSED);
 }
+/* DENG-1355: the tree reports the mirrored frames, so VoiceOver and TalkBack see the RTL
+ * layout. */
+TEST_F(ui_a11y, rtl_frames_are_mirrored, nav_fx) {
+    de_ui *ui = f->base.ui;
+    ASSERT_EQ(de_ui_a11y_enable(ui), DE_OK);
+    de_entity a = hud_button(f, f->root, 0, 0, "A");
+    nav_frame(f);
+    ASSERT_TRUE(find(ui, a));
+    EXPECT_FLOAT_EQ(find(ui, a)->x, 0, .5f);
+    de_ui_set_direction(ui, DE_UI_DIRECTION_RTL);
+    nav_frame(f);
+    ASSERT_TRUE(find(ui, a));
+    EXPECT_FLOAT_EQ(find(ui, a)->x, 600 - 40, .5f);
+    EXPECT_FLOAT_EQ(find(ui, a)->w, 40, .5f);
+}
 
 #if defined(A11Y_COCOA)
 TEST_F(ui_a11y, macos_nsaccessibility_lists_and_activates_the_hud, nav_fx) {
@@ -278,6 +293,12 @@ TEST_F(ui_a11y, macos_nsaccessibility_lists_and_activates_the_hud, nav_fx) {
     EXPECT_STREQ(items[2].value, "0.75");
     EXPECT_FALSE(a11y_cocoa_press(view, 2)); /* a slider has no press */
     (void)start;
+    /* DENG-1355: the AppKit bridge reports the mirrored frame. */
+    double ltr_x = items[0].x;
+    de_ui_set_direction(ui, DE_UI_DIRECTION_RTL);
+    nav_frame(f);
+    ASSERT_EQ(a11y_cocoa_list(view, items, 8), 3u);
+    EXPECT_TRUE(items[0].x == ltr_x + 600 - 40);
 
     de_ui_a11y_set_bridge(ui, NULL, (de_window){0});
     a11y_cocoa_release(view);

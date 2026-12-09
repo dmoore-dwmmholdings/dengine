@@ -232,6 +232,9 @@ de_vec4 de_ui__text_box(const de_ui *ui, const de_ui_record *record, de_vec4 rec
               right = de_ui__length(node->padding[1], rect.z, ui->scale, 0) + border,
               bottom = de_ui__length(node->padding[2], rect.w, ui->scale, 0) + border,
               left = de_ui__length(node->padding[3], rect.z, ui->scale, 0) + border;
+    if (record->mirror) /* DENG-1355: left and right padding swap, as layout mirrors them */
+        return (de_vec4){rect.x + right, rect.y + top, fmaxf(0, rect.z - left - right),
+                         fmaxf(0, rect.w - top - bottom)};
     return (de_vec4){rect.x + left, rect.y + top, fmaxf(0, rect.z - left - right),
                      fmaxf(0, rect.w - top - bottom)};
 }
@@ -262,7 +265,8 @@ static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUi
     (void)de_text_font_metrics(ui->desc.text, style.font, style.size_px, &metrics);
     u64 hash = XXH3_64bits(content.ptr, content.len) ^ XXH3_64bits(text, sizeof *text) ^
                XXH3_64bits(&ui->scale, sizeof ui->scale) ^
-               XXH3_64bits(&wrap_width, sizeof wrap_width);
+               XXH3_64bits(&wrap_width, sizeof wrap_width) ^
+               (ui->records[node->index].rtl ? 0x9e3779b97f4a7c15ull : 0);
     if (cache->entity.bits != ui->records[node->index].entity.bits || cache->hash != hash ||
         cache->generation != metrics.generation || !cache->layout) {
         de_text_layout *layout = NULL;
@@ -270,7 +274,10 @@ static void text(struct de_ui_render *r, const de_ui_draw_node *node, const DeUi
                                     .style = &style,
                                     .max_width = wrap_width,
                                     .align = text->align,
-                                    .direction = DE_DIR_AUTO,
+                                    /* DENG-1355: an RTL node's paragraphs are RTL, so START
+                                     * is the right edge. */
+                                    .direction = ui->records[node->index].rtl ? DE_DIR_RTL
+                                                                              : DE_DIR_AUTO,
                                     .pixel_snap = ui->desc.pixel_art};
         if (de_text_layout_build(ui->desc.text, &desc, ui->alloc, &layout) != DE_OK)
             return;
