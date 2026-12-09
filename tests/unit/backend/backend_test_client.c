@@ -145,10 +145,17 @@ bool bt_roundtrip(de_backend_server *srv, const char *req, bt_resp *r) {
     bt_conn *c = malloc(sizeof *c);
     if (!c)
         return false;
+    const u32 before = de_backend_server_connection_count(srv);
     bool ok = bt_open(srv, c) && bt_send_cstr(srv, c, req) && bt_read(srv, c, r, 3000);
     bt_close(c);
     free(c);
-    for (int i = 0; i < 10; ++i)
-        (void)de_backend_server_poll(srv, 1); /* let the server see the close */
+    /* Let the server see the close. Stop as soon as it has dropped the connection: a poll that
+     * finds nothing ready waits out its timeout, and on Windows a 1 ms timeout rounds up to the
+     * 15.6 ms timer tick, so a fixed 10 polls cost ~150 ms per request (DENG-1371). */
+    for (int i = 0; i < 10; ++i) {
+        (void)de_backend_server_poll(srv, 1);
+        if (de_backend_server_connection_count(srv) <= before)
+            break;
+    }
     return ok;
 }

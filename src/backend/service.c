@@ -211,17 +211,28 @@ static BOOL WINAPI console_handler(DWORD type) {
     }
 }
 
+/* Windows allows one StartServiceCtrlDispatcher call per process: a second call fails with
+ * ERROR_SERVICE_ALREADY_RUNNING even when the first one found no service control manager. A
+ * process that ran the loop as a console program once (a second run, as in the tests) therefore
+ * remembers it and goes straight to the console path. */
+static volatile LONG g_console_only;
+
 static de_result run_platform(const de_backend_service_desc *d) {
     g_desc = d;
     g_result = DE_OK;
     g_status_handle = NULL;
     wchar_t empty[1] = {0};
     const SERVICE_TABLE_ENTRYW table[] = {{empty, scm_main}, {NULL, NULL}};
-    if (StartServiceCtrlDispatcherW(table)) {
-        g_desc = NULL;
-        return g_result;
+    DWORD e = ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
+    if (InterlockedCompareExchange(&g_console_only, 0, 0) == 0) {
+        if (StartServiceCtrlDispatcherW(table)) {
+            g_desc = NULL;
+            return g_result;
+        }
+        e = GetLastError();
+        if (e == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT)
+            InterlockedExchange(&g_console_only, 1);
     }
-    const DWORD e = GetLastError();
     g_desc = NULL;
     if (e != ERROR_FAILED_SERVICE_CONTROLLER_CONNECT)
         return DE_FAIL(DE_ERR_INTERNAL, "service: StartServiceCtrlDispatcher failed (%lu)",
