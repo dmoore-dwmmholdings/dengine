@@ -272,15 +272,15 @@ endif()
 if(TARGET de_platform)
     target_sources(de_platform PRIVATE filepick_internal.h filepick_common.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-        target_sources(de_platform PRIVATE filepick_apple.h filepick_uikit.m)
-        set_source_files_properties(filepick_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_sources(de_platform PRIVATE filepick_apple.h filepick_apple.m filepick_uikit.m)
+        set_source_files_properties(filepick_apple.m filepick_uikit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(_de_filepick_frameworks "$<LINK_LIBRARY:FRAMEWORK,UIKit>"
                                     "$<LINK_LIBRARY:FRAMEWORK,PhotosUI>"
                                     "$<LINK_LIBRARY:WEAK_FRAMEWORK,UniformTypeIdentifiers>"
                                     "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
     elseif(APPLE)
-        target_sources(de_platform PRIVATE filepick_apple.h filepick_appkit.m)
-        set_source_files_properties(filepick_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_sources(de_platform PRIVATE filepick_apple.h filepick_apple.m filepick_appkit.m)
+        set_source_files_properties(filepick_apple.m filepick_appkit.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(_de_filepick_frameworks "$<LINK_LIBRARY:FRAMEWORK,AppKit>"
                                     "$<LINK_LIBRARY:WEAK_FRAMEWORK,UniformTypeIdentifiers>"
                                     "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
