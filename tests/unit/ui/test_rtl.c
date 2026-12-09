@@ -165,6 +165,24 @@ TEST_F(ui_rtl, locale_rule, ui_fx) {
     EXPECT_FALSE(de_ui_locale_is_rtl(""));
     EXPECT_FALSE(de_ui_locale_is_rtl(NULL));
 }
+TEST(ui_rtl, default_follows_the_selected_locale) {
+    /* en-XB has no table, so de_loc_locale() falls back; the selection still decides. */
+    de_text_system *t = NULL;
+    ASSERT_EQ(de_text_create(NULL, NULL, &t), DE_OK);
+    de_ui *ui = NULL;
+    ASSERT_EQ(de_ui_create(&(de_ui_desc){.text = t, .reference_height = 100, .max_nodes = 16}, &ui),
+              DE_OK);
+    EXPECT_EQ(de_ui_resolved_direction(ui), DE_UI_DIRECTION_LTR);
+    ASSERT_EQ(de_loc_set_locale(t, "en-XB"), DE_OK);
+    EXPECT_EQ(de_ui_resolved_direction(ui), DE_UI_DIRECTION_RTL);
+    de_ui_set_direction(ui, DE_UI_DIRECTION_LTR);
+    EXPECT_EQ(de_ui_resolved_direction(ui), DE_UI_DIRECTION_LTR);
+    de_ui_set_direction(ui, DE_UI_DIRECTION_INHERIT);
+    ASSERT_EQ(de_loc_set_locale(t, "en-US"), DE_OK);
+    EXPECT_EQ(de_ui_resolved_direction(ui), DE_UI_DIRECTION_LTR);
+    de_ui_destroy(ui);
+    de_text_destroy(t);
+}
 /* Widget draws: the last rects the widget emitted, read from the build list. */
 static const de_ui_draw_cmd *last_cmd(ui_fx *f, u32 back) {
     const struct de_ui_render *r = f->ui->render;

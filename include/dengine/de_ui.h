@@ -281,9 +281,10 @@ typedef struct DeUiDirection {
     u8 direction; /**< de_ui_layout_direction */
     bool no_mirror;
 } DeUiDirection;
-/** Sets the direction of the UI roots. INHERIT (the default) follows the active locale of
- * de_ui_desc.text: RTL when de_ui_locale_is_rtl(de_loc_locale()), else LTR, and LTR without a
- * text system. A change lays every node out again on the next layout pass. Main thread. */
+/** Sets the direction of the UI roots. INHERIT (the default) follows the locale of
+ * de_ui_desc.text: the preview locale while one is active, else the de_loc_set_locale choice
+ * (even when it has no table of its own, like the en-XB pseudo-locale), else de_loc_locale().
+ * RTL when de_ui_locale_is_rtl() of that locale, else LTR, and LTR without a text system. A change lays every node out again on the next layout pass. Main thread. */
 DE_API void de_ui_set_direction(de_ui *ui, de_ui_layout_direction direction);
 /** The direction set with de_ui_set_direction (INHERIT when none). */
 DE_API de_ui_layout_direction de_ui_get_direction(const de_ui *ui);

@@ -648,9 +648,19 @@ de_ui_layout_direction de_ui_resolved_direction(const de_ui *ui) {
         return DE_UI_DIRECTION_LTR;
     if (ui->direction != DE_UI_DIRECTION_INHERIT)
         return (de_ui_layout_direction)ui->direction;
-    return ui->desc.text && de_ui_locale_is_rtl(de_loc_locale(ui->desc.text))
-               ? DE_UI_DIRECTION_RTL
-               : DE_UI_DIRECTION_LTR;
+    if (!ui->desc.text)
+        return DE_UI_DIRECTION_LTR;
+    /* The chosen locale decides, not the published table set: that can lag a switch or fall
+     * back to another locale (the en-XB RTL pseudo-locale has no table of its own). */
+    de_loc_locale_state st;
+    const char *locale = de_loc_locale(ui->desc.text);
+    if (de_loc_get_locale_state(ui->desc.text, &st) == DE_OK) {
+        if (st.previewing && st.preview[0])
+            locale = st.preview;
+        else if (st.selected[0])
+            locale = st.selected;
+    }
+    return de_ui_locale_is_rtl(locale) ? DE_UI_DIRECTION_RTL : DE_UI_DIRECTION_LTR;
 }
 bool de_ui_node_is_rtl(const de_ui *ui, de_entity entity) {
     u32 index = ui ? de_ui__find(ui, entity) : DE_UI_NONE_INDEX;

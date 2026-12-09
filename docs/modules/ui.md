@@ -544,7 +544,9 @@ Every UI root has a layout direction. Children inherit it; a `DeUiDirection` com
 per node.
 
 - Default: `de_ui_set_direction(ui, DE_UI_DIRECTION_INHERIT)` (the start value) takes the direction
-  from the active de_text locale through `de_ui_locale_is_rtl()`. A script subtag decides when there
+  from the de_text locale through `de_ui_locale_is_rtl()`: the preview locale while one is
+  active, else the `de_loc_set_locale()` choice (even with no table of its own), else
+  `de_loc_locale()`. A script subtag decides when there
   is one (Arab, Hebr, Thaa, Syrc, Nkoo, Adlm are RTL). Otherwise the language decides (ar, arc, ckb,
   dv, fa, he, iw, ks, ps, sd, ug, ur, yi). Region `XB` (the RTL pseudo-locale) is always RTL. Set
   `DE_UI_DIRECTION_LTR` or `_RTL` to force one. `de_ui_resolved_direction()` returns the result.
