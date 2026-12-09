@@ -15,10 +15,12 @@ typedef struct px {
     u8 r, g, b;
 } px;
 
+#if DE_HAS_GPU_METAL /* only the Metal scenarios read pixels back; unused helpers fail -Werror elsewhere */
 static px read_px(const u8 *pixels, u32 x, u32 y) {
     const u8 *p = pixels + ((size_t)y * SIZE + x) * 4;
     return (px){p[0], p[1], p[2]};
 }
+#endif
 static bool is_green(px p) {
     return p.g > 150 && p.r < 40 && p.b < 40;
 }
@@ -26,6 +28,7 @@ static bool is_red(px p) {
     return p.r > 150 && p.g < 40 && p.b < 40;
 }
 
+#if DE_HAS_GPU_METAL
 static const u8 *capture(ui_fx *f, de_view view, de_gpu_texture target, de_gpu_buffer buffer, bool draw_red,
                          de_2d_stage stage, i32 layer) {
     for (u32 pass = 0; pass < 2; ++pass) { /* the second frame is the one read */
@@ -57,6 +60,8 @@ static const u8 *capture(ui_fx *f, de_view view, de_gpu_texture target, de_gpu_b
     de_gpu_wait_idle(f->device);
     return de_gpu_buffer_map(f->device, buffer);
 }
+
+#endif
 
 /* Builds the renderer, a UI with one green panel and (before or after the UI) the 2D material,
  * then draws the red quad at `stage`. Returns the pixel at the panel's centre in `centre` and at

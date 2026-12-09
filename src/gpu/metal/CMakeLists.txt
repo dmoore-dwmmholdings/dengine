@@ -33,6 +33,13 @@ set(_de_mtl_objc_sources
     # DENG-1281: MetalFX temporal scaler
     mtl_metalfx.m
 )
+# DENG-1358: the iOS simulator SDK has no MetalFX (mtl_metalfx.m compiles a stub there), so the
+# weak link is left out; device iOS and macOS keep it.
+string(TOLOWER "${CMAKE_OSX_SYSROOT}" _de_mtl_sysroot)
+set(_de_mtl_metalfx_lib "-weak_framework MetalFX")
+if(_de_mtl_sysroot MATCHES "iphonesimulator")
+    set(_de_mtl_metalfx_lib "")
+endif()
 de_add_module(
     NAME gpu_metal
     LAYER content
@@ -40,7 +47,7 @@ de_add_module(
         mtl_internal.h
         ${_de_mtl_objc_sources}
     DEPS gpu
-    LIBS "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-weak_framework MetalFX"
+    LIBS "-framework Metal" "-framework QuartzCore" "-framework Foundation" ${_de_mtl_metalfx_lib}
     OPTIONAL_OPTION DE_GPU_METAL
 )
 set_source_files_properties(${_de_mtl_objc_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
