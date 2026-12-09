@@ -10,8 +10,10 @@
  *     GPU_ONLY classes serve "textures" (non render-target, non depth) and "rt_ds" textures.
  * UPLOAD and READBACK hold buffers only on both tiers.
  *
- * Texture-capable DEFAULT heaps whose size is a multiple of 4 MiB are created with the MSAA
- * placement alignment, so a block heap (256 MiB) can hold MSAA textures; other heaps use 64 KiB.
+ * Every DEFAULT heap that may hold render targets or depth buffers (the only multisampled
+ * textures) is created with the MSAA placement alignment and a size rounded up to 4 MiB
+ * (d3d12_heap_plan.h, DENG-1362), so dedicated heaps and transient regions can hold MSAA
+ * textures too; other heaps use 64 KiB.
  *
  * DENG-417, small buffers: three more classes ("gpu_only small", "upload small", "readback
  * small") have 4 MiB block heaps and DE__D3D12_CLASS_BLOCK_BUFFER in their backend bits. Their
@@ -20,11 +22,11 @@
  * of a placed resource of its own, which would take a 64 KiB placement each.
  */
 #include "gpu/d3d12/d3d12_internal.h"
+#include "gpu/d3d12/d3d12_heap_plan.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define DE__D3D12_MSAA_ALIGN ((u64)D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT)
 
 /* Backend bits: heap type (bits 0-7), heap flags (bits 8-30), block buffer (bit 31). */
 #define DE__D3D12_CLASS_BLOCK_BUFFER (1u << 31)
@@ -155,16 +157,19 @@ de_result de__d3d12_heap_create(de_gpu_device *d, de__gpu_heap *h,
     const D3D12_HEAP_FLAGS flags = (D3D12_HEAP_FLAGS)((cls->backend_bits & 0x7fffffffu) >> 8);
     D3D12_HEAP_DESC hd;
     memset(&hd, 0, sizeof hd);
-    hd.SizeInBytes = h->size;
     hd.Properties.Type = type;
     hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
     hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
     const bool textures = type == D3D12_HEAP_TYPE_DEFAULT &&
                           flags != D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS &&
                           flags != D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-    hd.Alignment = textures && h->size % DE__D3D12_MSAA_ALIGN == 0 ? DE__D3D12_MSAA_ALIGN : 0;
+    const de__d3d12_heap_plan plan = de__d3d12_plan_heap(h->size, textures);
+    hd.SizeInBytes = plan.size;
+    hd.Alignment = plan.alignment;
     hd.Flags = flags;
     d3d12_heap *p = DE__GPU_PAYLOAD(d3d12_heap, h);
+    p->size = plan.size;
+    p->alignment = plan.alignment;
     HRESULT hr = ID3D12Device_CreateHeap(dd->dev, &hd, &IID_ID3D12Heap, (void **)&p->heap);
     if (FAILED(hr))
         return de__d3d12_fail(hr, "d3d12: %s heap of %llu bytes", cls->name,

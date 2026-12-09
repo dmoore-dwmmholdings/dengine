@@ -508,6 +508,8 @@ typedef struct d3d12_heap {
     ID3D12Heap *heap;
     /** DENG-417: a small-buffer class's block: one buffer resource over the whole heap. */
     ID3D12Resource *buffer;
+    /** DENG-1362: the size and alignment the heap was created with (d3d12_heap_plan.h). */
+    u64 size, alignment;
 } d3d12_heap;
 
 static inline d3d12_device *de__d3d12(de_gpu_device *d) {

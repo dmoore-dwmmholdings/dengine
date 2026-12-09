@@ -15,6 +15,7 @@ de_add_module(
     SOURCES
         d3d12_internal.h
         d3d12_agility_exports.h
+        d3d12_heap_plan.h
         d3d12_caps.c
         d3d12_device.c
         d3d12_accel.c

@@ -25,6 +25,7 @@
  * first use; the render graph does that (DENG-286, S12).
  */
 #include "gpu/d3d12/d3d12_internal.h"
+#include "gpu/d3d12/d3d12_heap_plan.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -202,11 +203,27 @@ void de__d3d12_buffer_destroy(de_gpu_device *d, de__gpu_buffer *b) {
 /* ---------- Textures ---------- */
 
 static de_result place_texture(de_gpu_device *d, de__gpu_texture *t,
-                               const de_gpu_texture_desc *desc, ID3D12Heap *heap, u64 offset) {
+                               const de_gpu_texture_desc *desc, de__gpu_heap *gh, u64 offset) {
     d3d12_device *dd = de__d3d12(d);
     d3d12_texture *dt = DE__GPU_PAYLOAD(d3d12_texture, t);
+    const d3d12_heap *hp = DE__GPU_PAYLOAD(d3d12_heap, gh);
+    ID3D12Heap *heap = hp->heap;
     D3D12_RESOURCE_DESC rd;
     de__d3d12_texture_resource_desc(desc, &rd);
+    /* Fail loudly with the reason when the placement is impossible (DENG-1362). */
+    de__gpu_mem_req req;
+    DE_TRY(de__d3d12_texture_requirements(d, desc, &req));
+    const de__d3d12_place_result pr =
+        de__d3d12_plan_place(hp->size, hp->alignment, offset, req.size, req.align);
+    if (pr != DE__D3D12_PLACE_OK)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "d3d12: cannot place texture \"%s\" (%ux%u, %u samples, %s) at offset %llu: "
+                       "%s (size %llu, alignment %llu; heap %llu bytes, alignment %llu)",
+                       t->name, t->width, t->height, desc->sample_count,
+                       de__gpu_format_name(t->format), (unsigned long long)offset,
+                       de__d3d12_place_result_name(pr), (unsigned long long)req.size,
+                       (unsigned long long)req.align, (unsigned long long)hp->size,
+                       (unsigned long long)hp->alignment);
     HRESULT hr =
         ID3D12Device_CreatePlacedResource(dd->dev, heap, offset, &rd, D3D12_RESOURCE_STATE_COMMON,
                                           NULL, &IID_ID3D12Resource, (void **)&dt->res);
@@ -229,8 +246,7 @@ de_result de__d3d12_texture_create(de_gpu_device *d, de__gpu_texture *t,
                                     DE_MEM_RENDER, &dt->alloc);
     if (r != DE_OK)
         return DE_FAIL_WRAP(r, "d3d12: memory for texture \"%s\"", t->name);
-    r = place_texture(d, t, desc, DE__GPU_PAYLOAD(d3d12_heap, dt->alloc.heap)->heap,
-                      dt->alloc.offset);
+    r = place_texture(d, t, desc, dt->alloc.heap, dt->alloc.offset);
     if (r != DE_OK)
         de__gpu_mem_free(d, &dt->alloc);
     return r;
@@ -239,7 +255,7 @@ de_result de__d3d12_texture_create(de_gpu_device *d, de__gpu_texture *t,
 de_result de__d3d12_texture_create_placed(de_gpu_device *d, de__gpu_texture *t,
                                           const de_gpu_texture_desc *desc, de__gpu_heap *heap,
                                           u64 offset) {
-    return place_texture(d, t, desc, DE__GPU_PAYLOAD(d3d12_heap, heap)->heap, offset);
+    return place_texture(d, t, desc, heap, offset);
 }
 
 void de__d3d12_texture_destroy(de_gpu_device *d, de__gpu_texture *t) {
