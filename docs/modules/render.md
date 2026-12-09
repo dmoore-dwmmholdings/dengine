@@ -454,6 +454,35 @@ The `BENCH_STILL_S` captures differ by at most 1 of 255 in any channel, in at mo
 pixels. A
 model or game hook that builds its own `SurfaceData` must start from `de_surface_default()`.
 
+### Cascade search reads only what it tests
+
+`csm_shadow` (`shaders/shadows/csm_sample.slang`) picks the cascade before it samples. The
+search used to read the full 160-byte `CsmCascade` record of each light's first cascade and of
+every cascade, and repeated the light match for each cascade. It also kept testing records after it
+found a match. On the card-table report it cost about 1.1 ms of `forward.opaque`.
+
+The search now:
+
+- tests the identity and distance-limit match once per light, because it does not depend on the
+  cascade;
+- reads only the `identity` field of the light's first record and the `sphere` field of each
+  cascade record;
+- stops at the first covering cascade, because a later match was already ignored.
+
+The selected cascade, the blend band and the fallback are unchanged. The two records the filter
+uses are still read in full, at bounded indices, outside the divergent search.
+
+Measured on the M5 Pro card-table report (2560 x 1600, MSAA 4, 3 point lights), with the GPU shared
+with other work (UNVERIFIED as idle). Each value is the mean of 2 interleaved runs:
+
+| Workload | forward.opaque before -> after | GPU p50 before -> after |
+| :- | :- | :- |
+| deck-browse | 6.57 -> 6.24 ms | 8.01 -> 7.67 ms |
+| table-deal | 6.34 -> 6.02 ms | 7.73 -> 7.37 ms |
+| close-up-tilt | 6.89 -> 6.34 ms | 8.63 -> 8.03 ms |
+
+The `BENCH_STILL_S` captures are bit-identical to the captures before the change.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under

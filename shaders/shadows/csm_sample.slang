@@ -45,28 +45,35 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
     for (uint l = 0; l < lights; ++l)
     {
         uint base = 1u + l * cascades;
-        CsmCascade first = de_robuffer<CsmCascade>(metadata)[base];
+        // DENG-1348: the identity and distance-limit match depends only on the light, so test it
+        // once per light. The search reads only each record's sphere and stops at the first
+        // covering cascade: the selection, blend and fallback are the same as testing every record.
+        uint4 owner = de_robuffer<CsmCascade>(metadata)[base].identity;
+        float limit = asfloat(owner.w);
+        if (!(all(owner.xy == identity) && (!(limit > 0.0) || distance <= limit)))
+            continue;
         for (uint i = 0; i < cascades; ++i)
         {
-            CsmCascade c = de_robuffer<CsmCascade>(metadata)[base + i];
-            float radius = length(p - c.sphere.xyz) / c.sphere.w;
-            float limit = asfloat(first.identity.w);
-            if (!found && all(first.identity.xy == identity) && radius <= 1.0 &&
-                (!(limit > 0.0) || distance <= limit))
+            float4 sphere = de_robuffer<CsmCascade>(metadata)[base + i].sphere;
+            float radius = length(p - sphere.xyz) / sphere.w;
+            if (radius <= 1.0)
             {
                 selected = following = base + i;
                 found = true;
                 if (i + 1u < cascades && radius > 0.9)
                 {
-                    CsmCascade next = de_robuffer<CsmCascade>(metadata)[base + i + 1u];
-                    if (length(p - next.sphere.xyz) <= next.sphere.w)
+                    float4 next = de_robuffer<CsmCascade>(metadata)[base + i + 1u].sphere;
+                    if (length(p - next.xyz) <= next.w)
                     {
                         following = base + i + 1u;
                         blend = smoothstep(0.9, 1.0, radius);
                     }
                 }
+                break;
             }
         }
+        if (found)
+            break;
     }
     CsmCascade primary = de_robuffer<CsmCascade>(metadata)[selected];
     CsmCascade secondary = de_robuffer<CsmCascade>(metadata)[following];
