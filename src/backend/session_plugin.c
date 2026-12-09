@@ -64,6 +64,8 @@ static de_result wrap(de_session_plugin_entry_fn entry, de_dylib *lib, const de_
     for (size_t i = 0; i < n; ++i)
         dst[i] = src[i];
     p->api.struct_size = (u32)sizeof p->api;
+    if (p->api.abi_minor < 2u)
+        p->api.on_started = NULL; /* ABI 1.2 added it (DENG-1360); an older table cannot have it */
     *out = p;
     return DE_OK;
 }

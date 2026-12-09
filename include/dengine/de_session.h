@@ -58,9 +58,11 @@ struct de_allocator; /* de_memory.h */
 /** ABI version of de_session_plugin_api. A plug-in with another major version is refused. A
  * plug-in with a lower minor version loads; fields added by later minors are then absent.
  * Minor 1 added the session clock: de_session_plugin_result.clock_ms and
- * de_session_plugin_api.clock (DENG-1091). */
+ * de_session_plugin_api.clock (DENG-1091). Minor 2 added de_session_plugin_api.on_started, so a
+ * plug-in can ask for the first turn timer (or the session clock) when the session starts
+ * (DENG-1360). */
 #define DE_SESSION_PLUGIN_ABI_MAJOR 1u
-#define DE_SESSION_PLUGIN_ABI_MINOR 1u
+#define DE_SESSION_PLUGIN_ABI_MINOR 2u
 
 /** The symbol a plug-in shared library exports: a de_session_plugin_entry_fn. */
 #define DE_SESSION_PLUGIN_ENTRY_SYMBOL "de_session_plugin_entry"
@@ -180,6 +182,15 @@ typedef struct de_session_plugin_api {
      * status ACCEPTED when the state changed, `ended`, and it may start the clock again. The
      * host logs the expiry before this call, so replay calls it at the same point. */
     void (*clock)(void *state, de_session_plugin_result *out);
+    /** The session started (ABI 1.2, DENG-1360). Optional (NULL). The host calls it once, right
+     * after create() succeeded and before any client can join. It only requests timers: the host
+     * reads timer_seat, timer_ms and clock_ms of `out` with the rules of apply() results (a
+     * timer_ms of 0 or timer_seat DE_SESSION_NO_SEAT requests nothing) and ignores status,
+     * `ended` and `scores`. `state` is const: the call must not change the game, so the host
+     * does not log it and replay does not call it. A timer it starts expires, is logged and is
+     * replayed like a timer started by apply(). A plug-in built for ABI 1.0 or 1.1 has no such
+     * entry; the host sees NULL. The host calls it only when abi_minor is 2 or more. */
+    void (*on_started)(const void *state, de_session_plugin_result *out);
 } de_session_plugin_api;
 
 /** The exported entry point: returns the plug-in's table, which lives as long as the image. */

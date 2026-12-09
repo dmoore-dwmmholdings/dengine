@@ -14,6 +14,10 @@
  * clock of C21_CLOCK_MS from the first accepted action; when it expires nobody has won and the
  * game ends as a draw (scores 0). The clock is in bit 1 of the snapshot's `ended` word.
  *
+ * Start timer (DENG-1360, ABI 1.2): when the config is one byte with value 2, on_started() asks
+ * for a C21_TURN_MS turn timer on seat 0, the first seat to move. The flag is in bit 2 of the
+ * snapshot's `ended` word.
+ *
  * Action: 1 byte, the amount (1..3). View (20 bytes, little-endian u32): counter, seat to move,
  * own seat, own secret, ended. Rejection reasons: 1 out of turn, 2 bad amount, 3 game over.
  */
@@ -29,9 +33,10 @@
 #define C21_TARGET 21u
 #define C21_SEATS_MAX 8u
 #define C21_CLOCK_MS 90000u
+#define C21_TURN_MS 30000u
 
 typedef struct c21_state {
-    u32 seats, counter, turn, ended, clock_on;
+    u32 seats, counter, turn, ended, clock_on, start_timer;
     u32 secret[C21_SEATS_MAX];
 } c21_state;
 
@@ -60,6 +65,7 @@ static void *c21_create(const de_session_plugin_config *cfg, const u8 *seed) {
         return NULL;
     s->seats = cfg->seats;
     s->clock_on = cfg->data && cfg->size == 1 && *(const u8 *)cfg->data == 1;
+    s->start_timer = cfg->data && cfg->size == 1 && *(const u8 *)cfg->data == 2;
     u64 x = 0;
     for (u32 i = 0; i < DE_SESSION_SEED_BYTES; ++i)
         x = x * 131u + seed[i];
@@ -98,7 +104,7 @@ static void c21_apply(void *state, u32 seat, const void *action, u32 size,
         out->clock_ms = C21_CLOCK_MS; /* the first action starts the round clock */
     s->turn = (s->turn + 1u) % s->seats;
     out->timer_seat = s->turn;
-    out->timer_ms = 30000;
+    out->timer_ms = C21_TURN_MS;
 }
 
 static u32 c21_legal(const void *state, u32 seat, u8 *out, u32 cap) {
@@ -133,7 +139,7 @@ static u32 c21_snapshot(const void *state, u8 *out, u32 cap) {
     put32(out, s->seats);
     put32(out + 4, s->counter);
     put32(out + 8, s->turn);
-    put32(out + 12, s->ended | (s->clock_on << 1));
+    put32(out + 12, s->ended | (s->clock_on << 1) | (s->start_timer << 2));
     for (u32 i = 0; i < s->seats; ++i)
         put32(out + 16 + 4 * i, s->secret[i]);
     return n;
@@ -154,6 +160,7 @@ static void *c21_restore(const void *data, u32 size) {
     s->turn = get32(p + 8) % seats;
     s->ended = get32(p + 12) & 1u;
     s->clock_on = (get32(p + 12) >> 1) & 1u;
+    s->start_timer = (get32(p + 12) >> 2) & 1u;
     for (u32 i = 0; i < seats; ++i)
         s->secret[i] = get32(p + 16 + 4 * i);
     return s;
@@ -190,6 +197,14 @@ static void c21_clock(void *state, de_session_plugin_result *out) {
     out->ended = 1; /* a draw: scores stay 0 */
 }
 
+static void c21_started(const void *state, de_session_plugin_result *out) {
+    const c21_state *s = (const c21_state *)state;
+    if (!s->start_timer)
+        return;
+    out->timer_seat = s->turn; /* the first seat to move */
+    out->timer_ms = C21_TURN_MS;
+}
+
 static void c21_destroy(void *state) {
     free(state);
 }
@@ -213,6 +228,7 @@ static const de_session_plugin_api count21_api = {
     .bot_action = c21_bot,
     .destroy = c21_destroy,
     .clock = c21_clock,
+    .on_started = c21_started,
 };
 
 #ifdef COUNT21_SHARED

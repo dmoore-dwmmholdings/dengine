@@ -81,6 +81,22 @@ Not there yet (so not in this walkthrough): the `de backend dev` command (dev mo
 call; `examples/backend_dev` is the small host), the hook worker and the session host with hot
 reload (DENG-1043, DENG-1044), and a two-seat session.
 
+## Client integration: the first turn timer of a hosted game (DENG-1360)
+
+Session plug-in ABI 1.2 adds an optional `on_started(const void *state, de_session_plugin_result *out)`
+to `de_session_plugin_api` (`include/dengine/de_session.h`). The host calls it once, right after
+`create()` succeeds, and reads `timer_seat`, `timer_ms` and `clock_ms` of `out` exactly as it reads an
+`apply()` result. So the first player's turn timer starts at session start, before any action.
+
+- Declare `abi_minor = DE_SESSION_PLUGIN_ABI_MINOR` (2) and set `on_started`. The function must not
+  change the game (`state` is const).
+- Expiry works as for any timer: the host logs the `default_action`, applies it, and replay re-applies
+  the logged action. The start request is not logged, because `create()` and `on_started()` are
+  deterministic, and replay does not call `on_started`.
+- ABI 1.0 and 1.1 plug-ins load unchanged and have no start-time timer. The host ignores an
+  `on_started` pointer in a table that declares `abi_minor` below 2.
+- The test `session.start_timer_expires_without_actions` shows the flow.
+
 ## Prerequisites
 
 A configured dev build (`docs/building.md`). One build target is enough:
