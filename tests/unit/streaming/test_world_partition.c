@@ -54,6 +54,17 @@ static bool cooker_linked(void) {
     return v != 0;
 }
 
+/* The world cooker needs both the cooker and the streaming world-cook hook; answered at run time
+ * for the same reason as cooker_linked(). */
+static bool world_cook_linked(void) {
+#if defined(DE_STREAMING_HAS_WORLD_COOK)
+    volatile int v = DE_HAS_COOKER;
+#else
+    volatile int v = 0;
+#endif
+    return v != 0;
+}
+
 #define FIXTURE DE_STREAMING_FIXTURE_DIR
 #define TMP DE_STREAMING_TMP_DIR
 #define NO_COOKER_MSG "this build does not link the cooker (DE_HAS_COOKER: Debug and Dev with tools)"
@@ -426,9 +437,8 @@ static bool path_world_make(void) {
 }
 
 TEST_F(streaming, world_partition_stream_path, wp_fx) {
-#if !DE_HAS_COOKER || !defined(DE_STREAMING_HAS_WORLD_COOK)
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!world_cook_linked())
+        SKIP(NO_COOKER_MSG);
     if (!path_world_make())
         SKIP("cannot write the 10 km test world in the build tree");
     mount_once("wpath", TMP "/path10k", DE_MOUNT_READ_ONLY);
@@ -606,9 +616,8 @@ static de_asset_id terra_tile(u32 tx, u32 ty) {
 }
 
 TEST_F(streaming, world_partition_terrain, wp_fx) {
-#if !DE_HAS_COOKER || !defined(DE_STREAMING_HAS_WORLD_COOK)
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!world_cook_linked())
+        SKIP(NO_COOKER_MSG);
     if (!terra_world_make())
         SKIP("cannot write the terrain test world in the build tree");
 
@@ -853,9 +862,8 @@ static xref_find xref_scan(wp_fx *f, de_component link) {
 }
 
 TEST_F(streaming, world_partition_xref, wp_fx) {
-#if !DE_HAS_COOKER || !defined(DE_STREAMING_HAS_WORLD_COOK)
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!world_cook_linked())
+        SKIP(NO_COOKER_MSG);
     ASSERT_TRUE(DE_HANDLE_VALID(de_type_register(f->reg, &DE_TYPE_DESC(TXSlot, 1, k_xslot_fields))));
     ASSERT_TRUE(DE_HANDLE_VALID(de_type_register(f->reg, &DE_TYPE_DESC(TXLink, 1, k_xlink_fields))));
     if (!xref_world_make())
@@ -1296,9 +1304,8 @@ static void packw_expect_same(const packw_cells *want, const packw_cells *got) {
 }
 
 TEST_F(streaming, world_partition_packed, wp_fx) {
-#if !DE_HAS_COOKER || !defined(DE_STREAMING_HAS_WORLD_COOK)
-    SKIP(NO_COOKER_MSG);
-#endif
+    if (!world_cook_linked())
+        SKIP(NO_COOKER_MSG);
     if (!packw_make())
         SKIP("cannot write or pack the test project in the build tree");
     mount_once("wpk", PACKW, DE_MOUNT_READ_ONLY);
