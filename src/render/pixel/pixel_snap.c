@@ -47,6 +47,7 @@ static void snap_stage(de__view_frame *vf, void *user) {
             capacity *= 2;
         de_gpu_buffer next = de_gpu_buffer_create(
             r->dev, &(de_gpu_buffer_desc){.size = (u64)capacity * sizeof(de__gs_instance),
+                                          .stride = sizeof(de__gs_instance), /* DENG-1369 */
                                           .usage = DE_USAGE_STORAGE,
                                           .memory = DE_MEM_UPLOAD,
                                           .name = "pixel view snapped instances"});

@@ -684,8 +684,10 @@ static void gi_queries(gifx *f, const de__gi_gpu *volumes, u32 volume_count, con
     memset(records, 0, sizeof records);
     records[0].counts[0] = volume_count;
     memcpy(records + 1, volumes, (size_t)volume_count * sizeof *volumes);
-    de_gpu_buffer metadata = upload_buf(f->dev, records, sizeof records);
-    de_gpu_buffer input = upload_buf(f->dev, queries, (u64)count * 48);
+    /* DENG-1369: irradiance_sample.slang reads de_robuffer<GiVolume> (144 bytes) and the queries
+     * as de_robuffer<float4>; D3D12 needs those strides for structured views (upload_buf is raw). */
+    de_gpu_buffer metadata = upload_buf_stride(f->dev, records, sizeof records, sizeof records[0]);
+    de_gpu_buffer input = upload_buf_stride(f->dev, queries, (u64)count * 48, 16);
     de_gpu_buffer output = de_gpu_buffer_create(
         f->dev, &(de_gpu_buffer_desc){.size = (u64)count * 16,
                                       .stride = 16,

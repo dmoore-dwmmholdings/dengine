@@ -242,6 +242,7 @@ static de_result setup(de__r2d *s) {
         s->buffers[i] = de_gpu_buffer_create(
             s->dev, &(de_gpu_buffer_desc){.size = (u64)DE_RENDER_2D_MAX_QUADS *
                                                   sizeof(de__r2d_gpu_quad),
+                                          .stride = sizeof(de__r2d_gpu_quad), /* DENG-1369 */
                                           .usage = DE_USAGE_STORAGE,
                                           .memory = DE_MEM_UPLOAD,
                                           .name = "2d quads"});

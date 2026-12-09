@@ -325,6 +325,7 @@ static bool reserve_volume(de__rt_gi *s, ddgi_volume *v, const de__irradiance_sn
     v->payload = de_gpu_buffer_create(
         s->r->dev, &(de_gpu_buffer_desc){
                        .size = ((u64)v->moments_offset + (u64)v->moments_pitch * layout.dh) * 4,
+                       .stride = 4, /* DENG-1369: ddgi_update.slang de_buffer<uint> */
                        .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                        .name = "DDGI exact S15 packed atlas publication"});
     return v->irradiance[0].id && v->irradiance[1].id && v->moments[0].id && v->moments[1].id &&

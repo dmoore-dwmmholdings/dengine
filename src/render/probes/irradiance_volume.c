@@ -319,6 +319,7 @@ static de_result gi_reserve(struct de__irradiance *s, gi_record *rec,
     }
     candidate.classification = de_gpu_buffer_create(
         s->renderer->dev, &(de_gpu_buffer_desc){.size = (u64)l.probes * 16,
+                                                .stride = 16, /* DENG-1369: de_robuffer<float4> */
                                                 .memory = DE_MEM_UPLOAD,
                                                 .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                                                 .name = "gi.offset_classification"});
@@ -462,6 +463,8 @@ static void gi_stage(de__view_frame *vf, void *user) {
     if (!s->metadata[slot][ring].id) {
         de_gpu_buffer b = de_gpu_buffer_create(s->renderer->dev,
                                                &(de_gpu_buffer_desc){.size = sizeof(de__gi_gpu) * 9,
+                                                                     /* DENG-1369: de_robuffer<GiVolume> */
+                                                                     .stride = sizeof(de__gi_gpu),
                                                                      .usage = DE_USAGE_STORAGE,
                                                                      .memory = DE_MEM_UPLOAD,
                                                                      .name = "gi.volume_metadata"});
@@ -604,6 +607,7 @@ static de_result gi_transfer(struct de__irradiance *s, gi_record *rec, void *pay
     if (upload) {
         new_classification = de_gpu_buffer_create(
             dev, &(de_gpu_buffer_desc){.size = (u64)l->probes * 16,
+                                       .stride = 16, /* DENG-1369: de_robuffer<float4> */
                                        .memory = DE_MEM_UPLOAD,
                                        .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC,
                                        .name = "gi.bake_classification"});
@@ -859,6 +863,7 @@ void de__irradiance_after_views(de_renderer *r, u64 frame) {
         de_gpu_buffer candidate = de_gpu_buffer_create(
             r->dev,
             &(de_gpu_buffer_desc){.size = bytes,
+                                  .stride = 4, /* DENG-1369: de_buffer<uint> / de_robuffer<uint> */
                                   .usage = DE_USAGE_STORAGE | DE_USAGE_COPY_SRC | DE_USAGE_COPY_DST,
                                   .name = "gi.convolution"});
         if (!candidate.id)
