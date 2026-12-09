@@ -96,8 +96,18 @@ enum {
     DE__FWD_ITEM_LAYERED = 8u, /**< opaque only: no submesh needs more than clearcoat and sheen */
     /** DENG-1317, opaque only: a submesh has a layered (finish, holo) material and none needs more
      * than clearcoat and sheen besides: the finish pipeline resolves it with the layered model. */
-    DE__FWD_ITEM_FINISH = 16u
+    DE__FWD_ITEM_FINISH = 16u,
+    /** DENG-1348, opaque layered and finish tiers: a submesh needs clearcoat (COAT) or sheen
+     * (SHEEN). The two bits, shifted down by DE__FWD_ITEM_LAYER_SHIFT, are a DE__FWD_LAYER_* mask. */
+    DE__FWD_ITEM_COAT = 32u,
+    DE__FWD_ITEM_SHEEN = 64u,
+    DE__FWD_ITEM_LAYER_SHIFT = 5u
 };
+
+/** DENG-1348: de__forward_draw.layers, the layers an opaque layered or finish draw needs. Each
+ * mask has its own pipeline, so a felt (sheen only) or a card (clearcoat only) does not pay for the
+ * other layer's lobe. 0 (finish tier only): base lobes. */
+enum { DE__FWD_LAYER_COAT = 1u, DE__FWD_LAYER_SHEEN = 2u, DE__FWD_LAYER_MASKS = 4u };
 
 /** One instance of a view's transparent list. */
 typedef struct de__transparent_item {
@@ -153,6 +163,14 @@ static inline bool de__opaque_layered_material(const de__gs_material *m) {
                         DE__MATERIAL_FEATURE_SHEEN;
     return (m->flags & DE__GS_MATERIAL_READY) != 0u && !de__forward_material(m) &&
            m->model == DE__GS_MATERIAL_MODEL_STANDARD && (m->features & ~allowed) == 0u;
+}
+
+/** DENG-1348: the DE__FWD_LAYER_* mask of a layered-tier material (de__opaque_layered_material):
+ * the clearcoat and sheen it needs. Its CPU-derived features gate the same way the shader gates them
+ * (clearcoat > 0, a sheen colour above 0), so a pipeline without a layer never meets that layer. */
+static inline u32 de__opaque_layer_mask(const de__gs_material *m) {
+    return ((m->features & DE__MATERIAL_FEATURE_CLEARCOAT) != 0u ? (u32)DE__FWD_LAYER_COAT : 0u) |
+           ((m->features & DE__MATERIAL_FEATURE_SHEEN) != 0u ? (u32)DE__FWD_LAYER_SHEEN : 0u);
 }
 
 /** DENG-1317: the opaque forward path's finish tier: a READY, non-forward material of the engine's
@@ -222,6 +240,7 @@ typedef struct de__forward_draw {
     bool base_standard;
     bool layered; /**< opaque only: the clearcoat and sheen tier (when not base_standard) */
     bool finish;  /**< DENG-1317, opaque only: the finish tier (layered materials; wins over layered) */
+    u8 layers;    /**< DENG-1348, opaque layered and finish tiers: a DE__FWD_LAYER_* mask */
     u8 custom_model; /**< DENG-1317, opaque only: 1 + the model whose forward hook draws it; 0: none */
 } de__forward_draw;
 

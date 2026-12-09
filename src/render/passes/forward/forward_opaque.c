@@ -67,7 +67,10 @@ struct de__forward_opaque {
     u32 push_bytes;
     de_gpu_pipeline depth;      /* 1x prepass */
     de_gpu_pipeline depth_msaa; /* `samples` prepass (samples > 1) */
-    de_gpu_pipeline color, color_base, color_layered, color_finish;
+    de_gpu_pipeline color, color_base;
+    /* DENG-1348: the layered and finish tiers, one per DE__FWD_LAYER_* mask (layered [0]: none, a
+     * draw with no layer is base). */
+    de_gpu_pipeline color_layered[DE__FWD_LAYER_MASKS], color_finish[DE__FWD_LAYER_MASKS];
     /* DENG-1317: the forward hooks of game models (de__forward_opaque_set_model), one pipeline each
      * made with the colour pipelines' state. Main thread writes, between frames. */
     struct {
@@ -91,7 +94,9 @@ typedef struct fo_pass {
     const de__forward_opaque *fo;
     de__fwd_params pc;
     const fo_frame *f;
-    de_gpu_pipeline full, base, layered, finish; /* equal for the prepasses (finish: none) */
+    de_gpu_pipeline full, base; /* equal for the prepasses */
+    /* By DE__FWD_LAYER_* mask: the prepasses' layered all equal full, their finish none. */
+    de_gpu_pipeline layered[DE__FWD_LAYER_MASKS], finish[DE__FWD_LAYER_MASKS];
     de_rg_resource color, resolve, depth, depth_resolve, views;
     de_rg_resource lights, dir_lights, grid, list, counters, ltc1, ltc2;
     bool clear_depth;
@@ -153,16 +158,35 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "forward opaque: the material sampler");
     if (r == DE_OK) {
-        static const char *const k_entries[6] = {"vs_opaque",      "ps_opaque_depth",
-                                                 "ps_opaque",      "ps_opaque_base",
-                                                 "ps_opaque_layered", "ps_opaque_finish"};
-        de__engine_shader_code code;
-        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 6, &code);
+        /* DENG-1348: entries 4-6 the layered tier by DE__FWD_LAYER_* mask 1-3; the finish tier,
+         * masks 0-3, is a second load (a load takes at most DE__ENGINE_SHADER_MAX_ENTRIES). */
+        static const char *const k_entries[7] = {
+            "vs_opaque",      "ps_opaque_depth", "ps_opaque",        "ps_opaque_base",
+            "ps_opaque_coat", "ps_opaque_sheen", "ps_opaque_layered"};
+        static const char *const k_finish[DE__FWD_LAYER_MASKS] = {
+            "ps_opaque_finish_base", "ps_opaque_finish_coat", "ps_opaque_finish_sheen",
+            "ps_opaque_finish"};
+        static const char *const k_layered_names[DE__FWD_LAYER_MASKS] = {
+            NULL, "forward opaque coat", "forward opaque sheen", "forward opaque layered"};
+        static const char *const k_finish_names[DE__FWD_LAYER_MASKS] = {
+            "forward opaque finish base", "forward opaque finish coat",
+            "forward opaque finish sheen", "forward opaque finish"};
+        de__engine_shader_code code, finish;
+        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 7, &code);
+        if (r == DE_OK) {
+            r = de__vis_shader_load(vis, "forward_transparent", k_finish, DE__FWD_LAYER_MASKS,
+                                    &finish);
+            if (r != DE_OK)
+                de__engine_shader_code_free(&code);
+        }
         if (r == DE_OK) {
             u32 reflected = 0;
-            for (u32 i = 0; i < 6; ++i)
+            for (u32 i = 0; i < 7u; ++i)
                 if (code.entries[i].push_constant_bytes > reflected)
                     reflected = code.entries[i].push_constant_bytes;
+            for (u32 i = 0; i < DE__FWD_LAYER_MASKS; ++i)
+                if (finish.entries[i].push_constant_bytes > reflected)
+                    reflected = finish.entries[i].push_constant_bytes;
             fo->push_bytes = push_of(reflected, (u32)sizeof(de__fwd_params));
             const de_gpu_shader_blob vs = code.entries[0].blob;
             /* All made here (pre-warmed): switching a view to forward makes no pipeline. */
@@ -173,14 +197,21 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, de__lighting *lighti
             fo->color = make(fo, vs, code.entries[2].blob, true, fo->samples, "forward opaque");
             fo->color_base =
                 make(fo, vs, code.entries[3].blob, true, fo->samples, "forward opaque base");
-            fo->color_layered =
-                make(fo, vs, code.entries[4].blob, true, fo->samples, "forward opaque layered");
-            /* DENG-1317: the finish tier is made here too (one more at forward create). */
-            fo->color_finish =
-                make(fo, vs, code.entries[5].blob, true, fo->samples, "forward opaque finish");
+            /* DENG-1317: the finish tier is made here too; DENG-1348: a pipeline per mask. */
+            bool tiers = true;
+            for (u32 l = 0; l < DE__FWD_LAYER_MASKS; ++l) {
+                if (l != 0u) {
+                    fo->color_layered[l] = make(fo, vs, code.entries[3u + l].blob, true,
+                                                fo->samples, k_layered_names[l]);
+                    tiers = tiers && fo->color_layered[l].id;
+                }
+                fo->color_finish[l] =
+                    make(fo, vs, finish.entries[l].blob, true, fo->samples, k_finish_names[l]);
+                tiers = tiers && fo->color_finish[l].id;
+            }
+            de__engine_shader_code_free(&finish);
             de__engine_shader_code_free(&code);
-            if (!fo->depth.id || !fo->color.id || !fo->color_base.id || !fo->color_layered.id ||
-                !fo->color_finish.id ||
+            if (!fo->depth.id || !fo->color.id || !fo->color_base.id || !tiers ||
                 (fo->samples > 1u && !fo->depth_msaa.id)) {
                 const de_error *e = de_error_last();
                 r = DE_FAIL_WRAP(e != NULL && e->result != DE_OK ? e->result : DE_ERR_INTERNAL,
@@ -261,8 +292,10 @@ void de__forward_opaque_destroy(de__forward_opaque *fo) {
     de_gpu_pipeline_destroy(fo->dev, fo->depth_msaa);
     de_gpu_pipeline_destroy(fo->dev, fo->color);
     de_gpu_pipeline_destroy(fo->dev, fo->color_base);
-    de_gpu_pipeline_destroy(fo->dev, fo->color_layered);
-    de_gpu_pipeline_destroy(fo->dev, fo->color_finish);
+    for (u32 l = 0; l < DE__FWD_LAYER_MASKS; ++l) {
+        de_gpu_pipeline_destroy(fo->dev, fo->color_layered[l]);
+        de_gpu_pipeline_destroy(fo->dev, fo->color_finish[l]);
+    }
     for (u32 i = 0; i < fo->hook_count; ++i)
         de_gpu_pipeline_destroy(fo->dev, fo->hooks[i].pipeline);
     if (DE_HANDLE_VALID(fo->sampler))
@@ -333,12 +366,13 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     de_gpu_pipeline bound = {0};
     for (u32 i = 0; i < p->f->draw_count; ++i) {
         const de__forward_draw *d = &p->f->draws[i];
-        de_gpu_pipeline pipeline = d->base_standard ? p->base
-                                   : d->layered     ? p->layered
-                                                    : p->full;
+        const u32 layers = d->layers & (DE__FWD_LAYER_MASKS - 1u);
+        de_gpu_pipeline pipeline = d->base_standard                     ? p->base
+                                   : d->layered && p->layered[layers].id ? p->layered[layers]
+                                                                         : p->full;
         /* DENG-1317: the colour pass's finish tier and game hooks (the prepasses have neither). */
-        if (d->finish && p->finish.id)
-            pipeline = p->finish;
+        if (d->finish && p->finish[layers].id)
+            pipeline = p->finish[layers];
         if (d->custom_model != 0u && p->hooks_on) {
             const de_gpu_pipeline hook = de__forward_opaque_hook(p->fo, d->custom_model - 1u);
             if (hook.id)
@@ -378,7 +412,11 @@ static de_result add_depth_pass(de_rg *g, de__vis_context *vc, const fo_pass *tm
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "forward opaque: depth pass");
     *pd = *tmpl;
     pd->depth = depth;
-    pd->full = pd->base = pd->layered = pipeline;
+    pd->full = pd->base = pipeline;
+    for (u32 l = 0; l < DE__FWD_LAYER_MASKS; ++l) {
+        pd->layered[l] = pipeline;
+        pd->finish[l] = (de_gpu_pipeline){0};
+    }
     pd->clear_depth = clear;
     pd->depth_resolve = resolve;
     de_rg_pass *p = de_rg_add_pass(g, name, DE_QUEUE_GRAPHICS, draw_execute, pd);
@@ -437,6 +475,8 @@ static de_result build_depth(de__forward_opaque *fo, de_rg *g, de__vis_context *
                                           (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u,
                                       .layered = (it->flags & DE__FWD_ITEM_LAYERED) != 0u,
                                       .finish = (it->flags & DE__FWD_ITEM_FINISH) != 0u,
+                                      .layers = (u8)((it->flags >> DE__FWD_ITEM_LAYER_SHIFT) &
+                                                     (DE__FWD_LAYER_MASKS - 1u)),
                                       .custom_model = it->custom_model};
     }
 
@@ -530,8 +570,6 @@ static de_result build_color(de__forward_opaque *fo, de_rg *g, de__vis_context *
                     .f = f,
                     .full = fo->color,
                     .base = fo->color_base,
-                    .layered = fo->color_layered,
-                    .finish = fo->color_finish,
                     .hooks_on = true,
                     .views = vc->scene_views,
                     .lights = lc->lights,
@@ -552,6 +590,8 @@ static de_result build_color(de__forward_opaque *fo, de_rg *g, de__vis_context *
                            /* The sky and fog stages apply both over the target from the depth. */
                            .aerial = DE_GPU_BINDLESS_INVALID,
                            .fog = 0u}};
+    memcpy(pd->layered, fo->color_layered, sizeof pd->layered);
+    memcpy(pd->finish, fo->color_finish, sizeof pd->finish);
     if (fo->samples > 1u) {
         pd->color = de_rg_create_texture(
             g, &(de_gpu_texture_desc){.format = DE_FMT_RGBA16_FLOAT,

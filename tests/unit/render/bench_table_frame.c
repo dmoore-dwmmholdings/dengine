@@ -2421,6 +2421,15 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
             now = (f64)n * 1e-9;
         }
         ASSERT_TRUE(g_tfr_n[w] > 0u);
+        /* DENG-1348: BENCH_STILL_S=<s> captures the workload at script time s (after the sample,
+         * eight frames to settle the history), so two builds' captures compare pixel for pixel. */
+        if (getenv("BENCH_STILL_S") != NULL) {
+            const f64 still = atof(getenv("BENCH_STILL_S"));
+            for (u32 k = 0; k < 8u; ++k) {
+                tfr_script(f, w, still);
+                tf_frame(f);
+            }
+        }
         tfr_png(f, png_dir, g_tfr_name[w]);
         f32 *v = (f32 *)malloc(sizeof(f32) * g_tfr_n[w]);
         ASSERT_TRUE(v != NULL);

@@ -398,6 +398,31 @@ the key light and 3 point lights) and fails when a workload's GPU p95 is above
 Without `DE_PERF_GATE=1` it skips, and at a load average of 8 or more it skips as UNVERIFIED. Run
 it on an idle GPU: other GPU work on the machine can double `forward.opaque`.
 
+`BENCH_STILL_S=<s>` makes the report's captures deterministic: after the sample, each workload is
+drawn 8 more frames at script time `s` and then captured. Two builds' captures then compare pixel
+for pixel.
+
+### Opaque tiers per layer
+
+The opaque forward path picks a pixel shader for each draw from its instance's materials
+(`transparent_sort.c`, `forward.h`):
+
+| Tier | Used when | Entry points |
+| :- | :- | :- |
+| base | every submesh needs base lobes only | `ps_opaque_base` |
+| layered | clearcoat and/or sheen, nothing else | `ps_opaque_coat`, `ps_opaque_sheen`, `ps_opaque_layered` |
+| finish | a layered-model material (a card finish or holo), the rest as in layered | `ps_opaque_finish_base`, `ps_opaque_finish_coat`, `ps_opaque_finish_sheen`, `ps_opaque_finish` |
+| full | anything else | `ps_opaque` |
+
+The layered and finish tiers have one pipeline for each `DE__FWD_LAYER_*` mask (the item flags
+`DE__FWD_ITEM_COAT` and `DE__FWD_ITEM_SHEEN`). The combined clearcoat and sheen shader keeps both
+lobes' state live across the light loop, so every pixel pays for both. The felt pays for a coat it
+does not have, and the cards pay for a sheen. With a pipeline for each mask, the felt (sheen only) and
+the cards and rim (clearcoat only) compile only the lobe they use. Each variant runs the same lobes
+and the same maths, so the image does not change (0 pixels differ at `BENCH_STILL_S`). The finish
+tier's layered fragments use the base lobes only (`LayeredModel` sets no feature), so its mask comes
+from the instance's other submeshes. The forward path makes all ten colour pipelines at create time.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under

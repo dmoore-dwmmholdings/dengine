@@ -130,6 +130,52 @@ float4 ps_opaque_finish(FwdVertex i, uniform ForwardParams pc) : SV_Target
 {
     return shade_forward<DE_FWD_COAT_SHEEN, 1, 1, StandardModelT<DE_FWD_COAT_SHEEN>>(i, pc);
 }
+// DENG-1348: the layered and finish tiers per layer. The combined clearcoat and sheen shader holds
+// both lobes' state across the light loop, which costs on every pixel (the felt pays for the coat,
+// the cards for the sheen) even where the material leaves one off. An instance whose submeshes need
+// only one layer takes the shader with only that one: the same lobes and maths, so the image is
+// unchanged. The finish tier's layered fragments use the base lobes only (LayeredModel sets no
+// feature), so its variants follow the instance's other submeshes. Index: forward.h DE__FWD_LAYER_*.
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_coat(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_CLEARCOAT, 1, 0, StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>>(i, pc);
+}
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_sheen(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_SHEEN, 1, 0, StandardModelT<DE_MATERIAL_FEATURE_SHEEN>>(i, pc);
+}
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_finish_base(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<0, 1, 1, StandardModelT<0>>(i, pc);
+}
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_finish_coat(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_CLEARCOAT, 1, 1, StandardModelT<DE_MATERIAL_FEATURE_CLEARCOAT>>(i, pc);
+}
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_opaque_finish_sheen(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward<DE_MATERIAL_FEATURE_SHEEN, 1, 1, StandardModelT<DE_MATERIAL_FEATURE_SHEEN>>(i, pc);
+}
 /// The depth prepass: only the alpha mask decides coverage.
 [shader("fragment")]
 void ps_opaque_depth(FwdVertex i, uniform ForwardParams pc)
