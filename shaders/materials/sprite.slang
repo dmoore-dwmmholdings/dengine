@@ -16,10 +16,6 @@ public struct SpriteModel : IMaterialSplitModel
     public static uint lobes(SurfaceData s) { return StandardModel.lobes(s); }
     public static float3 evaluate_split(SurfaceData s,float3 wo,float3 wi,out float3 d)
     { return StandardModel.evaluate_split(s,wo,wi,d); }
-    public typealias Prepared = StandardModel.Prepared;
-    public static Prepared prepare(SurfaceData s,float3 wo) { return StandardModel.prepare(s,wo); }
-    public static float3 evaluate_prepared(Prepared k,SurfaceData s,float3 wo,float3 wi,out float3 d)
-    { return StandardModel.evaluate_prepared(k,s,wo,wi,d); }
     public static void layers_from_material(inout SurfaceData s,DeGpuMaterial m)
     { StandardModel.layers_from_material(s,m); }
 };

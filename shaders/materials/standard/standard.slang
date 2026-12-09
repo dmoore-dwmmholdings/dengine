@@ -72,7 +72,6 @@ public struct StandardStack
     public float keep_o;                   // the sheen and coat's attenuation along the view
     public float p_base, p_sheen, p_coat; // sample's lobe probabilities
     public float p_trans, p_dt;           // DENG-301
-    public float source_roughness;        // DENG-1348: the s.roughness the stack was built for
 };
 
 /// The Standard model with the lobes of `FEATURES` compiled in.
@@ -251,7 +250,6 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
     static StandardStack stack(SurfaceData s, float3 wo)
     {
         StandardStack k;
-        k.source_roughness = s.roughness;
         k.base = de_standard_base_t<FEATURES>(s, wo, true);
         k.has_sheen = HAS_SHEEN && (s.features & DE_MATERIAL_FEATURE_SHEEN) != 0u;
         k.has_coat = HAS_COAT && (s.features & DE_MATERIAL_FEATURE_CLEARCOAT) != 0u;
@@ -308,34 +306,10 @@ public struct StandardModelT<let FEATURES : uint> : IMaterialSplitModel
     /// metals take their F0 from the base colour.
     public static float3 evaluate_split(SurfaceData s, float3 wo, float3 wi, out float3 diffuse)
     {
-        return evaluate_prepared(stack(s, wo), s, wo, wi, diffuse);
-    }
-
-    /// DENG-1348: the lobes of `s` for view `wo`, built once for every light of a pixel. The
-    /// layers (sheen, coat) do not depend on the base roughness, so a light that widens it
-    /// (de_light_widened_roughness) rebuilds only the base in evaluate_prepared.
-    public typealias Prepared = StandardStack;
-    public static StandardStack prepare(SurfaceData s, float3 wo)
-    {
-        return stack(s, wo);
-    }
-
-    /// evaluate_split(s, wo, wi, diffuse) from `k = prepare(s0, wo)`, where `s` is `s0` with at
-    /// most its roughness changed. The same arithmetic as evaluate_split.
-    public static float3 evaluate_prepared(StandardStack k, SurfaceData s, float3 wo, float3 wi,
-                                           out float3 diffuse)
-    {
         diffuse = float3(0.0, 0.0, 0.0);
         if (HAS_TRANSMISSION && inside(s, wo)) // insertion point T: inside the volume
             return de_interface_inside_evaluate(de_ggx_alpha(saturate(s.roughness)), s.ior, wo, wi);
-        if (s.roughness != k.source_roughness)
-        {
-            // The transmission lobes and the probabilities read the base: rebuild them all.
-            if ((HAS_TRANSMISSION || HAS_DIFFUSE_TRANSMISSION) && k.has_trans)
-                k = stack(s, wo);
-            else
-                k.base = de_standard_base_t<FEATURES>(s, wo, true);
-        }
+        StandardStack k = stack(s, wo);
         // 1. base (DENG-299; iridescence and anisotropy inside, DENG-300)
         float3 d;
         float3 f = de_standard_base_evaluate_split_t<FEATURES>(k.base, s, wo, wi, d);

@@ -197,16 +197,6 @@ public interface IMaterialSplitModel : IMaterialModel
     /// evaluate(s, wo, wi), with its diffuse share in `diffuse` (BSDF x |cos(theta_i)|).
     static float3 evaluate_split(SurfaceData s, float3 wo, float3 wi, out float3 diffuse);
 
-    /// DENG-1348: what evaluate_split builds from the surface and view alone, built once per
-    /// pixel for all of its lights (the prepared stack).
-    associatedtype Prepared;
-    /// The prepared lobes of `s` for view `wo`.
-    static Prepared prepare(SurfaceData s, float3 wo);
-    /// evaluate_split(s, wo, wi, diffuse) from prepare(s0, wo), where `s` is `s0` with at most its
-    /// roughness changed (a light's widened roughness, de_light_widened_roughness).
-    static float3 evaluate_prepared(Prepared k, SurfaceData s, float3 wo, float3 wi,
-                                    out float3 diffuse);
-
     /// The parameters the G-buffer does not keep, from the material record alone (factors,
     /// colours, roughness; no textures): for a pass that rebuilt `s` with de_surface_from_gb and
     /// found the pixel's material (deferred lighting). Sets or clears the features it covers.

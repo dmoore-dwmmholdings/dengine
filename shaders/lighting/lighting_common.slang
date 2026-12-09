@@ -143,27 +143,6 @@ public void add_light<M : IMaterialSplitModel>(inout DeDirect r, SurfaceData s, 
     r.diffuse += M.evaluate(s, wo, wil) * e;
 }
 
-/// add_light through the lobes `k` that M.prepare built for `s` (or for `s` with another
-/// roughness) and `wo` (DENG-1348): the same result, without rebuilding them per light.
-public void add_light_prepared<M : IMaterialSplitModel>(inout DeDirect r, M.Prepared k,
-                                                        SurfaceData s, ShadingFrame f, float3 wo,
-                                                        float3 wi, float3 e, bool split)
-{
-    float3 wil = f.to_local(wi);
-    if (!(wil.z > 0.0) && (s.features & DE_MATERIAL_FEATURE_TRANSMISSION) == 0u)
-        return;
-    float3 diffuse;
-    float3 total = M.evaluate_prepared(k, s, wo, wil, diffuse) * e;
-    if (split)
-    {
-        diffuse *= e;
-        r.diffuse += diffuse;
-        r.specular += total - diffuse;
-        return;
-    }
-    r.diffuse += total;
-}
-
 /// The direct light at surface `s` (point `p`, unit direction `v` towards the eye, pixel `px` for
 /// the screen-space inputs) from the view's directional lights and the local lights of cluster
 /// `cluster`, shaded through model M (area lights through LTC with the surface's Standard
@@ -182,7 +161,6 @@ public DeDirect evaluate_direct_clustered<M : IMaterialSplitModel>(SurfaceData s
     float3 wo = f.to_local(v);
     if ((s.features & DE_MATERIAL_FEATURE_DOUBLE_SIDED) != 0u && wo.z < 0.0)
         wo.z = -wo.z;
-    M.Prepared prep = M.prepare(s, wo);
     DeBytes counters = de_bytes(cl.counters);
     uint ndir = min(counters.load(DE_LIGHTING_COUNTER_DIRECTIONAL), DE_LIGHTING_MAX_DIRECTIONAL);
     for (uint i = 0; i < ndir; ++i)
@@ -198,7 +176,7 @@ public DeDirect evaluate_direct_clustered<M : IMaterialSplitModel>(SurfaceData s
             vis *= de_input_contact_shadow(lv.inputs, px);
         vis=de_input_rt_shadow(lv.inputs,px,0x80000000u|i,vis);
         vis *= de_input_cloud_shadow(lv.inputs, p, h.wi); // DENG-208
-        add_light_prepared<M>(r, prep, s, f, wo, h.wi, h.illuminance * vis, split);
+        add_light<M>(r, s, f, wo, h.wi, h.illuminance * vis, split);
     }
     uint2 cell = de_robuffer<uint2>(cl.grid)[cluster];
     float3 f0 = lerp(float3(0.04, 0.04, 0.04) * s.specular, s.base_color, s.metallic);
@@ -235,7 +213,7 @@ public DeDirect evaluate_direct_clustered<M : IMaterialSplitModel>(SurfaceData s
             continue;
         SurfaceData sw = s;
         sw.roughness = de_light_widened_roughness(s.roughness, l.direction.w, h.distance);
-        add_light_prepared<M>(r, prep, sw, f, wo, h.wi, h.illuminance * vis, split);
+        add_light<M>(r, sw, f, wo, h.wi, h.illuminance * vis, split);
     }
     return r;
 }
