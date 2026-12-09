@@ -1934,7 +1934,7 @@ static void h_cred_link(de_backend_request *req, de_backend_response *resp, void
           " WHERE provider = ? AND subject = ?",
           cred, 2, cols, 3, &found) != DE_OK)
         goto db_error;
-    merge_plan mp;
+    merge_plan mp = {0};
     i64 merged = 0;
     if (found && cols[0] != p.account_id) {
         /* The caller's token proves one account and the credential just verified proves the

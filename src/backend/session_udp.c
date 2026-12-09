@@ -389,7 +389,7 @@ de_session_udp_stats de_session_udp_get_stats(const de_session_udp *t) {
 typedef struct udp_msg {
     struct udp_msg *next;
     u32 size;
-    u8 data[]; /* flexible array member */
+    u8 data[1]; /* payload; the allocation adds `size` bytes to sizeof (sized storage) */
 } udp_msg;
 
 struct de_session_udp_client {

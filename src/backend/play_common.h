@@ -203,9 +203,9 @@ static inline de_result play_dump_args(const de_allocator *alloc, u32 tag, de_ba
         const char *name = t->cols;
         for (u32 col = 0; t->types[col]; ++col) {
             const char *end = strchr(name, ',');
-            const size_t n = end ? (size_t)(end - name) : strlen(name);
-            de_backend_jw_key(jw, (de_str){name, n});
-            name = end ? end + 1 : name + n;
+            const size_t len = end ? (size_t)(end - name) : strlen(name);
+            de_backend_jw_key(jw, (de_str){name, len});
+            name = end ? end + 1 : name + len;
             if (de_backend_stmt_column_is_null(st, col)) {
                 de_backend_jw_null(jw);
                 continue;

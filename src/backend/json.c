@@ -10,13 +10,14 @@
 
 #include <string.h>
 
-_Static_assert((int)DE_BACKEND_JSON_NULL == (int)DE_JSON_NULL &&
-                   (int)DE_BACKEND_JSON_FALSE == (int)DE_JSON_FALSE &&
-                   (int)DE_BACKEND_JSON_TRUE == (int)DE_JSON_TRUE &&
-                   (int)DE_BACKEND_JSON_NUMBER == (int)DE_JSON_NUMBER &&
-                   (int)DE_BACKEND_JSON_STRING == (int)DE_JSON_STRING &&
-                   (int)DE_BACKEND_JSON_ARRAY == (int)DE_JSON_ARRAY &&
-                   (int)DE_BACKEND_JSON_OBJECT == (int)DE_JSON_OBJECT,
+/* Each enumerator is checked against its ordinal, not against the other enum (MSVC C5287). */
+_Static_assert(DE_BACKEND_JSON_NULL == 0 && DE_JSON_NULL == 0 &&
+                   DE_BACKEND_JSON_FALSE == 1 && DE_JSON_FALSE == 1 &&
+                   DE_BACKEND_JSON_TRUE == 2 && DE_JSON_TRUE == 2 &&
+                   DE_BACKEND_JSON_NUMBER == 3 && DE_JSON_NUMBER == 3 &&
+                   DE_BACKEND_JSON_STRING == 4 && DE_JSON_STRING == 4 &&
+                   DE_BACKEND_JSON_ARRAY == 5 && DE_JSON_ARRAY == 5 &&
+                   DE_BACKEND_JSON_OBJECT == 6 && DE_JSON_OBJECT == 6,
                "de_backend_json_type must match de_json_type");
 _Static_assert(DE_BACKEND_JSON_DEPTH_MAX <= DE_JSON_DEPTH_MAX,
                "the backend depth limit must fit the core parser");

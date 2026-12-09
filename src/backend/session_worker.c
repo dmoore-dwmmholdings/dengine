@@ -1590,8 +1590,7 @@ static void win_child(HANDLE h) {
     d.forward_log = (sw.flags & SW_START_FORWARD_LOG) != 0;
     d.forward_clock = (sw.flags & SW_START_FORWARD_CLOCK) != 0;
     d.max_files = sw.max_files;
-    child_main(&d, ch); /* never returns */
-    _exit(5);
+    child_main(&d, ch); /* never returns: it ends in _exit() */
 }
 
 bool de_session_pool_worker_main(int *out_exit_code) {
