@@ -14,9 +14,13 @@
  * it. The two blits also give the render graph's pass zone its timestamps. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <MetalFX/MetalFX.h>
-
 #include "gpu/metal/mtl_internal.h"
+
+/* DENG-1358: the iOS simulator SDK has no MetalFX headers. There the backend reports the scaler as
+ * unsupported (r.upscaler metalfx then falls back like any unsupported explicit request). Device
+ * iOS and macOS keep MetalFX. */
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
 
 #include <math.h>
 #include <string.h>
@@ -162,3 +166,31 @@ void de__mtl_cmd_temporal_scale(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
         de__mtl_encoder_end(c);
     }
 }
+
+#else /* no MetalFX SDK (iOS simulator) */
+
+bool de__mtl_temporal_scaler_supported(de_gpu_device *d) {
+    (void)d;
+    return false;
+}
+
+de_result de__mtl_temporal_scaler_create(de_gpu_device *d, const de_gpu_temporal_scaler_desc *desc,
+                                         de_gpu_temporal_scaler **out) {
+    (void)desc;
+    *out = NULL;
+    return de__gpu_fail(d, DE_ERR_UNSUPPORTED, "metal: MetalFX is not available in this SDK");
+}
+
+void de__mtl_temporal_scaler_destroy(de_gpu_device *d, de_gpu_temporal_scaler *s) {
+    (void)d;
+    (void)s;
+}
+
+void de__mtl_cmd_temporal_scale(de_gpu_cmd *c, de_gpu_temporal_scaler *s,
+                                const de_gpu_temporal_scale_args *args) {
+    (void)c;
+    (void)s;
+    (void)args;
+}
+
+#endif
