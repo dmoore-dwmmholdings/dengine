@@ -666,7 +666,8 @@ TEST(net_channels, window_setting_bounds_slots_and_fragmented_size) {
               DE_ERR_INVALID_ARGUMENT);
     ASSERT_EQ(de__chan_send(c, DE_CHANNEL_RELIABLE_UNORDERED, big, 16u * DE__FRAGMENT_SLICE),
               DE_OK);
-    ASSERT_EQ(de__chan_get_stats(c).pending[2], 16u);
+    const de__chan_stats big_st = de__chan_get_stats(c);
+    ASSERT_EQ(big_st.pending[2], 16u);
     de__chan_destroy(c);
 }
 
@@ -701,7 +702,8 @@ TEST(net_channels, out_of_memory_refuses_or_drops_cleanly) {
     ASSERT_EQ(de__chan_get_stats(c).backpressure, 1u);
     bytes = packet(data, 1, DE_CHANNEL_UNRELIABLE, 0, &value, 1);
     ASSERT_EQ(de__conn_read_payload(c, data, bytes), DE_OK);
-    ASSERT_EQ(de__chan_get_stats(c).channel[0].dropped, 2u);
+    const de__chan_stats drop_st = de__chan_get_stats(c);
+    ASSERT_EQ(drop_st.channel[0].dropped, 2u);
     u32 delivered = 0;
     de__chan_receive(c, count_message, &delivered);
     ASSERT_EQ(delivered, 0u);
@@ -717,7 +719,8 @@ TEST(net_channels, out_of_memory_refuses_or_drops_cleanly) {
     ASSERT_TRUE(out.count - sent <= 1u); /* at most the pending ACK, without messages */
     g.fail = false;
     ASSERT_EQ(de__conn_write_packets(c, now), DE_OK);
-    ASSERT_EQ(de__chan_get_stats(c).channel[1].msgs_out, 1u);
+    st = de__chan_get_stats(c);
+    ASSERT_EQ(st.channel[1].msgs_out, 1u);
     /* The refused packet is accepted once memory is back. */
     bytes = packet(data, 0, DE_CHANNEL_RELIABLE_ORDERED, 0, &value, 1);
     ASSERT_EQ(de__conn_read_payload(c, data, bytes), DE_OK);

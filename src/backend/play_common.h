@@ -222,8 +222,8 @@ static inline de_result play_dump_args(const de_allocator *alloc, u32 tag, de_ba
                     r = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "backend export: no memory");
                     break;
                 }
-                const size_t len = de__b64url_encode(b.ptr, b.len, buf);
-                de_backend_jw_string(jw, (de_str){buf, len});
+                const size_t enc_len = de__b64url_encode(b.ptr, b.len, buf);
+                de_backend_jw_string(jw, (de_str){buf, enc_len});
                 DE_FREE(alloc, buf, cap);
             }
         }

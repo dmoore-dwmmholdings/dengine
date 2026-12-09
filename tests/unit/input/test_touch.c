@@ -397,7 +397,7 @@ TEST(input_touch, no_tap_when_moved_held_or_two_fingers) {
 TEST(input_touch, long_press) {
     de_input *in = touch_input(DE_INPUT_TOUCH_POINTER_OFF);
     ASSERT_TRUE(in != NULL);
-    de_gesture g;
+    de_gesture g = {0};
     input_test_touch(in, 1, DE_TOUCH_DOWN, 50.0f, 60.0f);
     input_test_frame(in);
     /* 0.5 s = 30 frames of hold. */

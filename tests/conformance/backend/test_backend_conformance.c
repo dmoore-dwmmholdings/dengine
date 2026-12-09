@@ -430,16 +430,19 @@ TEST(backend_conformance, tcp_transport_signs_in_and_checks) {
 
 /* ---------- Hooks ---------- */
 
+/* Brace initializer form of DE_STR: the compound literal is not a constant
+ * expression, which MSVC rejects (C2099) in a static initializer. */
+#define STR_INIT(lit) {(lit), sizeof(lit) - 1}
 static const de_backend_conformance_sample k_valid[] = {
-    {DE_STR("LVL1 grass grass rock"), DE_STR("{}")},
-    {DE_STR("LVL1"), DE_STR("{}")},
+    {STR_INIT("LVL1 grass grass rock"), STR_INIT("{}")},
+    {STR_INIT("LVL1"), STR_INIT("{}")},
 };
 static const de_backend_conformance_sample k_invalid[] = {
-    {DE_STR("LVL0 old format"), DE_STR("{}")},
-    {DE_STR(""), DE_STR("{}")},
+    {STR_INIT("LVL0 old format"), STR_INIT("{}")},
+    {STR_INIT(""), STR_INIT("{}")},
 };
-static const de_str k_good[] = {DE_STR("Great level"), DE_STR("Fun, short.")};
-static const de_str k_bad[] = {DE_STR("this is a badword review")};
+static const de_str k_good[] = {STR_INIT("Great level"), STR_INIT("Fun, short.")};
+static const de_str k_bad[] = {STR_INIT("this is a badword review")};
 
 static de_backend_conformance_hooks_desc hooks_desc(const de_backend_content_type_desc *type,
                                                     collector *col) {
