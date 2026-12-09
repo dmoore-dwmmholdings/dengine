@@ -155,6 +155,7 @@ public struct TransmissionLobes
     public float3 ed_o, ed_avg; // the diffuse coupling (the base's)
     public bool multiscatter;
     public uint lut;
+    public uint smp; // the LUT's sampler (SurfaceData.brdf_sampler)
     public float roughness;
     public float albedo_t, albedo_dt; // the lobes' albedos at wo (luminance), for sampling
 };
@@ -187,6 +188,7 @@ public TransmissionLobes de_transmission_lobes(SurfaceData s, StandardBase b, fl
     l.ed_avg = b.ed_avg;
     l.multiscatter = b.multiscatter;
     l.lut = s.brdf_lut;
+    l.smp = s.brdf_sampler;
     l.roughness = b.roughness;
     // Albedo estimates: the specular BTDF transmits what the interface does not reflect.
     float r_o = luminance3(l.f0 * b.e_o.a + l.f90 * b.e_o.b);
@@ -275,7 +277,7 @@ public float3 de_transmission_diffuse(TransmissionLobes l, float3 wo, float3 wi)
 {
     if (!(wo.z > 0.0) || !(wi.z < 0.0))
         return float3(0.0, 0.0, 0.0);
-    EnergyTerms e_i = de_energy_lookup(l.lut, -wi.z, l.roughness);
+    EnergyTerms e_i = de_energy_lookup(l.lut, -wi.z, l.roughness, l.smp);
     float3 avg_i;
     float3 ed_i = de_energy_specular_albedo(e_i, l.f0, l.f90, l.multiscatter, avg_i);
     float3 coupling = (1.0 - l.ed_o) * (1.0 - ed_i) / max(1.0 - l.ed_avg, float3(1e-4, 1e-4, 1e-4));

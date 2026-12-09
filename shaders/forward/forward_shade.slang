@@ -345,6 +345,7 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
         s = M.resolve_gbuffer(M.load_params(m), v, lod);
     }
     s.brdf_lut = lv.brdf_lut;
+    s.brdf_sampler = pc.cl.sampler; // DENG-1348: the LTC tables' linear clamp sampler
     // DENG-1311: the deferred path shades opaque surfaces from the thin G-buffer, which has no
     // specular colour or IOR (de_surface_from_gb uses the defaults). Match it so a game that
     // switches a view between the two paths sees the same table.

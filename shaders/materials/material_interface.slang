@@ -97,6 +97,8 @@ public struct SurfaceData
     public float ior;             // KHR_materials_ior (dielectric F0 = ((ior - 1) / (ior + 1))^2)
     public uint brdf_lut;         // bindless index of the energy LUT (brdf/energy.slang), set by
                                   // the pass that shades; DE_BINDLESS_INVALID: analytic fallback
+    public uint brdf_sampler;     // DENG-1348: bindless index of a linear clamp sampler for that
+                                  // LUT (one filtered fetch); DE_BINDLESS_INVALID: four Loads
     // ---- DENG-300: the Standard model's layers (KHR_materials_*) ----
     public float clearcoat;             // clearcoat factor (x texture), 0 = none
     public float clearcoat_roughness;   // perceptual
@@ -140,6 +142,7 @@ public SurfaceData de_surface_default()
     s.specular_color = float3(1.0, 1.0, 1.0);
     s.ior = 1.5;
     s.brdf_lut = DE_BINDLESS_INVALID;
+    s.brdf_sampler = DE_BINDLESS_INVALID;
     s.clearcoat = 0.0;
     s.clearcoat_roughness = 0.0;
     s.clearcoat_normal = s.normal;

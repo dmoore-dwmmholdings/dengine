@@ -49,7 +49,10 @@ float sheen_l(float x, float a)
 /// The sheen Lambda of cos(theta) `mu` (Estevez and Kulla's fit, made symmetric about 0.5).
 public float de_sheen_lambda(float mu, float a)
 {
-    return mu < 0.5 ? exp(sheen_l(mu, a)) : exp(2.0 * sheen_l(0.5, a) - sheen_l(1.0 - mu, a));
+    // One fit evaluation for the mu side (both branches used to be evaluated and selected).
+    bool low = mu < 0.5;
+    float l = sheen_l(low ? mu : 1.0 - mu, a);
+    return low ? exp(l) : exp(2.0 * sheen_l(0.5, a) - l);
 }
 
 /// The sheen visibility term (clamped to [0, 1]).
@@ -70,8 +73,9 @@ public float de_sheen_brdf(float r, float3 wo, float3 wi)
 }
 
 /// The sheen's directional albedo for sheen colour 1 at cos(theta) `mu`, from LUT `lut` (rows
-/// r = DE_SHEEN_ROUGHNESS_MIN .. 1, both ends exact; DE_BINDLESS_INVALID: a coarse fit).
-public float de_sheen_albedo(uint lut, float mu, float r)
+/// r = DE_SHEEN_ROUGHNESS_MIN .. 1, both ends exact; DE_BINDLESS_INVALID: a coarse fit),
+/// filtered with sampler `smp` (DE_BINDLESS_INVALID: four Loads; see de_brdf_lut_bilinear).
+public float de_sheen_albedo(uint lut, float mu, float r, uint smp = DE_BINDLESS_INVALID)
 {
     mu = saturate(mu);
     r = de_sheen_roughness(r);
@@ -85,14 +89,6 @@ public float de_sheen_albedo(uint lut, float mu, float r)
     float2 p = float2(mu * n - 0.5, (r - DE_SHEEN_ROUGHNESS_MIN) / (1.0 - DE_SHEEN_ROUGHNESS_MIN) *
                                         (n - 1.0));
     p = clamp(p, float2(0.0, 0.0), float2(n - 1.0, n - 1.0));
-    int2 i0 = int2(floor(p));
-    int2 i1 = min(i0 + int2(1, 1), int2(int(DE_BRDF_LUT_SIZE) - 1, int(DE_BRDF_LUT_SIZE) - 1));
-    float2 f = p - float2(i0);
-    int row = int(DE_BRDF_LUT_SIZE); // the sheen rows follow the energy rows
-    Texture2D<float4> tex = de_tex2d(lut);
-    float e00 = tex.Load(int3(i0.x, i0.y + row, 0)).x;
-    float e10 = tex.Load(int3(i1.x, i0.y + row, 0)).x;
-    float e01 = tex.Load(int3(i0.x, i1.y + row, 0)).x;
-    float e11 = tex.Load(int3(i1.x, i1.y + row, 0)).x;
-    return lerp(lerp(e00, e10, f.x), lerp(e01, e11, f.x), f.y);
+    // The sheen rows follow the energy rows.
+    return de_brdf_lut_bilinear(lut, smp, p, int(DE_BRDF_LUT_SIZE)).x;
 }

@@ -423,6 +423,37 @@ and the same maths, so the image does not change (0 pixels differ at `BENCH_STIL
 tier's layered fragments use the base lobes only (`LayeredModel` sets no feature), so its mask comes
 from the instance's other submeshes. The forward path makes all ten colour pipelines at create time.
 
+### Filtered energy and sheen LUT fetch
+
+The Standard model reads the energy LUT (base lobe and clearcoat) and the sheen LUT (rows 32 to 63
+of the same texture) about six times per light per pixel. `SurfaceData.brdf_sampler` holds the
+bindless index of a linear clamp sampler. The forward and deferred passes set it to the LTC
+sampler (`DeClusterLists.sampler`). With it, `de_brdf_lut_bilinear` (`shaders/brdf/energy.slang`)
+does one `SampleLevel` at the same texel coordinate instead of four `Load`s and three lerps. The
+clamp edges have weight 0, so the sheen rows never bleed into the energy rows. A pass that leaves
+it at `DE_BINDLESS_INVALID` (`de_surface_default`) keeps the four `Load`s, bit for bit.
+
+Tolerance: the texture unit filters with fixed-point weights. With 8 fraction bits (Apple GPUs and
+D3D12; Vulkan reports it as `subTexelPrecisionBits`, 8 on desktop GPUs) a looked-up value moves by
+at most 2^-9 of the difference between neighbouring texels.
+
+`de_sheen_lambda` (`shaders/brdf/sheen.slang`) evaluates the Estevez-Kulla fit once for the side
+of 0.5 that `mu` is on, instead of evaluating both branches and then selecting one. Each branch
+computes the same expression as before.
+
+Measured on the M5 Pro card-table report (2560 x 1600, MSAA 4, 3 point lights), with the GPU shared
+with other work (UNVERIFIED as idle). Each value is the median of 3 interleaved runs:
+
+| Workload | forward.opaque before -> after | GPU p50 before -> after |
+| :- | :- | :- |
+| deck-browse | 7.55 -> 6.93 ms | 9.02 -> 8.31 ms |
+| table-deal | 7.32 -> 6.73 ms | 8.77 -> 8.10 ms |
+| close-up-tilt | 8.47 -> 7.53 ms | 10.26 -> 9.28 ms |
+
+The `BENCH_STILL_S` captures differ by at most 1 of 255 in any channel, in at most 0.73% of the
+pixels. A
+model or game hook that builds its own `SurfaceData` must start from `de_surface_default()`.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under

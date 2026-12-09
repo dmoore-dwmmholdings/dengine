@@ -134,6 +134,7 @@ public struct ClearcoatLayer
     public float3 wo;          // wo in the coat's frame
     public float e_o;          // c E_c(mu_o)
     public uint lut;
+    public uint smp;           // the LUT's sampler (SurfaceData.brdf_sampler)
 };
 
 /// The coat of `s` seen from base-local `wo`.
@@ -144,6 +145,7 @@ public ClearcoatLayer de_clearcoat_layer(SurfaceData s, float3 wo)
     c.roughness = saturate(s.clearcoat_roughness);
     c.alpha = de_ggx_alpha(c.roughness);
     c.lut = s.brdf_lut;
+    c.smp = s.brdf_sampler;
     float3 n = de_surface_frame(s).to_local(s.clearcoat_normal);
     float l = length(n);
     c.frame = de_frame_from_normal(l > 0.0 ? n / l : float3(0.0, 0.0, 1.0));
@@ -155,7 +157,7 @@ public ClearcoatLayer de_clearcoat_layer(SurfaceData s, float3 wo)
 /// The coat's directional albedo at cos(theta) `mu` against its normal, for factor 1.
 public float de_clearcoat_albedo(ClearcoatLayer c, float mu)
 {
-    EnergyTerms t = de_energy_lookup(c.lut, mu, c.roughness);
+    EnergyTerms t = de_energy_lookup(c.lut, mu, c.roughness, c.smp);
     return DE_CLEARCOAT_F0 * t.a + t.b;
 }
 
