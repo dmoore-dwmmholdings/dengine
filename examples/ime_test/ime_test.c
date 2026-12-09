@@ -104,7 +104,7 @@ static void fill(de_engine *e, de_entity n, de_vec4 color, f32 radius) {
 
 /* ---------- The log ---------- */
 
-static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char *fmt, ...) DE_PRINTF_FMT(1, 2);
 static void logf_(const char *fmt, ...) {
     char line[IME_LINE_MAX - 8];
     va_list ap;
