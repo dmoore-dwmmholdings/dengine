@@ -58,6 +58,8 @@ option(DE_WITH_VIDEO "Build the video module" ON)
 # Off by default: the Steamworks SDK is never vendored; the user supplies its path (§21.1).
 option(DE_WITH_STEAM "Build the Steam services module (needs the Steamworks SDK)" OFF)
 # The backend service core (DENG-938, DBE-R1): a server-side module, so it is off on iOS.
+# The game-side client, JSON and game.toml parts are the separate module backend_client
+# (DE_WITH_BACKEND_CLIENT, DENG-1364); it builds everywhere, iOS included.
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(_de_backend_default OFF)
 else()
@@ -65,6 +67,13 @@ else()
 endif()
 option(DE_WITH_BACKEND "Build the backend service core (HTTP/JSON server and SQLite)"
     ${_de_backend_default})
+option(DE_WITH_BACKEND_CLIENT
+    "Build the backend client, JSON and game config parts (de_backend_client)" ON)
+# The backend service core links the client part, so it cannot be built without it.
+if(DE_WITH_BACKEND AND NOT DE_WITH_BACKEND_CLIENT)
+    message(STATUS "DE_WITH_BACKEND needs the client part: DE_WITH_BACKEND_CLIENT forced ON")
+    set(DE_WITH_BACKEND_CLIENT ON)
+endif()
 
 # ---- GPU backends, defaulted per platform (SPEC §3.1) ----
 set(_de_d3d12_default OFF)
@@ -105,9 +114,10 @@ de__has(DE_HAS_NAV DE_WITH_NAV)
 de__has(DE_HAS_VIDEO DE_WITH_VIDEO)
 de__has(DE_HAS_STEAM DE_WITH_STEAM)
 de__has(DE_HAS_BACKEND DE_WITH_BACKEND)
+de__has(DE_HAS_BACKEND_CLIENT DE_WITH_BACKEND_CLIENT)
 
 set(DE_OPTIONAL_MODULES
-    GPU RENDER GPU_D3D12 GPU_VULKAN GPU_METAL AUDIO UI NET PHYSICS VFX NAV VIDEO STEAM BACKEND)
+    GPU RENDER GPU_D3D12 GPU_VULKAN GPU_METAL AUDIO UI NET PHYSICS VFX NAV VIDEO STEAM BACKEND BACKEND_CLIENT)
 
 foreach(_m IN LISTS DE_OPTIONAL_MODULES)
     if(DE_HAS_${_m})
