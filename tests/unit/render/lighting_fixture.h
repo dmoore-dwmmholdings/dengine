@@ -98,6 +98,22 @@ static inline u32 fake_texture(void *user, de_texture t) {
     return 0u;
 }
 
+/* An UPLOAD storage buffer with a record stride. D3D12 gives a buffer with a stride a structured
+ * view (de_robuffer<T>, sizeof(T) == stride) and one with stride 0 a raw view (de_bytes). */
+static inline de_gpu_buffer upload_buf_stride(de_gpu_device *dev, const void *data, u64 bytes,
+                                              u32 stride) {
+    const de_gpu_buffer b =
+        de_gpu_buffer_create(dev, &(de_gpu_buffer_desc){.size = bytes,
+                                                        .stride = stride,
+                                                        .usage = DE_USAGE_STORAGE,
+                                                        .memory = DE_MEM_UPLOAD,
+                                                        .name = "test records"});
+    ASSERT_TRUE(DE_HANDLE_VALID(b));
+    void *m = de_gpu_buffer_map(dev, b);
+    ASSERT_TRUE(m != NULL);
+    memcpy(m, data, (size_t)bytes);
+    return b;
+}
 static inline de_gpu_buffer upload_buf(de_gpu_device *dev, const void *data, u64 bytes) {
     const de_gpu_buffer b =
         de_gpu_buffer_create(dev, &(de_gpu_buffer_desc){.size = bytes,

@@ -116,7 +116,16 @@ static uintptr_t query(lx *f, const void *maps, u32 bytes, u32 stride, const pcs
             .size = bytes, .stride = stride, .memory = DE_MEM_UPLOAD, .usage = DE_USAGE_STORAGE});
     ASSERT_TRUE(mb.id);
     memcpy(de_gpu_buffer_map(f->dev, mb), maps, bytes);
-    de_gpu_buffer qb = upload_buf(f->dev, queries, (u64)count * sizeof *queries);
+    /* DENG-1369: pcss_query.slang reads de_robuffer<PcssQuery>; D3D12 needs the record stride for
+     * a structured view (upload_buf gives a raw, stride-0 buffer). */
+    de_gpu_buffer qb = de_gpu_buffer_create(
+        f->dev, &(de_gpu_buffer_desc){.size = (u64)count * sizeof *queries,
+                                      .stride = sizeof *queries,
+                                      .memory = DE_MEM_UPLOAD,
+                                      .usage = DE_USAGE_STORAGE,
+                                      .name = "pcss queries"});
+    ASSERT_TRUE(qb.id);
+    memcpy(de_gpu_buffer_map(f->dev, qb), queries, (size_t)count * sizeof *queries);
     de_gpu_buffer ob = de_gpu_buffer_create(
         f->dev, &(de_gpu_buffer_desc){.size = (u64)count * 32u,
                                       .stride = 16u,
