@@ -21,11 +21,13 @@ struct de_backend_dev {
     de_backend_tenancy *tc;
     de_backend_content *content;
     de_backend_lobbies *lobbies;
+    de_backend_saves *saves;
 };
 
 void de_backend_dev_destroy(de_backend_dev *d) {
     if (!d)
         return;
+    de_backend_saves_destroy(d->saves);
     de_backend_lobbies_destroy(d->lobbies);
     de_backend_content_destroy(d->content);
     de_backend_tenancy_destroy(d->tc);
@@ -152,6 +154,15 @@ de_result de_backend_dev_create(const de_backend_dev_desc *desc, de_backend_dev 
         ld.tenancy = d->tc;
         ld.content = d->content;
         r = de_backend_lobbies_create(d->srv, &ld, &d->lobbies);
+    }
+    if (r == DE_OK) {
+        /* Cloud saves (DENG-1356); the ceilings are the desc's, so a test can raise them. */
+        de_backend_saves_desc vd;
+        memset(&vd, 0, sizeof vd);
+        vd.tenancy = d->tc;
+        if (desc->saves)
+            vd.limits = *desc->saves;
+        r = de_backend_saves_create(d->srv, &vd, &d->saves);
     }
     for (u32 i = 0; r == DE_OK && i < desc->type_count; ++i)
         r = de_backend_content_register_type(d->content, &desc->types[i]);

@@ -2209,23 +2209,46 @@ DE_API de_result de_backend_leaderboards_period(de_backend_leaderboards *lb, con
  * and the current save, and the stored save stays (DBE-R15.AC1). A save over the tenant's
  * max_bytes is 413 save_too_large (DBE-R15.AC2).
  *
+ * Limits (DENG-1356): the tenant's "saves" section sets max_bytes and max_slots; the server's
+ * de_backend_saves_limits set the ceiling a tenant may reach. A tenant without the section gets
+ * 1 MiB and 16 slots (clamped to the ceiling). Over a limit the error body's "details" holds
+ * {"limit":n}: save_too_large carries the byte limit, too_many_slots the slot limit.
+ *
  * Routes (tenant scope, class saves, all need a token; the caller's own slots only):
  *   GET    saves                 {"slots":[{"slot","schema","version","size","hash","updated_at"}]}
  *   GET    saves/{slot}          the slot with "data" (base64url); 404 save_not_found
  *   PUT    saves/{slot}          {"schema","base_version","data"}  200 slot; 409 version_conflict
  *                                details {"base_version","current_version","current":{...}};
- *                                413 save_too_large; 422 too_many_slots
+ *                                413 save_too_large {"limit":max_bytes}
+ *                                422 too_many_slots {"limit":max_slots}
  *   DELETE saves/{slot}?version=n  204; 409 version_conflict
  *
- * Tenant config section "saves": {"max_bytes": 1048576 (at most 4194304), "max_slots": 16}
+ * Tenant config section "saves": {"max_bytes": 1048576 (at most the ceiling), "max_slots": 16
+ * (at most the ceiling)}. The save is one request body, so memory per request is bounded by the
+ * byte ceiling (base64 text plus the decoded copy), not by a tenant's choice.
  */
 
 typedef struct de_backend_saves de_backend_saves;
 
-#define DE_BACKEND_SAVE_BYTES_MAX 4194304u
+/** The default ceiling of a tenant's max_bytes (4 MiB), and the most a ceiling may be (64 MiB).
+ * A ceiling above 6 MiB also needs de_backend_limits.max_json_string_bytes (default 8 MiB) to
+ * cover the base64url text of a full save. */
+#define DE_BACKEND_SAVE_BYTES_MAX      4194304u
+#define DE_BACKEND_SAVE_BYTES_HARD_MAX 67108864u
+/** The default ceiling of a tenant's max_slots, and the most a ceiling may be. */
+#define DE_BACKEND_SAVE_SLOTS_MAX      256u
+#define DE_BACKEND_SAVE_SLOTS_HARD_MAX 4096u
+
+/** Server-wide ceilings for the per-tenant save limits (DENG-1356). Zero fields are the defaults
+ * above, so a zeroed struct keeps today's behaviour. A tenant config over a ceiling is refused. */
+typedef struct de_backend_saves_limits {
+    u32 max_bytes_ceiling; /**< 0 = DE_BACKEND_SAVE_BYTES_MAX; at most ..._HARD_MAX */
+    u32 max_slots_ceiling; /**< 0 = DE_BACKEND_SAVE_SLOTS_MAX; at most ..._HARD_MAX */
+} de_backend_saves_limits;
 
 typedef struct de_backend_saves_desc {
     de_backend_tenancy *tenancy; /**< required: config, export and purge */
+    de_backend_saves_limits limits; /**< ceilings; zeroed = the defaults */
     de_backend_clock_fn clock;   /**< NULL = time() */
     void *clock_user;
 } de_backend_saves_desc;
@@ -2483,6 +2506,10 @@ typedef struct de_backend_dev_desc {
      * client shares one loopback IP and would get 429 rate_limited. Only the dev server uses
      * it; production rate limits are unchanged. Copied during create. */
     const de_backend_ratelimit_desc *ratelimit;
+    /** Cloud-save ceilings (DENG-1356): raise them so a test tenant can set a large "saves"
+     * max_bytes or max_slots. NULL = the defaults (4 MiB, 256 slots). Dev mode only. Copied
+     * during create. The dev backend serves the saves routes. */
+    const de_backend_saves_limits *saves;
 } de_backend_dev_desc;
 
 /** Creates and starts listening (de_backend_server_port gives the port). The caller runs
