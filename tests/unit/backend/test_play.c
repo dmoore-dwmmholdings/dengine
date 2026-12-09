@@ -141,6 +141,9 @@ static const char k_alpha_cfg[] =
     "\"per_content\":true}}}"
     ",\"saves\":{\"max_bytes\":16,\"max_slots\":2}";
 
+/* DENG-1356: the saves ceilings env_open passes (zeroed = the defaults). */
+static de_backend_saves_limits g_limits;
+
 static void env_open(env *e) {
     memset(e, 0, sizeof *e);
     g_now = T0;
@@ -179,6 +182,7 @@ static void env_open(env *e) {
     de_backend_saves_desc sd = {0};
     sd.tenancy = e->tc;
     sd.clock = fake_clock;
+    sd.limits = g_limits;
     ASSERT_EQ(de_backend_saves_create(e->srv, &sd, &e->sv), DE_OK);
     const de_backend_session_host_api_desc shd = {e->auth, e->lob, e->lb};
     ASSERT_EQ(de_backend_session_host_api_create(e->srv, &shd, &e->shapi), DE_OK);
@@ -592,6 +596,101 @@ TEST(backend_play, stale_save_is_a_conflict) {
                   "{\"schema\":\"s\",\"base_version\":0,\"data\":\"YWFh\"}"),
               422);
     env_close(&e);
+}
+
+/* PUT of a save of `n` zero bytes to slot `slot`; returns the status. */
+static int put_zeros(env *e, const char *slot, size_t n, int base) {
+    const size_t text = (n * 4 + 2) / 3;
+    char *body = (char *)malloc(text + 128);
+    ASSERT_TRUE(body != NULL);
+    int off = snprintf(body, 100, "{\"schema\":\"s\",\"base_version\":%d,\"data\":\"", base);
+    memset(body + off, 'A', text);
+    memcpy(body + off + text, "\"}", 3);
+    char path[96];
+    snprintf(path, sizeof path, "/v1/alpha/saves/%s", slot);
+    /* at_request caps a request at 64 KiB; a large save needs the raw sender. */
+    const bool ok = at_request_raw(e->srv, "PUT", path, e->tok[0], "application/json", body,
+                                   (size_t)off + text + 2, &e->r);
+    free(body);
+    ASSERT_TRUE(ok);
+    return e->r.status;
+}
+
+static de_result apply_saves(env *e, const char *id, const char *saves, char *errors) {
+    char extra[128];
+    snprintf(extra, sizeof extra, ",\"saves\":%s", saves);
+    return apply_config(e, id, extra, errors, 256);
+}
+
+TEST(backend_play, limit_is_in_the_error_body) {
+    env e;
+    g_limits = (de_backend_saves_limits){0};
+    env_open(&e);
+    EXPECT_EQ(put_zeros(&e, "big", 17, 0), 413);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":16") != NULL);
+    EXPECT_EQ(put_zeros(&e, "a", 3, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "b", 3, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "c", 3, 0), 422);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":2") != NULL);
+    env_close(&e);
+}
+
+TEST(backend_play, tenant_raises_limits_within_the_ceiling) {
+    env e;
+    char errs[256];
+    g_limits = (de_backend_saves_limits){0};
+    env_open(&e);
+    /* The default ceiling is 4 MiB and 256 slots: a tenant may not go past it. */
+    EXPECT_NE(apply_saves(&e, "gamma", "{\"max_bytes\":4194305}", errs), DE_OK);
+    EXPECT_TRUE(strstr(errs, "saves.max_bytes") != NULL);
+    EXPECT_NE(apply_saves(&e, "gamma", "{\"max_slots\":257}", errs), DE_OK);
+    EXPECT_EQ(apply_saves(&e, "gamma", "{\"max_bytes\":4194304,\"max_slots\":256}", errs), DE_OK);
+    env_close(&e);
+}
+
+TEST(backend_play, large_save_when_tenant_allows) {
+    env e;
+    char errs[256];
+    g_limits = (de_backend_saves_limits){0};
+    env_open(&e);
+    /* alpha keeps max_bytes 16. Switch it to 3 MiB and 3 slots (a config at the next version). */
+    ASSERT_EQ(apply_saves(&e, "alpha", "{\"max_bytes\":3145728,\"max_slots\":3}", errs), DE_OK);
+    /* 2 MiB is over today's 1 MiB default and under the tenant's 3 MiB. */
+    EXPECT_EQ(put_zeros(&e, "pkg", 2097152, 0), 200);
+    EXPECT_EQ(at_int(e.r.body, "size"), 2097152);
+    /* Compare-and-set still conflicts on a stale base (the 409 body holds the current save, so
+     * this one is small enough for the test client's response buffer). */
+    EXPECT_EQ(put_zeros(&e, "cas", 12000, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "cas", 12000, 0), 409);
+    EXPECT_STREQ(code_of(&e.r, errs), "version_conflict");
+    EXPECT_EQ(put_zeros(&e, "cas", 12000, 1), 200);
+    EXPECT_EQ(at_int(e.r.body, "version"), 2);
+    /* Over the tenant's limit is refused, with the limit. */
+    EXPECT_EQ(put_zeros(&e, "huge", 3145729, 0), 413);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":3145728") != NULL);
+    /* A slot beyond max_slots 3 (pkg, cas, s3) is refused. */
+    EXPECT_EQ(put_zeros(&e, "s3", 1, 0), 200);
+    EXPECT_EQ(put_zeros(&e, "s4", 1, 0), 422);
+    EXPECT_TRUE(strstr(e.r.body, "\"limit\":3") != NULL);
+    env_close(&e);
+}
+
+TEST(backend_play, server_ceilings_are_configurable) {
+    env e;
+    char errs[256];
+    g_limits = (de_backend_saves_limits){.max_bytes_ceiling = 2097152, .max_slots_ceiling = 8};
+    env_open(&e);
+    EXPECT_NE(apply_saves(&e, "gamma", "{\"max_bytes\":2097153}", errs), DE_OK);
+    EXPECT_TRUE(strstr(errs, "1..2097152") != NULL);
+    EXPECT_NE(apply_saves(&e, "gamma", "{\"max_slots\":9}", errs), DE_OK);
+    EXPECT_EQ(apply_saves(&e, "gamma", "{\"max_bytes\":2097152,\"max_slots\":8}", errs), DE_OK);
+    env_close(&e);
+    /* A raised ceiling lets a tenant go past the old 4 MiB / 256. */
+    g_limits = (de_backend_saves_limits){.max_bytes_ceiling = 6291456, .max_slots_ceiling = 1000};
+    env_open(&e);
+    EXPECT_EQ(apply_saves(&e, "gamma", "{\"max_bytes\":6291456,\"max_slots\":1000}", errs), DE_OK);
+    env_close(&e);
+    g_limits = (de_backend_saves_limits){0};
 }
 
 TEST(backend_play, oversized_save_is_413) {

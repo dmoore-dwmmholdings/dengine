@@ -459,6 +459,43 @@ TEST(backend_dev, ratelimit_option_raises_limits) {
     de_backend_dev_destroy(dev);
 }
 
+/* DENG-1356: the dev backend serves cloud saves; desc.saves sets the ceilings. */
+TEST(backend_dev, saves_ceiling_option) {
+    de_backend_game_config g;
+    ASSERT_EQ(parse("[backend]\ntenant = \"cards\"\nproviders = [\"device\"]\n", &g, NULL, 0),
+              DE_OK);
+    de_backend_dev_desc d = {0};
+    d.game = &g;
+    de_backend_dev *dev = NULL;
+    const char *over = "{\"id\":\"cards\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                       "\"saves\":{\"max_bytes\":8388608}}";
+    const char *fit = "{\"id\":\"cards\",\"version\":1,\"auth\":{\"providers\":[\"device\"]},"
+                      "\"saves\":{\"max_bytes\":8388608,\"max_slots\":300}}";
+    de_backend_jw *jw = NULL;
+    /* Unset: the 4 MiB ceiling refuses 8 MiB. */
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    EXPECT_EQ(de_backend_tenancy_apply(de_backend_dev_tenancy(dev), de_str_from_cstr(over), false, jw),
+              DE_ERR_PARSE);
+    de_error_clear();
+    de_backend_jw_destroy(jw);
+    de_backend_dev_destroy(dev);
+    /* Set: the raised ceiling accepts it. */
+    de_backend_saves_limits lim = {.max_bytes_ceiling = 8388608u, .max_slots_ceiling = 512u};
+    d.saves = &lim;
+    ASSERT_EQ(de_backend_dev_create(&d, &dev), DE_OK);
+    jw = NULL;
+    ASSERT_EQ(de_backend_jw_create(NULL, &jw), DE_OK);
+    EXPECT_EQ(de_backend_tenancy_apply(de_backend_dev_tenancy(dev), de_str_from_cstr(fit), false, jw),
+              DE_OK);
+    de_backend_jw_destroy(jw);
+    de_backend_dev_destroy(dev);
+    /* A ceiling over the hard maximum fails create. */
+    lim.max_bytes_ceiling = DE_BACKEND_SAVE_BYTES_HARD_MAX + 1u;
+    EXPECT_EQ(de_backend_dev_create(&d, &dev), DE_ERR_INVALID_ARGUMENT);
+    de_error_clear();
+}
+
 /* DENG-1262: dev mode wires the lobbies module and exposes the auth and lobbies handles, so a
  * game can create a lobby, start a table and redeem a join ticket on it. */
 TEST(backend_dev, lobby_and_table_start) {

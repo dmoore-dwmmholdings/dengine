@@ -10,7 +10,6 @@
 
 #define SAVE_DEFAULT_BYTES 1048576
 #define SAVE_DEFAULT_SLOTS 16
-#define SAVE_SLOTS_MAX     256
 #define SLOT_MAX           64u
 #define SCHEMA_MAX         64u
 
@@ -21,6 +20,8 @@ struct de_backend_saves {
     de_backend_tenancy *tc;
     de_backend_clock_fn clock;
     void *clock_user;
+    u32 bytes_ceiling; /* DENG-1356: server-wide ceilings for a tenant's limits */
+    u32 slots_ceiling;
 };
 
 static const de_backend_migration k_saves_migrations[] = {
@@ -38,10 +39,26 @@ static i64 now_s(const de_backend_saves *s) {
 
 /* ---------- Config section "saves" ---------- */
 
+/* The limits of a tenant without a "saves" section: today's defaults, clamped to the ceilings. */
+static i64 def_bytes(const de_backend_saves *s) {
+    return SAVE_DEFAULT_BYTES < (i64)s->bytes_ceiling ? SAVE_DEFAULT_BYTES : (i64)s->bytes_ceiling;
+}
+static i64 def_slots(const de_backend_saves *s) {
+    return SAVE_DEFAULT_SLOTS < (i64)s->slots_ceiling ? SAVE_DEFAULT_SLOTS : (i64)s->slots_ceiling;
+}
+
+/* 4xx with details {"limit":n} (DENG-1356). */
+static void fail_limit(de_backend_response *resp, u16 status, const char *code, const char *msg,
+                       i64 limit) {
+    char d[48];
+    const int n = snprintf(d, sizeof d, "{\"limit\":%lld}", (long long)limit);
+    de_backend_respond_error(resp, status, code, msg, (de_str){d, n > 0 ? (size_t)n : 0});
+}
+
 static void section_validate(const char *tenant, const de_backend_json *value,
                              de_backend_config_errors *errs, void *user) {
     (void)tenant;
-    (void)user;
+    const de_backend_saves *s = user;
     if (!value)
         return;
     if (!play_is_object(value)) {
@@ -53,11 +70,17 @@ static void section_validate(const char *tenant, const de_backend_json *value,
         i64 n = 0;
         const bool num = de_backend_json_i64(de_backend_json_at(value, i), &n);
         if (de_str_eq(key, DE_STR("max_bytes"))) {
-            if (!num || n < 1 || n > (i64)DE_BACKEND_SAVE_BYTES_MAX)
-                de_backend_config_error(errs, "saves.max_bytes", "must be 1..4194304");
+            if (!num || n < 1 || n > (i64)s->bytes_ceiling) {
+                char msg[48];
+                snprintf(msg, sizeof msg, "must be 1..%u", (unsigned)s->bytes_ceiling);
+                de_backend_config_error(errs, "saves.max_bytes", msg);
+            }
         } else if (de_str_eq(key, DE_STR("max_slots"))) {
-            if (!num || n < 1 || n > SAVE_SLOTS_MAX)
-                de_backend_config_error(errs, "saves.max_slots", "must be 1..256");
+            if (!num || n < 1 || n > (i64)s->slots_ceiling) {
+                char msg[48];
+                snprintf(msg, sizeof msg, "must be 1..%u", (unsigned)s->slots_ceiling);
+                de_backend_config_error(errs, "saves.max_slots", msg);
+            }
         } else {
             de_backend_config_error(errs, "saves", "unknown key (only \"max_bytes\", \"max_slots\")");
         }
@@ -66,7 +89,7 @@ static void section_validate(const char *tenant, const de_backend_json *value,
 
 static de_result section_apply(const char *tenant, const de_backend_json *value, void *user) {
     de_backend_saves *s = user;
-    i64 bytes = SAVE_DEFAULT_BYTES, slots = SAVE_DEFAULT_SLOTS;
+    i64 bytes = def_bytes(s), slots = def_slots(s);
     if (value) {
         (void)de_backend_json_i64(de_backend_json_get(value, "max_bytes"), &bytes);
         (void)de_backend_json_i64(de_backend_json_get(value, "max_slots"), &slots);
@@ -85,8 +108,8 @@ static void section_remove(const char *tenant, void *user) {
 }
 
 static de_result limits_of(de_backend_saves *s, de_str tenant, i64 *bytes, i64 *slots) {
-    *bytes = SAVE_DEFAULT_BYTES;
-    *slots = SAVE_DEFAULT_SLOTS;
+    *bytes = def_bytes(s);
+    *slots = def_slots(s);
     de_backend_stmt *st = NULL;
     DE_TRY(tstmt(s->db, "SELECT max_bytes, max_slots FROM save_config WHERE tenant = ?1", tenant,
                  NULL, 0, &st));
@@ -381,7 +404,8 @@ static void h_put(de_backend_request *req, de_backend_response *resp, void *user
     const de_str enc = de_backend_json_string(dv);
     /* Decoded bytes are 3/4 of the text; anything longer than the limit allows is too large. */
     if ((u64)enc.len > ((u64)max_bytes * 4u + 2u) / 3u) {
-        play_fail(resp, 413, "save_too_large", "the save is larger than the tenant allows");
+        fail_limit(resp, 413, "save_too_large", "the save is larger than the tenant allows",
+                   max_bytes);
         return;
     }
     const size_t cap = (size_t)max_bytes + 3u;
@@ -398,7 +422,8 @@ static void h_put(de_backend_request *req, de_backend_response *resp, void *user
     }
     if (len > (size_t)max_bytes) {
         DE_FREE(rc.s->alloc, data, cap);
-        play_fail(resp, 413, "save_too_large", "the save is larger than the tenant allows");
+        fail_limit(resp, 413, "save_too_large", "the save is larger than the tenant allows",
+                   max_bytes);
         return;
     }
     u8 h[32];
@@ -435,7 +460,7 @@ static void h_put(de_backend_request *req, de_backend_response *resp, void *user
         if (r == DE_OK && count >= max_slots) {
             (void)de_backend_db_rollback(db);
             DE_FREE(rc.s->alloc, data, cap);
-            play_fail(resp, 422, "too_many_slots", "the account has no free save slot");
+            fail_limit(resp, 422, "too_many_slots", "the account has no free save slot", max_slots);
             return;
         }
     }
@@ -538,6 +563,15 @@ de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves
     s->tc = desc->tenancy;
     s->clock = desc->clock;
     s->clock_user = desc->clock_user;
+    s->bytes_ceiling = desc->limits.max_bytes_ceiling ? desc->limits.max_bytes_ceiling
+                                                      : DE_BACKEND_SAVE_BYTES_MAX;
+    s->slots_ceiling = desc->limits.max_slots_ceiling ? desc->limits.max_slots_ceiling
+                                                      : DE_BACKEND_SAVE_SLOTS_MAX;
+    if (s->bytes_ceiling > DE_BACKEND_SAVE_BYTES_HARD_MAX ||
+        s->slots_ceiling > DE_BACKEND_SAVE_SLOTS_HARD_MAX) {
+        DE_FREE(alloc, s, sizeof *s);
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_saves_create: ceiling over the hard maximum");
+    }
     de_result r = de_backend_db_migrate(
         s->db, "saves", k_saves_migrations,
         (u32)(sizeof k_saves_migrations / sizeof k_saves_migrations[0]));
@@ -558,7 +592,7 @@ de_result de_backend_saves_create(de_backend_server *srv, const de_backend_saves
         };
         r = de_backend_tenancy_add_data(s->tc, &data);
     }
-    const u32 put_body = (u32)de__b64url_encoded_len(DE_BACKEND_SAVE_BYTES_MAX) + 1024u;
+    const u32 put_body = (u32)de__b64url_encoded_len(s->bytes_ceiling) + 1024u;
     const play_route routes[] = {
         {DE_BACKEND_GET, "saves", h_list, 0, DE_BACKEND_CLASS_SAVES},
         {DE_BACKEND_GET, "saves/{slot}", h_get, 0, DE_BACKEND_CLASS_SAVES},

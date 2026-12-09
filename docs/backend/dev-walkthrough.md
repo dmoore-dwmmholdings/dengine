@@ -32,6 +32,33 @@ for (u32 c = 0; c < DE_BACKEND_CLASS_COUNT_; ++c)
 dev_desc.ratelimit = &rl;
 ```
 
+## Client integration: cloud-save size and slot limits (DENG-1356)
+
+Cloud saves (`saves/{slot}` routes, compare-and-set on `base_version`) limit each save to
+`max_bytes` and each account to `max_slots` per tenant. A tenant without a `saves` config gets
+1 MiB and 16 slots, as before. Two levels set the limits:
+
+- The tenant config section `"saves": {"max_bytes": 3145728, "max_slots": 64}` sets them for one
+  tenant. A value over the server ceiling is refused when the config is applied
+  (`saves.max_bytes` or `saves.max_slots` in the errors).
+- The server ceiling is `de_backend_saves_desc.limits` (`de_backend_saves_limits`): 0 means 4 MiB
+  and 256 slots, which is today's behavior. Hard maximums are `DE_BACKEND_SAVE_BYTES_HARD_MAX`
+  (64 MiB) and `DE_BACKEND_SAVE_SLOTS_HARD_MAX` (4096). A larger ceiling makes `de_backend_saves_create`
+  fail with `DE_ERR_INVALID_ARGUMENT`. Above 6 MiB, also raise `limits.max_json_string_bytes`
+  (default 8 MiB) so it covers the base64url text.
+
+A save is one request body, so memory for one request is bounded by the byte ceiling, whatever
+the tenant sets. Over a limit the server answers 413 `save_too_large` or 422 `too_many_slots`;
+the error `details` hold `{"limit": n}` with the tenant's limit. Compare-and-set and 409
+`version_conflict` are unchanged.
+
+The dev server serves the saves routes. To raise the ceilings in a test, set `desc.saves`:
+
+```c
+de_backend_saves_limits lim = {.max_bytes_ceiling = 6u << 20, .max_slots_ceiling = 512};
+dev_desc.saves = &lim;  /* then apply a tenant config with "saves":{"max_bytes":6291456} */
+```
+
 ## Client integration: lobbies and the auth handle (DENG-1262)
 
 Dev mode also wires the lobbies module (the `lobbies/*` routes and matchmaking, with the tenant's
