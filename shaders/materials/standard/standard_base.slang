@@ -124,7 +124,7 @@ public StandardBase de_standard_base_t<let F : uint>(SurfaceData s, float3 wo, b
     b.irid_ior = s.iridescence_ior;
     b.irid_thickness = s.iridescence_thickness;
     b.fresnel = de_standard_fresnel(s);
-    b.e_o = de_energy_lookup(s.brdf_lut, wo.z, b.roughness);
+    b.e_o = de_energy_lookup(s.brdf_lut, wo.z, b.roughness, s.brdf_sampler);
     b.multiscatter = multiscatter;
     b.fms = multiscatter ? de_energy_fms(de_fresnel_avg(b.fresnel.f0, b.fresnel.f90), b.e_o.e_avg())
                          : float3(0.0, 0.0, 0.0);
@@ -178,7 +178,7 @@ public float3 de_standard_base_evaluate_split_t<let F : uint>(StandardBase b, Su
     float3 h = normalize(wo + wi);
     float3 f = de_standard_base_fresnel_t<F>(b, dot(wo, h));
     float3 r = f * de_ggx_specular(b.ax, b.ay, to_aniso<F>(b, wo), to_aniso<F>(b, wi));
-    EnergyTerms e_i = de_energy_lookup(s.brdf_lut, wi.z, b.roughness);
+    EnergyTerms e_i = de_energy_lookup(s.brdf_lut, wi.z, b.roughness, s.brdf_sampler);
     if (b.multiscatter)
         r += b.fms * de_energy_ms(b.e_o.e(), e_i.e(), b.e_o.e_avg());
     float3 ed_avg_i;

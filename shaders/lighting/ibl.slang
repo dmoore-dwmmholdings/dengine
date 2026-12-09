@@ -205,7 +205,7 @@ public void de_ibl_evaluate_base(SurfaceData s, float3 v, DeIbl ibl, uint lut, f
         fr.f0_d = lerp(fr.f0_d, saturate(de_thin_film_fresnel(1.0, s.iridescence_ior, nov,
                         s.iridescence_thickness, fr.f0_d)), factor);
     }
-    EnergyTerms t = de_energy_lookup(lut, nov, r);
+    EnergyTerms t = de_energy_lookup(lut, nov, r, s.brdf_sampler);
     float3 ed_avg, spec_avg;
     float3 ed = de_energy_specular_albedo(t, fr.f0_d, fr.f90_d, true, ed_avg);
     float3 spec_albedo = de_energy_specular_albedo(t, fr.f0, fr.f90, true, spec_avg);
@@ -253,7 +253,7 @@ public DeIblResult de_ibl_evaluate_layers(SurfaceData s, float3 v, DeIbl ibl, ui
         // The fitted Charlie visibility can integrate above one at smooth grazing angles.
         // Normalize only its IBL directional energy, consistently on both sides of the
         // layer composition; the raw LUT and direct Charlie BRDF remain unchanged.
-        float energy = saturate(de_sheen_albedo(lut, mu, roughness));
+        float energy = saturate(de_sheen_albedo(lut, mu, roughness, s.brdf_sampler));
         float weight = max(s.sheen_color.x, max(s.sheen_color.y, s.sheen_color.z));
         float keep = saturate(1.0 - weight * energy);
         result.diffuse *= keep;
@@ -270,7 +270,7 @@ public DeIblResult de_ibl_evaluate_layers(SurfaceData s, float3 v, DeIbl ibl, ui
         float mu = dot(normal, v);
         if (mu > 0.0) {
             float roughness = saturate(s.clearcoat_roughness);
-            EnergyTerms energy = de_energy_lookup(lut, mu, roughness);
+            EnergyTerms energy = de_energy_lookup(lut, mu, roughness, s.brdf_sampler);
             // A single-scatter dielectric coat: deliberately no base GGX MS compensation.
             float albedo = saturate(s.clearcoat) * (0.04 * energy.a + energy.b);
             float keep = saturate(1.0 - albedo);

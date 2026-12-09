@@ -300,6 +300,7 @@ public void de_lighting_tiles<M : IMaterialSplitModel, let LOCAL : int, let STAN
         uint cluster = de_cluster_index(lv, p, view_depth);
         SurfaceData s = de_surface_from_gb(g);
         s.brdf_lut = lv.brdf_lut; // the Standard model's energy LUT (DENG-299)
+        s.brdf_sampler = pc.cl.sampler; // DENG-1348: its filtered fetch (the LTC sampler)
         // DENG-429: the layers and transmission parameters from the pixel's material, and the
         // tangent frame for anisotropy.
         // DENG-1279: with the resolve's material slot, the layers come from the slot's compact

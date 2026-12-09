@@ -52,6 +52,7 @@ public struct SheenLayer
     public float k;         // max(color): the albedo scaling's weight
     public float e_o;       // E(mu_o)
     public uint lut;
+    public uint smp;        // the LUT's sampler (SurfaceData.brdf_sampler)
 };
 
 public SheenLayer de_sheen_layer(SurfaceData s, float3 wo)
@@ -61,14 +62,15 @@ public SheenLayer de_sheen_layer(SurfaceData s, float3 wo)
     l.roughness = de_sheen_roughness(s.sheen_roughness);
     l.k = max(l.color.x, max(l.color.y, l.color.z));
     l.lut = s.brdf_lut;
-    l.e_o = de_sheen_albedo(l.lut, wo.z, l.roughness);
+    l.smp = s.brdf_sampler;
+    l.e_o = de_sheen_albedo(l.lut, wo.z, l.roughness, l.smp);
     return l;
 }
 
 /// What the sheen leaves of the layers below for the pair (wo, wi).
 public float de_sheen_scale(SheenLayer l, float3 wi)
 {
-    float e_i = de_sheen_albedo(l.lut, wi.z, l.roughness);
+    float e_i = de_sheen_albedo(l.lut, wi.z, l.roughness, l.smp);
     return saturate(min(1.0 - l.k * l.e_o, 1.0 - l.k * e_i));
 }
 

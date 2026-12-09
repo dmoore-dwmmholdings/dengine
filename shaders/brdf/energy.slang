@@ -69,9 +69,35 @@ float2 karis_ab(float mu, float r)
     return saturate(float2(-1.04, 1.04) * a004 + q.zw);
 }
 
+/// The table at texel position `p` (both in [0, size - 1]) of the block of rows from `row`
+/// (0: the energy rows, DE_BRDF_LUT_SIZE: the sheen rows), bilinear. With a
+/// linear clamp sampler `smp` (DENG-1348) the texture unit filters: one fetch instead of four,
+/// at the same coordinate (u = (p + 0.5) / size); the clamp edges have weight 0. Its filter
+/// weights are fixed point (8 fraction bits on Apple, D3D and Vulkan hardware), so a value
+/// moves by at most 2^-9 of the step between neighbouring texels. Without one: four Loads.
+public float4 de_brdf_lut_bilinear(uint lut, uint smp, float2 p, int row)
+{
+    Texture2D<float4> tex = de_tex2d(lut);
+    if (smp != DE_BINDLESS_INVALID)
+    {
+        float2 size = float2(float(DE_BRDF_LUT_SIZE), float(2u * DE_BRDF_LUT_SIZE));
+        float2 uv = (p + float2(0.5, float(row) + 0.5)) / size;
+        return tex.SampleLevel(de_sampler(smp), uv, 0.0);
+    }
+    int2 i0 = int2(floor(p));
+    int2 i1 = min(i0 + int2(1, 1), int2(int(DE_BRDF_LUT_SIZE) - 1, int(DE_BRDF_LUT_SIZE) - 1));
+    float2 f = p - float2(i0);
+    float4 v00 = tex.Load(int3(i0.x, i0.y + row, 0));
+    float4 v10 = tex.Load(int3(i1.x, i0.y + row, 0));
+    float4 v01 = tex.Load(int3(i0.x, i1.y + row, 0));
+    float4 v11 = tex.Load(int3(i1.x, i1.y + row, 0));
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
+
 /// The energy terms at cos(theta) `mu` and perceptual roughness `r` from LUT `lut` (bindless
-/// texture index; DE_BINDLESS_INVALID: the analytic fallback).
-public EnergyTerms de_energy_lookup(uint lut, float mu, float r)
+/// texture index; DE_BINDLESS_INVALID: the analytic fallback), filtered with sampler `smp`
+/// (DE_BINDLESS_INVALID: four Loads; see de_brdf_lut_bilinear).
+public EnergyTerms de_energy_lookup(uint lut, float mu, float r, uint smp = DE_BINDLESS_INVALID)
 {
     EnergyTerms t;
     mu = saturate(mu);
@@ -94,15 +120,7 @@ public EnergyTerms de_energy_lookup(uint lut, float mu, float r)
     float n = float(DE_BRDF_LUT_SIZE);
     float2 p = float2(mu * n - 0.5, r * (n - 1.0));
     p = clamp(p, float2(0.0, 0.0), float2(n - 1.0, n - 1.0));
-    int2 i0 = int2(floor(p));
-    int2 i1 = min(i0 + int2(1, 1), int2(int(DE_BRDF_LUT_SIZE) - 1, int(DE_BRDF_LUT_SIZE) - 1));
-    float2 f = p - float2(i0);
-    Texture2D<float4> tex = de_tex2d(lut);
-    float4 v00 = tex.Load(int3(i0.x, i0.y, 0));
-    float4 v10 = tex.Load(int3(i1.x, i0.y, 0));
-    float4 v01 = tex.Load(int3(i0.x, i1.y, 0));
-    float4 v11 = tex.Load(int3(i1.x, i1.y, 0));
-    float4 v = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+    float4 v = de_brdf_lut_bilinear(lut, smp, p, 0);
     t.a = v.x;
     t.b = v.y;
     t.a_avg = v.z;
