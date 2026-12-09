@@ -73,8 +73,8 @@ float2 karis_ab(float mu, float r)
 /// (0: the energy rows, DE_BRDF_LUT_SIZE: the sheen rows), bilinear. With a
 /// linear clamp sampler `smp` (DENG-1348) the texture unit filters: one fetch instead of four,
 /// at the same coordinate (u = (p + 0.5) / size); the clamp edges have weight 0. Its filter
-/// weights are fixed point (8 fraction bits on Apple, D3D and Vulkan hardware), so a value
-/// moves by at most 2^-9 of the step between neighbouring texels. Without one: four Loads.
+/// weights are fixed point (8 fraction bits on Apple and D3D12; Vulkan's subTexelPrecisionBits),
+/// so with 8 bits a value moves by at most 2^-9 of the step between neighbouring texels. Without one: four Loads.
 public float4 de_brdf_lut_bilinear(uint lut, uint smp, float2 p, int row)
 {
     Texture2D<float4> tex = de_tex2d(lut);
