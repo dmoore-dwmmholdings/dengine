@@ -24,7 +24,7 @@ if(TARGET de_backend)
     de_add_test(NAME backend
         SOURCES test_json.c test_http.c test_db.c test_server.c test_crypto.c test_auth.c
                 test_ratelimit.c test_audit.c test_tenancy.c test_content.c test_play.c
-                test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c test_hook_worker.c
+                test_dev.c test_client.c test_content_meta.c test_profile.c test_api.c test_privacy.c test_backup.c test_service.c test_hook_worker.c test_hook_wire.c
                 test_secrets.c test_session_pool.c test_session_pool_pipeline.c test_session_worker.c
                 test_matches.c test_content_lookup.c
                 logging_plugin.c

@@ -1333,7 +1333,7 @@ static void call_hook(hook_run *h, de_backend_content_hook_fn fn, de_str data, d
     }
     /* One fresh sandboxed worker per call, with the limits the service gives a hook. */
     const de__hook_job job = {h->tenant, h->timeout_ms, h->timeout_ms, h->memory_bytes,
-                              hook_worker_body, &a, NULL, NULL};
+                              hook_worker_body, &a, NULL, NULL, NULL};
     de__hook_outcome o;
     memset(&o, 0, sizeof o);
     de__hook_worker_run(&job, &o);
@@ -1676,9 +1676,10 @@ static void hooks_sandbox(hook_run *h) {
                                                           "sandbox.files", "sandbox.network"};
     if (!h->sandboxed) {
         emit(&h->s, DE_BACKEND_CONFORMANCE_SKIP, "sandbox", target, "%s",
-             de__hook_worker_available()
+             de__hook_worker_available() && de__hook_worker_runs_bodies()
                  ? "hooks were asked to run in-process (hook isolation IN_PROCESS)"
-                 : "hooks run in-process on this platform (no hook worker yet: DENG-1157)");
+                 : "hooks run in-process here (the suite's Windows worker is a DENG-922 "
+                   "follow-up of DENG-1157)");
         return;
     }
     de__sandbox_verdict v[DE__SANDBOX_CHECKS];
@@ -1707,7 +1708,9 @@ de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *
     h.tenant = d->tenant ? d->tenant : "conformance";
     h.timeout_ms = d->timeout_ms ? d->timeout_ms : 1000u;
     h.memory_bytes = d->memory_bytes ? d->memory_bytes : 64ull * 1024u * 1024u;
-    const bool worker = de__hook_worker_available();
+    /* The suite's calls are bodies with its own probes and counters: a worker that runs only
+     * calls as data (Windows, DENG-1157) cannot take them, so the suite runs in-process there. */
+    const bool worker = de__hook_worker_available() && de__hook_worker_runs_bodies();
     if (d->isolation == DE_BACKEND_HOOK_ISOLATION_PROCESS && !worker)
         return DE_FAIL(DE_ERR_UNSUPPORTED,
                        "de_backend_conformance_hooks: no hook workers on this platform");

@@ -1631,14 +1631,7 @@ de_result de_backend_content_is_banned(de_backend_content *c, const char *tenant
 
 _Static_assert(DE__HOOK_LOOKUP_TYPE_MAX == TYPE_ID_MAX, "a lookup key holds any type id");
 
-struct de_backend_content_lookups {
-    u32 count;      /* answered refs */
-    bool final;     /* the last run: a ref not answered is UNAVAILABLE, not PENDING */
-    u32 miss_count; /* refs looked up in this run that are not answered */
-    de__hook_lookup_key keys[DE_BACKEND_CONTENT_LOOKUP_MAX];
-    de_backend_item_info info[DE_BACKEND_CONTENT_LOOKUP_MAX];
-    de__hook_lookup_key misses[DE_BACKEND_CONTENT_LOOKUP_MAX];
-};
+/* struct de_backend_content_lookups is in backend_internal.h (hook_wire.c carries it). */
 typedef struct de_backend_content_lookups lookups;
 
 static bool lookup_key_eq(const de__hook_lookup_key *k, const char *type, i64 id, i64 version) {
@@ -1753,30 +1746,30 @@ typedef struct hook_call {
     bool in_worker;
 } hook_call;
 
-/* Runs the hook with ctx->alloc capped at memory_bytes, and times it with hook_clock. */
-static void hook_body(void *user, de__hook_outcome *out) {
-    const hook_call *k = user;
-    de_backend_content *c = k->c;
-    const de_allocator *parent = k->in_worker ? de__hook_worker_heap() : NULL;
-    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL},
-                    parent != NULL ? parent : c->alloc, 0, k->lim.memory_bytes, false};
+/* Runs the hook with ctx->alloc capped at memory_bytes, and times it with `clock`. In-process,
+ * in a forked worker (hook_body) and in a Windows worker (hook_worker.c, DENG-1157). */
+void de__hook_exec(const de__hook_spec *spec, u32 timeout_ms, u64 memory_bytes,
+                   const de_allocator *parent, de_backend_mono_clock_fn clock, void *clock_user,
+                   de__hook_outcome *out) {
+    hook_mem mem = {{hook_mem_alloc, hook_mem_realloc, hook_mem_free, NULL}, parent, 0,
+                    memory_bytes, false};
     mem.a.user = &mem;
-    de_backend_content_ctx x = *k->ctx;
+    de_backend_content_ctx x = *spec->ctx;
     lookups *lk = (lookups *)x.lookups;
     if (lk)
         lk->miss_count = 0;
     x.alloc = &mem.a;
-    x.timeout_ms = k->lim.timeout_ms;
-    x.memory_bytes = k->lim.memory_bytes;
+    x.timeout_ms = timeout_ms;
+    x.memory_bytes = memory_bytes;
     out->reasons.count = 0;
     out->fault = DE__HOOK_FAULT_NONE;
     out->miss_count = 0;
-    const u64 t0 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
-    out->result = k->fn(&x, &out->reasons, k->user);
-    const u64 t1 = c->hook_clock ? c->hook_clock(c->hook_clock_user) : de_time_now_ns();
+    const u64 t0 = clock ? clock(clock_user) : de_time_now_ns();
+    out->result = spec->fn(&x, &out->reasons, spec->user);
+    const u64 t1 = clock ? clock(clock_user) : de_time_now_ns();
     if ((u32)out->result > (u32)DE_BACKEND_HOOK_ERROR)
         out->result = DE_BACKEND_HOOK_ERROR;
-    if (t1 - t0 > (u64)k->lim.timeout_ms * 1000000u) {
+    if (t1 - t0 > (u64)timeout_ms * 1000000u) {
         out->fault = DE__HOOK_FAULT_TIMEOUT;
         out->result = DE_BACKEND_HOOK_ERROR;
     } else if (mem.refused) {
@@ -1787,6 +1780,15 @@ static void hook_body(void *user, de__hook_outcome *out) {
         out->miss_count = lk->miss_count;
         memcpy(out->misses, lk->misses, sizeof out->misses[0] * lk->miss_count);
     }
+}
+
+static void hook_body(void *user, de__hook_outcome *out) {
+    const hook_call *k = user;
+    de_backend_content *c = k->c;
+    const de_allocator *parent = k->in_worker ? de__hook_worker_heap() : NULL;
+    const de__hook_spec spec = {k->fn, k->user, k->ctx};
+    de__hook_exec(&spec, k->lim.timeout_ms, k->lim.memory_bytes,
+                  parent != NULL ? parent : c->alloc, c->hook_clock, c->hook_clock_user, out);
 }
 
 static const char *hook_fault_name(de__hook_fault f) {
@@ -1834,6 +1836,7 @@ typedef struct hook_wait {
  * time the lane runs it): the call, its ctx, then the strings and bytes the ctx points at. */
 typedef struct hook_owned {
     hook_call k;
+    de__hook_spec spec; /* the call as data, for a Windows worker (DENG-1157) */
     de_backend_content_ctx ctx;
     lookups lk; /* the snapshot the call's ctx points at (DENG-1249) */
     size_t size;
@@ -1969,6 +1972,7 @@ static hook_owned *hook_own(de_backend_content *c, const hook_call *k,
         o->lk = *x->lookups;
         o->ctx.lookups = &o->lk;
     }
+    o->spec = (de__hook_spec){k->fn, k->user, &o->ctx};
     return o;
 }
 
@@ -2146,8 +2150,9 @@ static bool run_hook_once(de_backend_content *c, de_backend_request *req, hook_c
     }
     const u32 cpu_ms = k.lim.cpu_ms ? k.lim.cpu_ms : k.lim.timeout_ms;
     if (!req) {
+        const de__hook_spec spec = {fn, user, ctx};
         const de__hook_job job = {ctx->tenant, k.lim.timeout_ms, cpu_ms, k.lim.memory_bytes,
-                                  hook_body, &k, NULL, NULL};
+                                  hook_body, &k, NULL, NULL, &spec};
         de__hook_worker_run(&job, out);
         hook_log_fault(c, ctx->tenant, ctx->type, out);
         return true;
@@ -2176,7 +2181,7 @@ static bool run_hook_once(de_backend_content *c, de_backend_request *req, hook_c
         return true;
     }
     const de__hook_job job = {o->ctx.tenant, k.lim.timeout_ms, cpu_ms, k.lim.memory_bytes,
-                              hook_body, &o->k, NULL, NULL};
+                              hook_body, &o->k, NULL, NULL, &o->spec};
     de__hook_task *task = de__hook_lanes_submit(c->lanes, &job, hook_owned_free, c);
     if (!task) {
         hook_owned_free(o, c);
@@ -5355,7 +5360,8 @@ de_result de_backend_content_create(de_backend_server *srv, const de_backend_con
     if (desc->hook_isolation == DE_BACKEND_HOOK_ISOLATION_PROCESS && !de__hook_worker_available()) {
         DE_FREE(alloc, c, sizeof *c);
         return DE_FAIL(DE_ERR_UNSUPPORTED,
-                       "de_backend_content_create: hook worker processes are not available here");
+                       "de_backend_content_create: hook worker processes are not available "
+                       "here (Windows: call de_backend_hook_worker_main() first in main())");
     }
     c->hook_process = desc->hook_isolation != DE_BACKEND_HOOK_ISOLATION_IN_PROCESS &&
                       de__hook_worker_available();

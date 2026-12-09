@@ -1523,9 +1523,15 @@ DE_API void de_backend_admin_destroy(de_backend_admin *admin);
  * processes or signal others, and is killed (SIGKILL) at its limits. Its changes to memory (globals,
  * counters, caches behind `user`) stay in the worker and are gone after the call: a hook must be a
  * pure function of its ctx. A hook that crashes ends only its worker: the request gets 503
- * hook_failed and the server goes on. On Windows, hooks still run in-process on the poll thread
- * (no worker yet). de_backend_content_desc.hook_isolation = DE_BACKEND_HOOK_ISOLATION_IN_PROCESS
- * runs them in-process everywhere (for debugging a hook). A hook that returns
+ * hook_failed and the server goes on. On Windows (DENG-1157) the worker is this executable started
+ * again (call de_backend_hook_worker_main() first in main()), at low integrity with a restricted
+ * token, in a Job Object that caps its memory and CPU time and ends it with the call. The call
+ * crosses as data there: the hook is found by its module and offset, so its `user` must be NULL
+ * or constant data in the hook's module. A Windows worker can still read files and use the
+ * network (a DENG-922 follow-up). Without de_backend_hook_worker_main(), Windows hooks run
+ * in-process on the poll thread. de_backend_content_desc.hook_isolation =
+ * DE_BACKEND_HOOK_ISOLATION_IN_PROCESS runs them in-process everywhere (for debugging a hook).
+ * A hook that returns
  * DE_BACKEND_HOOK_ERROR refuses the request with 503 hook_failed and stores nothing as accepted.
  *
  * Tenant isolation (DBE-R12.AC1, DENG-1030): with worker processes, each tenant has its own hook
@@ -1906,15 +1912,32 @@ typedef struct de_backend_content_type_desc {
 
 /** Where content hooks run (DENG-1043); mirrors de_session_pool_isolation. */
 typedef enum de_backend_hook_isolation {
-    /** PROCESS where the platform has hook workers (macOS, Linux), else IN_PROCESS (Windows). */
+    /** PROCESS where the process has hook workers (macOS, Linux; Windows once
+     *  de_backend_hook_worker_main() ran), else IN_PROCESS. */
     DE_BACKEND_HOOK_ISOLATION_DEFAULT = 0,
     /** One sandboxed worker process per call; de_backend_content_create() fails with
-     *  DE_ERR_UNSUPPORTED where there are no hook workers (Windows for now). */
+     *  DE_ERR_UNSUPPORTED where there are no hook workers (Windows without
+     *  de_backend_hook_worker_main()). */
     DE_BACKEND_HOOK_ISOLATION_PROCESS = 1,
     /** On the poll thread, as before DENG-1043: no sandbox, a crash stops the server. For
      *  debugging a hook and for tests that count calls. */
     DE_BACKEND_HOOK_ISOLATION_IN_PROCESS = 2
 } de_backend_hook_isolation;
+
+/**
+ * Hook worker process entry (DENG-1157). Call it first in main(), before anything else runs:
+ *
+ *     int code;
+ *     if (de_backend_hook_worker_main(&code))
+ *         return code;
+ *
+ * On Windows a hook worker is the server's own executable started again with a worker argument;
+ * in that process this runs one hook call and does not return, except with true and
+ * `*out_exit_code` when the worker cannot start. In any other process it returns false and marks
+ * the process as able to start hook workers (without the call, Windows hooks run in-process). On
+ * POSIX (fork) it always returns false.
+ */
+DE_API bool de_backend_hook_worker_main(int *out_exit_code);
 
 typedef struct de_backend_content_desc {
     de_backend_auth *auth;       /**< required: the caller's account and tenant bans */
@@ -2713,7 +2736,8 @@ typedef struct de_backend_conformance_hooks_desc {
     u32 mutations;     /**< malformed inputs made from each valid sample; 0 = 64 */
     u64 seed;          /**< for the malformed inputs; the same seed gives the same inputs */
     /** Where the hooks run. DEFAULT: in a sandboxed worker where the platform has one (macOS,
-     *  Linux), else in-process (Windows, DENG-1157). IN_PROCESS: here, for debugging, or for a
+     *  Linux), else in-process (Windows: the suite's Windows worker is a DENG-1157 follow-up).
+     *  IN_PROCESS: here, for debugging, or for a
      *  hook that keeps state between calls (the sandbox gives each call a fresh process).
      *  PROCESS: a worker, or DE_ERR_UNSUPPORTED where there is none. */
     de_backend_hook_isolation isolation;
@@ -2731,8 +2755,9 @@ typedef struct de_backend_conformance_hooks_desc {
  * cannot keep state between calls. The suite also checks the sandbox itself (sandbox.time_limit,
  * sandbox.memory_limit, sandbox.files, sandbox.network) with probe hooks of its own: a slow probe
  * must be stopped at the time limit, a greedy one at the memory limit, and one that opens a file
- * or connects to a local socket must be refused. Where hooks still run in-process (Windows,
- * DENG-1157, or isolation IN_PROCESS) the suite reports `sandbox` as skipped, with that reason.
+ * or connects to a local socket must be refused. Where the suite's hooks still run in-process
+ * (Windows, a DENG-1157 follow-up, or isolation IN_PROCESS) it reports `sandbox` as skipped, with
+ * that reason.
  */
 DE_API de_result de_backend_conformance_hooks(const de_backend_conformance_hooks_desc *desc,
                                               de_backend_conformance_totals *totals);
