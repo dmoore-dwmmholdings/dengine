@@ -163,56 +163,67 @@ public DeDirect evaluate_direct_clustered<M : IMaterialSplitModel>(SurfaceData s
         wo.z = -wo.z;
     DeBytes counters = de_bytes(cl.counters);
     uint ndir = min(counters.load(DE_LIGHTING_COUNTER_DIRECTIONAL), DE_LIGHTING_MAX_DIRECTIONAL);
-    for (uint i = 0; i < ndir; ++i)
-    {
-        DeClusterLight l = de_robuffer<DeClusterLight>(cl.dir_lights)[i];
-        DeLightHit h = de_light_punctual(l, p);
-        float vis = (lv.inputs.reserved0 & DE_INPUT_SHADOW_METADATA) != 0u ?
-            csm_shadow(lv.inputs.shadow_directional, p, s.normal, asuint(l.bound.xy)) :
-            de_input_shadow_directional(lv.inputs, px, i);
-        if ((lv.inputs.reserved0 & DE_INPUT_CONTACT_METADATA) != 0u)
-            vis *= de_input_contact_directional(lv.inputs, px, asuint(l.bound.xy));
-        else if (i == 0u)
-            vis *= de_input_contact_shadow(lv.inputs, px);
-        vis=de_input_rt_shadow(lv.inputs,px,0x80000000u|i,vis);
-        vis *= de_input_cloud_shadow(lv.inputs, p, h.wi); // DENG-208
-        add_light<M>(r, s, f, wo, h.wi, h.illuminance * vis, split);
-    }
     uint2 cell = de_robuffer<uint2>(cl.grid)[cluster];
     float3 f0 = lerp(float3(0.04, 0.04, 0.04) * s.specular, s.base_color, s.metallic);
     float f90 = lerp(s.specular, 1.0, s.metallic);
     float3 albedo = s.base_color * (1.0 - s.metallic);
-    for (uint k = 0; k < (local_lights ? cell.y : 0u); ++k)
+    // DENG-1348: one loop over the directional lights, then the cluster's local lights, with a
+    // single call into the BRDF. Each light gets the same arithmetic in the same order as two
+    // separate loops would; one inlined copy of the model instead of two keeps the shader small.
+    uint count = ndir + (local_lights ? cell.y : 0u);
+    for (uint j = 0; j < count; ++j)
     {
-        uint index = de_robuffer<uint>(cl.list)[cell.x + k];
-        DeClusterLight l = de_robuffer<DeClusterLight>(cl.lights)[index];
-        uint kind = de_light_kind(l);
-        float vis = (lv.inputs.reserved0 & DE_INPUT_ATLAS_METADATA) != 0u ?
-            atlas_shadow(lv.inputs.shadow_local, (asuint(l.axis.w) >> 8u) & 255u, p, s.normal) :
-            de_input_shadow_local(lv.inputs, px, index);
-        vis *= de_input_contact_local(lv.inputs, px, (asuint(l.axis.w) >> 16u) & 7u);
-        vis=de_input_rt_shadow(lv.inputs,px,index+1u,vis);
-        if (kind == DE_LIGHT_KIND_RECT || kind == DE_LIGHT_KIND_DISK)
+        DeLightHit h;
+        float vis;
+        float roughness = s.roughness;
+        if (j < ndir)
         {
-            float3 d, sp;
-            de_ltc_area_light(l, p, s.normal, v, s.roughness, f0, f90, cl.ltc1, cl.ltc2,
-                              cl.sampler, d, sp);
-            if (split)
-            {
-                r.diffuse += d * albedo * vis;
-                r.specular += sp * vis;
-            }
-            else
-            {
-                r.diffuse += (d * albedo + sp) * vis;
-            }
-            continue;
+            uint i = j;
+            DeClusterLight l = de_robuffer<DeClusterLight>(cl.dir_lights)[i];
+            h = de_light_punctual(l, p);
+            vis = (lv.inputs.reserved0 & DE_INPUT_SHADOW_METADATA) != 0u ?
+                csm_shadow(lv.inputs.shadow_directional, p, s.normal, asuint(l.bound.xy)) :
+                de_input_shadow_directional(lv.inputs, px, i);
+            if ((lv.inputs.reserved0 & DE_INPUT_CONTACT_METADATA) != 0u)
+                vis *= de_input_contact_directional(lv.inputs, px, asuint(l.bound.xy));
+            else if (i == 0u)
+                vis *= de_input_contact_shadow(lv.inputs, px);
+            vis=de_input_rt_shadow(lv.inputs,px,0x80000000u|i,vis);
+            vis *= de_input_cloud_shadow(lv.inputs, p, h.wi); // DENG-208
         }
-        DeLightHit h = de_light_punctual(l, p);
-        if (!any(h.illuminance > 0.0))
-            continue;
+        else
+        {
+            uint index = de_robuffer<uint>(cl.list)[cell.x + (j - ndir)];
+            DeClusterLight l = de_robuffer<DeClusterLight>(cl.lights)[index];
+            uint kind = de_light_kind(l);
+            vis = (lv.inputs.reserved0 & DE_INPUT_ATLAS_METADATA) != 0u ?
+                atlas_shadow(lv.inputs.shadow_local, (asuint(l.axis.w) >> 8u) & 255u, p, s.normal) :
+                de_input_shadow_local(lv.inputs, px, index);
+            vis *= de_input_contact_local(lv.inputs, px, (asuint(l.axis.w) >> 16u) & 7u);
+            vis=de_input_rt_shadow(lv.inputs,px,index+1u,vis);
+            if (kind == DE_LIGHT_KIND_RECT || kind == DE_LIGHT_KIND_DISK)
+            {
+                float3 d, sp;
+                de_ltc_area_light(l, p, s.normal, v, s.roughness, f0, f90, cl.ltc1, cl.ltc2,
+                                  cl.sampler, d, sp);
+                if (split)
+                {
+                    r.diffuse += d * albedo * vis;
+                    r.specular += sp * vis;
+                }
+                else
+                {
+                    r.diffuse += (d * albedo + sp) * vis;
+                }
+                continue;
+            }
+            h = de_light_punctual(l, p);
+            if (!any(h.illuminance > 0.0))
+                continue;
+            roughness = de_light_widened_roughness(s.roughness, l.direction.w, h.distance);
+        }
         SurfaceData sw = s;
-        sw.roughness = de_light_widened_roughness(s.roughness, l.direction.w, h.distance);
+        sw.roughness = roughness;
         add_light<M>(r, sw, f, wo, h.wi, h.illuminance * vis, split);
     }
     return r;
