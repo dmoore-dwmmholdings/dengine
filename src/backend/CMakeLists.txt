@@ -92,6 +92,11 @@
 # file and composes the backend (auth, tenancy, lobbies, leaderboards), the plug-ins, the pool and
 # one UDP socket into one headless process (include/dengine/de_session_service.h), run by
 # service.c's loop. It adds only GET /v1/_session_health. tools/session_host is the executable.
+# The game-side client, JSON parser and game.toml reader are the module backend_client (target
+# de_backend_client, DENG-1364), built from client/. It builds on every platform, iOS included
+# (DE_WITH_BACKEND_CLIENT); this module, the server side, stays off on iOS (DE_WITH_BACKEND).
+add_subdirectory(client)
+
 set(_de_backend_secret_defs "")
 if(WIN32)
     set(_de_backend_os win32)
@@ -121,13 +126,10 @@ de_add_module(
     LAYER host
     SOURCES
         backend_internal.h
-        arena.c
-        json.c
         http.c
         db.c
         server.c
         api.c
-        crypto.c
         auth.c
         ratelimit.c
         tenancy.c
@@ -144,9 +146,7 @@ de_add_module(
         matches.c
         profile.c
         admin_cli.c
-        game_config.c
         dev.c
-        client.c
         secrets.c
         conformance.c
         conformance_sandbox.c
@@ -162,8 +162,7 @@ de_add_module(
         session_worker.c
         session_udp.c
         session_lan.c
-        sock_${_de_backend_os}.c
-    DEPS core platform task reflect
+    DEPS core platform task reflect backend_client
     OPTIONAL_DEPS net
     OPTIONAL_OPTION DE_WITH_BACKEND
     LIBS ${_de_backend_libs}
