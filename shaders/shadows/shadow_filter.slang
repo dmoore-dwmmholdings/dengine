@@ -45,13 +45,23 @@ float shadow_pcf_low(ShadowMapRef map, float3 uvz, float filter_radius_uv)
     return shadow_pcf_core(map, uvz, filter_radius_uv, true, float2(sin(rotation), cos(rotation)));
 }
 
+// DENG-1348: DE_SHADOW_FILTER_PCF=1 (the forward opaque pipelines of a view whose shadow quality
+// is Off or Low) compiles PCSS out. Every map's quality is then 0 or 1 (csm.c and shadow_atlas.c
+// write the view's r.shadow_quality), so the PCF branch below is the one taken: same image, and
+// the never-taken PCSS code no longer costs registers.
 public float shadow_filter(ShadowMapRef map, float3 uvz, float filter_radius_uv)
 {
     // Do not perturb the original PCF arithmetic, taps, order or rotation on either fallback.
     uint quality = map.filter_state.y & DE_SHADOW_QUALITY_MASK;
+#if defined(DE_SHADOW_FILTER_PCF)
+    return (quality == 1u && (map.filter_state.y & DE_SHADOW_FLAG_LOW_DITHER) != 0u)
+               ? shadow_pcf_low(map, uvz, filter_radius_uv)
+               : shadow_pcf(map, uvz, filter_radius_uv);
+#else
     if (!(map.depth_projection.w > 0.0) || quality <= 1u || map.filter_state.x == 0u)
         return (quality == 1u && (map.filter_state.y & DE_SHADOW_FLAG_LOW_DITHER) != 0u)
                    ? shadow_pcf_low(map, uvz, filter_radius_uv)
                              : shadow_pcf(map, uvz, filter_radius_uv);
     return de_shadow_pcss(map, uvz);
+#endif
 }

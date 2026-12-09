@@ -53,9 +53,15 @@ const de__vis_layout_const *de__vis_layout_consts(u32 *count) {
 
 de_result de__vis_shader_load(de__vis_shared *s, const char *name, const char *const *entries,
                               u32 count, de__engine_shader_code *out) {
+    return de__vis_shader_load_permutation(s, name, 0u, entries, count, out);
+}
+
+de_result de__vis_shader_load_permutation(de__vis_shared *s, const char *name, u32 permutation,
+                                          const char *const *entries, u32 count,
+                                          de__engine_shader_code *out) {
     char why[768] = "";
-    const de_result r =
-        de__engine_shader_load(s->dev, s->alloc, name, 0, entries, count, out, why, sizeof why);
+    const de_result r = de__engine_shader_load(s->dev, s->alloc, name, permutation, entries, count,
+                                               out, why, sizeof why);
     if (r == DE_OK)
         return DE_OK;
     if (r == DE_ERR_OUT_OF_MEMORY || r == DE_ERR_INVALID_ARGUMENT)

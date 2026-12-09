@@ -37,7 +37,10 @@ de_engine_shader(lighting_cull      lighting/light_cull.slang)
 de_engine_shader(lighting_deferred  lighting/deferred_lighting.slang)
 de_engine_shader(post_output_basic  post/output_basic.slang
                  PERMUTATIONS "DE_VIS_RESOLVE_INLINE=1")
-de_engine_shader(forward_transparent forward/forward_transparent.slang)
+# DENG-1348: permutation 1 is the forward opaque pass of a view with shadow quality Off or Low (no
+# PCSS, shadows/shadow_filter.slang); 0 is every other use.
+de_engine_shader(forward_transparent forward/forward_transparent.slang
+                 PERMUTATIONS "DE_SHADOW_FILTER_FULL=1" "DE_SHADOW_FILTER_PCF=1")
 # DENG-935: the resolve of the engine's "layered" material model (registered on first use).
 de_engine_shader(material_layered   materials/layered/layered_resolve.slang
                  PERMUTATIONS "DE_VIS_RESOLVE_INLINE=1")
