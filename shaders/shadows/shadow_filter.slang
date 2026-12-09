@@ -37,12 +37,23 @@ public float shadow_pcf(ShadowMapRef map, float3 uvz, float filter_radius_uv)
 }
 
 // DENG-1286: Low used one fixed 4-tap pattern, which showed as a faint pattern on flat panels.
-// Rotate it per shadow texel (interleaved gradient noise, no frame term: Low has no temporal
+// Low rotates it per shadow texel (interleaved gradient noise, no frame term: Low has no temporal
 // resolve to average it away).
-float shadow_pcf_low(ShadowMapRef map, float3 uvz, float filter_radius_uv)
+// DENG-1348: the PCF and low-dither PCF fallbacks share one shadow_pcf_core call site. The low
+// path passes its rotation; the plain path passes (folded = false, sc = (0, 1)), which is exactly
+// shadow_pcf. Each receiver runs the same taps, order and arithmetic as before, but the shader
+// carries one inlined copy of the tap loop instead of two.
+float shadow_pcf_fallback(ShadowMapRef map, float3 uvz, float filter_radius_uv, uint quality)
 {
-    float rotation = 6.283185307179586 * de_shadow_noise(floor(uvz.xy * float(map.resolution)), 0u);
-    return shadow_pcf_core(map, uvz, filter_radius_uv, true, float2(sin(rotation), cos(rotation)));
+    bool low = quality == 1u && (map.filter_state.y & DE_SHADOW_FLAG_LOW_DITHER) != 0u;
+    float2 sc = float2(0.0, 1.0);
+    if (low)
+    {
+        float rotation =
+            6.283185307179586 * de_shadow_noise(floor(uvz.xy * float(map.resolution)), 0u);
+        sc = float2(sin(rotation), cos(rotation));
+    }
+    return shadow_pcf_core(map, uvz, filter_radius_uv, low, sc);
 }
 
 // DENG-1348: DE_SHADOW_FILTER_PCF=1 (the forward opaque pipelines of a view whose shadow quality
@@ -54,14 +65,10 @@ public float shadow_filter(ShadowMapRef map, float3 uvz, float filter_radius_uv)
     // Do not perturb the original PCF arithmetic, taps, order or rotation on either fallback.
     uint quality = map.filter_state.y & DE_SHADOW_QUALITY_MASK;
 #if defined(DE_SHADOW_FILTER_PCF)
-    return (quality == 1u && (map.filter_state.y & DE_SHADOW_FLAG_LOW_DITHER) != 0u)
-               ? shadow_pcf_low(map, uvz, filter_radius_uv)
-               : shadow_pcf(map, uvz, filter_radius_uv);
+    return shadow_pcf_fallback(map, uvz, filter_radius_uv, quality);
 #else
     if (!(map.depth_projection.w > 0.0) || quality <= 1u || map.filter_state.x == 0u)
-        return (quality == 1u && (map.filter_state.y & DE_SHADOW_FLAG_LOW_DITHER) != 0u)
-                   ? shadow_pcf_low(map, uvz, filter_radius_uv)
-                             : shadow_pcf(map, uvz, filter_radius_uv);
+        return shadow_pcf_fallback(map, uvz, filter_radius_uv, quality);
     return de_shadow_pcss(map, uvz);
 #endif
 }

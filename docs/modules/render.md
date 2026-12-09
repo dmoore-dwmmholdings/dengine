@@ -514,6 +514,41 @@ with other work (UNVERIFIED as idle). Each value is the mean of the 4 calmer of 
 The `BENCH_STILL_S` captures of all 3 views have 0 differing pixels against the captures before
 the change.
 
+### One shadow filter call site
+
+Two exact changes make the shadow code that `csm_shadow` inlines into every lit shader smaller.
+They do not change any light, cascade, tap count, tap order or quality setting.
+
+- `shadow_filter` (`shaders/shadows/shadow_filter.slang`) runs both PCF fallbacks through one
+  `shadow_pcf_core` call (`shadow_pcf_fallback`). The low-dither path passes its per-texel
+  rotation. The plain path passes `folded = false` and `sc = (0, 1)`, which is what `shadow_pcf`
+  passed. Before, each fallback inlined its own copy of the tap loop.
+- `csm_shadow` (`shaders/shadows/csm_sample.slang`) evaluates the selected cascade and, in the
+  blend band only, the following cascade in a loop of one or two passes with one `csm_one` call.
+  Before, it inlined `csm_one` twice. Each pass still reads its record in full at a bounded index,
+  outside the divergent cascade search.
+
+Together this is one inlined copy of the tap loop per directional light evaluation instead of four.
+
+Measured on the M5 Pro card-table report (2560 x 1600, MSAA 4, 52 cards, 80 chips, 3 point
+lights), with the GPU shared with other work (UNVERIFIED as idle). Each value is the mean of 4
+interleaved runs (ABBA order). The change was faster in every run:
+
+| Workload | forward.opaque before -> after |
+| :- | :- |
+| deck-browse | 5.28 -> 5.19 ms |
+| table-deal | 5.03 -> 4.95 ms |
+| close-up-tilt | 5.52 -> 5.39 ms |
+
+The `BENCH_STILL_S` captures of all 3 views are byte-identical to the captures before the change
+(the control run is byte-identical too).
+
+Measured and not kept (exact, but slower on this report): skipping the shadow lookups of a light
+that faces away from the surface or does not reach it (+0.2 to +0.8 ms), and evaluating the
+directional shadows in a separate loop before the light loop (+0.4 to +1.4 ms). With the CSM
+lookup removed altogether (an ablation, not exact), forward.opaque drops by only about 0.3 to
+1.0 ms, so the cascaded shadow path is no longer the main remaining cost.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
