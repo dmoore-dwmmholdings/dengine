@@ -135,7 +135,8 @@ void de__transparent_sort(de__transparent_item *items, u32 n, de__transparent_it
  * ============================================================================================== */
 
 /* Per material slot: forward (bit 0), double-sided (bit 1), transmissive (bit 2), full model (bit
- * 3), layered model (bit 4: opaque clearcoat or sheen; full wins when an instance has both). */
+ * 3), layered model (bit 4: opaque clearcoat or sheen; full wins when an instance has both), and
+ * for a layered-model slot the layers it needs (bits 7, 8; DENG-1348). */
 enum {
     MAT_FORWARD = 1u,
     MAT_DOUBLE_SIDED = 2u,
@@ -143,29 +144,35 @@ enum {
     MAT_FULL_MODEL = 8u,
     MAT_LAYERED = 16u,
     MAT_FINISH = 32u, /* DENG-1317: a layered (finish, holo) material, within the finish shader */
-    MAT_CUSTOM = 64u  /* DENG-1317: a model with a forward hook (de_material_model_set_forward) */
+    MAT_CUSTOM = 64u, /* DENG-1317: a model with a forward hook (de_material_model_set_forward) */
+    MAT_COAT = 128u,  /* DENG-1348: a layered-tier material with clearcoat */
+    MAT_SHEEN = 256u  /* DENG-1348: a layered-tier material with sheen */
 };
 
 /* The material bits of slot `m` for the list kind: the transparent list takes forward materials,
  * the opaque list (DENG-1311) every other READY material. 0: not listed. */
-static u8 material_bits(const de__gs_material *m, bool opaque, u32 hook_models) {
+static u16 material_bits(const de__gs_material *m, bool opaque, u32 hook_models) {
     if (opaque) {
         if ((m->flags & DE__GS_MATERIAL_READY) == 0u || de__forward_material(m))
             return 0u;
         if (m->model >= DE__MATERIAL_MODEL_FIRST_GAME && m->model < DE__MATERIAL_MODEL_MAX &&
             ((hook_models >> m->model) & 1u) != 0u)
-            return (u8)(MAT_FORWARD | MAT_CUSTOM |
+            return (u16)(MAT_FORWARD | MAT_CUSTOM |
                         ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
         const u32 model = de__opaque_base_material(m)      ? 0u
                           : de__opaque_layered_material(m) ? MAT_LAYERED
                           : de__opaque_finish_material(m)  ? MAT_FINISH
                                                            : MAT_FULL_MODEL;
-        return (u8)(MAT_FORWARD | model |
-                    ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
+        /* DENG-1348: the layers a layered-tier material needs pick its pipeline. */
+        const u32 mask = model == MAT_LAYERED ? de__opaque_layer_mask(m) : 0u;
+        const u32 layers = ((mask & DE__FWD_LAYER_COAT) != 0u ? MAT_COAT : 0u) |
+                           ((mask & DE__FWD_LAYER_SHEEN) != 0u ? MAT_SHEEN : 0u);
+        return (u16)(MAT_FORWARD | model | layers |
+                     ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
     }
     if (!de__forward_material(m))
         return 0u;
-    return (u8)(MAT_FORWARD | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
+    return (u16)(MAT_FORWARD | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
                 ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u) |
                 ((m->features & DE__MATERIAL_FEATURE_TRANSMISSION) != 0u ? MAT_TRANSMISSIVE : 0u));
 }
@@ -181,7 +188,7 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
     const de__gpu_scene_table_info mt = de__gpu_scene_table(v->gs, DE__GS_MATERIALS);
     if (mt.count == 0)
         return 0;
-    u8 *mat = (u8 *)de_arena_push_zero(arena, mt.count, 16);
+    u16 *mat = (u16 *)de_arena_push_zero(arena, (size_t)mt.count * sizeof *mat, 16);
     if (mat == NULL) {
         if (counts != NULL) {
             c.allocation_failed = true;
@@ -305,6 +312,8 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
                      ((bits & (MAT_FULL_MODEL | MAT_FINISH | MAT_CUSTOM)) == MAT_FINISH
                           ? (u32)DE__FWD_ITEM_FINISH
                           : 0u) |
+                     ((bits & MAT_COAT) != 0u ? (u32)DE__FWD_ITEM_COAT : 0u) |
+                     ((bits & MAT_SHEEN) != 0u ? (u32)DE__FWD_ITEM_SHEEN : 0u) |
                      ((bits & MAT_DOUBLE_SIDED) != 0u ? (u32)DE__FWD_ITEM_DOUBLE_SIDED : 0u) |
                      ((bits & MAT_TRANSMISSIVE) != 0u ? (u32)DE__FWD_ITEM_TRANSMISSIVE : 0u),
             .custom_model = custom,

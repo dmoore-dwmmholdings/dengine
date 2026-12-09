@@ -3,7 +3,8 @@
  * test_render_forward_transparent; CTest names render_forward_transparent.<suite>.<test>.
  *
  * CPU tests: the back-to-front sort (order, ties, stability over 100 frames of shuffled input),
- * the C mirror of the routing predicate, and the shader's constants and push-constant layout.
+ * the C mirror of the routing predicate, the opaque layer mask (DENG-1348), and the shader's
+ * constants and push-constant layout.
  *
  * GPU tests (per backend: _metal, _vulkan, _d3d12; SKIP without the device or the engine shaders;
  * CI: lavapipe and WARP): a fake render world drives a GPU scene of planes (meshlet patches facing
@@ -1774,6 +1775,33 @@ TEST(forward, base_specialization_rejects_extended_unknown_and_unready_materials
     m.flags = DE__GS_MATERIAL_READY;
     m.features = 0;
     EXPECT_FALSE(de__forward_base_material(&m));
+}
+
+/* DENG-1348: a layered-tier material's layer mask follows its CPU-derived features, which gate a
+ * layer the way the shader does (clearcoat > 0, a sheen colour above 0). */
+TEST(forward, opaque_layer_mask_follows_features) {
+    de_standard_material sm;
+    memset(&sm, 0, sizeof sm);
+    sm.base_color = (de_vec4){1, 1, 1, 1};
+    de__gs_material m;
+    memset(&m, 0, sizeof m);
+    m.model = DE__GS_MATERIAL_MODEL_STANDARD;
+    m.flags = DE__GS_MATERIAL_READY;
+    m.features = de__material_features(&sm, DE_COOKED_ALPHA_OPAQUE, 0);
+    EXPECT_EQ(de__opaque_layer_mask(&m), 0u);
+    sm.sheen_color = (de_vec3){0.10f, 0.22f, 0.18f}; /* the felt */
+    m.features = de__material_features(&sm, DE_COOKED_ALPHA_OPAQUE, 0);
+    EXPECT_TRUE(de__opaque_layered_material(&m));
+    EXPECT_EQ(de__opaque_layer_mask(&m), (u32)DE__FWD_LAYER_SHEEN);
+    sm.clearcoat = 0.5f;
+    m.features = de__material_features(&sm, DE_COOKED_ALPHA_OPAQUE, 0);
+    EXPECT_EQ(de__opaque_layer_mask(&m), (u32)(DE__FWD_LAYER_COAT | DE__FWD_LAYER_SHEEN));
+    sm.sheen_color = (de_vec3){0, 0, 0}; /* a card face */
+    m.features = de__material_features(&sm, DE_COOKED_ALPHA_OPAQUE, 0);
+    EXPECT_EQ(de__opaque_layer_mask(&m), (u32)DE__FWD_LAYER_COAT);
+    /* The item flags carry the mask at DE__FWD_ITEM_LAYER_SHIFT. */
+    EXPECT_EQ((u32)DE__FWD_ITEM_COAT >> DE__FWD_ITEM_LAYER_SHIFT, (u32)DE__FWD_LAYER_COAT);
+    EXPECT_EQ((u32)DE__FWD_ITEM_SHEEN >> DE__FWD_ITEM_LAYER_SHIFT, (u32)DE__FWD_LAYER_SHEEN);
 }
 
 static char *read_text(const char *path) {
