@@ -575,6 +575,8 @@ void de_session_host_destroy(de_session_host *h) {
 
 /* ---------- sessions ---------- */
 
+static void take_timer(sh_session *s, const de_session_plugin_result *res);
+
 de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32 *out_id) {
     if (!h || !desc || !desc->plugin || !out_id)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL host, desc, plug-in or out");
@@ -625,6 +627,14 @@ de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32
     if (r != DE_OK) {
         free_session(h, s);
         return r;
+    }
+    if (api->on_started) {
+        /* ABI 1.2 (DENG-1360): timers asked for at the start, read like those of apply() */
+        de_session_plugin_result res;
+        memset(&res, 0, sizeof res);
+        res.timer_seat = DE_SESSION_NO_SEAT;
+        api->on_started(s->state, &res);
+        take_timer(s, &res);
     }
     for (u32 i = 0; i < h->desc.max_sessions; ++i)
         if (!h->sessions[i]) {

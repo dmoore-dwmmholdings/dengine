@@ -14,11 +14,14 @@
  * DBE-R21.AC1 reconnect_in_grace_resumes_same_view, bot_hands_seat_back
  * DBE-R21.AC2 expired_timer_applies_default_once, session_clock_expires_once_and_replays
  * (the session clock, DENG-1091)
+ * DENG-1360 (ABI 1.2) start_timer_expires_without_actions,
+ * start_timer_absent_without_config_or_for_older_abi
  * also: single-use and expiring tickets, rule rejections, seat cap, hidden views, reconnects,
  * abandonment, the finished-game report and LAN mode. */
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS /* fopen: reads back the file-sink log */
 #endif
+#include <stddef.h>
 #include <string.h>
 
 #include <dengine/de_memory.h>
@@ -1021,6 +1024,89 @@ TEST(session, session_clock_expires_once_and_replays) {
     EXPECT_TRUE(r.ended);
     EXPECT_EQ(r.clocks, 1u);
     EXPECT_MEMEQ(r.final_state_hash, f.hashes.final_hash, DE_SESSION_HASH_BYTES);
+    fx_close(&f);
+}
+
+/* A table as a 1.1 plug-in built it: the older minor version, and no on_started (DENG-1360). The
+ * host must load it and start no timer, even when the config asks for one. */
+static de_session_plugin_api g_old;
+static const de_session_plugin_api *old_entry(void) {
+    return &g_old;
+}
+
+static u32 start_with_config(fx *f, const de_session_plugin *p, u8 cfg) {
+    de_session_desc d = {.plugin = p ? p : f->plugin, .seats = 2, .seed = k_seed, .config = &cfg,
+                         .config_size = 1};
+    u32 sid = 0;
+    ASSERT_EQ(de_session_create(f->host, &d, &sid), DE_OK);
+    return sid;
+}
+
+TEST(session, start_timer_expires_without_actions) {
+    fx f;
+    fx_opts o = {.log = true};
+    fx_open_with(&f, DE_SESSION_MODE_LOCAL, 0, NULL, &o);
+    u32 sid = start_with_config(&f, NULL, 2); /* on_started asks for seat 0's turn timer */
+    de_session_info info;
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 1u);
+    EXPECT_EQ(info.actions, 0u);
+    u64 c[2] = {join(&f, sid, 0, NULL), join(&f, sid, 1, NULL)};
+    de_session_host_update(f.host, 29999);
+    EXPECT_EQ(drain(&f, c[1], NULL), 0u);
+    de_session_host_update(f.host, 1); /* nobody acted: default action (1) for seat 0 */
+    u8 m[128];
+    ASSERT_EQ(next(&f, c[1], m, sizeof m), 25u);
+    EXPECT_EQ(rd32(m + 5), 1u); /* counter */
+    EXPECT_EQ(rd32(m + 9), 1u); /* seat 1 to move */
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.actions, 1u);
+    EXPECT_EQ(info.timers, 1u); /* apply() set seat 1's timer: the same path as any timer */
+    de_session_host_update(f.host, 1000);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.actions, 1u); /* the start timer fired once only */
+    /* the log holds the timer's action, and replay needs no start request */
+    u32 at = rd32(f.log.data) + 4u, timer_actions = 0;
+    while (at < f.log.size) {
+        if (f.log.data[at + 4] == 2u && f.log.data[at + 5] == (u8)DE_SESSION_SOURCE_TIMER)
+            ++timer_actions;
+        at += rd32(f.log.data + at) + 4u;
+    }
+    EXPECT_EQ(timer_actions, 1u);
+    de_session_close(f.host, sid);
+    de_session_replay_result r;
+    ASSERT_EQ(de_session_replay(f.plugin, f.log.data, f.log.size, NULL, &r), DE_OK);
+    EXPECT_TRUE(r.ended);
+    EXPECT_EQ(r.actions, 1u);
+    EXPECT_MEMEQ(r.final_state_hash, f.hashes.final_hash, DE_SESSION_HASH_BYTES);
+    fx_close(&f);
+}
+
+TEST(session, start_timer_absent_without_config_or_for_older_abi) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    de_session_info info;
+    u32 sid = start_with_config(&f, NULL, 0); /* a 1.2 plug-in that asks for nothing */
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 0u);
+    /* a table of ABI 1.1: older minor, and the size of the 1.1 table */
+    g_old = *count21_plugin_entry();
+    g_old.abi_minor = 1u;
+    g_old.struct_size = (u32)offsetof(de_session_plugin_api, on_started);
+    de_session_plugin *old = NULL;
+    ASSERT_EQ(de_session_plugin_from_entry(old_entry, NULL, &old), DE_OK);
+    sid = start_with_config(&f, old, 2);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 0u);
+    de_session_plugin_unload(old);
+    /* a 1.1 table that is full size with a stray on_started is not called either */
+    g_old = *count21_plugin_entry();
+    g_old.abi_minor = 1u;
+    ASSERT_EQ(de_session_plugin_from_entry(old_entry, NULL, &old), DE_OK);
+    sid = start_with_config(&f, old, 2);
+    ASSERT_EQ(de_session_get_info(f.host, sid, &info), DE_OK);
+    EXPECT_EQ(info.timers, 0u);
+    de_session_plugin_unload(old);
     fx_close(&f);
 }
 
