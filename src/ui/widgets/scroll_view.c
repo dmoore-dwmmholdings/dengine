@@ -65,9 +65,13 @@ void de_ui__scroll_prepare(de_ui *ui, de_entity e, f32 dt) {
     de_vec2 offset = v->offset, extent = {0};
     const DeUiList *list = de_entity_get_const(ui->world, e, a->list);
     const bool mirror = mirrored(ui, e);
-    if (list)
+    if (list) {
         extent.y = (f32)list->item_count * fmaxf(1, list->item_height) * ui->scale;
-    else
+        /* DENG-1381: variable row heights come from the grid's prefix sum. */
+        const de_ui_list_state *rows = de_entity_get_const(ui->world, e, a->list_state);
+        if (rows && rows->tops && rows->tops_rows == list->item_count)
+            extent.y = rows->tops[rows->tops_rows] * ui->scale;
+    } else
         for (de_entity c = de_entity_children_first(ui->world, e); c.bits;
              c = de_entity_children_next(ui->world, c)) {
             const DeUiNode *child = de_entity_get_const(ui->world, c, ui->ids.node);

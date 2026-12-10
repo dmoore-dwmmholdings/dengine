@@ -63,7 +63,8 @@ static void reflect(de_ui *ui) {
         F(DeUiDataGrid, sort, DE_FK_U32),
         F(DeUiDataGrid, select, DE_FK_U32),
         F(DeUiDataGrid, read_only, DE_FK_BOOL),
-        F(DeUiDataGrid, touch_toggle, DE_FK_BOOL)};
+        F(DeUiDataGrid, touch_toggle, DE_FK_BOOL),
+        F(DeUiDataGrid, wrap_cells, DE_FK_BOOL)};
     static const de_field_info graph[] = {
         F(DeUiNodeGraph, pan, DE_FK_VEC2),          F(DeUiNodeGraph, zoom, DE_FK_F32),
         F(DeUiNodeGraph, min_zoom, DE_FK_F32),      F(DeUiNodeGraph, max_zoom, DE_FK_F32),
@@ -382,6 +383,7 @@ void de_ui__advanced_shutdown(de_ui *ui) {
     if (!a)
         return;
     de_ui__advanced_detach(ui);
+    de_ui__grid_free_tops(ui);
     if (a->graph_scratch)
         DE_FREE(ui->alloc, a->graph_scratch, (u64)a->graph_scratch_capacity * sizeof(u32));
     if (a->entities)
