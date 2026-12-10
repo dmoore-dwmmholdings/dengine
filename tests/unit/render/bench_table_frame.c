@@ -1096,27 +1096,55 @@ static tfr_stats tfr_pct(const f32 *v, u32 n, f64 *scratch, f32 over_a, f32 over
     return s;
 }
 
-static void tfr_png(tfx *f, const char *dir, const char *name) {
+/* The offscreen target as tightly packed RGBA8 (w * h * 4 bytes, malloc'd); NULL on failure. */
+static u8 *tfr_read(tfx *f) {
     const u32 w = g_tfb.width, h = g_tfb.height, pitch = (w * 4u + 255u) & ~255u;
     de_gpu_buffer out = de_gpu_buffer_create(
         f->dev, &(de_gpu_buffer_desc){.size = (u64)pitch * h,
                                       .usage = DE_USAGE_COPY_DST,
                                       .memory = DE_MEM_READBACK,
                                       .name = "bench report read"});
-    ASSERT_TRUE(DE_HANDLE_VALID(out));
+    if (!DE_HANDLE_VALID(out))
+        return NULL;
     de_gpu_cmd *cmd = de_gpu_cmd_begin(f->dev, DE_QUEUE_GRAPHICS, "bench report read");
     de_gpu_cmd_copy_texture_to_buffer(cmd, out, 0, pitch, f->r->offscreen, 0, 0);
-    ASSERT_EQ(de_gpu_queue_submit(f->dev, DE_QUEUE_GRAPHICS,
-                                  &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}),
-              DE_OK);
+    if (de_gpu_queue_submit(f->dev, DE_QUEUE_GRAPHICS,
+                            &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}) != DE_OK) {
+        de_gpu_buffer_destroy(f->dev, out);
+        return NULL;
+    }
     de_gpu_wait_idle(f->dev);
     const u8 *m = (const u8 *)de_gpu_buffer_map(f->dev, out);
-    ASSERT_TRUE(m != NULL);
-    u8 *px = (u8 *)malloc((size_t)w * h * 4u);
-    ASSERT_TRUE(px != NULL);
-    for (u32 y = 0; y < h; ++y)
-        memcpy(px + (size_t)y * w * 4u, m + (size_t)y * pitch, (size_t)w * 4u);
+    u8 *px = m != NULL ? (u8 *)malloc((size_t)w * h * 4u) : NULL;
+    if (px != NULL)
+        for (u32 y = 0; y < h; ++y)
+            memcpy(px + (size_t)y * w * 4u, m + (size_t)y * pitch, (size_t)w * 4u);
     de_gpu_buffer_destroy(f->dev, out);
+    return px;
+}
+
+/* DENG-1375: a still of workload `w` at script time `t` that does not depend on how many frames
+ * were drawn before. The shadow filters (PCSS rotation, contact-shadow jitter) are seeded with
+ * `frame_index & 1023`, so the frames are drawn until the next frame index is a multiple of 1024
+ * (at least 16, so the history holds only this pose), then eight settle frames run with the same
+ * index sequence every time. Same binary, same script time: same bytes. */
+static void tfr_still(tfx *f, u32 w, f64 t) {
+    u32 n = 0;
+    do {
+        tfr_script(f, w, t);
+        tf_frame(f);
+        ++n;
+    } while (n < 16u || (f->r->frame_index & 1023u) != 0u);
+    for (u32 k = 0; k < 8u; ++k) {
+        tfr_script(f, w, t);
+        tf_frame(f);
+    }
+}
+
+static void tfr_png(tfx *f, const char *dir, const char *name) {
+    const u32 w = g_tfb.width, h = g_tfb.height;
+    u8 *px = tfr_read(f);
+    ASSERT_TRUE(px != NULL);
     de_image_png png;
     ASSERT_EQ(de_image_encode_png(px, w, h, DE_IMAGE_PIXELS_RGBA8, NULL, &png), DE_OK);
     char path[600];
@@ -1131,6 +1159,63 @@ static void tfr_png(tfx *f, const char *dir, const char *name) {
 
 static tfr_frame g_tfr_fr[TFR_COUNT][TFR_FRAMES_MAX];
 static u32 g_tfr_n[TFR_COUNT];
+
+/* DENG-1375: a still capture is deterministic: the same script time gives the same bytes after
+ * different amounts of other work (so at different frame indices), for all three views. */
+TEST_F(table_frame, still_deterministic_metal, tfx) {
+    g_tfb.width = 640u;
+    g_tfb.height = 400u;
+    g_tfb.cards = 52u;
+    g_tfb.chips = 24u;
+    g_tfb.msaa = 4u;
+    g_tfb.fif = 2u;
+    g_tfb.extra_lights = 0u;
+    g_tfb.pipelined = false;
+    g_tfb.scale = 1.0f;
+    char *cv_args[] = {(char *)"bench", (char *)"+r.render_path", (char *)"forward"};
+    (void)de_cvar_apply_args(3, cv_args);
+    tf_open(f, DE_GPU_METAL);
+    de_render_settings st = de_render_settings_preset_simple();
+    st.render_path = DE_RENDER_PATH_FORWARD;
+    st.render_scale = 1.0f;
+    st.upscaler = DE_UPSCALE_NONE;
+    de_renderer_set_settings(f->r, &st);
+    /* High shadow quality: the PCSS rotation and contact-shadow jitter are frame-index seeded. */
+    (void)de_cvar_set(de_cvar_find("r.shadow_quality"), "high");
+    tf_scene(f);
+    tf_env(f);
+    tf_ui(f, TF_TEX_FACE0, TF_TEX_BACK, TF_TEX_FELT);
+    tfr_home_read(f);
+    const f64 still = 1.7;
+    const size_t bytes = (size_t)g_tfb.width * g_tfb.height * 4u;
+    for (u32 w = 0; w < TFR_COUNT; ++w) {
+        tfr_show(f, g_tfr_cards[w], w != TFR_CLOSE);
+        for (u32 i = 0; i < 5u + 7u * w; ++i) { /* some other work first, odd frame counts */
+            tfr_script(f, w, 0.31 * (f64)i);
+            tf_frame(f);
+        }
+        tfr_still(f, w, still);
+        u8 *a = tfr_read(f);
+        ASSERT_TRUE(a != NULL);
+        for (u32 i = 0; i < 37u + 11u * w; ++i) {
+            tfr_script(f, w, still + 0.5 + 0.13 * (f64)i);
+            tf_frame(f);
+        }
+        tfr_still(f, w, still);
+        u8 *b = tfr_read(f);
+        ASSERT_TRUE(b != NULL);
+        u32 diff = 0, worst = 0;
+        for (size_t i = 0; i < bytes; ++i) {
+            const u32 d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+            diff += d != 0u;
+            worst = d > worst ? d : worst;
+        }
+        printf("still %s: %u bytes differ, worst %u/255\n", g_tfr_name[w], diff, worst);
+        EXPECT_EQ(diff, 0u);
+        free(a);
+        free(b);
+    }
+}
 
 TEST_F(table_frame, report_card_table_metal, tfx) {
     const char *dir = getenv("BENCH_REPORT");
@@ -1215,10 +1300,7 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
          * eight frames to settle the history), so two builds' captures compare pixel for pixel. */
         if (getenv("BENCH_STILL_S") != NULL) {
             const f64 still = atof(getenv("BENCH_STILL_S"));
-            for (u32 k = 0; k < 8u; ++k) {
-                tfr_script(f, w, still);
-                tf_frame(f);
-            }
+            tfr_still(f, w, still);
         }
         tfr_png(f, png_dir, g_tfr_name[w]);
         f32 *v = (f32 *)malloc(sizeof(f32) * g_tfr_n[w]);
