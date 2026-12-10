@@ -584,6 +584,37 @@ drops from 4.25 to 4.72 ms to 0.38 to 0.49 ms, and the GPU frame mean from 18.5 
 deck-browse and table-deal. Two runs of the same build differ by up to 5/255, so this is run-to-run
 noise. close-up-tilt is byte-identical.
 
+### Indirect lighting cost in the opaque pass (DENG-1374)
+
+Attribution of the indirect lighting in `forward.opaque`, measured by replacing parts of
+`evaluate_indirect_split` with constants in a test build (load 5 to 8, UNVERIFIED; the Playfoil
+means are of 12 sampled frames and vary by about 0.2 ms between runs):
+
+| Removed | Report bench (2560 x 1600, MSAA 4, 52 cards, 80 chips) | Playfoil 12-seat table (2360 x 1640) |
+| :- | :- | :- |
+| None (reference) | 6.73 / 6.35 / 6.78 ms | 11.2 to 11.5 ms |
+| All indirect light | -0.9 ms on each view | -1.1 to -1.3 ms |
+| Environment strip sample | -0.2 to -0.35 ms | -0.2 to -0.4 ms |
+| SH9 irradiance | 0 ms | about -0.1 ms (noise) |
+| GI volume, probes, energy LUT (each) | 0 to -0.1 ms | about -0.1 to -0.2 ms (noise) |
+
+No single part dominates. The cost is spread over the strip sample and the ALU of the base and
+layer lobes, which run for every covered pixel. Playfoil has no probes or GI volume, so those
+branches cost only their code size.
+
+The forward path never uses three of the screen inputs: GTAO, and the SSR and SSGI values that
+describe the opaque G-buffer surface (`DE_INPUT_AO_GTAO`, `DE_INPUT_SPECULAR_OPAQUE`,
+`DE_INPUT_DIFFUSE_OPAQUE`). `shade_forward` zeroed their inputs but cleared only the GTAO bit, and
+only when it was set. It now clears all three bits on every path, so the compiler drops the GTAO
+conversion and the producer re-evaluations (two `de_ibl_evaluate_base` and one `de_ibl_evaluate`)
+from every forward pipeline. Those branches need a non-zero override, which the zeroed inputs
+never give, so the image is the same: the `BENCH_STILL_S` captures (`r.shadow_quality=high`) of
+all three views are byte-identical before and after.
+
+Effect: report bench, no change (within 0.05 ms). Playfoil table, `forward.opaque` 11.27 -> 11.09
+ms (mean of 4 interleaved pairs, every pair lower, -0.02 to -0.35 ms). No other exact lever in the
+indirect path was found: the remaining cost is the lobes themselves.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
