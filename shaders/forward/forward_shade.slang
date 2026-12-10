@@ -328,10 +328,12 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
         lv.inputs.indirect_specular = 0u;
     if ((lv.inputs.reserved0 & DE_INPUT_DIFFUSE_OPAQUE) != 0u)
         lv.inputs.indirect_diffuse = 0u;
-    if ((lv.inputs.reserved0 & DE_INPUT_AO_GTAO) != 0u) {
+    if ((lv.inputs.reserved0 & DE_INPUT_AO_GTAO) != 0u)
         lv.inputs.ao = 0u;
-        lv.inputs.reserved0 &= ~DE_INPUT_AO_GTAO;
-    }
+    // DENG-1374: the three inputs above are gone, so clear their bits on every path. The flags are
+    // then compile-time 0 and evaluate_indirect_split carries no GTAO or opaque-producer code (the
+    // SSGI/SSR producer re-evaluations). Same image: those branches need a non-zero override.
+    lv.inputs.reserved0 &= ~(DE_INPUT_AO_GTAO | DE_INPUT_SPECULAR_OPAQUE | DE_INPUT_DIFFUSE_OPAQUE);
     // DENG-45 RT screen masks belong to the opaque receiver; keep raster for forward.
     lv.inputs.rt_shadow_visibility=0u;lv.inputs.rt_shadow_keys=0u;
     lv.inputs.restir_diffuse=0u;lv.inputs.restir_specular=0u;
