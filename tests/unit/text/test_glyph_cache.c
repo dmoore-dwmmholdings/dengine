@@ -222,7 +222,7 @@ TEST_F(glyph_cache, cjk500_dedupe_and_frame_budget, runtime_fx) {
     EXPECT_EQ(de_text_get_stats(f->t).background_jobs, 500u);
 #if defined(__APPLE__)
     for (u32 i = 0; i < 500; ++i)
-        EXPECT_TRUE(strncmp(f->t->glyph_cache->jobs[i].thread_name, "de-bg-", 6) == 0);
+        EXPECT_TRUE(strncmp(f->t->glyph_cache->chunks[0][i].thread_name, "de-bg-", 6) == 0);
 #endif
     u32 frames = 0;
     while (de_text_get_stats(f->t).runtime_pending && frames < 10) {
@@ -449,7 +449,7 @@ static i32 glyph_oom_owner(void *user) {
                                   &external) == DE_OK
                      ? de_thread_join(external)
                      : 2;
-    c->inline_pixels = cache->jobs[0].pixels != NULL;
+    c->inline_pixels = cache->chunks[0][0].pixels != NULL;
     /* Repeated frame-owner retries must also defer while record allocation still fails. */
     de_text_update(c->fixture->t);
     de_text_update(c->fixture->t);
@@ -496,4 +496,28 @@ TEST_F(glyph_cache, task_record_oom_on_external_thread_defers_msdf_and_recovers,
     de_text_glyph_entry entry;
     EXPECT_TRUE(de_text__glyph(f->t, f->cjk, context.glyph, &entry));
     EXPECT_FALSE(entry.missing);
+}
+TEST_F(glyph_cache, requests_never_dropped_past_old_limit, runtime_fx) {
+    /* DENG-1377: the request table used to hold 8192 entries for the whole session. */
+    struct de__glyph_cache *c = f->t->glyph_cache;
+    enum { N = 20000 };
+    const u32 first = c->count;
+    de__glyph_job *pinned = NULL;
+    for (u32 g = 0; g < N; ++g) {
+        u32 idx = de_text__glyph_lookup(c, 0, g + 100000u, true);
+        ASSERT_NE(idx, UINT32_MAX);
+        EXPECT_EQ(idx, first + g);
+        if (g == 0)
+            pinned = de_text__glyph_job_at(c, idx);
+    }
+    EXPECT_EQ(c->count, first + N);
+    EXPECT_TRUE(pinned == de_text__glyph_job_at(c, first)); /* Job addresses stay stable. */
+    for (u32 g = 0; g < N; ++g) {
+        u32 idx = de_text__glyph_lookup(c, 0, g + 100000u, false);
+        ASSERT_EQ(idx, first + g);
+        EXPECT_EQ(de_text__glyph_job_at(c, idx)->glyph, g + 100000u);
+    }
+    EXPECT_EQ(de_text__glyph_lookup(c, 0, 99999u, false), UINT32_MAX);
+    EXPECT_EQ(de_text__glyph_lookup(c, 0, 100000u, true), first); /* Deduplicated. */
+    EXPECT_EQ(c->count, first + N);
 }

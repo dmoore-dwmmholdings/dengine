@@ -267,3 +267,34 @@ TEST_F(ui_text_metrics, world_panel_text_overflow_ignores_screen_scale, ui_fx) {
     SKIP("font cooker disabled");
 #endif
 }
+TEST_F(ui_text_metrics, auto_width_text_in_row_fits_content_when_centered, ui_fx) {
+    /* DENG-1378: centered or end-aligned text was laid out as wide as the row, so an AUTO box
+     * holding it filled the row and pushed its siblings away. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    f32 reference = 0;
+    for (u32 align = 0; align < 3; ++align) {
+        de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root),
+                  text = ui_node(f, box), sib = ui_node(f, root);
+        ui_node_edit(f, root)->direction = DE_UI_ROW;
+        ui_node_edit(f, sib)->width = (de_ui_len){DE_UI_PX, 40};
+        DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
+        label->style.font = fonts.latin;
+        label->style.size_px = 20;
+        label->align = (de_text_align)align; /* START, CENTER, END */
+        memcpy(label->text, "Caption", 7);
+        ui_frame(f);
+        f32 width = ui_rect(f, box).z;
+        if (!align)
+            reference = width;
+        EXPECT_TRUE(reference > 0.f && reference < 200.f);
+        EXPECT_FLOAT_EQ(width, reference, .5f);
+        EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, .5f);
+    }
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}

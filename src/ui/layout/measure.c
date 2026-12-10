@@ -38,6 +38,24 @@ de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {
                    ui->scale, &layout) != DE_OK)
         return (de_vec2){0};
     de_vec2 size = de_text_layout_size(layout);
+    /* Centered, end-aligned and justified lines make the layout as wide as the wrap width, which
+     * made DE_UI_AUTO fill the row (DENG-1378). Content width is the widest visible line. */
+    if (text->align != DE_ALIGN_START && available.x > 0 && isfinite(available.x) && size.x > 0) {
+        u32 count = de_text_layout_lines(layout, NULL, 0);
+        de_text_line *lines =
+            count ? DE_ALLOC(ui->alloc, (u64)count * sizeof *lines, _Alignof(de_text_line),
+                             DE_MEM_UI)
+                  : NULL;
+        if (lines) {
+            de_text_layout_lines(layout, lines, count);
+            f32 widest = 0;
+            for (u32 i = 0; i < count; ++i)
+                widest = fmaxf(widest, lines[i].width);
+            DE_FREE(ui->alloc, lines, (u64)count * sizeof *lines);
+            if (widest > 0 && widest < size.x)
+                size.x = widest;
+        }
+    }
     de_text_layout_free(layout);
     return size;
 }
