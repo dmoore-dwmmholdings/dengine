@@ -1412,6 +1412,49 @@ static void base_specialization(lx *f, de_gpu_backend b) {
     }
 }
 
+/* DENG-1372: a blended Standard surface that is black with specular 0 and metallic 0 (a
+ * contact-shadow quad) adds coverage only. Its image matches the same quad as Unlit black (no
+ * emission) bit for bit, on the base-tier and the full pipelines. A control with specular 0.5
+ * differs, so the light reaches the quad. */
+static void zero_radiance(lx *f, de_gpu_backend b) {
+    lx_open(f, b);
+    lx_floor(f, mat_unlit(.1f, .2f, .3f, 1, DE_COOKED_ALPHA_OPAQUE));
+    const u32 mesh = lx_mesh_plane(f, 1, 1, 2);
+    const u32 shade = mat_standard(0, .5f, DE_COOKED_ALPHA_BLEND, false);
+    const u32 over = mat_standard(.6f, .5f, DE_COOKED_ALPHA_BLEND, false);
+    world_set(&f->w, 1, mesh, at(0, 0, 2), shade);
+    world_set(&f->w, 2, mesh, at(.5f, .5f, 3), over);
+    point_light(f, 0, 0, 0, 8, 1500);
+    const size_t n = (size_t)f->width * f->height * 4;
+    f32 *lit = malloc(n * sizeof(f32));
+    ASSERT_TRUE(lit);
+    for (u32 full = 0; full < 2; ++full) {
+        f->force_full_forward = full != 0;
+        de_render_material *m = mat_of(shade);
+        m->standard.unlit = false;
+        m->standard.specular = 0;
+        f->w.touch_all = true;
+        lx_run(f);
+        memcpy(lit, f->res.lighting, n * sizeof(f32));
+        m->standard.unlit = true;
+        f->w.touch_all = true;
+        lx_run(f);
+        u32 bad = 0;
+        for (size_t i = 0; i < n; ++i)
+            bad += memcmp(&lit[i], &f->res.lighting[i], sizeof(f32)) != 0;
+        EXPECT_EQ(bad, 0u);
+        m->standard.unlit = false;
+        m->standard.specular = .5f;
+        f->w.touch_all = true;
+        lx_run(f);
+        u32 moved = 0;
+        for (size_t i = 0; i < n; ++i)
+            moved += lit[i] != f->res.lighting[i];
+        EXPECT_GT(moved, 0u);
+    }
+    free(lit);
+}
+
 static void sprite_base_specialization(lx *f, de_gpu_backend b) {
     lx_open(f, b);
     lx_floor(f, mat_unlit(.1f, .1f, .1f, 1, DE_COOKED_ALPHA_OPAQUE));
@@ -1567,6 +1610,9 @@ HIDDEN_FORWARD_TEST(d3d12, DE_GPU_D3D12)
     }                                                                                              \
     TEST_F(forward, forward_base_specialization_matches_full_##sfx, lx) {                          \
         base_specialization(f, backend);                                                           \
+    }                                                                                              \
+    TEST_F(forward, forward_zero_radiance_matches_unlit_##sfx, lx) {                               \
+        zero_radiance(f, backend);                                                                 \
     }                                                                                              \
     TEST_F(forward, forward_routing_excludes_visbuffer_##sfx, lx) {                                \
         routing(f, backend);                                                                       \

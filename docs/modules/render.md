@@ -549,6 +549,41 @@ directional shadows in a separate loop before the light loop (+0.4 to +1.4 ms). 
 lookup removed altogether (an ablation, not exact), forward.opaque drops by only about 0.3 to
 1.0 ms, so the cascaded shadow path is no longer the main remaining cost.
 
+### Blended surfaces that add no light (DENG-1372)
+
+A blended surface can reflect and emit nothing: its base color is black, its specular and metallic
+are 0, its emission is 0, it has no lobe feature (clearcoat, sheen, anisotropy, iridescence,
+transmission, volume, diffuse transmission, subsurface) and no screen-space indirect input.
+Playfoil's contact shadow under each card (`playfoil/table/shadow`) is such a surface. Its lit
+result is exactly 0 for every light and probe, but `shade_forward` still ran the full light loop,
+the shadow lookups and the indirect lookups for each of its fragments.
+
+`shade_forward` now tests the surface with `fwd_zero_radiance`
+(`shaders/forward/forward_shade.slang`). For a blended surface (`OPAQUE == 0`) that passes the
+test, it returns the aerial-perspective result of zero radiance with the surface's alpha, which is
+what the unlit path returns for no emission. The output does not change; only NaN or infinite
+inputs could differ.
+
+Test: `forward.forward_zero_radiance_matches_unlit_*` renders a black, specular-0 blended quad
+lit and unlit, in the base and the full forward permutation, and requires byte-identical images.
+The test also passes on the shaders before the change.
+
+Bench: `BENCH_CONTACT_SHADOWS=1` adds one such quad under each card of the table scene.
+`forward.transparent` mean, report bench, 2360 x 1640, 82 cards, MSAA 4, `r.shadow_quality=high`
+(load 6 to 8, UNVERIFIED):
+
+| View | Before -> after |
+| :- | :- |
+| deck-browse | 0.49 -> 0.13 ms |
+| table-deal | 0.69 -> 0.16 ms |
+| close-up-tilt | 1.48 -> 0.33 ms |
+
+In the Playfoil 12-seat table bench (2360 x 1640, MSAA 4, shadows High), `forward.transparent`
+drops from 4.25 to 4.72 ms to 0.38 to 0.49 ms, and the GPU frame mean from 18.5 to 19.1 ms to
+14.3 ms. The `BENCH_STILL_S` captures before and after the change differ by at most 4/255 on
+deck-browse and table-deal. Two runs of the same build differ by up to 5/255, so this is run-to-run
+noise. close-up-tilt is byte-identical.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
