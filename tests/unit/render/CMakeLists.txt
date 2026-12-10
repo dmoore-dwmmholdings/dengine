@@ -684,6 +684,13 @@ if(DE_BUILD_TESTS AND APPLE AND NOT IOS AND TARGET de_gpu_metal)
     set_tests_properties(render.forward_depth_resolve PROPERTIES
         LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
         ENVIRONMENT "MTL_DEBUG_LAYER=0")
+    # DENG-1375: a still capture of the three card-table views is byte-identical after different
+    # amounts of other work (tfr_still aligns the frame index and the history).
+    add_test(NAME render.card_table_still_deterministic
+             COMMAND bench_table_frame --filter=table_frame.still_deterministic*)
+    set_tests_properties(render.card_table_still_deterministic PROPERTIES
+        LABELS "unit;gpu;render" TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "MTL_DEBUG_LAYER=0")
 endif()
 
 # DENG-1321: bench_table_pacing, the three card-table workloads on screen through the host loop, for
