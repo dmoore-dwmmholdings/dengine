@@ -38,6 +38,8 @@
  * DENG-1218: BENCH_CARD_FINISHES=1 gives the face-up card faces Playfoil's four card finishes
  * (glossy, matte, holo and metallic, round robin; tf_scene), which widen the material mix the
  * lighting pass covers. Off by default; the scene, the numbers and the hashes above are unchanged.
+ * DENG-1372: BENCH_CONTACT_SHADOWS=1 puts Playfoil's contact-shadow quad (blended, lit black,
+ * specular 0) under each card, as the play table does (tf_scene). Off by default.
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS

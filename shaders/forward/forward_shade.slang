@@ -255,6 +255,26 @@ public void fwd_resolve_surface(FwdVertex i,ForwardParams pc,DeSceneConstants sc
     alpha = saturate(m.base_color.w * i.color.w *
                            de_resolve_sample(m, DE_RESOLVE_TEX_BASE_COLOR, alpha_v, lod, white).w);
 }
+/// DENG-1372: true when the Standard lighting of `s` is exactly 0 for every light and probe. The
+/// diffuse lobes scale with base_color (1 - metallic); the specular F0 and F90 are
+/// min(F0(ior) specular_color, 1) specular lerped to base_color and 1 by metallic, so base 0,
+/// specular 0 and metallic 0 zero both. No lobe feature (coat, sheen, film, anisotropy,
+/// transmission, volume, subsurface) may add its own term. The screen-space indirect overrides
+/// replace the material response instead of scaling it, so none may be bound. Only a NaN or
+/// infinite light input could make the full path differ (it would give NaN).
+bool fwd_zero_radiance(SurfaceData s, DeLightingView lv)
+{
+    const uint lobes = DE_MATERIAL_FEATURE_CLEARCOAT | DE_MATERIAL_FEATURE_SHEEN |
+                       DE_MATERIAL_FEATURE_ANISOTROPY | DE_MATERIAL_FEATURE_IRIDESCENCE |
+                       DE_MATERIAL_FEATURE_TRANSMISSION | DE_MATERIAL_FEATURE_VOLUME |
+                       DE_MATERIAL_FEATURE_DIFFUSE_TRANSMISSION | DE_MATERIAL_FEATURE_SUBSURFACE;
+    return all(s.base_color == float3(0.0, 0.0, 0.0)) && s.specular == 0.0 &&
+           s.metallic == 0.0 && all(s.emissive == float3(0.0, 0.0, 0.0)) &&
+           (s.features & lobes) == 0u &&
+           lv.inputs.indirect_diffuse == DE_BINDLESS_INVALID &&
+           lv.inputs.indirect_specular == DE_BINDLESS_INVALID;
+}
+
 /// The premultiplied `rgb`, `alpha` of the fragment `i` at pixel `px` seen through the sky's
 /// aerial perspective (DENG-840) and the froxel fog (DENG-207): (rgb T + S alpha, alpha).
 /// Unchanged without either.
@@ -358,6 +378,11 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
         m.flags &= ~DE_GPU_MATERIAL_DOUBLE_SIDED;
         s = M.resolve_gbuffer(M.load_params(m), v, lod);
     }
+    // DENG-1372: a blended surface that reflects and emits nothing (a contact-shadow quad: black,
+    // specular 0) adds no light, only coverage. Skip the light loop and the indirect lookups; the
+    // lit result is exactly 0, as the unlit path above returns for no emission.
+    if (OPAQUE == 0u && fwd_zero_radiance(s, lv))
+        return fwd_aerial(i, pc, sc, px, float3(0.0, 0.0, 0.0), alpha);
     s.brdf_lut = lv.brdf_lut;
     s.brdf_sampler = pc.cl.sampler; // DENG-1348: the LTC tables' linear clamp sampler
     // DENG-1311: the deferred path shades opaque surfaces from the thin G-buffer, which has no

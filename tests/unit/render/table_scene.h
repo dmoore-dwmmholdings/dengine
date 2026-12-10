@@ -763,9 +763,21 @@ static bool tf_card_finishes(void) {
     return on != NULL && strcmp(on, "1") == 0;
 }
 
+/* DENG-1372: BENCH_CONTACT_SHADOWS=1 (tf_scene). */
+static bool tf_contact_shadows(void) {
+    const char *on = getenv("BENCH_CONTACT_SHADOWS");
+    return on != NULL && strcmp(on, "1") == 0;
+}
+
 static void tf_scene(tfx *f) {
     const u32 cards_n = g_tfb.cards;
-    world_init(&f->scene, 2u * cards_n + 3u + g_tfb.chips);
+    /* DENG-1372: BENCH_CONTACT_SHADOWS=1 puts Playfoil's contact shadow under each card
+     * (pf_table_light.c, playfoil/table/shadow): a blended quad 12% larger than the card, a lit
+     * Standard material that is black with specular 0 and metallic 0, alpha 0.35, casting no
+     * shadow. Off by default, so the other benches keep their instances. */
+    const bool contacts = tf_contact_shadows();
+    const u32 contact0 = 3u + 2u * cards_n + g_tfb.chips;
+    world_init(&f->scene, contact0 + (contacts ? cards_n : 0u));
     f->scene_live = true;
     const u32 plane = tf_mesh_plane(f, 4, 4, 0.25f); /* 1 m x 1 m, scaled per instance */
     const u32 card = tf_mesh_plane(f, 1, 1, 0.09f);
@@ -862,6 +874,13 @@ static void tf_scene(tfx *f) {
         m->anisotropy_rotation = 0.0f;
         g_mat[finish[3] - 1].textures[DE_COOKED_TEX_BASE_COLOR].id = TF_TEX_FACE0;
     }
+    u32 contact_m = 0;
+    if (contacts) {
+        contact_m = material_add(0.0f, 1.0f, 0.0f, 0.0f);
+        g_mat[contact_m - 1].standard.base_color.w = 0.35f;
+        g_mat[contact_m - 1].alpha_mode = DE_COOKED_ALPHA_BLEND;
+        g_mat[contact_m - 1].standard.alpha_mode = DE_COOKED_ALPHA_BLEND;
+    }
     world_set(&f->scene, 0, plane, tf_box((de_vec3){0, 0.4f, -0.75f}, 60.0f, 60.0f), floor_m);
     world_set(&f->scene, 1, plane, tf_box((de_vec3){0, 0.05f, -0.004f}, 2.9f, 1.9f), wood);
     world_set(&f->scene, 2, plane, tf_box((de_vec3){0, 0.05f, 0.0f}, 2.6f, 1.6f), felt);
@@ -887,6 +906,11 @@ static void tf_scene(tfx *f) {
         const u32 fm = finishes ? finish[i % 4u] : face[i % 3u];
         world_set(&f->scene, 3u + 2u * i, card, xf, up ? fm : back);
         world_set(&f->scene, 4u + 2u * i, card, under, up ? back : fm);
+        if (contacts)
+            world_set(&f->scene, contact0 + i, card,
+                      de_affine_from_trs((de_vec3){at.x, at.y, 0.001f}, yaw,
+                                         (de_vec3){1.12f, 1.12f, 1}),
+                      contact_m);
     }
     /* DENG-1316: chips, small flat squares in stacks by the centre pile (the report's card table;
      * none in the other benches, so their meshes, materials and ids are unchanged). */
@@ -929,7 +953,8 @@ static void tf_scene(tfx *f) {
                     trs((de_vec3){1.2f * cosf(a), 1.0f * sinf(a), 0.8f}, (de_vec3){0, 0, 1}, 0, 1));
     }
     for (u32 i = 0; i < f->scene.f.instances.count; ++i)
-        f->scene.f.instances.flags[i] |= (u8)DE__RW_INST_CAST_SHADOWS;
+        if (!contacts || i < contact0)
+            f->scene.f.instances.flags[i] |= (u8)DE__RW_INST_CAST_SHADOWS;
     /* A seat's view of the table, steep enough that the felt fills the frame. */
     const de_vec3 eye = {0, -1.6f, 1.5f}, target = {0, 0.1f, 0};
     const de_mat4 view = de_m4_look_at(eye, target, (de_vec3){0, 0, 1});
