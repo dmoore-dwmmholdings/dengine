@@ -81,7 +81,13 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
     // same as evaluating both, at half the filter cost for most receivers. DENG-1348: both
     // evaluations go through one csm_one call site (a loop of one or two passes), so the shader
     // carries one inlined copy of the filter instead of two; each pass reads its record in full.
-    uint passes = following != selected ? 2u : 1u;
+    // DENG-1373: a receiver whose result is the fallback (no light matched the identity, no
+    // cascade covers it, or it is outside the shadow distance) runs no pass. The return below
+    // ignores the filter value for those receivers, so the result is the same bit for bit. A
+    // directional light without a shadow (Playfoil's two fill lights) matches no record, so it
+    // no longer pays for a full PCSS evaluation of record 1 at every pixel.
+    bool shadowed = found && distance >= 0.0 && distance <= head.sphere.w;
+    uint passes = !shadowed ? 0u : following != selected ? 2u : 1u;
     float a = 1.0, b = 1.0;
     for (uint k = 0u; k < passes; ++k)
     {
@@ -92,7 +98,7 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
             b = v;
     }
     float value = passes == 2u ? lerp(a, b, blend) : a;
-    return found && distance >= 0.0 && distance <= head.sphere.w ? value : 1.0;
+    return shadowed ? value : 1.0;
 }
 
 /// DENG-1211 (the shadowCascades view): the cascade of the first directional light that covers `p`

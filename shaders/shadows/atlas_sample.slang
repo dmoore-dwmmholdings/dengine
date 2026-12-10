@@ -60,8 +60,15 @@ public float atlas_shadow(uint metadata, uint index, float3 p, float3 normal)
     float derivative = s.projection.x * s.projection.y /
                        max((s.projection.y - s.projection.x) * clip.w * clip.w, 1e-8);
     uvz.z += derivative * texel * (0.5 + min(slope, 4.0)) * depth_scale;
-    float value = shadow_filter(s.map, uvz, 1.5 / float(s.map.resolution));
-    return eligible && covered && distance <= s.position.w && first.identity.w != 0u ? value : 1.0;
+    // DENG-1373: filter only where the result uses the value. Elsewhere (a light without a
+    // shadow map, an invalid record, a receiver outside the face or the range) the result is
+    // 1.0 whatever the filter returns, so skipping it is exact. The map is still read from a
+    // bounded record on every lane; only the filter loop is conditional.
+    bool shadowed = eligible && covered && distance <= s.position.w && first.identity.w != 0u;
+    float value = 1.0;
+    if (shadowed)
+        value = shadow_filter(s.map, uvz, 1.5 / float(s.map.resolution));
+    return value;
 }
 
 // A scissored draw clears only one allocation, including its guards. Attachment clear is

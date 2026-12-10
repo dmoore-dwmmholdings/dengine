@@ -85,7 +85,8 @@ static struct {
     f32 scale;
     bool pipelined;
     u32 chips; /* DENG-1316: poker chips on the felt (the card-table report); 0 elsewhere */
-} g_tfb = {TF_WIDTH, TF_HEIGHT, TF_CARDS, 0u, 2u, 0u, 2.0f, false, 0u};
+    u32 fill_lights; /* DENG-1373: unshadowed fill directionals (Playfoil's rig has 2), 0..2 */
+} g_tfb = {TF_WIDTH, TF_HEIGHT, TF_CARDS, 0u, 2u, 0u, 2.0f, false, 0u, 0u};
 
 typedef struct tfx {
     de_tracking_allocator tracking;
@@ -951,6 +952,20 @@ static void tf_scene(tfx *f) {
         const f32 a = 1.5707963f * (f32)l;
         world_light(&f->scene, 1u + l, &pt,
                     trs((de_vec3){1.2f * cosf(a), 1.0f * sinf(a), 0.8f}, (de_vec3){0, 0, 1}, 0, 1));
+    }
+    /* DENG-1373: BENCH_FILL_LIGHTS, the unshadowed fill directionals of Playfoil's table rig
+     * (pf_card_scene.c), at most 2. */
+    static const de_vec3 fill_dir[2] = {{-0.55f, 0.62f, 0.56f}, {0.10f, 0.38f, -0.92f}};
+    static const de_vec3 fill_rgb[2] = {{0.72f, 0.82f, 1.0f}, {1.0f, 0.93f, 0.84f}};
+    static const f32 fill_lux[2] = {1.2f, 1.4f};
+    for (u32 l = 0; l < g_tfb.fill_lights && l < 2u; ++l) {
+        const DeLight fill = {.kind = DE_LIGHT_DIRECTIONAL,
+                              .color = {fill_rgb[l].x, fill_rgb[l].y, fill_rgb[l].z},
+                              .intensity = fill_lux[l]};
+        /* Playfoil's Y is up; this scene's Z is up. A light shines along its transform's -Z. */
+        const de_vec3 d = de_v3_normalize((de_vec3){fill_dir[l].x, -fill_dir[l].z, -fill_dir[l].y});
+        world_light(&f->scene, 1u + g_tfb.extra_lights + l, &fill,
+                    trs((de_vec3){0}, de_v3_normalize((de_vec3){d.y, -d.x, 0.0f}), acosf(-d.z), 1));
     }
     for (u32 i = 0; i < f->scene.f.instances.count; ++i)
         if (!contacts || i < contact0)

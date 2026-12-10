@@ -333,7 +333,7 @@ TEST_F(table_frame, perf_world_panels_metal, tfx) {
  * one "BASELINE.pass" line per pass (mean ms over TF_FRAMES). Knobs, all optional:
  *   BENCH_W, BENCH_H (output size, default 1280 x 768), BENCH_SCALE (render_scale, 2), BENCH_MSAA,
  *   BENCH_FIF (frames in flight, 2), BENCH_PIPELINED (r.pipelined, 0), BENCH_CARDS (100),
- *   BENCH_LIGHTS (extra point lights, 0), BENCH_SET ("key=int,..." over the render settings:
+ *   BENCH_LIGHTS (extra point lights, 0), BENCH_FILL_LIGHTS (unshadowed fill directionals, 0..2), BENCH_SET ("key=int,..." over the render settings:
  *   tier, shadows, ao, reflections, gi, volumetrics, sss, upscaler, aa, rt_shadows, aniso),
  *   BENCH_CVARS ("name=value,..." engine cvars, for example r.rt.restir_di=1), BENCH_NOENV (1: no
  *   environment), BENCH_SET also takes disabled_passes (DE_RENDER_PASS_OFF_* mask) and
@@ -401,6 +401,7 @@ TEST_F(table_frame, perf_dynres_metal, tfx) {
     g_tfb.msaa = 0u;
     g_tfb.fif = 2u;
     g_tfb.extra_lights = 0u;
+    g_tfb.fill_lights = 0u;
     g_tfb.pipelined = false;
     const char *sc = getenv("BENCH_SCALE");
     g_tfb.scale = sc && *sc ? (f32)atof(sc) : 1.0f;
@@ -471,6 +472,7 @@ TEST_F(table_frame, perf_idle_metal, tfx) {
     g_tfb.msaa = 0u;
     g_tfb.fif = 2u;
     g_tfb.extra_lights = 0u;
+    g_tfb.fill_lights = 0u;
     g_tfb.pipelined = false;
     g_tfb.scale = 1.0f;
     tf_open(f, DE_GPU_METAL);
@@ -505,6 +507,7 @@ TEST_F(table_frame, perf_baseline_metal, tfx) {
     g_tfb.msaa = tfb_u32("BENCH_MSAA", 0u);
     g_tfb.fif = tfb_u32("BENCH_FIF", 2u);
     g_tfb.extra_lights = tfb_u32("BENCH_LIGHTS", 0u);
+    g_tfb.fill_lights = tfb_u32("BENCH_FILL_LIGHTS", 0u);
     g_tfb.pipelined = tfb_u32("BENCH_PIPELINED", 0u) != 0u;
     const char *sc = getenv("BENCH_SCALE");
     g_tfb.scale = sc && *sc ? (f32)atof(sc) : 2.0f;
@@ -1170,6 +1173,7 @@ TEST_F(table_frame, still_deterministic_metal, tfx) {
     g_tfb.msaa = 4u;
     g_tfb.fif = 2u;
     g_tfb.extra_lights = 0u;
+    g_tfb.fill_lights = 0u;
     g_tfb.pipelined = false;
     g_tfb.scale = 1.0f;
     char *cv_args[] = {(char *)"bench", (char *)"+r.render_path", (char *)"forward"};
@@ -1237,6 +1241,7 @@ TEST_F(table_frame, report_card_table_metal, tfx) {
     g_tfb.msaa = tfb_u32("BENCH_MSAA", 4u);
     g_tfb.fif = 2u;
     g_tfb.extra_lights = tfb_u32("BENCH_LIGHTS", 0u);
+    g_tfb.fill_lights = tfb_u32("BENCH_FILL_LIGHTS", 0u);
     g_tfb.pipelined = false;
     g_tfb.scale = 1.0f;
     /* r.render_path=forward from the start, as game.toml [cvars] sets it for Playfoil. */

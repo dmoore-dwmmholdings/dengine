@@ -615,6 +615,46 @@ Effect: report bench, no change (within 0.05 ms). Playfoil table, `forward.opaqu
 ms (mean of 4 interleaved pairs, every pair lower, -0.02 to -0.35 ms). No other exact lever in the
 indirect path was found: the remaining cost is the lobes themselves.
 
+### Shadow cost in the opaque pass (DENG-1373)
+
+Attribution of the shadow sampling in `forward.opaque` on the Playfoil 12-seat table (2360 x
+1640, MSAA 4, `r.shadow_quality` High). The ablations change the shadow shaders in a test build
+and run on top of the fix below. Each value is the mean of 2 interleaved runs (17 sampled frames
+each). Round 1 ran at load 6 to 10; round 2 ran at load 12 to 22 (UNVERIFIED).
+
+| Change | `forward.opaque` | Cost of the removed part |
+| :- | :- | :- |
+| None (before the fix) | 11.25 / 10.87 ms | - |
+| The fix (no filtering for lights without a shadow) | 8.77 / 8.77 ms | 2.3 ms of duplicated work |
+| No shadow sampling at all | 5.74 / 6.74 ms | about 2.5 ms for the key light |
+| One hard load instead of the filter (PCSS and PCF) | 6.70 / 6.89 ms | about 2.0 ms |
+| PCSS blocker search with 1 tap | 7.74 / 7.91 ms | about 0.9 ms |
+| PCSS filter with 1 tap | 8.38 / 8.00 ms | about 0.6 ms |
+| No cascade blend (1 pass) | 8.79 / 8.78 ms | 0 ms |
+
+Contact shadows cost 0 ms here: Playfoil turns them off in the forward path. Forward shading runs
+once per pixel, not once per MSAA sample (no shader uses `SV_SampleIndex` or sample
+interpolation), so there is no per-sample work to remove.
+
+The lever was duplicated work between lights. `evaluate_direct_clustered` calls `csm_shadow` for
+every directional light, and `atlas_shadow` for every local light. Both ran the full filter even
+when the result was the fallback 1.0: `csm_shadow` ran PCSS on record 1 when no record matched
+the light's identity, and `atlas_shadow` filtered receivers outside the light's map. Playfoil
+has two fill directionals without shadows, so each pixel paid for three PCSS evaluations of the
+key light's map. The filter now runs only when its value is used. The image cannot change: the
+skipped results were always discarded.
+
+Effect: Playfoil table, `forward.opaque` 11.25 -> 8.77 ms and the motion-frame GPU p50 14.17 ->
+11.92 ms (load 6.1, round 1). The engine bench has the same rig with `BENCH_FILL_LIGHTS=2` (two
+unshadowed fill directionals, as in Playfoil): report bench at 2360 x 1640, 82 cards, GPU p50
+12.37 -> 8.95 ms. With `BENCH_FILL_LIGHTS=0` there is no change. The `BENCH_STILL_S=1.7` captures
+of all three views, with 0 and 2 fill lights, are byte-identical before and after.
+
+The rest of the key light's cost is the PCSS search and filter taps themselves. Fewer taps would
+change the image, so no other exact lever was found. Gather fetches were not used: each tap is one texel
+`Load` at a rotated Vogel offset, and the taps are scattered, not in 2 x 2 quads, so a gather
+cannot fetch them.
+
 ## Frame pacing (DENG-1321)
 
 Target (M5 Pro, 120 Hz ProMotion display, the card-table workloads): present interval p95 under
