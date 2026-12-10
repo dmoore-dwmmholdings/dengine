@@ -77,3 +77,21 @@ TEST_F(ui_flex, column_nested_and_alignment, ui_fx) {
     expect_rect(ui_rect(f, a), 300, 0, 100, 50);
     expect_rect(ui_rect(f, b), 300, 5, 100, 45);
 }
+TEST_F(ui_flex, auto_width_in_row_fits_content, ui_fx) {
+    /* DENG-1378: a DE_UI_AUTO main-axis width must fit content, not fill the row. */
+    de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root), inner = ui_node(f, box),
+              leaf = ui_node(f, root);
+    DeUiNode *n = ui_node_edit(f, box);
+    n->width = (de_ui_len){DE_UI_AUTO, 0};
+    n->height = (de_ui_len){DE_UI_PX, 30};
+    n->direction = DE_UI_ROW;
+    n = ui_node_edit(f, inner);
+    n->width = (de_ui_len){DE_UI_PX, 60};
+    n->height = (de_ui_len){DE_UI_PX, 10};
+    n = ui_node_edit(f, leaf);
+    n->width = (de_ui_len){DE_UI_PX, 40};
+    n->height = (de_ui_len){DE_UI_PX, 10};
+    ui_frame(f);
+    expect_rect(ui_rect(f, box), 0, 0, 60, 30);
+    expect_rect(ui_rect(f, leaf), 60, 0, 40, 10);
+}

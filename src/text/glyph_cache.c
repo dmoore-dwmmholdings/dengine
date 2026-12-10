@@ -9,22 +9,64 @@
 #include <pthread.h>
 #endif
 enum { GLYPH_QUEUED, GLYPH_COMPLETE, GLYPH_INTEGRATED, GLYPH_REJECTED };
-static u32 lookup(struct de__glyph_cache *c, u32 font, u32 glyph, bool insert) {
-    u32 hash = (glyph * 2654435761u + font * 2246822519u) & (DE_GLYPH_HASH - 1);
-    for (u32 i = 0; i < DE_GLYPH_HASH; ++i) {
-        u32 slot = (hash + i) & (DE_GLYPH_HASH - 1), v = c->hash[slot];
-        if (!v) {
-            if (!insert || c->count == DE_GLYPH_REQUESTS)
-                return UINT32_MAX;
-            u32 index = c->count++;
-            c->hash[slot] = index + 1;
-            c->jobs[index] = (de__glyph_job){.owner = c, .font = font, .glyph = glyph};
-            return index;
-        }
-        if (c->jobs[v - 1].font == font && c->jobs[v - 1].glyph == glyph)
+static u32 hash_of(u32 font, u32 glyph) {
+    return glyph * 2654435761u + font * 2246822519u;
+}
+static bool hash_grow(struct de__glyph_cache *c) {
+    u32 cap = c->hash_cap ? c->hash_cap * 2 : DE_GLYPH_HASH_MIN;
+    u32 *h = DE_ALLOC(c->alloc, (u64)cap * sizeof *h, sizeof(u32), DE_MEM_UI);
+    if (!h)
+        return false;
+    memset(h, 0, (size_t)cap * sizeof *h);
+    for (u32 i = 0; i < c->count; ++i) {
+        const de__glyph_job *j = de_text__glyph_job_at(c, i);
+        u32 slot = hash_of(j->font, j->glyph) & (cap - 1);
+        while (h[slot])
+            slot = (slot + 1) & (cap - 1);
+        h[slot] = i + 1;
+    }
+    if (c->hash)
+        DE_FREE(c->alloc, c->hash, (u64)c->hash_cap * sizeof *c->hash);
+    c->hash = h;
+    c->hash_cap = cap;
+    return true;
+}
+u32 de_text__glyph_lookup(struct de__glyph_cache *c, u32 font, u32 glyph, bool insert) {
+    if (!c->hash_cap) {
+        if (!insert || !hash_grow(c))
+            return UINT32_MAX;
+    }
+    u32 slot = hash_of(font, glyph) & (c->hash_cap - 1);
+    for (u32 i = 0; i < c->hash_cap; ++i, slot = (slot + 1) & (c->hash_cap - 1)) {
+        u32 v = c->hash[slot];
+        if (!v)
+            break;
+        const de__glyph_job *j = de_text__glyph_job_at(c, v - 1);
+        if (j->font == font && j->glyph == glyph)
             return v - 1;
     }
-    return UINT32_MAX;
+    if (!insert)
+        return UINT32_MAX;
+    u32 index = c->count;
+    if (index >= DE_GLYPH_CHUNKS * DE_GLYPH_CHUNK)
+        return UINT32_MAX;
+    if ((u64)(index + 1) * 2 > c->hash_cap && !hash_grow(c))
+        return UINT32_MAX;
+    u32 chunk = index >> DE_GLYPH_CHUNK_SHIFT;
+    if (!c->chunks[chunk]) {
+        u64 bytes = (u64)DE_GLYPH_CHUNK * sizeof(de__glyph_job);
+        c->chunks[chunk] = DE_ALLOC(c->alloc, bytes, sizeof(void *), DE_MEM_UI);
+        if (!c->chunks[chunk])
+            return UINT32_MAX;
+        memset(c->chunks[chunk], 0, (size_t)bytes);
+    }
+    ++c->count;
+    *de_text__glyph_job_at(c, index) = (de__glyph_job){.owner = c, .font = font, .glyph = glyph};
+    slot = hash_of(font, glyph) & (c->hash_cap - 1);
+    while (c->hash[slot])
+        slot = (slot + 1) & (c->hash_cap - 1);
+    c->hash[slot] = index + 1;
+    return index;
 }
 static u32 font_index(struct de__glyph_cache *c, de_font handle, const de_text_font *f,
                       bool create) {
@@ -171,9 +213,16 @@ void de_text__glyph_cache_destroy(de_text_system *t) {
     de_text__glyph_jobs_wait(t);
     if (c->own_tasks)
         de_task_system_destroy(c->tasks);
-    for (u32 i = 0; i < c->count; ++i)
-        if (c->jobs[i].pixels)
-            DE_FREE(c->alloc, c->jobs[i].pixels, (u64)c->jobs[i].entry.w * c->jobs[i].entry.h * 4);
+    for (u32 i = 0; i < c->count; ++i) {
+        de__glyph_job *j = de_text__glyph_job_at(c, i);
+        if (j->pixels)
+            DE_FREE(c->alloc, j->pixels, (u64)j->entry.w * j->entry.h * 4);
+    }
+    for (u32 i = 0; i < DE_GLYPH_CHUNKS; ++i)
+        if (c->chunks[i])
+            DE_FREE(c->alloc, c->chunks[i], (u64)DE_GLYPH_CHUNK * sizeof(de__glyph_job));
+    if (c->hash)
+        DE_FREE(c->alloc, c->hash, (u64)c->hash_cap * sizeof *c->hash);
     for (u32 i = 0; i < c->font_count; ++i) {
         de__glyph_font *f = &c->fonts[i];
         for (u32 p = 0; p < f->pages; ++p) {
@@ -198,19 +247,24 @@ void de_text__glyph_miss(de_text_system *t, de_font handle, u32 glyph) {
     }
     de_mutex_lock(&c->mutex);
     u32 fi = font_index(c, handle, f, true);
-    u32 job = fi == UINT32_MAX ? UINT32_MAX : lookup(c, fi, glyph, false);
+    u32 job = fi == UINT32_MAX ? UINT32_MAX : de_text__glyph_lookup(c, fi, glyph, false);
     bool submit = false;
     if (job == UINT32_MAX && fi != UINT32_MAX) {
-        job = lookup(c, fi, glyph, true);
+        job = de_text__glyph_lookup(c, fi, glyph, true);
         if (job != UINT32_MAX) {
             ++c->stats.runtime_pending;
             submit = true;
+        } else if (!c->exhausted_warned) {
+            c->exhausted_warned = true;
+            de_log_category log = de_log_register_category("text", DE_LOG_INFO);
+            DE_WARN(log, "glyph request table could not grow; glyph %u of font %u not queued",
+                    glyph, handle.id);
         }
     }
     de_mutex_unlock(&c->mutex);
     de__text_unlock(t->runtime);
     if (submit)
-        de_task_submit(c->tasks, DE_TASK_POOL_BACKGROUND, glyph_job, &c->jobs[job], &c->counter);
+        de_task_submit(c->tasks, DE_TASK_POOL_BACKGROUND, glyph_job, de_text__glyph_job_at(c, job), &c->counter);
 }
 static void fill(de_text_font *f, const de__font_glyph *g, de_text_glyph_entry *out) {
     *out = (de_text_glyph_entry){.page = g->page,
@@ -235,10 +289,10 @@ bool de_text__runtime_glyph(de_text_system *t, de_font handle, u32 glyph,
         return false;
     de_mutex_lock(&c->mutex);
     u32 fi = font_index(c, handle, f, false),
-        index = fi == UINT32_MAX ? UINT32_MAX : lookup(c, fi, glyph, false);
+        index = fi == UINT32_MAX ? UINT32_MAX : de_text__glyph_lookup(c, fi, glyph, false);
     bool found = false;
     if (index != UINT32_MAX) {
-        de__glyph_job *j = &c->jobs[index];
+        de__glyph_job *j = de_text__glyph_job_at(c, index);
         if (j->status == GLYPH_INTEGRATED) {
             fill(f, &j->entry, out);
             found = true;
@@ -310,11 +364,19 @@ void de_text__integrate_glyphs(de_text_system *t) {
         de__text_unlock(t->runtime);
         return;
     }
-    de__glyph_job *ready[DE_GLYPH_REQUESTS];
-    u32 n = 0;
-    for (u32 i = 0; i < c->count; ++i)
-        if (c->jobs[i].status <= GLYPH_COMPLETE)
-            ready[n++] = &c->jobs[i];
+    de__glyph_job **ready = DE_ALLOC(c->alloc, (u64)(c->count ? c->count : 1) * sizeof *ready,
+                                     sizeof(void *), DE_MEM_UI);
+    if (!ready) {
+        de_mutex_unlock(&c->mutex);
+        de__text_unlock(t->runtime);
+        return; /* Pending jobs stay queued and integrate on a later frame. */
+    }
+    u32 ready_cap = c->count, n = 0;
+    for (u32 i = 0; i < c->count; ++i) {
+        de__glyph_job *jb = de_text__glyph_job_at(c, i);
+        if (jb->status <= GLYPH_COMPLETE)
+            ready[n++] = jb;
+    }
     qsort(ready, n, sizeof *ready, compare_jobs);
     u32 limit = (u32)de_cvar_int(c->per_frame), integrated = 0;
     de__glyph_job *retry = NULL;
@@ -361,6 +423,7 @@ void de_text__integrate_glyphs(de_text_system *t) {
         --c->stats.runtime_pending;
         ++integrated;
     }
+    DE_FREE(c->alloc, ready, (u64)(ready_cap ? ready_cap : 1) * sizeof *ready);
     de_mutex_unlock(&c->mutex);
     de__text_unlock(t->runtime);
     /* Submit unlocked: another task-record failure may call glyph_job inline again. */

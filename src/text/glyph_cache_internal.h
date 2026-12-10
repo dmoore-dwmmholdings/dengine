@@ -5,9 +5,12 @@
 #include <dengine/de_task.h>
 #include <dengine/de_debug.h>
 #include <dengine/de_platform.h>
-#define DE_GLYPH_REQUESTS 8192
+/* Job storage grows in stable chunks (tasks hold job pointers), so requests are never dropped. */
+#define DE_GLYPH_CHUNK_SHIFT 10
+#define DE_GLYPH_CHUNK       (1u << DE_GLYPH_CHUNK_SHIFT)
+#define DE_GLYPH_CHUNKS      4096
 #define DE_GLYPH_FONTS    256
-#define DE_GLYPH_HASH     16384
+#define DE_GLYPH_HASH_MIN 16384
 typedef struct de__glyph_font {
     de_font handle;
     const de_text_font *identity;
@@ -36,11 +39,17 @@ struct de__glyph_cache {
     de_mutex mutex;
     de_cvar per_frame, pages_max;
     u32 font_count, count;
-    u32 hash[DE_GLYPH_HASH];
+    u32 *hash, hash_cap;
+    bool exhausted_warned;
     de__glyph_font fonts[DE_GLYPH_FONTS];
-    de__glyph_job jobs[DE_GLYPH_REQUESTS];
+    de__glyph_job *chunks[DE_GLYPH_CHUNKS];
     de_text_stats stats;
 };
+static inline de__glyph_job *de_text__glyph_job_at(struct de__glyph_cache *c, u32 i) {
+    return &c->chunks[i >> DE_GLYPH_CHUNK_SHIFT][i & (DE_GLYPH_CHUNK - 1)];
+}
+/* Find or (insert) the request slot for a font/glyph pair; UINT32_MAX only on allocation failure. */
+u32 de_text__glyph_lookup(struct de__glyph_cache *c, u32 font, u32 glyph, bool insert);
 de_result de_text__glyph_cache_init(de_text_system *t);
 void de_text__glyph_cache_destroy(de_text_system *t);
 bool de_text__runtime_glyph(de_text_system *t, de_font font, u32 glyph, de_text_glyph_entry *out);
