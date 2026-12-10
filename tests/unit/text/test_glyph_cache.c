@@ -521,3 +521,96 @@ TEST_F(glyph_cache, requests_never_dropped_past_old_limit, runtime_fx) {
     EXPECT_EQ(de_text__glyph_lookup(c, 0, 100000u, true), first); /* Deduplicated. */
     EXPECT_EQ(c->count, first + N);
 }
+/* DENG-1382: accented Latin outside the baked ASCII set must come back with real glyph boxes. */
+TEST_F(glyph_cache, accented_latin_runtime_glyphs_are_not_blank, runtime_fx) {
+    const u32 text[] = {0x015c, 0x00fd, 0x00f1, 0x00e7, ' ',    0x00c7, 0x00f6,
+                        0x00f1, 0x0192, 0x013c, 0x00ee, 0x00e7, 0x0163};
+    de_text_font *font = de_text__font_get(f->t, f->latin);
+    ASSERT_TRUE(font != NULL);
+    de_font owner[16];
+    u32 glyph[16], n = 0;
+    for (u32 i = 0; i < sizeof text / sizeof *text; ++i) {
+        if (text[i] == ' ')
+            continue;
+        ASSERT_TRUE(de_text__resolve(f->t, f->latin, text[i], &owner[n], &glyph[n]));
+        de_text_glyph_entry entry;
+        if (!de_text__glyph(f->t, owner[n], glyph[n], &entry))
+            ASSERT_TRUE(entry.missing);
+        ++n;
+    }
+    de_text__glyph_jobs_wait(f->t);
+    de_text_update(f->t);
+    for (u32 i = 0; i < n; ++i) {
+        de_text_glyph_entry entry;
+        ASSERT_TRUE(de_text__glyph(f->t, owner[i], glyph[i], &entry));
+        EXPECT_FALSE(entry.missing);
+        EXPECT_GT(entry.w, 0u);
+        EXPECT_GT(entry.h, 0u);
+        EXPECT_TRUE(entry.advance > 0.0f);
+        const u8 *page = de_text__page_data(f->t, owner[i], entry.page);
+        ASSERT_TRUE(page != NULL);
+        bool ink = false;
+        for (u32 y = 0; y < entry.h && !ink; ++y)
+            for (u32 x = 0; x < entry.w && !ink; ++x) {
+                const u8 *px = page + 4 * ((u64)(entry.y + y) * font->width + entry.x + x);
+                ink = px[0] || px[1] || px[2];
+            }
+        EXPECT_TRUE(ink);
+    }
+}
+/* DENG-1382: the UI rebuilds a layout whenever the font generation moves; after the runtime
+ * glyphs land, every letter of the pseudo-localized line must have a drawn quad. */
+TEST_F(glyph_cache, accented_latin_layout_gets_a_quad_per_letter, runtime_fx) {
+    const char *text = "\xc5\x9c\xc3\xbd\xc3\xb1\xc3\xa7 \xc3\x87\xc3\xb6\xc3\xb1\xc6\x92\xc4\xbc"
+                       "\xc3\xae\xc3\xa7\xc5\xa3";
+    de_text_style style = {.font = f->latin, .size_px = 20, .color = {1, 1, 1, 1}};
+    de_text_layout_desc desc = {.utf8 = {text, strlen(text)}, .style = &style, .max_width = 400};
+    de_glyph_quad quads[32];
+    u32 count = 0, first = UINT32_MAX;
+    for (u32 frame = 0; frame < 8; ++frame) {
+        de_text_layout *l = NULL;
+        ASSERT_EQ(de_text_layout_build(f->t, &desc, NULL, &l), DE_OK);
+        count = de_text_layout_quads(l, quads, 32);
+        de_text_layout_free(l);
+        if (first == UINT32_MAX)
+            first = count;
+        if (count == 12)
+            break;
+        de_text__glyph_jobs_wait(f->t);
+        de_text_update(f->t);
+    }
+    /* The font bakes ASCII only, so the first layout has no quads for these letters: they are
+     * generated in the background and appear once de_text_update integrates them. A caller that
+     * captures a frame before de_text_get_stats().runtime_pending is zero sees blanks. */
+    EXPECT_LT(first, 12u);
+    EXPECT_EQ(count, 12u);
+}
+/* The pseudo-localizer's whole alphabet (src/text/loc/pseudo_loc.c): every letter must resolve in
+ * the primary font and come back with ink once its runtime glyph is integrated. */
+TEST_F(glyph_cache, pseudo_loc_alphabet_renders_without_blanks, runtime_fx) {
+    static const u32 alphabet[] = {
+        0xe1,   0x180,  0xe7,   0x10f,  0xeb,   0x192,  0x11f,  0x127,  0xef,   0x135,
+        0x137,  0x13e,  0x271,  0xf1,   0xf6,   0xfe,   0x24b,  0x159,  0x161,  0x165,
+        0xfc,   0x1e7d, 0x175,  0x1e8b, 0xff,   0x17e,  0xc1,   0x181,  0xc7,   0x10e,
+        0xcb,   0x191,  0x11e,  0x126,  0xcf,   0x134,  0x136,  0x13d,  0x1e40, 0xd1,
+        0xd6,   0xde,   0x24a,  0x158,  0x160,  0x164,  0xdc,   0x1e7c, 0x174,  0x1e8a,
+        0x178,  0x17d};
+    const u32 total = (u32)(sizeof alphabet / sizeof *alphabet);
+    de_font owner[64];
+    u32 glyph[64];
+    for (u32 i = 0; i < total; ++i) {
+        ASSERT_TRUE(de_text__resolve(f->t, f->latin, alphabet[i], &owner[i], &glyph[i]));
+        de_text_glyph_entry entry;
+        (void)de_text__glyph(f->t, owner[i], glyph[i], &entry);
+    }
+    de_text__glyph_jobs_wait(f->t);
+    de_text_update(f->t);
+    for (u32 i = 0; i < total; ++i) {
+        de_text_glyph_entry entry;
+        ASSERT_TRUE(de_text__glyph(f->t, owner[i], glyph[i], &entry));
+        EXPECT_FALSE(entry.missing);
+        if (entry.w == 0 || entry.h == 0)
+            printf("blank glyph for U+%04X\n", alphabet[i]);
+        EXPECT_TRUE(entry.w > 0 && entry.h > 0);
+    }
+}

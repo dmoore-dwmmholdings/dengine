@@ -407,3 +407,70 @@ TEST_F(ui_text_metrics, node_graph_title_label_is_as_tall_as_its_text, ui_fx) {
     SKIP("font cooker disabled");
 #endif
 }
+static void long_title_text(void *user, u32 i, char *text, u32 capacity) {
+    (void)user;
+    (void)i;
+    snprintf(text, capacity, "%s",
+             "An exceptionally long node title that keeps going and going until it has to wrap "
+             "onto at least three separate lines of the header");
+}
+TEST_F(ui_text_metrics, node_graph_long_title_header_grows_and_ports_follow, ui_fx) {
+    /* DENG-1383: a title that wraps to 3+ lines grows the header (DENG-1379); the first port row,
+     * the node body and the port hit areas must start below it, not under the wrapped title. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_entity root = ui_node(f, (de_entity){0}), canvas = ui_node(f, root);
+    DeUiNode *cn = ui_node_edit(f, canvas);
+    cn->width = (de_ui_len){DE_UI_PX, 300};
+    cn->height = (de_ui_len){DE_UI_PX, 90};
+    DeUiText *style = de_entity_add(f->world, canvas, f->ui->ids.text);
+    style->style.font = fonts.latin;
+    style->style.size_px = 13;
+    ASSERT_TRUE(de_entity_add(f->world, canvas, f->ui->advanced->node_graph));
+    de_ui_node_graph_source src = {.node_count = title_nodes, .node = title_node,
+                                   .title = long_title_text};
+    ASSERT_EQ(de_ui_node_graph_set_source(f->ui, canvas, &src), DE_OK);
+    ui_frame(f);
+    ui_frame(f);
+    de_entity label = {0};
+    for (de_entity c = de_entity_children_first(f->world, canvas); c.bits;
+         c = de_entity_children_next(f->world, c))
+        if (de_entity_get_const(f->world, c, f->ui->advanced->graph_label))
+            label = c;
+    ASSERT_TRUE(label.bits);
+    const DeUiText *t = de_entity_get_const(f->world, label, f->ui->ids.text);
+    ASSERT_TRUE(t && t->text[0]);
+    de_text_style ts = t->style;
+    de_vec4 lr = ui_rect(f, label), cr = ui_rect(f, canvas);
+    de_ui_text_metrics m = {0};
+    ASSERT_EQ(de_ui_measure_text(f->ui,
+                                 &(de_ui_text_measure_desc){.utf8 = {t->text, strlen(t->text)},
+                                                            .style = &ts,
+                                                            .wrap_width = lr.z,
+                                                            .scale = 1},
+                                 NULL, 0, &m),
+              DE_OK);
+    EXPECT_TRUE(m.line_count >= 3);
+    /* The title is taller than the 16-unit default, and the header grew past the default 24. */
+    EXPECT_TRUE(lr.w > 16.f + .5f);
+    const f32 header_bottom = (lr.y - cr.y) + lr.w + 4.f; /* the label sits 4 units below the top */
+    EXPECT_TRUE(header_bottom > 24.f);
+    /* The first port row (rows are 20 units, the port at its middle) starts at the header bottom:
+     * the old position, inside the header, is no longer a port... */
+    const f32 x = cr.x;
+    de_ui_graph_hit old = de_ui_node_graph_hit_test(f->ui, canvas, (de_vec2){x, cr.y + 34.f}, false);
+    EXPECT_TRUE(old.kind != DE_UI_GRAPH_HIT_INPUT);
+    /* ...and the port sits at header bottom + half a row, so the row top is not above the header. */
+    de_ui_graph_hit now = de_ui_node_graph_hit_test(
+        f->ui, canvas, (de_vec2){x, cr.y + header_bottom + 10.f}, false);
+    EXPECT_EQ(now.kind, (u32)DE_UI_GRAPH_HIT_INPUT);
+    EXPECT_EQ(now.node, 0u);
+    EXPECT_EQ(now.port, 0u);
+    f->ui->desc.text = NULL;
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}

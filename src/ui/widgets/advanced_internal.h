@@ -123,6 +123,11 @@ typedef struct de_ui_graph_state {
     bool press_touch, dragged, wire_valid, press_kept, press_double, lock, last_tap_valid;
     bool held_context, pinching;
     de_ui_node_graph_stats stats;
+    /* DENG-1383: nodes whose title is taller than HEADER - 8, ascending by node index. Their
+     * header grows by hdr_extra (graph units) and the ports, body and hit tests move with it. */
+    u32 hdr_node[DE_UI_GRAPH_LABEL_MAX];
+    f32 hdr_extra[DE_UI_GRAPH_LABEL_MAX];
+    u32 hdr_count;
 } de_ui_graph_state;
 typedef struct de_ui_graph_label {
     de_entity owner;
