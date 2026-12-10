@@ -196,28 +196,52 @@ static u32 ports_of(const de_ui_graph_node *n, bool output) {
     u32 p = output ? n->outputs : n->inputs;
     return p < MAX_ROWS ? p : MAX_ROWS;
 }
-de_vec4 de_ui_node_graph_node_rect(const de_ui_graph_node *node) {
-    if (!node)
-        return (de_vec4){0};
+static de_vec4 node_rect_x(const de_ui_graph_node *node, f32 extra) {
     return (de_vec4){node->position.x, node->position.y, node_width(node),
-                     HEADER + ROW * (f32)rows_of(node) + FOOTER};
+                     HEADER + extra + ROW * (f32)rows_of(node) + FOOTER};
+}
+static de_vec2 port_position_x(const de_ui_graph_node *node, bool output, u32 port, f32 extra) {
+    return (de_vec2){node->position.x + (output ? node_width(node) : 0),
+                     node->position.y + HEADER + extra + ROW * (f32)port + ROW * .5f};
+}
+de_vec4 de_ui_node_graph_node_rect(const de_ui_graph_node *node) {
+    return node ? node_rect_x(node, 0) : (de_vec4){0};
 }
 de_vec2 de_ui_node_graph_port_position(const de_ui_graph_node *node, bool output, u32 port) {
-    if (!node)
-        return (de_vec2){0};
-    return (de_vec2){node->position.x + (output ? node_width(node) : 0),
-                     node->position.y + HEADER + ROW * (f32)port + ROW * .5f};
+    return node ? port_position_x(node, output, port, 0) : (de_vec2){0};
+}
+/* How much taller than HEADER the node's header is (graph units): its wrapped title needs more
+ * room (DENG-1379). Only nodes with a bound title label have any; the table is sorted. */
+static f32 extra_of(const de_ui_graph_state *s, u32 index) {
+    u32 lo = 0, hi = s ? s->hdr_count : 0;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (s->hdr_node[mid] == index)
+            return s->hdr_extra[mid];
+        if (s->hdr_node[mid] < index)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+static de_vec4 node_rect_of(const de_ui_graph_state *s, const de_ui_graph_node *n, u32 index) {
+    return node_rect_x(n, extra_of(s, index));
+}
+static de_vec2 port_of(const de_ui_graph_state *s, const de_ui_graph_node *n, u32 index,
+                       bool output, u32 port) {
+    return port_position_x(n, output, port, extra_of(s, index));
 }
 /* The graph points of both ends of an edge; false when it names a missing node or port. */
-static bool edge_ends(const de_ui_node_graph_source *src, u32 nodes, const de_ui_graph_edge *ed,
-                      de_vec2 *from, de_vec2 *to) {
+static bool edge_ends(const de_ui_graph_state *s, const de_ui_node_graph_source *src, u32 nodes,
+                      const de_ui_graph_edge *ed, de_vec2 *from, de_vec2 *to) {
     if (ed->from_node >= nodes || ed->to_node >= nodes)
         return false;
     de_ui_graph_node a = get_node(src, ed->from_node), b = get_node(src, ed->to_node);
     if (ed->from_port >= ports_of(&a, true) || ed->to_port >= ports_of(&b, false))
         return false;
-    *from = de_ui_node_graph_port_position(&a, true, ed->from_port);
-    *to = de_ui_node_graph_port_position(&b, false, ed->to_port);
+    *from = port_of(s, &a, ed->from_node, true, ed->from_port);
+    *to = port_of(s, &b, ed->to_node, false, ed->to_port);
     return true;
 }
 /* A cubic bezier from an output (leaves to the right) to an input (enters from the left). */
@@ -274,13 +298,13 @@ static de_ui_graph_hit hit_at(de_ui *ui, de_entity e, de_vec2 p, bool touch) {
     f32 port_r = (touch ? PORT_HIT_TOUCH : PORT_HIT_MOUSE) * scale, best = port_r * port_r;
     for (u32 i = 0; i < nodes; ++i) {
         de_ui_graph_node n = get_node(&src, i);
-        de_vec4 r = screen_rect(&v, de_ui_node_graph_node_rect(&n));
+        de_vec4 r = screen_rect(&v, node_rect_of(s, &n, i));
         if (!inside(grow(r, port_r), p))
             continue;
         for (u32 side = 0; side < 2; ++side) {
             bool output = side == 1;
             for (u32 j = 0, count = ports_of(&n, output); j < count; ++j) {
-                f32 d = dist2(to_screen(&v, de_ui_node_graph_port_position(&n, output, j)), p);
+                f32 d = dist2(to_screen(&v, port_of(s, &n, i, output, j)), p);
                 if (d <= best) {
                     best = d;
                     hit = (de_ui_graph_hit){output ? DE_UI_GRAPH_HIT_OUTPUT : DE_UI_GRAPH_HIT_INPUT,
@@ -293,7 +317,7 @@ static de_ui_graph_hit hit_at(de_ui *ui, de_entity e, de_vec2 p, bool touch) {
         return hit;
     for (u32 i = nodes; i-- > 0;) {
         de_ui_graph_node n = get_node(&src, i);
-        if (inside(screen_rect(&v, de_ui_node_graph_node_rect(&n)), p))
+        if (inside(screen_rect(&v, node_rect_of(s, &n, i)), p))
             return (de_ui_graph_hit){DE_UI_GRAPH_HIT_NODE, i, NONE, NONE};
     }
     f32 edge_r = (touch ? EDGE_HIT_TOUCH : EDGE_HIT_MOUSE) * scale;
@@ -301,7 +325,7 @@ static de_ui_graph_hit hit_at(de_ui *ui, de_entity e, de_vec2 p, bool touch) {
     for (u32 i = 0, edges = edge_count(&src); i < edges; ++i) {
         de_ui_graph_edge ed = get_edge(&src, i);
         de_vec2 a, b;
-        if (!edge_ends(&src, nodes, &ed, &a, &b))
+        if (!edge_ends(s, &src, nodes, &ed, &a, &b))
             continue;
         curve c = curve_of(a, b);
         if (!inside(grow(screen_rect(&v, curve_bounds(&c)), edge_r + 1), p))
@@ -641,7 +665,7 @@ static void marquee_select(de_ui *ui, de_entity e) {
     u32 *out = ui->advanced->graph_scratch;
     for (u32 i = 0; i < nodes; ++i) {
         de_ui_graph_node n = get_node(&src, i);
-        if (overlap(screen_rect(&v, de_ui_node_graph_node_rect(&n)), m))
+        if (overlap(screen_rect(&v, node_rect_of(s, &n, i)), m))
             out[count++] = i;
     }
     if (count || op == DE_UI_GRAPH_SELECT_SET)
@@ -917,12 +941,12 @@ void de_ui__graph_frame(de_ui *ui, de_entity e) {
 }
 
 /* ---------- Prepare: tag, focus, clip and the title labels ---------- */
-static void label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
+static f32 label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
                        const de_ui_graph_node *n, const graph_view *v, const de_text_style *font,
                        u32 generation, const de_ui_node_graph_source *src) {
     const de_ui_graph_label *gl = de_entity_get_const(ui->world, label, ui->advanced->graph_label);
     if (!gl)
-        return;
+        return 0;
     if (gl->node != index || gl->generation != generation) {
         char text[sizeof(((DeUiText *)0)->text)];
         text[0] = '\0';
@@ -980,6 +1004,11 @@ static void label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
         w->display = DE_UI_FLEX;
     }
     (void)e;
+    /* The header must hold the title with the same 4 units above and below it. */
+    f32 need = title_h / v->zoom + 8;
+    /* A fraction of a unit (one line of text a little taller than its slot) leaves the geometry
+     * alone; whole units keep the node rect and port positions stable under zoom. */
+    return need > HEADER + 1.f ? ceilf(need - HEADER) : 0;
 }
 static de_entity label_spawn(de_ui *ui, de_entity e, const de_text_style *font) {
     de_entity c = de_ui__advanced_node(ui, e, 0, 0);
@@ -1012,6 +1041,8 @@ static void labels(de_ui *ui, de_entity e) {
     u32 generation = s->generation;
     graph_view v = view_of(ui, e);
     de_text_style font = font_of(ui, e);
+    u32 hdr_node[DE_UI_GRAPH_LABEL_MAX], hdr_n = 0;
+    f32 hdr_extra[DE_UI_GRAPH_LABEL_MAX];
     if (src.title && v.zoom >= LOD_DETAIL && v.rect.z > 0 && v.rect.w > 0) {
         for (u32 i = 0, n = node_count(&src); i < n && used < DE_UI_GRAPH_LABEL_MAX; ++i) {
             de_ui_graph_node node = get_node(&src, i);
@@ -1023,7 +1054,11 @@ static void labels(de_ui *ui, de_entity e) {
                     break;
                 pool[have++] = c;
             }
-            label_bind(ui, e, pool[used++], i, &node, &v, &font, generation, &src);
+            f32 extra = label_bind(ui, e, pool[used++], i, &node, &v, &font, generation, &src);
+            if (extra > 0 && isfinite(extra) && hdr_n < DE_UI_GRAPH_LABEL_MAX) {
+                hdr_node[hdr_n] = i;
+                hdr_extra[hdr_n++] = extra;
+            }
         }
     }
     for (u32 i = used; i < have; ++i) {
@@ -1034,8 +1069,12 @@ static void labels(de_ui *ui, de_entity e) {
         }
     }
     de_ui_graph_state *w = state_of(ui, e);
-    if (w)
+    if (w) {
         w->stats.labels = used;
+        memcpy(w->hdr_node, hdr_node, hdr_n * sizeof *hdr_node);
+        memcpy(w->hdr_extra, hdr_extra, hdr_n * sizeof *hdr_extra);
+        w->hdr_count = hdr_n;
+    }
 }
 void de_ui__graph_prepare(de_ui *ui, de_entity e) {
     de_ui__advanced_tag(ui, e, DE_UI_WIDGET_NODE_GRAPH);
@@ -1059,24 +1098,12 @@ typedef struct graph_draw {
     u32 quads, limit;
     bool truncated;
     struct graph_palette *pal;
-    de_ui *ui;
-    de_entity canvas;
+    const de_ui_graph_state *state;
 } graph_draw;
-/* The header height in graph units: HEADER, or taller when the node's title label needs it. */
-static f32 header_of(const graph_draw *d, const graph_view *v, u32 index) {
-    if (!d->ui || !d->canvas.bits || !(v->k > 0))
-        return HEADER;
-    for (de_entity c = de_entity_children_first(d->ui->world, d->canvas); c.bits;
-         c = de_entity_children_next(d->ui->world, c)) {
-        const de_ui_graph_label *gl = de_entity_get_const(d->ui->world, c, d->ui->advanced->graph_label);
-        const DeUiNode *ln = gl && gl->node == index ? de_entity_get_const(d->ui->world, c, d->ui->ids.node)
-                                                     : NULL;
-        if (ln && ln->display != DE_UI_NONE && ln->computed_rect.w > 0) {
-            f32 need = ln->computed_rect.w / v->k + 8;
-            return need > HEADER ? need : HEADER;
-        }
-    }
-    return HEADER;
+/* The header height in graph units: HEADER, or taller when the node's wrapped title needs it
+ * (DENG-1379). The ports and the node body start below it (DENG-1383). */
+static f32 header_of(const graph_draw *d, u32 index) {
+    return HEADER + extra_of(d->state, index);
 }
 /* Colours, read from the stylesheet once per draw (default_style.toml, node_graph classes
  * ui_graph_*). The values here are the fallbacks when no sheet sets them. */
@@ -1163,7 +1190,7 @@ static void draw_grid(graph_draw *d, const DeUiNodeGraph *g, const graph_view *v
 }
 static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node *n, u32 index,
                       bool hot) {
-    de_vec4 r = screen_rect(v, de_ui_node_graph_node_rect(n)), none = {0};
+    de_vec4 r = screen_rect(v, node_rect_of(d->state, n, index)), none = {0};
     const graph_palette *pal = d->pal;
     de_vec4 header = n->color.w > 0 ? n->color : pal->header;
     bool selected = (n->flags & DE_UI_GRAPH_NODE_SELECTED) != 0;
@@ -1179,14 +1206,14 @@ static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node
                                 : pal->border;
     f32 radius = 6 * v->k, bw = (selected || error ? 2.f : 1.f) * scale;
     quad(d, r, pal->node, border, bw, radius);
-    quad(d, (de_vec4){r.x + bw, r.y + bw, r.z - 2 * bw, header_of(d, v, index) * v->k - bw}, header, none, 0,
+    quad(d, (de_vec4){r.x + bw, r.y + bw, r.z - 2 * bw, header_of(d, index) * v->k - bw}, header, none, 0,
          fmaxf(radius - bw, 0));
     if (v->zoom < LOD_DETAIL)
         return;
     f32 pr = PORT_RADIUS * v->k;
     for (u32 side = 0; side < 2; ++side)
         for (u32 j = 0, count = ports_of(n, side == 1); j < count && !d->truncated; ++j) {
-            de_vec2 p = to_screen(v, de_ui_node_graph_port_position(n, side == 1, j));
+            de_vec2 p = to_screen(v, port_of(d->state, n, index, side == 1, j));
             if (!inside(grow(v->rect, pr), p))
                 continue;
             quad(d, (de_vec4){p.x - pr, p.y - pr, 2 * pr, 2 * pr},
@@ -1207,8 +1234,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     graph_draw d = {.em = em,
                     .limit = DE_UI_GRAPH_QUAD_BUDGET / 3 * 2,
                     .pal = &pal,
-                    .ui = ui,
-                    .canvas = e};
+                    .state = s};
     de_vec4 none = {0};
     quad(&d, r, pal.canvas, none, 0, 0);
     if (!(g->flags & DE_UI_GRAPH_NO_GRID))
@@ -1220,7 +1246,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     for (u32 i = 0, n = edge_count(&src); i < n && !d.truncated; ++i) {
         de_ui_graph_edge ed = get_edge(&src, i);
         de_vec2 a, b;
-        if (!edge_ends(&src, nodes, &ed, &a, &b))
+        if (!edge_ends(s, &src, nodes, &ed, &a, &b))
             continue;
         curve c = curve_of(a, b);
         if (!overlap(screen_rect(&v, curve_bounds(&c)), view_r))
@@ -1236,7 +1262,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     const de_ui_graph_hit hot = s->wire_target;
     for (u32 i = 0; i < nodes && !d.truncated; ++i) {
         de_ui_graph_node n = get_node(&src, i);
-        if (!overlap(screen_rect(&v, grow(de_ui_node_graph_node_rect(&n), PORT_RADIUS)), r))
+        if (!overlap(screen_rect(&v, grow(node_rect_of(s, &n, i), PORT_RADIUS)), r))
             continue;
         ++visible_nodes;
         draw_node(&d, &v, &n, i, s->mode == MODE_WIRE && hot.node == i);
@@ -1244,7 +1270,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     if (s->mode == MODE_WIRE && s->wire_from.node < nodes) {
         de_ui_graph_node n = get_node(&src, s->wire_from.node);
         bool output = s->wire_from.kind == DE_UI_GRAPH_HIT_OUTPUT;
-        de_vec2 fixed = de_ui_node_graph_port_position(&n, output, s->wire_from.port);
+        de_vec2 fixed = port_of(s, &n, s->wire_from.node, output, s->wire_from.port);
         de_vec2 free = from_screen(&v, s->wire_end);
         curve c = output ? curve_of(fixed, free) : curve_of(free, fixed);
         de_vec4 color = s->wire_target.kind == DE_UI_GRAPH_HIT_NONE ? pal.wire
@@ -1307,14 +1333,15 @@ void de_ui_node_graph_zoom_at(de_ui *ui, de_entity graph, de_vec2 physical, f32 
 void de_ui_node_graph_fit(de_ui *ui, de_entity graph, f32 margin) {
     if (!ui || !ui->advanced || !ensure(ui, graph))
         return;
-    de_ui_node_graph_source src = state_const(ui, graph)->source;
+    const de_ui_graph_state *st = state_const(ui, graph);
+    de_ui_node_graph_source src = st->source;
     u32 n = node_count(&src);
     if (!n)
         return;
     f32 x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     for (u32 i = 0; i < n; ++i) {
         de_ui_graph_node node = get_node(&src, i);
-        de_vec4 r = de_ui_node_graph_node_rect(&node);
+        de_vec4 r = node_rect_of(st, &node, i);
         x0 = fminf(x0, r.x), y0 = fminf(y0, r.y);
         x1 = fmaxf(x1, r.x + r.z), y1 = fmaxf(y1, r.y + r.w);
     }
