@@ -1,6 +1,7 @@
 /* test_text_metrics.c: de_ui_measure_text, the editor's text metrics with the game's fonts
  * (DENG-782). The fixture's live viewport is 400x100 with reference height 100 (scale 1). */
 #include "ui_test_util.h"
+#include "ui/widgets/advanced_internal.h"
 #if defined(DE_UI_TEST_FONTS)
 #include "../text/runtime_test_util.h"
 static de_vec2 direct_size(runtime_fx *fonts, const char *s, f32 size_px, f32 wrap) {
@@ -293,6 +294,114 @@ TEST_F(ui_text_metrics, auto_width_text_in_row_fits_content_when_centered, ui_fx
         EXPECT_FLOAT_EQ(width, reference, .5f);
         EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, .5f);
     }
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
+TEST_F(ui_text_metrics, auto_height_follows_text_squeezed_in_percent_width_row, ui_fx) {
+    /* DENG-1380: a percent-width row measured its AUTO height from text at the full content width.
+     * A fixed sibling then squeezed the text onto more lines and it overflowed the box. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_ui_set_viewport(f->ui, 400, 100, (de_window_insets){0});
+    const char *s = "The quick brown fox wraps over multiple lines of text here";
+    for (u32 v = 0; v < 4; ++v) {
+        de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root),
+                  text = ui_node(f, box), sib = ui_node(f, box);
+        ui_node_edit(f, root)->direction = DE_UI_COLUMN;
+        ui_node_edit(f, root)->align_items = DE_UI_ALIGN_START;
+        DeUiNode *b = ui_node_edit(f, box);
+        b->direction = DE_UI_ROW;
+        b->shrink = 0;
+        b->width = (de_ui_len){DE_UI_PERCENT, 60};
+        if (v & 1)
+            b->gap = 10;
+        ui_node_edit(f, sib)->width = (de_ui_len){DE_UI_PX, 100};
+        ui_node_edit(f, sib)->height = (de_ui_len){DE_UI_PX, 10};
+        if (v & 2)
+            ui_node_edit(f, text)->width = (de_ui_len){DE_UI_PERCENT, 100};
+        DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
+        label->style.font = fonts.latin;
+        label->style.size_px = 20;
+        memcpy(label->text, s, strlen(s));
+        ui_frame(f);
+        de_vec4 outer = ui_rect(f, box), t = ui_rect(f, text);
+        de_text_style style = {.font = fonts.latin, .size_px = 20};
+        de_ui_text_metrics m = {0};
+        ASSERT_EQ(de_ui_measure_text(f->ui,
+                                     &(de_ui_text_measure_desc){.utf8 = {s, strlen(s)},
+                                                                .style = &style,
+                                                                .wrap_width = t.z},
+                                     NULL, 0, &m),
+                  DE_OK);
+        EXPECT_TRUE(t.z < 200.f);
+        EXPECT_TRUE(m.line_count > 1);
+        EXPECT_TRUE(outer.w + .5f >= m.size.y);
+        ui_node_edit(f, root)->display = DE_UI_NONE;
+    }
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
+static u32 title_nodes(void *user) {
+    (void)user;
+    return 1;
+}
+static void title_node(void *user, u32 i, de_ui_graph_node *out) {
+    (void)user;
+    (void)i;
+    *out = (de_ui_graph_node){.position = {0, 0}, .inputs = 1, .outputs = 1};
+}
+static void title_text(void *user, u32 i, char *text, u32 capacity) {
+    (void)user;
+    (void)i;
+    snprintf(text, capacity, "%s", "A node title long enough to wrap onto several lines");
+}
+TEST_F(ui_text_metrics, node_graph_title_label_is_as_tall_as_its_text, ui_fx) {
+    /* DENG-1379: the title label was fixed at HEADER - 8 (16) graph units high, so a taller or
+     * wrapped title was clipped. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_entity root = ui_node(f, (de_entity){0}), canvas = ui_node(f, root);
+    DeUiNode *cn = ui_node_edit(f, canvas);
+    cn->width = (de_ui_len){DE_UI_PX, 300};
+    cn->height = (de_ui_len){DE_UI_PX, 80};
+    DeUiText *style = de_entity_add(f->world, canvas, f->ui->ids.text);
+    style->style.font = fonts.latin;
+    style->style.size_px = 20;
+    ASSERT_TRUE(de_entity_add(f->world, canvas, f->ui->advanced->node_graph));
+    de_ui_node_graph_source src = {.node_count = title_nodes, .node = title_node,
+                                   .title = title_text};
+    ASSERT_EQ(de_ui_node_graph_set_source(f->ui, canvas, &src), DE_OK);
+    ui_frame(f);
+    ui_frame(f);
+    de_entity label = {0};
+    for (de_entity c = de_entity_children_first(f->world, canvas); c.bits;
+         c = de_entity_children_next(f->world, c))
+        if (de_entity_get_const(f->world, c, f->ui->advanced->graph_label))
+            label = c;
+    ASSERT_TRUE(label.bits);
+    de_vec4 r = ui_rect(f, label);
+    const DeUiText *t = de_entity_get_const(f->world, label, f->ui->ids.text);
+    ASSERT_TRUE(t && t->text[0]);
+    de_text_style ts = t->style;
+    de_ui_text_metrics m = {0};
+    ASSERT_EQ(de_ui_measure_text(f->ui,
+                                 &(de_ui_text_measure_desc){.utf8 = {t->text, strlen(t->text)},
+                                                            .style = &ts,
+                                                            .wrap_width = r.z,
+                                                            .scale = 1},
+                                 NULL, 0, &m),
+              DE_OK);
+    EXPECT_TRUE(m.line_count > 1);
+    EXPECT_TRUE(r.w + .5f >= m.size.y);
+    f->ui->desc.text = NULL;
     runtime_fx_teardown(&fonts);
 #else
     SKIP("font cooker disabled");

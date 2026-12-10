@@ -101,6 +101,96 @@ de_vec2 de_ui__measure_image(de_ui *ui, de_entity entity, de_vec2 available) {
 #endif
     return (de_vec2){0};
 }
+/* A non-wrapping row squeezes its items when they do not fit, and a text item then wraps onto
+ * more lines. Measure the container's height at the squeezed widths, as flex.c will lay it out
+ * (DENG-1380). Returns the tallest outer child height, or a negative number when nothing is
+ * squeezed. */
+static f32 squeezed_row_height(de_ui_layout *layout, u32 index, de_vec2 content, f32 gap_total) {
+    de_ui *ui = layout->ui;
+    de_ui_record *record = &ui->records[index];
+    if (!isfinite(content.x) || content.x <= 0)
+        return -1;
+    u32 count = 0;
+    f32 used = gap_total;
+    for (u32 c = record->first_child; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
+        de_ui_record *r = &ui->records[c];
+        if (r->node.display == DE_UI_NONE || (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
+            continue;
+        used += de_ui__measure(layout, c, content).x +
+                de_ui__length(r->node.margin[1], content.x, ui->scale, 0) +
+                de_ui__length(r->node.margin[3], content.x, ui->scale, 0);
+        ++count;
+    }
+    if (!count || used <= content.x + .001f)
+        return -1;
+    f32 *main = DE_ALLOC(&layout->allocator, (u64)count * 2 * sizeof *main, _Alignof(f32), DE_MEM_UI);
+    if (!main)
+        return -1;
+    f32 *minimum = main + count;
+    bool *frozen = DE_ALLOC(&layout->allocator, count, _Alignof(bool), DE_MEM_UI);
+    if (!frozen)
+        return -1;
+    u32 n = 0;
+    for (u32 c = record->first_child; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
+        de_ui_record *r = &ui->records[c];
+        if (r->node.display == DE_UI_NONE || (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
+            continue;
+        main[n] = de_ui__measure(layout, c, content).x;
+        minimum[n] = fmaxf(0, de_ui__length(r->node.min_width, content.x, ui->scale, 0));
+        frozen[n++] = false;
+    }
+    f32 remaining = content.x - used;
+    for (u32 iteration = 0; iteration < count && remaining < -.0001f; ++iteration) {
+        f32 total = 0;
+        u32 c = record->first_child, i = 0;
+        for (; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
+            de_ui_record *r = &ui->records[c];
+            if (r->node.display == DE_UI_NONE ||
+                (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
+                continue;
+            if (!frozen[i])
+                total += fmaxf(0, r->node.shrink) * main[i];
+            ++i;
+        }
+        if (total <= 0)
+            break;
+        f32 consumed = 0;
+        bool clamped = false;
+        i = 0;
+        for (c = record->first_child; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
+            de_ui_record *r = &ui->records[c];
+            if (r->node.display == DE_UI_NONE ||
+                (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
+                continue;
+            if (!frozen[i]) {
+                f32 proposed = main[i] + remaining * fmaxf(0, r->node.shrink) * main[i] / total,
+                    value = fmaxf(proposed, minimum[i]);
+                consumed += value - main[i];
+                main[i] = value;
+                if (value != proposed) {
+                    frozen[i] = true;
+                    clamped = true;
+                }
+            }
+            ++i;
+        }
+        remaining -= consumed;
+        if (!clamped)
+            break;
+    }
+    f32 tallest = 0;
+    u32 i = 0;
+    for (u32 c = record->first_child; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
+        de_ui_record *r = &ui->records[c];
+        if (r->node.display == DE_UI_NONE || (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
+            continue;
+        de_vec2 size = de_ui__measure_assigned(layout, c, content, (de_vec2){main[i++], 0}, 1u);
+        f32 mt = de_ui__length(r->node.margin[0], content.y, ui->scale, 0),
+            mb = de_ui__length(r->node.margin[2], content.y, ui->scale, 0);
+        tallest = fmaxf(tallest, size.y + mt + mb);
+    }
+    return tallest;
+}
 de_vec2 de_ui__measure(de_ui_layout *layout, u32 index, de_vec2 available) {
     return de_ui__measure_assigned(layout, index, available, (de_vec2){0}, 0);
 }
@@ -206,6 +296,11 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
             children.x += (count - 1) * node->gap * ui->scale;
         else
             children.y += (count - 1) * node->gap * ui->scale;
+    }
+    if (row && !wrapped && node->display == DE_UI_FLEX && count > 1) {
+        f32 squeezed = squeezed_row_height(layout, index, content, (count - 1) * node->gap * ui->scale);
+        if (squeezed > children.y)
+            children.y = squeezed;
     }
     intrinsic.x = fmaxf(intrinsic.x, children.x);
     intrinsic.y = fmaxf(intrinsic.y, children.y);
