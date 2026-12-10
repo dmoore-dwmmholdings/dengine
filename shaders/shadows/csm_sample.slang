@@ -41,7 +41,7 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
     // resource pointer into a nested PCF loop on portable SIMD backends.
     uint selected = 1u, following = 1u;
     float blend = 0.0;
-    bool found = false;
+    bool found = false, matched = false;
     for (uint l = 0; l < lights; ++l)
     {
         uint base = 1u + l * cascades;
@@ -50,6 +50,7 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
         // covering cascade: the selection, blend and fallback are the same as testing every record.
         uint4 owner = de_robuffer<CsmCascade>(metadata)[base].identity;
         float limit = asfloat(owner.w);
+        matched = matched || all(owner.xy == identity);
         if (!(all(owner.xy == identity) && (!(limit > 0.0) || distance <= limit)))
             continue;
         for (uint i = 0; i < cascades; ++i)
@@ -81,13 +82,14 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
     // same as evaluating both, at half the filter cost for most receivers. DENG-1348: both
     // evaluations go through one csm_one call site (a loop of one or two passes), so the shader
     // carries one inlined copy of the filter instead of two; each pass reads its record in full.
-    // DENG-1373: a receiver whose result is the fallback (no light matched the identity, no
-    // cascade covers it, or it is outside the shadow distance) runs no pass. The return below
-    // ignores the filter value for those receivers, so the result is the same bit for bit. A
-    // directional light without a shadow (Playfoil's two fill lights) matches no record, so it
-    // no longer pays for a full PCSS evaluation of record 1 at every pixel.
-    bool shadowed = found && distance >= 0.0 && distance <= head.sphere.w;
-    uint passes = !shadowed ? 0u : following != selected ? 2u : 1u;
+    // DENG-1373: a directional light that matched no record (a light without a shadow: Playfoil's
+    // two fill lights) runs no pass. `matched` depends only on the light's identity (not on the
+    // receiver), so every receiver of that light takes the same branch, and found is false for all of
+    // them: the return below is 1.0 either way, so the image is the same bit for bit. DENG-1376:
+    // do not skip per receiver (found, distance). A lane-dependent trip count around the bindless
+    // shadow-map Load changed the result of the lanes that still ran the filter, in screen tiles
+    // where the lanes diverge (Playfoil close-up, 64 pixels), so those receivers keep the filter.
+    uint passes = !matched ? 0u : following != selected ? 2u : 1u;
     float a = 1.0, b = 1.0;
     for (uint k = 0u; k < passes; ++k)
     {
@@ -98,7 +100,7 @@ public float csm_shadow(uint metadata, float3 p, float3 n, uint2 identity)
             b = v;
     }
     float value = passes == 2u ? lerp(a, b, blend) : a;
-    return shadowed ? value : 1.0;
+    return found && distance >= 0.0 && distance <= head.sphere.w ? value : 1.0;
 }
 
 /// DENG-1211 (the shadowCascades view): the cascade of the first directional light that covers `p`

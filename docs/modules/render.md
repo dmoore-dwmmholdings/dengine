@@ -650,6 +650,18 @@ unshadowed fill directionals, as in Playfoil): report bench at 2360 x 1640, 82 c
 12.37 -> 8.95 ms. With `BENCH_FILL_LIGHTS=0` there is no change. The `BENCH_STILL_S=1.7` captures
 of all three views, with 0 and 2 fill lights, are byte-identical before and after.
 
+DENG-1376: the first version of the `csm_shadow` change skipped the filter per receiver (no
+cascade covers it, or it is beyond the shadow distance). That broke `playfoil_parity_sample`: the
+close-up render differed from the table-zone render in 64 pixels (four 16 x 2 pixel runs, at most 84
+of 255 off). The close-up image changed against b0ff65e5 and 2cfcca5f; the table-zone image did not.
+The cause is a lane-dependent trip count around the bindless shadow-map `Load` in screen tiles where
+the lanes diverge. `csm_shadow` now skips the filter only for a light that matched no record, which
+depends on the light's identity and not on the receiver, so every receiver of that light takes the
+same branch. The fill lights keep their saving; receivers of a shadowed light run the filter as
+before DENG-1373. The `atlas_shadow` change is unaffected (parity passes with it). The engine bench
+stills (`BENCH_STILL_S=1.7`, High, 0 and 2 fill lights) are byte-identical to main d89734d5; they
+do not reproduce the close-up case, so `playfoil_parity_sample` in Playfoil is the regression check.
+
 The rest of the key light's cost is the PCSS search and filter taps themselves. Fewer taps would
 change the image, so no other exact lever was found. Gather fetches were not used: each tap is one texel
 `Load` at a rotated Vogel offset, and the taps are scattered, not in 2 x 2 quads, so a gather
