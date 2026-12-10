@@ -949,11 +949,26 @@ static void label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
                                       &t->style.color);
         }
     }
+    /* The title is as tall as its text (DENG-1379): the line height at this zoom, or every wrapped
+     * line. Anchor offsets are layout pixels, so the metrics use scale 1. */
+    f32 title_w = (node_width(n) - 16) * v->zoom, title_h = (HEADER - 8) * v->zoom;
+    const DeUiText *shown = de_entity_get_const(ui->world, label, ui->ids.text);
+    if (shown && ui->desc.text && shown->style.font.id) {
+        de_ui_text_metrics m = {0};
+        de_ui_text_measure_desc md = {.utf8 = {shown->text, strlen(shown->text)},
+                                      .style = &shown->style,
+                                      .align = shown->align,
+                                      .wrap_width = title_w,
+                                      .scale = 1};
+        if (de_ui_measure_text(ui, &md, NULL, 0, &m) == DE_OK && isfinite(m.size.y) &&
+            m.size.y > title_h)
+            title_h = m.size.y;
+    } else if (shown && shown->style.size_px * 1.25f > title_h && isfinite(shown->style.size_px))
+        title_h = shown->style.size_px * 1.25f;
     de_vec2 o = {(n->position.x + 8 - v->pan.x) * v->zoom,
                  (n->position.y + 4 - v->pan.y) * v->zoom};
     DeUiAnchor want = {.offset_min = o,
-                       .offset_max = {o.x + (node_width(n) - 16) * v->zoom,
-                                      o.y + (HEADER - 8) * v->zoom}};
+                       .offset_max = {o.x + title_w, o.y + title_h}};
     const DeUiAnchor *an = de_entity_get_const(ui->world, label, ui->ids.anchor);
     if (an && memcmp(an, &want, sizeof want)) {
         DeUiAnchor *w = de_entity_get(ui->world, label, ui->ids.anchor);
@@ -1044,7 +1059,25 @@ typedef struct graph_draw {
     u32 quads, limit;
     bool truncated;
     struct graph_palette *pal;
+    de_ui *ui;
+    de_entity canvas;
 } graph_draw;
+/* The header height in graph units: HEADER, or taller when the node's title label needs it. */
+static f32 header_of(const graph_draw *d, const graph_view *v, u32 index) {
+    if (!d->ui || !d->canvas.bits || !(v->k > 0))
+        return HEADER;
+    for (de_entity c = de_entity_children_first(d->ui->world, d->canvas); c.bits;
+         c = de_entity_children_next(d->ui->world, c)) {
+        const de_ui_graph_label *gl = de_entity_get_const(d->ui->world, c, d->ui->advanced->graph_label);
+        const DeUiNode *ln = gl && gl->node == index ? de_entity_get_const(d->ui->world, c, d->ui->ids.node)
+                                                     : NULL;
+        if (ln && ln->display != DE_UI_NONE && ln->computed_rect.w > 0) {
+            f32 need = ln->computed_rect.w / v->k + 8;
+            return need > HEADER ? need : HEADER;
+        }
+    }
+    return HEADER;
+}
 /* Colours, read from the stylesheet once per draw (default_style.toml, node_graph classes
  * ui_graph_*). The values here are the fallbacks when no sheet sets them. */
 typedef struct graph_palette {
@@ -1128,7 +1161,8 @@ static void draw_grid(graph_draw *d, const DeUiNodeGraph *g, const graph_view *v
         if (y >= v->rect.y)
             quad(d, (de_vec4){v->rect.x, y, v->rect.z, w}, color, none, 0, 0);
 }
-static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node *n, bool hot) {
+static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node *n, u32 index,
+                      bool hot) {
     de_vec4 r = screen_rect(v, de_ui_node_graph_node_rect(n)), none = {0};
     const graph_palette *pal = d->pal;
     de_vec4 header = n->color.w > 0 ? n->color : pal->header;
@@ -1145,7 +1179,7 @@ static void draw_node(graph_draw *d, const graph_view *v, const de_ui_graph_node
                                 : pal->border;
     f32 radius = 6 * v->k, bw = (selected || error ? 2.f : 1.f) * scale;
     quad(d, r, pal->node, border, bw, radius);
-    quad(d, (de_vec4){r.x + bw, r.y + bw, r.z - 2 * bw, HEADER * v->k - bw}, header, none, 0,
+    quad(d, (de_vec4){r.x + bw, r.y + bw, r.z - 2 * bw, header_of(d, v, index) * v->k - bw}, header, none, 0,
          fmaxf(radius - bw, 0));
     if (v->zoom < LOD_DETAIL)
         return;
@@ -1170,7 +1204,11 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     /* Edges get two thirds of the budget, so a dense graph drops edges before it drops nodes. */
     graph_palette pal;
     load_palette(ui, &pal);
-    graph_draw d = {.em = em, .limit = DE_UI_GRAPH_QUAD_BUDGET / 3 * 2, .pal = &pal};
+    graph_draw d = {.em = em,
+                    .limit = DE_UI_GRAPH_QUAD_BUDGET / 3 * 2,
+                    .pal = &pal,
+                    .ui = ui,
+                    .canvas = e};
     de_vec4 none = {0};
     quad(&d, r, pal.canvas, none, 0, 0);
     if (!(g->flags & DE_UI_GRAPH_NO_GRID))
@@ -1201,7 +1239,7 @@ void de_ui__graph_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
         if (!overlap(screen_rect(&v, grow(de_ui_node_graph_node_rect(&n), PORT_RADIUS)), r))
             continue;
         ++visible_nodes;
-        draw_node(&d, &v, &n, s->mode == MODE_WIRE && hot.node == i);
+        draw_node(&d, &v, &n, i, s->mode == MODE_WIRE && hot.node == i);
     }
     if (s->mode == MODE_WIRE && s->wire_from.node < nodes) {
         de_ui_graph_node n = get_node(&src, s->wire_from.node);
