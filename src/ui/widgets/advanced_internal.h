@@ -41,6 +41,11 @@ typedef struct de_ui_item_state {
 typedef struct de_ui_list_state {
     u32 count;
     f32 height;
+    /* DENG-1381: variable row heights. `tops` (borrowed from the data grid) holds tops_rows + 1
+     * row offsets in reference pixels (a prefix sum); it counts only while tops_rows equals the
+     * list's item_count. NULL: every item is item_height tall. */
+    const f32 *tops;
+    u32 tops_rows;
 } de_ui_list_state;
 typedef struct de_ui_tab_state {
     de_entity headers;
@@ -70,6 +75,15 @@ typedef struct de_ui_grid_state {
     de_ui_data_grid_range drag_base[DE_UI_GRID_RANGE_MAX];
     u32 range_count, drag_base_count;
     u32 generation, header_generation, built_columns;
+    /* DENG-1381 wrap_cells: rows_y is a prefix sum of the row heights in reference pixels
+     * (rows_count + 1 entries, owned by de_ui_advanced.grid_tops); rows_valid says it matches the
+     * inputs below. */
+    f32 *rows_y;
+    u32 rows_count, rows_generation;
+    f32 rows_scale, rows_min, rows_font_size, rows_letter_spacing;
+    f32 rows_widths[DE_UI_GRID_COLUMN_MAX];
+    de_font rows_font;
+    bool rows_valid, wrap_applied;
     f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
     u32 edit_row, edit_column;
     bool edit_pending, edit_live, edit_error;
@@ -186,6 +200,8 @@ typedef struct de_ui_advanced {
     u32 panel_stack;           /* Last raise order handed out (DENG-1160). */
     de_entity panel_focus;     /* The panel that held focus last frame, to raise on a change. */
     de_entity active_input;
+    struct de_ui_grid_tops *grid_tops; /* DENG-1381: row offset buffers, one per wrapping grid */
+    u32 grid_tops_count, grid_tops_capacity;
     de_ui_edit_storage *documents;
     de_ui_text_edit_observer edit_observer;
     void *edit_observer_user;
@@ -258,6 +274,7 @@ void de_ui__color_decrement(de_ui *ui, de_entity e);
 bool de_ui__color_drag(de_ui *ui, de_entity e, de_vec2 position, de_ui_drag_phase phase);
 void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em);
 void de_ui__grid_prepare(de_ui *ui, de_entity e);
+void de_ui__grid_free_tops(de_ui *ui);
 /* DENG-1351: scroll track and thumb colours and a validation mark colour, after style classes. */
 void de_ui__scroll_colors(de_ui *ui, de_vec4 *track, de_vec4 *thumb);
 de_vec4 de_ui__field_mark_color(de_ui *ui, de_ui_validation state);

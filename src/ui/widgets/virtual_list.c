@@ -1,5 +1,18 @@
 #include "advanced_internal.h"
 #include <math.h>
+/* DENG-1381: the first row whose top is at or below `offset` (physical px), or the last row that
+ * starts at or before it: the largest i < count with tops[i] * scale <= offset. */
+static u32 row_at_offset(const f32 *tops, u32 count, f32 scale, f32 offset) {
+    u32 lo = 0, hi = count; /* answer in [0, count) */
+    while (hi - lo > 1) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (tops[mid] * scale <= offset)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
 void de_ui__list_prepare(de_ui *ui, de_entity e) {
     de_ui_advanced *a = ui->advanced;
     if (!de_entity_has(ui->world, e, a->scroll)) {
@@ -51,7 +64,13 @@ void de_ui__list_prepare(de_ui *ui, de_entity e) {
         *state = (de_ui_item_state){.owner = e, .slot = count};
         ++count;
     }
-    u32 first = (u32)floorf(fmaxf(0, v->offset.y) / pixels);
+    const de_ui_list_state *old_state = de_entity_get_const(ui->world, e, a->list_state);
+    const f32 *tops = old_state && old_state->tops && old_state->tops_rows == list.item_count &&
+                              list.item_count
+                          ? old_state->tops
+                          : NULL;
+    u32 first = tops ? row_at_offset(tops, list.item_count, ui->scale, fmaxf(0, v->offset.y))
+                     : (u32)floorf(fmaxf(0, v->offset.y) / pixels);
     if (first)
         --first;
     if (first > list.item_count - count)
@@ -72,10 +91,10 @@ void de_ui__list_prepare(de_ui *ui, de_entity e) {
             de_entity_add(ui->world, c, ui->ids.anchor);
         DeUiAnchor *anchor = de_entity_get(ui->world, c, ui->ids.anchor);
         *anchor = (DeUiAnchor){.anchor_max = {1, 0},
-                               .offset_min = {0, (f32)index * height},
-                               .offset_max = {0, (f32)(index + 1) * height}};
+                               .offset_min = {0, tops ? tops[index] : (f32)index * height},
+                               .offset_max = {0, tops ? tops[index + 1] : (f32)(index + 1) * height}};
         DeUiNode *node = de_entity_get(ui->world, c, ui->ids.node);
-        node->height = (de_ui_len){DE_UI_PX, height};
+        node->height = (de_ui_len){DE_UI_PX, tops ? tops[index + 1] - tops[index] : height};
         node->shrink = 0;
         if (bind)
             de_ui__widget_event(ui, DE_UI_EV_BIND_ITEM, c, (de_name){0}, (f32)index);

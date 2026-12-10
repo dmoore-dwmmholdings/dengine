@@ -806,6 +806,20 @@ typedef struct DeUiDataGrid {
     u32 select;                              /**< de_ui_grid_select_flags */
     bool read_only;                          /**< No cell edits, whatever the columns say. */
     bool touch_toggle;                       /**< A touch tap toggles its row (needs MULTI). */
+    /** Wrap cell text and size each row to its tallest cell (DENG-1381). Default false: every row
+     * is row_height tall and a long cell is clipped, exactly as before. When true, each cell
+     * wraps at its column width less 6 px of padding on each side, and a row is as tall as its
+     * tallest wrapped cell plus 4 px above and below, but never shorter than row_height. Rows
+     * are measured with de_ui_measure_text, so the UI needs a text system (de_ui_desc.text);
+     * without one, or before the first layout, rows stay row_height tall.
+     *
+     * Cost. The grid must read every cell of every row to size the rows, not only the visible
+     * ones, so the source cell callback runs for all row_count x column_count cells. It does so
+     * again only when the data changes (de_ui_data_grid_invalidate(), set_source, an edit), the
+     * column widths or the wrap width change, row_count changes, or the font or UI scale
+     * changes - never per frame. Row offsets are kept as a prefix sum, so scrolling, picking
+     * and scroll-to-row cost O(log row_count). The body still builds only the visible rows. */
+    bool wrap_cells;
 } DeUiDataGrid;
 typedef struct de_ui_data_grid_source {
     /** Write the text of (row, column) as a NUL-terminated string of at most `capacity` bytes
@@ -874,6 +888,10 @@ DE_API de_result de_ui_data_grid_begin_edit(de_ui *ui, de_entity grid, de_ui_dat
 DE_API bool de_ui_data_grid_editing(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out);
 /** Close the editor without committing. */
 DE_API void de_ui_data_grid_cancel_edit(de_ui *ui, de_entity grid);
+/** The height of `row` in reference pixels, as the grid last measured it: row_height for every
+ * row unless DeUiDataGrid.wrap_cells is set and the grid has measured its rows (after a frame
+ * with a text system). A row past row_count, or a grid that is not live, answers 0. */
+DE_API f32 de_ui_data_grid_row_height(const de_ui *ui, de_entity grid, u32 row);
 /** The sort a click on `column` asks for: ascending, or descending when `column` is already
  * sorted ascending. A helper for a DE_UI_EV_SORT handler. */
 DE_API de_ui_grid_sort de_ui_data_grid_next_sort(const DeUiDataGrid *grid, u32 column);
