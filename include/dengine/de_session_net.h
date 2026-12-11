@@ -87,7 +87,8 @@ typedef struct de_session_udp_desc {
     /** Idle timeout and keepalive in ms. 0 = the cvars `net.timeout_s` and `net.keepalive_ms`. */
     u32 idle_timeout_ms, keepalive_ms;
     /** How long a connection the host closed keeps sending its last messages (an END, a REJECT)
-     * before the disconnect. 0 = 2000. */
+     * without the peer acknowledging any of them, before the disconnect. While acks keep
+     * arriving the host keeps sending, for at most ten lingers in total. 0 = 2000. */
     u32 linger_ms;
     /** Reassembly memory per connection for client messages (JOIN and ACTION are small).
      * 0 = 64 KiB. */

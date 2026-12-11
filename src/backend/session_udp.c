@@ -11,7 +11,8 @@
  *
  * Slot states: FREE (no endpoint knows it), OPEN (an endpoint knows it) and CLOSING (the host
  * called disconnect: nothing more is delivered, the queued messages keep being sent until the
- * peer acknowledges them all or linger_ms passes, then the slot is kicked). The endpoint gets
+ * peer acknowledges them all, or linger_ms passes with no acknowledged progress, or ten
+ * lingers pass in total; then the slot is kicked). The endpoint gets
  * on_disconnect only for a connection that ends while OPEN.
  *
  * Client: the same layers from the other side, and a FIFO of received messages. */
@@ -52,7 +53,7 @@ typedef struct udp_slot {
     bool kick;      /* kick at the end of this poll */
     bool violation; /* a message on the wrong channel: end the connection */
     u64 client_id;  /* the connect token's client id; 0 for a direct connect (DENG-1097) */
-    u64 linger_until_ns;
+    u64 closed_ns; /* when the host disconnected a CLOSING slot */
     de__conn *chan; /* kept for the slot's next connection (bind resets it) */
     de_session_endpoint ep;
 } udp_slot;
@@ -186,7 +187,7 @@ static void udp_disconnect(void *user, u64 conn) {
     if (!s || s->state != SLOT_OPEN)
         return;
     s->state = SLOT_CLOSING;
-    s->linger_until_ns = de_time_now_ns() + t->linger_ns;
+    s->closed_ns = de_time_now_ns();
 }
 
 static u64 udp_peer_id(void *user, u64 conn) {
@@ -243,8 +244,7 @@ void de_session_udp_poll(de_session_udp *t) {
             continue;
         (void)de__conn_write_packets(s->chan, now);
         if (s->state == SLOT_CLOSING) {
-            const de__chan_stats st = de__chan_get_stats(s->chan);
-            if (st.pending[DE_CHANNEL_RELIABLE_ORDERED] == 0 || now >= s->linger_until_ns)
+            if (de__chan_drain_done(s->chan, s->closed_ns, now, t->linger_ns))
                 kick_slot(t, s);
         }
     }
