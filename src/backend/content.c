@@ -365,6 +365,43 @@ static bool is_object(const de_backend_json *v) {
     return v && de_backend_json_type_of(v) == DE_BACKEND_JSON_OBJECT;
 }
 
+/* 422 unknown_field {"field"} (DENG-1394): a body route names the first top-level field it does
+ * not read, so a client never believes an ignored field was applied. A non-object body passes;
+ * the handler's own check answers it. */
+static bool known_fields(de_backend_content *c, const de_backend_json *body,
+                         de_backend_response *resp, const char *const *names, u32 n) {
+    if (!is_object(body))
+        return true;
+    for (u32 i = 0; i < de_backend_json_count(body); ++i) {
+        const de_str k = de_backend_json_key_at(body, i);
+        bool known = false;
+        for (u32 j = 0; j < n && !known; ++j)
+            known = de_str_eq(k, de_str_from_cstr(names[j]));
+        if (known)
+            continue;
+        de_backend_jw *jw = NULL;
+        de_str text = {NULL, 0};
+        if (de_backend_jw_create(c->alloc, &jw) == DE_OK) {
+            de_backend_jw_object_begin(jw);
+            de_backend_jw_key(jw, DE_STR("field"));
+            de_backend_jw_string(jw, k);
+            de_backend_jw_object_end(jw);
+            if (de_backend_jw_text(jw, &text) != DE_OK)
+                text = (de_str){NULL, 0};
+        }
+        de_backend_respond_error(resp, 422, "unknown_field", "the body has a field this route does not take",
+                                 text);
+        de_backend_jw_destroy(jw);
+        de_error_clear();
+        return false;
+    }
+    return true;
+}
+
+#define KNOWN_FIELDS(c, body, resp, ...)                                                          \
+    known_fields((c), (body), (resp), (const char *const[]){__VA_ARGS__},                          \
+                 (u32)(sizeof((const char *const[]){__VA_ARGS__}) / sizeof(const char *)))
+
 /* ---------- Tenant-scoped query runner (literal SQL only; see check_backend_sql) ---------- */
 
 typedef enum arg_type { A_I64, A_TEXT, A_BLOB, A_NULL } arg_type;
@@ -2606,6 +2643,8 @@ static void h_create(de_backend_request *req, de_backend_response *resp, void *u
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "type", "title", "description", "tags", "metadata"))
+        return;
     de_str type;
     bool has_type = false;
     if (!is_object(body) || !get_str(body, "type", &type, &has_type) || !has_type ||
@@ -2895,6 +2934,8 @@ static void h_patch(de_backend_request *req, de_backend_response *resp, void *us
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "title", "description", "tags", "metadata"))
+        return;
     item_fields f;
     if (!is_object(body)) {
         fail(resp, 400, "invalid_body", "the body must be an object");
@@ -3124,6 +3165,8 @@ static void h_add_version(de_backend_request *req, de_backend_response *resp, vo
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "changelog", "data", "metadata"))
+        return;
     de_str changelog, data64;
     bool has_cl = false, has_data = false;
     if (!is_object(body) || !get_str(body, "changelog", &changelog, &has_cl) ||
@@ -3307,6 +3350,8 @@ static void h_upload_start(de_backend_request *req, de_backend_response *resp, v
         return;
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
+        return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "changelog", "size", "sha256", "chunk_size", "metadata"))
         return;
     de_str changelog = {NULL, 0}, hash = {NULL, 0};
     bool has_cl = false, has_hash = false;
@@ -3798,6 +3843,8 @@ static void h_publish(de_backend_request *req, de_backend_response *resp, void *
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "state", "version"))
+        return;
     de_str state_s;
     bool has_state = false;
     de_backend_listing target = DE_BACKEND_LISTING_DRAFT;
@@ -4144,6 +4191,8 @@ static void h_rate_put(de_backend_request *req, de_backend_response *resp, void 
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
         return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "stars", "review"))
+        return;
     i64 stars = 0;
     if (!is_object(body) || !de_backend_json_i64(de_backend_json_get(body, "stars"), &stars) ||
         stars < 1 || stars > 5) {
@@ -4309,6 +4358,8 @@ static void h_report(de_backend_request *req, de_backend_response *resp, void *u
         return;
     const de_backend_json *body = NULL;
     if (de_backend_request_json(req, resp, &body) != DE_OK)
+        return;
+    if (!KNOWN_FIELDS(rc.c, body, resp, "reason", "note"))
         return;
     de_str reason, note;
     bool has_reason = false, has_note = false;
