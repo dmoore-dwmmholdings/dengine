@@ -2103,3 +2103,88 @@ TEST(backend_content, account_state_counts_warn_ban_unban) {
     EXPECT_TRUE(strstr(e.r.body, "\"banned\":false") != NULL);
     env_close(&e);
 }
+
+/* ---------- DENG-1394: unknown top-level body fields ---------- */
+
+static void expect_unknown(env *e, int status, const char *field) {
+    char buf[64];
+    EXPECT_EQ(status, 422);
+    EXPECT_STREQ(at_str(e->r.body, "code", buf, sizeof buf), "unknown_field");
+    EXPECT_STREQ(at_str(e->r.body, "field", buf, sizeof buf), field);
+}
+
+TEST(backend_content, unknown_body_field_is_refused) {
+    env e;
+    env_open(&e);
+    /* items: create and patch */
+    expect_unknown(&e,
+                   req(&e, "POST", "items", e.owner,
+                       "{\"type\":\"pf.game\",\"title\":\"T\",\"price\":499}"),
+                   "price");
+    expect_unknown(&e,
+                   req(&e, "POST", "items", e.owner,
+                       "{\"type\":\"pf.level\",\"title\":\"T\",\"price\":499}"),
+                   "price");
+    const i64 id = make_item(&e, k_three, 1);
+    expect_unknown(&e, reqf(&e, "PATCH", e.owner, "{\"price\":499}", "items/%lld", id, 0), "price");
+    expect_unknown(&e,
+                   reqf(&e, "PATCH", e.owner, "{\"title\":\"X\",\"cost\":1}", "items/%lld", id, 0),
+                   "cost");
+    /* versions */
+    expect_unknown(&e,
+                   reqf(&e, "POST", e.owner, "{\"data\":\"YWFh\",\"price\":1}",
+                        "items/%lld/versions", id, 0),
+                   "price");
+    /* uploads */
+    char hex[65], body[256];
+    hex_of("aaa", 3, hex);
+    snprintf(body, sizeof body, "{\"size\":3,\"sha256\":\"%s\",\"price\":1}", hex);
+    expect_unknown(&e, reqf(&e, "POST", e.owner, body, "items/%lld/uploads", id, 0), "price");
+    /* publish */
+    expect_unknown(&e,
+                   reqf(&e, "POST", e.owner, "{\"state\":\"public\",\"price\":1}",
+                        "items/%lld/publish", id, 0),
+                   "price");
+    EXPECT_EQ(publish(&e, id, "public"), 200);
+    /* rating */
+    expect_unknown(&e,
+                   reqf(&e, "PUT", e.player, "{\"stars\":3,\"price\":1}", "items/%lld/rating", id,
+                        0),
+                   "price");
+    /* reports */
+    expect_unknown(&e,
+                   reqf(&e, "POST", e.player, "{\"reason\":\"spam\",\"price\":1}",
+                        "items/%lld/reports", id, 0),
+                   "price");
+    env_close(&e);
+}
+
+TEST(backend_content, known_body_fields_still_pass) {
+    env e;
+    env_open(&e);
+    ASSERT_EQ(req(&e, "POST", "items", e.owner,
+                  "{\"type\":\"pf.level\",\"title\":\"T\",\"description\":\"d\",\"tags\":[\"a\"]}"),
+              201);
+    const i64 id = at_int(e.r.body, "id");
+    EXPECT_EQ(reqf(&e, "PATCH", e.owner, "{\"title\":\"U\",\"description\":\"e\",\"tags\":[]}",
+                   "items/%lld", id, 0),
+              200);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"data\":\"YWFh\",\"changelog\":\"c\"}",
+                   "items/%lld/versions", id, 0),
+              201);
+    char hex[65], body[256];
+    hex_of("bbb", 3, hex);
+    snprintf(body, sizeof body,
+             "{\"size\":3,\"sha256\":\"%s\",\"chunk_size\":3,\"changelog\":\"c\"}", hex);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, body, "items/%lld/uploads", id, 0), 201);
+    EXPECT_EQ(reqf(&e, "POST", e.owner, "{\"state\":\"public\",\"version\":1}",
+                   "items/%lld/publish", id, 0),
+              200);
+    EXPECT_EQ(reqf(&e, "PUT", e.player, "{\"stars\":4,\"review\":\"fine\"}", "items/%lld/rating",
+                   id, 0),
+              200);
+    EXPECT_EQ(reqf(&e, "POST", e.player, "{\"reason\":\"spam\",\"note\":\"n\"}",
+                   "items/%lld/reports", id, 0),
+              201);
+    env_close(&e);
+}

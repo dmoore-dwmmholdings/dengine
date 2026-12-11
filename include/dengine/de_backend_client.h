@@ -170,6 +170,7 @@ struct de_task_system; /* de_task.h */
     X(UNAVAILABLE, "unavailable") \
     X(UNKNOWN_ACCOUNT, "unknown_account") \
     X(UNKNOWN_ACTION, "unknown_action") \
+    X(UNKNOWN_FIELD, "unknown_field") \
     X(UNKNOWN_TYPE, "unknown_type") \
     X(UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type") \
     X(UPLOAD_EXPIRED, "upload_expired") \
