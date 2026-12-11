@@ -2,6 +2,7 @@
 #include <string.h>
 #define SECOND 1000000000ull
 #define FLOOR  (DE__CC_FLOOR_KBPS * 125u)
+#define F      DE__CC_DELAY_FLOOR_NS
 static u32 packet_burst(const de__cc_state *c) {
     const u32 burst = c->tick_hz / 30u;
     return c->bad || burst < 2u ? 2u : burst > 64u ? 64u : burst;
@@ -28,8 +29,17 @@ void de__cc_ack(de__cc_state *c, u64 rtt) {
     if (!rtt)
         return; /* zero means no fresh timing sample, including other ACK bits */
     c->latest_rtt_ns = rtt;
-    if (rtt && (!c->min_rtt_ns || rtt < c->min_rtt_ns))
+    if (!c->min_rtt_ns || rtt < c->min_rtt_ns)
         c->min_rtt_ns = rtt;
+    if (!c->interval_min_rtt_ns || rtt < c->interval_min_rtt_ns)
+        c->interval_min_rtt_ns = rtt;
+}
+/* Queueing delay of the standing round trip above max(the min RTT * num / den, floor). */
+static bool delay_above(const de__cc_state *c, u64 num, u64 den, u64 floor) {
+    if (!c->min_rtt_ns || !c->standing_rtt_ns || c->standing_rtt_ns <= c->min_rtt_ns)
+        return false;
+    const u64 relative = c->min_rtt_ns / den * num, limit = relative > floor ? relative : floor;
+    return c->standing_rtt_ns - c->min_rtt_ns > limit;
 }
 void de__cc_loss(de__cc_state *c) {
     c->loss_events++;
@@ -57,17 +67,13 @@ void de__cc_tick(de__cc_state *c, u64 now, u32 kbps, u64 srtt, u32 lost, u32 res
     c->now_ns = now;
     const bool enough = resolved >= 32u;
     const bool high_loss = enough && (u64)lost * 100u > (u64)resolved * 5u;
-    // A raw sample detects a building queue before the 1/8 SRTT catches up.
-    // Stop cutting on old SRTT once returned samples show the queue drained.
-    const bool high_delay =
-        c->min_rtt_ns && ((c->latest_rtt_ns > c->min_rtt_ns &&
-                           c->latest_rtt_ns - c->min_rtt_ns > c->min_rtt_ns / 2u) ||
-                          (srtt > c->min_rtt_ns && srtt - c->min_rtt_ns > c->min_rtt_ns / 2u &&
-                           c->latest_rtt_ns > c->min_rtt_ns &&
-                           c->latest_rtt_ns - c->min_rtt_ns > c->min_rtt_ns / 4u));
-    const bool severe =
-        (enough && (u64)lost * 5u > resolved) ||
-        (c->min_rtt_ns && srtt > c->min_rtt_ns && srtt - c->min_rtt_ns > c->min_rtt_ns);
+    /* DENG-1395: delay is judged on the standing round trip (the smallest sample of the last
+     * control interval), not on single samples or the smoothed RTT: a sample can wait for the
+     * peer's next poll, which is not a queue our sending built. And a queue below
+     * DE__CC_DELAY_FLOOR_NS is ignored. Without both, a loaded loopback or LAN peer (minimum
+     * RTT well under 1 ms, samples tens of ms) pinned the rate at the floor in bad mode. */
+    const bool severe = (enough && (u64)lost * 5u > resolved) ||
+                        delay_above(c, 1u, 1u, 2u * F);
     if (!c->bad) {
         if (severe && !c->bad_pending) {
             c->bad_pending = true;
@@ -84,8 +90,7 @@ void de__cc_tick(de__cc_state *c, u64 now, u32 kbps, u64 srtt, u32 lost, u32 res
         }
     } else {
         const bool good =
-            enough && !high_loss &&
-            (!c->min_rtt_ns || srtt <= c->min_rtt_ns || srtt - c->min_rtt_ns <= c->min_rtt_ns / 4u);
+            enough && !high_loss && !delay_above(c, 1u, 4u, F);
         if (good && !c->good_pending) {
             c->good_pending = true;
             c->good_since = now;
@@ -101,6 +106,20 @@ void de__cc_tick(de__cc_state *c, u64 now, u32 kbps, u64 srtt, u32 lost, u32 res
     if (now - c->control_ns < interval)
         return;
     c->control_ns = now;
+    /* Keep the last standing sample through an interval without ACKs. */
+    if (c->interval_min_rtt_ns)
+        c->standing_rtt_ns = c->interval_min_rtt_ns;
+    c->interval_min_rtt_ns = 0;
+    /* A raw sample detects a building queue before the 1/8 SRTT catches up. Stop cutting on
+     * old SRTT once returned samples show the queue drained. Both tests ignore a queue below
+     * the delay floor (DENG-1395), so poll delays alone do not cut the rate. */
+    const u64 half = c->min_rtt_ns / 2u > F ? c->min_rtt_ns / 2u : F;
+    const u64 quarter = c->min_rtt_ns / 4u > F / 2u ? c->min_rtt_ns / 4u : F / 2u;
+    const bool high_delay =
+        c->min_rtt_ns &&
+        ((c->latest_rtt_ns > c->min_rtt_ns && c->latest_rtt_ns - c->min_rtt_ns > half) ||
+         (srtt > c->min_rtt_ns && srtt - c->min_rtt_ns > half && c->latest_rtt_ns > c->min_rtt_ns &&
+          c->latest_rtt_ns - c->min_rtt_ns > quarter));
     if (high_delay || (high_loss && c->loss_events != c->cut_loss_events)) {
         c->rate = c->rate * 3u / 4u;
         if (c->rate < FLOOR)

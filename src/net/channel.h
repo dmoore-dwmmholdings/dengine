@@ -75,4 +75,9 @@ u32 de__conn_wire_overhead(const de__conn *conn);
 #define DE__CHAN_ERROR_FRAGMENT_FORMAT 0xf1u
 #define DE__CHAN_ERROR_FRAGMENT_POOL   0xf2u
 u8 de__chan_protocol_error(const de__conn *conn);
+/* DENG-1395: true when a connection closed at closed_ns should stop waiting for its reliable
+ * queue: the queue is empty, no ack has released a reliable message for linger_ns, or
+ * DE__CHAN_DRAIN_CAP * linger_ns have passed since the close. */
+#define DE__CHAN_DRAIN_CAP 10u
+bool de__chan_drain_done(const de__conn *conn, u64 closed_ns, u64 now_ns, u64 linger_ns);
 #endif

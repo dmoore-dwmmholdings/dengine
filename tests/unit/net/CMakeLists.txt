@@ -107,3 +107,13 @@ if(DE_BUILD_TESTS AND TARGET de_net)
             "${DE_ROOT_DIR}")
     set_tests_properties(net_sim_configurations PROPERTIES LABELS "check;net" TIMEOUT 120)
 endif()
+
+# DENG-1395: large reliable messages to several peers under load, then an end message that must
+# arrive before the host's linger closes the connection. Injected clock and the net simulator.
+if(TARGET de_net AND (DE_MULTI_CONFIG OR _de_net_test_config MATCHES "^(DEBUG|DEV)$"))
+    de_add_test(NAME net_reliable_load SOURCES test_reliable_load.c
+        LIBS de_net de_test_support CONFIGURATIONS Debug Dev TIMEOUT 120)
+    if(TARGET test_net_reliable_load)
+        target_include_directories(test_net_reliable_load PRIVATE "${DE_ROOT_DIR}/src")
+    endif()
+endif()

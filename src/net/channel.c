@@ -83,6 +83,7 @@ struct de__conn {
     u8 protocol_error;
     u32 ordered_fragment_id;
     u16 ordered_fragments_left, ordered_fragment_index;
+    u64 last_progress_ns; /* last time an ack released a reliable message (DENG-1395) */
 };
 static de_result send_fragmented(de__conn *, de_channel, const void *, u32);
 _Static_assert(sizeof(de__conn) <= 64u * 1024u, "fixed channel state must stay small (DENG-1096)");
@@ -359,6 +360,7 @@ static void acknowledge(de__conn *c, const de__chan_packet *p) {
                 m->used = false;
                 payload_release(c, &m->data);
                 c->stats.pending[r.channel]--;
+                c->last_progress_ns = now;
             }
         }
         const u64 elapsed = now >= s->time ? now - s->time : 0;
@@ -858,4 +860,18 @@ de__fragment_stats de__chan_fragment_stats(const de__conn *c) {
 }
 u8 de__chan_protocol_error(const de__conn *c) {
     return c ? c->protocol_error : 0;
+}
+bool de__chan_drain_done(const de__conn *c, u64 closed_ns, u64 now, u64 linger_ns) {
+    if (!c)
+        return true;
+    if (c->stats.pending[DE_CHANNEL_RELIABLE_ORDERED] == 0 &&
+        c->stats.pending[DE_CHANNEL_RELIABLE_UNORDERED] == 0)
+        return true;
+    /* A fixed deadline cuts off a peer that is still draining a backlog under load. Wait while
+     * acks keep releasing reliable messages; stop after linger_ns without progress, and never
+     * wait longer than DE__CHAN_DRAIN_CAP lingers in total. */
+    const u64 progress = c->last_progress_ns > closed_ns ? c->last_progress_ns : closed_ns;
+    if (now < progress)
+        return false; /* the close (or an ack) is newer than the caller's clock read */
+    return now - progress >= linger_ns || now - closed_ns >= linger_ns * DE__CHAN_DRAIN_CAP;
 }
