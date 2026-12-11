@@ -201,3 +201,11 @@ if(TARGET de_ui)
   target_include_directories(test_ui_floating_panel PRIVATE "${DE_ROOT_DIR}/src" "${DE_ROOT_DIR}/tests/unit/input")
  endif()
 endif()
+
+# DENG-1393: de_ui destroy and attach from inside a running (exclusive) system.
+if(TARGET de_ui)
+ de_add_test(NAME ui_handover SOURCES test_screen_handover.c LIBS de_ui de_platform de_ecs de_reflect LABELS unit ui)
+ if(TARGET test_ui_handover)
+  target_include_directories(test_ui_handover PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()

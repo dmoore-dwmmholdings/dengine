@@ -5,7 +5,13 @@
  * strings in its desc. Handles are (generation << 20) | (slot + 1), like query handles. Each
  * schedule keeps its systems in registration order; adding or removing one marks the schedule
  * dirty (its order and graph are rebuilt by the next run, schedule.c) and drops the old graph at
- * once, so nothing keeps pointers into a freed system. */
+ * once, so nothing keeps pointers into a freed system.
+ *
+ * DENG-1393: while a schedule runs, only an exclusive system may add or remove systems (the
+ * in_schedule assert still stops every other system). Its calls are deferred: an add builds the
+ * system and gives its handle at once but joins its schedule's list when the run ends; a remove
+ * kills the handle and skips the system for the rest of the run, and frees it when the run ends.
+ * ecs_systems_apply_deferred applies both, in call order, after the run's sync point. */
 #include "system_internal.h"
 
 #include "in_schedule_internal.h" /* DENG-141 */
@@ -41,7 +47,7 @@ ecs_system *ecs_system_get(const de_world *w, de_system s) {
         return NULL;
     const ecs_system_slot *sl =
         (const ecs_system_slot *)de_array_at(&w->systems->slots, index - 1u);
-    if (sl->sys == NULL || sl->generation != (s.id >> ECS_SYSTEM_INDEX_BITS))
+    if (sl->sys == NULL || sl->generation != (s.id >> ECS_SYSTEM_INDEX_BITS) || sl->sys->removed)
         return NULL;
     return sl->sys;
 }
@@ -57,6 +63,7 @@ ecs_system_registry *ecs_systems_get(de_world *w) {
     memset(r, 0, sizeof *r);
     DE_ARRAY_INIT_TAG(&r->slots, ecs_system_slot, w->a, DE_MEM_ECS);
     DE_ARRAY_INIT_TAG(&r->free_slots, u32, w->a, DE_MEM_ECS);
+    DE_ARRAY_INIT_TAG(&r->deferred, ecs_system_op, w->a, DE_MEM_ECS);
     for (u32 s = 0; s < DE_SCHEDULE_COUNT_; ++s) {
         ecs_schedule_state *sc = &r->schedules[s];
         DE_ARRAY_INIT_TAG(&sc->systems, ecs_system *, w->a, DE_MEM_ECS);
@@ -86,6 +93,7 @@ void ecs_systems_destroy(de_world *w) {
     }
     de_array_free(&r->slots);
     de_array_free(&r->free_slots);
+    de_array_free(&r->deferred);
     DE_FREE(w->a, r, sizeof *r);
     w->systems = NULL;
 }
@@ -125,7 +133,7 @@ static de_result names_valid(const char *const *names, u32 n, const char *what) 
 static const ecs_system *find_by_name(const ecs_system_registry *r, const char *name) {
     for (u32 i = 0; i < r->slots.count; ++i) {
         const ecs_system *s = ((const ecs_system_slot *)de_array_at(&r->slots, i))->sys;
-        if (s != NULL && s->name != NULL && strcmp(s->name, name) == 0)
+        if (s != NULL && !s->removed && s->name != NULL && strcmp(s->name, name) == 0)
             return s;
     }
     return NULL;
@@ -224,7 +232,10 @@ static ecs_system *system_build(de_world *w, const de_system_desc *d) {
     s->flags = d->flags;
     s->enabled = true;
     s->serial_last_worker = DE_TASK_WORKER_NONE;
-    s->owner = w->system_owner; /* DENG-93 */
+    /* DENG-93. DENG-1393: a system added by a running system gets that system's owner, so a
+     * game system's additions are the game's (hot reload removes them with it). */
+    const ecs_system *cur = ecs_system_current(w);
+    s->owner = (w->system_owner == 0u && cur != NULL) ? cur->owner : w->system_owner;
     s->queries = (de_query *)(void *)(mem + queries_off);
     s->query_count = d->query_count;
     ecs_access_item *items = (ecs_access_item *)(void *)(mem + items_off);
@@ -270,23 +281,65 @@ static void update_main_thread_flag(ecs_schedule_state *sc) {
             sc->has_main_thread = true;
 }
 
+/* DENG-1393: the cycle check of a deferred add. The schedule's list must not change while a run
+ * uses it, so the check runs on a scratch schedule: the live systems (less those removed this
+ * run), the adds deferred so far to the same schedule, then `s`. ecs_schedule_build_order writes
+ * each system's `order` (the running schedule's command-buffer keys), so they are put back. */
+static de_result deferred_order_check(de_world *w, ecs_system_registry *r, ecs_system *s) {
+    ecs_schedule_state *sc = &r->schedules[s->schedule];
+    ecs_schedule_state tmp;
+    memset(&tmp, 0, sizeof tmp);
+    DE_ARRAY_INIT_TAG(&tmp.systems, ecs_system *, w->a, DE_MEM_ECS);
+    DE_ARRAY_INIT_TAG(&tmp.order, u32, w->a, DE_MEM_ECS);
+    DE_ARRAY_INIT_TAG(&tmp.edges, ecs_sched_edge, w->a, DE_MEM_ECS);
+    DE_ARRAY(u32) saved;
+    DE_ARRAY_INIT_TAG(&saved, u32, w->a, DE_MEM_ECS);
+    de_result res = DE_OK;
+    for (u32 i = 0; i < sc->systems.count && res == DE_OK; ++i) {
+        ecs_system *t = DE_ARRAY_AT(&sc->systems, ecs_system *, i);
+        if (!t->removed)
+            res = de_array_push(&tmp.systems, &t);
+    }
+    for (u32 i = 0; i < r->deferred.count && res == DE_OK; ++i) {
+        const ecs_system_op *op = &DE_ARRAY_AT(&r->deferred, ecs_system_op, i);
+        if (!op->remove && !op->sys->removed && op->sys->schedule == s->schedule)
+            res = de_array_push(&tmp.systems, &op->sys);
+    }
+    if (res == DE_OK)
+        res = de_array_push(&tmp.systems, &s);
+    for (u32 i = 0; i < tmp.systems.count && res == DE_OK; ++i)
+        res = de_array_push(&saved, &DE_ARRAY_AT(&tmp.systems, ecs_system *, i)->order);
+    if (res != DE_OK)
+        res = DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_system_add: out of memory");
+    else
+        res = ecs_schedule_build_order(w, &tmp, false, "de_system_add");
+    for (u32 i = 0; i < saved.count; ++i)
+        DE_ARRAY_AT(&tmp.systems, ecs_system *, i)->order = DE_ARRAY_AT(&saved, u32, i);
+    de_array_free(&saved);
+    ecs_schedule_free(&tmp);
+    return res;
+}
+
 de_system de_system_add(de_world *w, const de_system_desc *desc) {
     const de_system invalid = {0};
     if (w == NULL || desc == NULL) {
         DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_system_add: world and desc are required");
         return invalid;
     }
+    /* Not from a non-exclusive system: other systems may run beside it (DENG-1393 keeps this). */
     ECS_ASSERT_STRUCTURAL(w);
     if (validate(w, desc) != DE_OK)
         return invalid;
     ecs_system_registry *r = ecs_systems_get(w);
     if (r == NULL)
         return invalid;
-    DE_ASSERT(!r->running);
+    /* DENG-1393: a schedule runs, so the caller is its exclusive system: defer the add. */
+    const bool defer = r->running;
+    DE_ASSERT(!defer || ecs_system_current(w) != NULL);
     ecs_schedule_state *sc = &r->schedules[desc->schedule];
 
-    /* Room first (slot, free list, schedule list), so nothing below fails half-way except the
-     * system block, its queries and the order check, which are undone. */
+    /* Room first (slot, free list, schedule list or deferred list), so nothing below fails
+     * half-way except the system block, its queries and the order check, which are undone. */
     u32 slot;
     bool new_slot = false;
     if (r->free_slots.count > 0) {
@@ -304,7 +357,8 @@ de_system de_system_add(de_world *w, const de_system_desc *desc) {
         slot = r->slots.count;
         new_slot = true;
     }
-    if (de_array_reserve(&sc->systems, sc->systems.count + 1u) != DE_OK) {
+    if ((defer ? de_array_reserve(&r->deferred, r->deferred.count + 1u)
+               : de_array_reserve(&sc->systems, sc->systems.count + 1u)) != DE_OK) {
         DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_system_add: out of memory");
         return invalid;
     }
@@ -327,18 +381,32 @@ de_system de_system_add(de_world *w, const de_system_desc *desc) {
     }
 
     s->seq = r->next_seq;
-    de_result pr = de_array_push(&sc->systems, &s); /* reserved above */
-    DE_ASSERT(pr == DE_OK);
-    (void)pr;
-    /* The order check now, so a cycle is reported by the add that closes it. */
-    const de_result order = ecs_schedule_build_order(w, sc, false, "de_system_add");
-    if (order != DE_OK) {
-        de_array_pop(&sc->systems, NULL);
-        schedule_invalidate(sc);
-        destroy_queries(w, s);
-        system_free(w, s);
-        return invalid;
+    de_result pr;
+    if (defer) {
+        /* The order check now, so a cycle is still reported by the add that closes it. */
+        if (deferred_order_check(w, r, s) != DE_OK) {
+            destroy_queries(w, s);
+            system_free(w, s);
+            return invalid;
+        }
+        s->pending_add = true;
+        const ecs_system_op op = {s, false};
+        pr = de_array_push(&r->deferred, &op); /* reserved above */
+        DE_ASSERT(pr == DE_OK);
+    } else {
+        pr = de_array_push(&sc->systems, &s); /* reserved above */
+        DE_ASSERT(pr == DE_OK);
+        /* The order check now, so a cycle is reported by the add that closes it. */
+        const de_result order = ecs_schedule_build_order(w, sc, false, "de_system_add");
+        if (order != DE_OK) {
+            de_array_pop(&sc->systems, NULL);
+            schedule_invalidate(sc);
+            destroy_queries(w, s);
+            system_free(w, s);
+            return invalid;
+        }
     }
+    (void)pr;
 
     if (new_slot) {
         const ecs_system_slot sl = {s, 1u, 0u};
@@ -350,8 +418,10 @@ de_system de_system_add(de_world *w, const de_system_desc *desc) {
     }
     ++r->next_seq;
     s->handle = handle_make(slot, DE_ARRAY_AT(&r->slots, ecs_system_slot, slot).generation);
-    schedule_invalidate(sc);
-    update_main_thread_flag(sc);
+    if (!defer) {
+        schedule_invalidate(sc);
+        update_main_thread_flag(sc);
+    }
 
     if ((desc->flags & DE_SYSTEM_DETERMINISTIC) && desc->schedule != DE_SCHEDULE_FIXED_UPDATE &&
         desc->schedule != DE_SCHEDULE_STARTUP)
@@ -363,14 +433,8 @@ de_system de_system_add(de_world *w, const de_system_desc *desc) {
 
 /* ---- Remove and enable ---------------------------------------------------------------------- */
 
-void de_system_remove(de_world *w, de_system h) {
-    ecs_system *s = ecs_system_get(w, h);
-    if (s == NULL)
-        return;
-    ECS_ASSERT_STRUCTURAL(w);
-    ecs_system_registry *r = w->systems;
-    DE_ASSERT(!r->running);
-    ecs_schedule_state *sc = &r->schedules[s->schedule];
+/* Takes `s` out of its schedule's list (registration order is kept). */
+static void schedule_unlink(ecs_schedule_state *sc, const ecs_system *s) {
     for (u32 i = 0; i < sc->systems.count; ++i) {
         if (DE_ARRAY_AT(&sc->systems, ecs_system *, i) == s) {
             de_array_remove_ordered(&sc->systems, i); /* keeps registration order */
@@ -379,8 +443,11 @@ void de_system_remove(de_world *w, de_system h) {
     }
     schedule_invalidate(sc);
     update_main_thread_flag(sc);
+}
 
-    const u32 slot = (h.id & ECS_SYSTEM_INDEX_MASK) - 1u;
+/* Destroys the queries of `s`, frees it and retires or frees its slot. */
+static void system_release(de_world *w, ecs_system_registry *r, ecs_system *s) {
+    const u32 slot = (s->handle.id & ECS_SYSTEM_INDEX_MASK) - 1u;
     ecs_system_slot *sl = &DE_ARRAY_AT(&r->slots, ecs_system_slot, slot);
     destroy_queries(w, s);
     system_free(w, s);
@@ -391,6 +458,62 @@ void de_system_remove(de_world *w, de_system h) {
     const de_result pr = de_array_push(&r->free_slots, &slot); /* capacity >= slots */
     DE_ASSERT(pr == DE_OK);
     (void)pr;
+}
+
+void de_system_remove(de_world *w, de_system h) {
+    ecs_system *s = ecs_system_get(w, h);
+    if (s == NULL)
+        return;
+    ECS_ASSERT_STRUCTURAL(w);
+    ecs_system_registry *r = w->systems;
+    if (r->running) {
+        /* DENG-1393: from the running exclusive system. Nothing else runs beside it, so the
+         * system can be skipped for the rest of the run; it is freed when the run ends. */
+        DE_ASSERT(ecs_system_current(w) != NULL);
+        const ecs_system_op op = {s, true};
+        if (de_array_push(&r->deferred, &op) != DE_OK) {
+            DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_system_remove: out of memory; '%s' stays",
+                    ecs_system_name(s));
+            return;
+        }
+        s->removed = true;
+        s->run_now = false;
+        return;
+    }
+    schedule_unlink(&r->schedules[s->schedule], s);
+    system_release(w, r, s);
+}
+
+void ecs_systems_apply_deferred(de_world *w) {
+    ecs_system_registry *r = w->systems;
+    if (r == NULL || r->deferred.count == 0)
+        return;
+    DE_ASSERT(!r->running);
+    /* Every flag is final here: a remove after an add in the same run set `removed` before this
+     * loop reaches the add, so that add is skipped and its remove frees the system. */
+    for (u32 i = 0; i < r->deferred.count; ++i) {
+        const ecs_system_op op = DE_ARRAY_AT(&r->deferred, ecs_system_op, i);
+        ecs_system *s = op.sys;
+        ecs_schedule_state *sc = &r->schedules[s->schedule];
+        if (op.remove) {
+            if (!s->pending_add)
+                schedule_unlink(sc, s);
+            system_release(w, r, s);
+            continue;
+        }
+        if (s->removed)
+            continue; /* added and removed in the same run: cancelled */
+        if (de_array_push(&sc->systems, &s) != DE_OK) {
+            DE_FAIL(DE_ERR_OUT_OF_MEMORY, "de_system_add: out of memory; deferred system '%s' "
+                    "was dropped", ecs_system_name(s));
+            system_release(w, r, s);
+            continue;
+        }
+        s->pending_add = false;
+        schedule_invalidate(sc);
+        update_main_thread_flag(sc);
+    }
+    de_array_clear(&r->deferred);
 }
 
 void de_system_set_enabled(de_world *w, de_system h, bool enabled) {
