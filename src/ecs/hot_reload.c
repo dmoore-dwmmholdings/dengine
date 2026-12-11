@@ -30,7 +30,7 @@ u32 de__world_remove_systems_by_owner(de_world *w, u32 owner) {
     /* Slot order; de_system_remove keeps the slot array, so the indices stay valid. */
     for (u32 i = 0; i < r->slots.count; ++i) {
         const ecs_system *s = DE_ARRAY_AT(&r->slots, ecs_system_slot, i).sys;
-        if (s != NULL && s->owner == owner) {
+        if (s != NULL && !s->removed && s->owner == owner) {
             de_system_remove(w, s->handle);
             ++removed;
         }
@@ -44,7 +44,7 @@ u32 de__world_system_count_by_owner(const de_world *w, u32 owner) {
     u32 n = 0;
     for (u32 i = 0; i < w->systems->slots.count; ++i) {
         const ecs_system *s = ((const ecs_system_slot *)de_array_at(&w->systems->slots, i))->sys;
-        if (s != NULL && s->owner == owner)
+        if (s != NULL && !s->removed && s->owner == owner)
             ++n;
     }
     return n;

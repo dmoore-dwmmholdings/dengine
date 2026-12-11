@@ -443,6 +443,9 @@ de_result de_world_run_schedule(de_world *w, de_schedule s, f32 dt, f32 alpha) {
     ecs_cmd_apply_all(w);
     w->in_schedule = false;
     reg->running = false;
+    /* DENG-1393: then the system adds and removes an exclusive system made during the run, in
+     * call order, so the next schedule run (of any schedule) sees them. */
+    ecs_systems_apply_deferred(w);
     if (s == DE_SCHEDULE_FIXED_UPDATE)
         ++w->tick; /* the simulation tick */
     return DE_OK;

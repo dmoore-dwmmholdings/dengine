@@ -636,8 +636,21 @@ DE_API u32 de_commands_count(const de_commands *c);
  * (de_fp_env_check()) and must not iterate a hash map (SPEC §5.7 rules 4 and 5); registering one
  * outside DE_SCHEDULE_FIXED_UPDATE or DE_SCHEDULE_STARTUP logs a warning.
  *
- * Threading: de_system_add, de_system_remove and de_world_run_schedule are single-threaded and
- * not allowed while a schedule runs. Run schedules that have main-thread systems from the task
+ * Threading: de_system_add, de_system_remove and de_world_run_schedule are single-threaded.
+ * While a schedule runs, only its DE_SYSTEM_EXCLUSIVE system (which runs alone) may call
+ * de_system_add / de_system_remove; any other system asserts (Debug, Dev). Those calls are
+ * deferred (DENG-1393):
+ *   - de_system_add returns a valid handle at once (de_system_set_enabled works on it); the
+ *     system joins its schedule when the current schedule run ends, after its sync point.
+ *     Added to the running schedule, it first runs on that schedule's next run (next frame).
+ *     Added to a later schedule of the same frame, it runs in that schedule this frame.
+ *   - de_system_remove kills the handle at once; the system is skipped for the rest of the run
+ *     (commands it already recorded still apply at the sync point) and freed when the run ends.
+ *   - Changes apply in call order. Add then remove in the same run cancel out: the system never
+ *     runs. Remove then add with the same name is allowed (screen swaps): the old system is gone
+ *     and the new one is added.
+ *   - A system added from inside a system gets that system's owner tag (game hot reload).
+ * de_world_run_schedule itself is not allowed while a schedule runs. Run schedules that have main-thread systems from the task
  * system's main thread (frame worker 0), which drains main-thread work while it waits.
  */
 typedef enum de_schedule {
@@ -718,11 +731,13 @@ typedef struct de_system_desc {
  * an invalid resource id, event type or access value, a NULL before / after name, a query desc
  * de_query_create() refuses, or before / after edges that form a cycle: the message names the
  * systems, `"a -> b -> a"`), DE_ERR_ALREADY_EXISTS (the name is taken) or DE_ERR_OUT_OF_MEMORY.
- * Not allowed while a schedule runs.
+ * While a schedule runs: only from its exclusive system, and deferred to the end of the run (see
+ * "Threading" above).
  */
 DE_API de_system de_system_add(de_world *w, const de_system_desc *desc);
-/** Removes a system and destroys its queries. Invalid or stale handles are ignored. Not allowed
- * while a schedule runs. */
+/** Removes a system and destroys its queries. Invalid or stale handles are ignored. While a
+ * schedule runs: only from its exclusive system; the handle dies at once and the system is freed
+ * at the end of the run (see "Threading" above). */
 DE_API void de_system_remove(de_world *w, de_system s);
 /**
  * Enables or disables a system (enabled after add). A disabled system is skipped: it takes no

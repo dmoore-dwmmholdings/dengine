@@ -156,3 +156,11 @@ foreach(_de_ecs_test test_hier test_xform)
         target_compile_options(${_de_ecs_test} PRIVATE ${DE_DETERMINISTIC_FLAGS})
     endif()
 endforeach()
+
+# DENG-1393: system add / remove from an exclusive system while a schedule runs (deferred to the
+# end of the run). Runs on a task system too: label tsan.
+de_add_test(NAME system_deferred SOURCES test_system_deferred.c LIBS de_ecs LABELS unit tsan)
+if(TARGET test_system_deferred)
+    target_include_directories(test_system_deferred PRIVATE "${DE_ROOT_DIR}/src")
+    target_compile_options(test_system_deferred PRIVATE ${DE_DETERMINISTIC_FLAGS})
+endif()

@@ -115,6 +115,9 @@ typedef struct ecs_system {
     size_t alloc_size;
     /* -- DENG-93: hot reload (append below) -- */
     u32 owner; /**< de_world.system_owner when it was added (0: the engine) */
+    /* -- DENG-1393: deferred add / remove (append below) -- */
+    bool pending_add; /**< added while a schedule ran: not in its schedule's list yet */
+    bool removed;     /**< removed while a schedule ran: the handle is dead, freed at the end */
 } ecs_system;
 
 /** One registry slot. `sys` is NULL while the slot is free or retired. */
@@ -141,6 +144,12 @@ typedef struct ecs_schedule_state {
     u64 builds;                     /**< rebuilds so far (tests) */
 } ecs_schedule_state;
 
+/** DENG-1393: one deferred registry change. */
+typedef struct ecs_system_op {
+    ecs_system *sys;
+    bool remove; /**< false: add */
+} ecs_system_op;
+
 /** The systems of a world (de_world.systems; created on first use). */
 typedef struct ecs_system_registry {
     DE_ARRAY(ecs_system_slot) slots;
@@ -148,6 +157,9 @@ typedef struct ecs_system_registry {
     ecs_schedule_state schedules[DE_SCHEDULE_COUNT_];
     u64 next_seq;
     bool running; /**< a schedule runs */
+    /** DENG-1393: adds and removes made while a schedule ran (from an exclusive system), in call
+     * order; ecs_systems_apply_deferred applies them when the run ends. */
+    DE_ARRAY(ecs_system_op) deferred;
 } ecs_system_registry;
 
 /** The registry of `w`, created on first use. NULL (error context set) on out of memory. */
@@ -159,6 +171,10 @@ ecs_system *ecs_system_get(const de_world *w, de_system s);
 /** Frees every system and schedule graph of the world (de_world_destroy). The queries are left
  * to ecs_queries_destroy. */
 void ecs_systems_destroy(de_world *w);
+
+/** DENG-1393: applies the adds and removes deferred during the schedule run that just ended,
+ * in call order (de_world_run_schedule, after its sync point). */
+void ecs_systems_apply_deferred(de_world *w);
 
 /** Clamps every system's last run with ecs_tick_clamp (ecs_check_change_ticks). */
 void ecs_systems_clamp_ticks(de_world *w, u32 now);
