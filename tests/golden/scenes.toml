@@ -568,6 +568,13 @@ tiers = ["base"]
 threshold_mean = 0.001
 threshold_p99 = 0.015
 
+[scene.ui_data_grid_hscroll]
+description = "DENG-963: wide data grid scrolled sideways with its header, LTR and RTL"
+size = [1280,720]
+tiers = ["base"]
+threshold_mean = 0.001
+threshold_p99 = 0.015
+
 [scene.ui_world_1m]
 description = "Physical1.6m UI panel with real MSDF at1m"
 size = [1280,720]
