@@ -2,43 +2,19 @@
  *
  * SHA-256 (FIPS 180-4), HMAC-SHA-256 (RFC 2104), base64url without padding (RFC 4648 §5), OS
  * randomness, and RSASSA-PKCS1-v1_5 verification with SHA-256 (RFC 8017 §8.2.2), which is what
- * Apple's RS256 identity tokens need. Monocypher has no SHA-256 or RSA, and the net module (which
- * has a random source) is optional, so the backend carries these small pieces itself.
+ * Apple's RS256 identity tokens need. Monocypher has no SHA-256 or RSA, and the net module is
+ * optional, so the backend carries these small pieces itself (randomness: platform/os_random.h).
  *
  * The RSA code only verifies: every input (modulus, exponent, signature) is public, so it does not
  * try to be constant time. The test-only private-key use (de__rsa_modexp with the private
  * exponent, to sign test tokens) is not a production path. */
 
-/* getentropy() is not POSIX: ask for the platform extensions (glibc >= 2.25, macOS 10.12). */
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
-#define _DEFAULT_SOURCE
-#endif
-/* rand_s (the UCRT wrapper around RtlGenRandom, a CSPRNG) is declared only with _CRT_RAND_S. */
-#if defined(_WIN32) && !defined(_CRT_RAND_S)
-#define _CRT_RAND_S
-#endif
-
 #include "backend_internal.h"
+
+#include "platform/os_random.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-/* rand_s is in <stdlib.h>. */
-#elif defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <sys/types.h>
-#if TARGET_OS_IPHONE
-#define DE__BENTROPY_ARC4RANDOM 1
-#else
-#include <sys/random.h>
-#endif
-#else
-#include <unistd.h>
-#endif
 
 /* ---------- SHA-256 ---------- */
 
@@ -266,34 +242,9 @@ bool de__b64url_decode(de_str in, u8 *out, size_t cap, size_t *out_len) {
 /* ---------- OS randomness ---------- */
 
 de_result de__backend_random(void *out, size_t bytes) {
-    u8 *p = (u8 *)out;
-    size_t done = 0;
-#if defined(_WIN32)
-    while (done < bytes) {
-        unsigned int v = 0;
-        if (rand_s(&v) != 0)
-            break;
-        size_t n = bytes - done < sizeof v ? bytes - done : sizeof v;
-        memcpy(p + done, &v, n);
-        v = 0;
-        done += n;
-    }
-#elif defined(DE__BENTROPY_ARC4RANDOM)
-    arc4random_buf(p, bytes);
-    done = bytes;
-#else
-    while (done < bytes) {
-        size_t n = bytes - done < 256u ? bytes - done : 256u;
-        if (getentropy(p + done, n) != 0)
-            break;
-        done += n;
-    }
-#endif
-    if (done < bytes) {
-        memset(out, 0, bytes);
-        return DE_FAIL(DE_ERR_INTERNAL, "backend: the OS random source failed");
-    }
-    return DE_OK;
+    if (de__os_random(out, bytes))
+        return DE_OK;
+    return DE_FAIL(DE_ERR_INTERNAL, "backend: the OS random source failed");
 }
 
 /* ---------- RSA (big numbers in little-endian u32 limbs) ---------- */
