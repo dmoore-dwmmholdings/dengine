@@ -78,6 +78,21 @@ Each PR body records its A/B numbers. Summary (best of runs, interleaved A/B):
 | `bench_image` decode 4096 (median of 3) | 200.8 ms | 191.5 ms |
 | `sha256_block`, one 64-byte block | 249-271 ns | 23-58 ns |
 
+All themes together against origin/main 83f12153 (3 interleaved rounds of every CPU bench,
+best and median over the rounds):
+
+| Bench | Before (median) | After (median) | Change |
+| :- | -: | -: | -: |
+| `bench_session` actions/s | 989,673 | 2,404,094 | x2.43 |
+| `bench_ecs` `de_world_checksum`, ns/entity | 23.2 | 11.6 | x0.50 |
+| `bench_ecs` add+remove, ms | 6.87 | 5.56 | x0.81 |
+| `bench_image` decode 4096, ms | 164.0 | 158.1 | x0.96 |
+| `bench_math`, `bench_session_pool`, other `bench_ecs` lines | | | within noise |
+
+The ECS `de_query_par_each` medians moved by up to 20% in both directions between rounds while
+their best values stayed equal (0.163 against 0.164 ms). The query code is not changed, so this
+is load noise in the threaded benches.
+
 ## Size result (all themes merged on origin/main)
 
 `git diff --numstat` against origin/main:
