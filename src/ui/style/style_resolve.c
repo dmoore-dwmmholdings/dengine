@@ -27,21 +27,29 @@ static de_ui_style_cache *cached(de_ui_style_system *state, de_entity entity, bo
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
     u32 mask = state->ui->hash_capacity - 1, index = (u32)h & mask;
+    de_ui_style_cache *reuse = NULL;
     for (u32 i = 0; i <= mask; ++i, index = (index + 1) & mask) {
         de_ui_style_cache *cache = &state->cache[index];
         if (cache->entity.bits == entity.bits)
             return cache;
-        if (!cache->entity.bits || !de_entity_alive(state->ui->world, cache->entity)) {
+        if (!cache->entity.bits) {
             if (!create)
                 return NULL;
-            if (!cache->entity.bits)
+            if (!reuse) {
+                reuse = cache;
                 ++state->cache_used;
-            memset(cache, 0, sizeof *cache);
-            cache->entity = entity;
-            return cache;
+            }
+            break;
         }
+        /* A dead entity's slot is reusable, but the live entry may sit further along the chain. */
+        if (!reuse && create && !de_entity_alive(state->ui->world, cache->entity))
+            reuse = cache;
     }
-    return NULL;
+    if (!reuse)
+        return NULL;
+    memset(reuse, 0, sizeof *reuse);
+    reuse->entity = entity;
+    return reuse;
 }
 void de_ui__style_tween_sample(de_ui_style_system *state, de_entity entity, de_component component,
                                u32 offset, f32 value) {
