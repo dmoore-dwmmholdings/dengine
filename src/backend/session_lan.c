@@ -637,6 +637,9 @@ static u32 ticket_make(de_session_lan_host *lan, u64 conn, const de_session_lan_
     u64 client_id = 0;
     bool ok = de_session_issue_ticket(lan->host, lan->session_id, seat, raw_ticket) == DE_OK &&
               de__backend_random(&client_id, sizeof client_id) == DE_OK;
+    if (ok) /* DENG-1396: every device shows this name; an unusable name is dropped, not refused */
+        if (de_session_set_seat_name(lan->host, lan->session_id, seat, req->player_name) != DE_OK)
+            de_error_clear();
     client_id |= 1u; /* never 0: 0 is a direct connect */
     ok = ok && de_net_connect_token_generate(lan->server_key, client_id,
                                              (u64)time(NULL) + lan->token_ttl_s,
