@@ -440,6 +440,23 @@ TEST(image_downscale, bad_arguments) {
 
 /* ---- Mip chains ----------------------------------------------------------------------------- */
 
+/* de__image_has_alpha checks 64-texel blocks: one non-opaque texel anywhere in an image of
+ * up to three blocks plus a tail is found, and an opaque image is not reported. */
+TEST(image_alpha, every_texel_position) {
+    u8 px[4u * 200u];
+    memset(px, 0x7F, sizeof px);
+    for (u32 i = 0; i < 200u; ++i)
+        px[4u * i + 3u] = 255u;
+    for (u32 n = 0; n <= 200u; ++n) {
+        EXPECT_FALSE(de__image_has_alpha(px, n));
+        for (u32 at = 0; at < n; ++at) {
+            px[4u * at + 3u] = 254u;
+            EXPECT_TRUE(de__image_has_alpha(px, n));
+            px[4u * at + 3u] = 255u;
+        }
+    }
+}
+
 TEST(image_mips, layout) {
     EXPECT_EQ(de__image_mip_count(1, 1), 1u);
     EXPECT_EQ(de__image_mip_count(5, 3), 3u);

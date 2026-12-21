@@ -177,8 +177,6 @@ bool de__bp2d_validate(const de_physics2d_world *p);
 
 /** The tree DE__BP2D_TREE_*, or NULL before the broadphase exists. */
 const de__tree2d *de__bp2d_tree(const de_physics2d_world *p, u32 tree);
-/** The leaf of body `index` (DE__TREE2D_NULL when it has none). */
-u32 de__bp2d_proxy(const de_physics2d_world *p, u32 index);
 
 /** Called for each body found by a query. Return false to stop. */
 typedef bool (*de__bp2d_query_fn)(void *user, u32 body_index);
