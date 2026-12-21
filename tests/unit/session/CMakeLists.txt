@@ -35,6 +35,14 @@ if(TARGET de_backend)
         SOURCES test_session_lan.c fake_mdns.c count21_plugin.c
         LIBS de_backend
         TIMEOUT 120)
+    # DENG-944, PFL-R89.AC2: real advertise and browse through the OS DNS-SD service on this
+    # machine, timed against the 3 s budget. Sends multicast, so it skips unless DE_LAN_LIVE=1, and
+    # it has no `unit` label: `DE_LAN_LIVE=1 ctest --preset dev -L lan_live`.
+    de_add_test(NAME session_lan_live
+        SOURCES test_session_lan_live.c
+        LIBS de_backend
+        LABELS lan_live network
+        TIMEOUT 60)
     # DENG-1089: the session host service and `de-session-host` (config, health, clean stop). The
     # executable is started as a child process on POSIX hosts (127.0.0.1, ephemeral ports).
     de_add_test(NAME session_service

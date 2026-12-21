@@ -7,6 +7,10 @@
  * advert_codec, advert_decode_rejects, advert_has_no_secret   the public TXT record
  * request_codec                                               TICKET_REQUEST parsing
  * browser_found_lost_filter                                   browse list, game filter, bad adverts
+ * advert_session_id                 DENG-944: the optional public `id` key
+ * browser_dedup_session_id          DENG-944: one entry per session across a DNS-SD rename
+ * browser_found_after_ms            DENG-944: discovery time, kept across updates
+ * host_advert_session_id            DENG-944: a host gets a random id unless the game sets one
  * join_over_udp                     discover, ticket, connect token, JOIN with the text ticket,
  *                                   WELCOME (full path through create_from_ticket)
  * refused_when_full, refused_not_open, refused_bad_address    the host's refusals
@@ -180,6 +184,59 @@ TEST(session_lan, request_codec) {
     de_error_clear();
 }
 
+/* ---- the session id (DENG-944) ---- */
+
+TEST(session_lan, advert_session_id) {
+    u8 txt[128];
+    u32 len = 0;
+    de_session_lan_advert a = sample_advert(), b;
+    /* Absent: 0, and nothing is written. */
+    ASSERT_EQ(de_session_lan_advert_encode(&a, txt, sizeof txt, &len), DE_OK);
+    de_str v;
+    EXPECT_FALSE(de_mdns_txt_find(txt, len, "id", &v));
+    ASSERT_EQ(de_session_lan_advert_decode(txt, len, &b), DE_OK);
+    EXPECT_EQ(b.session_id, 0u);
+    /* Round trip, the largest id included, and the record stays under 128 bytes with the longest
+     * values. */
+    const u64 ids[] = {1u, 0x0123456789abcdefull, 0xffffffffffffffffull};
+    for (u32 i = 0; i < 3; ++i) {
+        a.session_id = ids[i];
+        ASSERT_EQ(de_session_lan_advert_encode(&a, txt, sizeof txt, &len), DE_OK);
+        ASSERT_EQ(de_session_lan_advert_decode(txt, len, &b), DE_OK);
+        EXPECT_EQ(b.session_id, ids[i]);
+    }
+    ASSERT_TRUE(de_mdns_txt_find(txt, len, "id", &v));
+    EXPECT_EQ(v.len, 16u);
+    de_session_lan_advert big = {.game_version = 0xffffffffu, .seats_open = DE_SESSION_SEATS_MAX,
+                                 .seats_total = DE_SESSION_SEATS_MAX, .protocol = 0xffffffffu,
+                                 .version = DE_SESSION_LAN_ADVERT_VERSION,
+                                 .session_id = 0xffffffffffffffffull};
+    memset(big.game, 'g', DE_SESSION_LAN_GAME_MAX);
+    ASSERT_EQ(de_session_lan_advert_encode(&big, txt, sizeof txt, &len), DE_OK);
+    EXPECT_LE(len, 128u);
+
+    /* Upper-case hex reads; a bad id is a parse error, not an advert without one. */
+    const char *bad[] = {"", "0", "00000000", "xyz", "12345678901234567", "-1", "1 "};
+    for (u32 i = 0; i < 8; ++i) {
+        u32 l = 0;
+        a.session_id = 0;
+        ASSERT_EQ(de_session_lan_advert_encode(&a, txt, sizeof txt, &l), DE_OK);
+        const char *id = i < 7 ? bad[i] : "ABCDEF";
+        if (de_mdns_txt_add(txt, sizeof txt, &l, "id", id) != DE_OK) {
+            de_error_clear(); /* not printable ASCII for the TXT writer: nothing to test */
+            continue;
+        }
+        const de_result r = de_session_lan_advert_decode(txt, l, &b);
+        if (i < 7) {
+            EXPECT_EQ(r, DE_ERR_PARSE);
+        } else {
+            EXPECT_EQ(r, DE_OK);
+            EXPECT_EQ(b.session_id, 0xabcdefu);
+        }
+    }
+    de_error_clear();
+}
+
 /* ---- browse ---- */
 
 static void put_advert(u8 *t, u32 *l, const char *game, const char *open) {
@@ -190,6 +247,112 @@ static void put_advert(u8 *t, u32 *l, const char *game, const char *open) {
     de_mdns_txt_add(t, 256, l, "so", open);
     de_mdns_txt_add(t, 256, l, "st", "4");
     de_mdns_txt_add(t, 256, l, "p", "2");
+}
+
+static void put_advert_id(u8 *t, u32 *l, const char *open, const char *id) {
+    put_advert(t, l, "count21", open);
+    de_mdns_txt_add(t, 256, l, "id", id);
+}
+
+TEST(session_lan, browser_dedup_session_id) {
+    fake_mdns_net *net = fake_mdns_net_create();
+    ASSERT_TRUE(net != NULL);
+    de_mdns_backend dev = fake_mdns_backend(net, "10.0.0.2");
+    de_session_lan_browser *b = NULL;
+    de_session_lan_browser_desc bd = {.mdns = dev};
+    ASSERT_EQ(de_session_lan_browser_create(&bd, &b), DE_OK);
+    const char *type = DE_SESSION_LAN_SERVICE_TYPE;
+    u8 t[256];
+    u32 l = 0;
+    /* The same instance twice (two interfaces) is one entry. */
+    put_advert_id(t, &l, "3", "a1");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Ana's iPad", "10.0.0.5:4000", t, l);
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Ana's iPad", "10.0.0.5:4000", t, l);
+    /* Another host with another id, and one with no id. */
+    put_advert_id(t, &l, "3", "b2");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Ben's Mac", "10.0.0.6:4000", t, l);
+    put_advert(t, &l, "count21", "3");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Old host", "10.0.0.7:4000", t, l);
+    de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 3u);
+
+    /* DNS-SD renamed Ana's host after a name conflict: same id, new name, one entry. */
+    put_advert_id(t, &l, "2", "a1");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Ana's iPad (2)", "10.0.0.5:4000", t, l);
+    de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 3u);
+    de_session_lan_host_info hi;
+    u32 ana = 0, seen = 0;
+    for (u32 i = 0; i < de_session_lan_browser_count(b); ++i) {
+        ASSERT_TRUE(de_session_lan_browser_get(b, i, &hi));
+        if (hi.advert.session_id == 0xa1u) {
+            ana = i;
+            ++seen;
+        }
+    }
+    EXPECT_EQ(seen, 1u);
+    ASSERT_TRUE(de_session_lan_browser_get(b, ana, &hi));
+    EXPECT_STREQ(hi.name, "Ana's iPad (2)");
+    EXPECT_EQ(hi.advert.seats_open, 2u);
+    /* The old name going away removes nothing; the new name going away removes the host. */
+    fake_mdns_inject(net, type, DE_MDNS_LOST, "Ana's iPad", NULL, NULL, 0);
+    de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 3u);
+    fake_mdns_inject(net, type, DE_MDNS_LOST, "Ana's iPad (2)", NULL, NULL, 0);
+    de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 2u);
+    /* Hosts without an id are still told apart by name. */
+    put_advert(t, &l, "count21", "1");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Other old host", "10.0.0.8:4000", t, l);
+    de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 3u);
+
+    de_session_lan_browser_destroy(b);
+    de_mdns_backend_destroy(&dev);
+    fake_mdns_net_destroy(net);
+}
+
+TEST(session_lan, browser_found_after_ms) {
+    fake_mdns_net *net = fake_mdns_net_create();
+    ASSERT_TRUE(net != NULL);
+    de_mdns_backend dev = fake_mdns_backend(net, "10.0.0.2");
+    de_session_lan_browser *b = NULL;
+    de_session_lan_browser_desc bd = {.mdns = dev};
+    const u64 t0 = de_time_now_ns();
+    ASSERT_EQ(de_session_lan_browser_create(&bd, &b), DE_OK);
+    /* Nothing advertised: polling until a deadline finds nothing (the browse timeout path). */
+    const u64 deadline = de_time_now_ns() + 30u * 1000000u;
+    while (de_time_now_ns() < deadline)
+        de_session_lan_browser_poll(b);
+    EXPECT_EQ(de_session_lan_browser_count(b), 0u);
+    EXPECT_EQ(de_session_lan_browser_generation(b), 0u);
+
+    const char *type = DE_SESSION_LAN_SERVICE_TYPE;
+    u8 t[256];
+    u32 l = 0;
+    put_advert_id(t, &l, "3", "c3");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Cy's phone", "10.0.0.9:4000", t, l);
+    de_session_lan_browser_poll(b);
+    const u64 elapsed_ms = (de_time_now_ns() - t0) / 1000000u;
+    de_session_lan_host_info hi;
+    ASSERT_TRUE(de_session_lan_browser_get(b, 0, &hi));
+    EXPECT_GE(hi.found_after_ms, 30u);
+    EXPECT_LE((u64)hi.found_after_ms, elapsed_ms);
+    /* An advert update keeps the first-seen time. */
+    const u32 first = hi.found_after_ms;
+    const u64 later = de_time_now_ns() + 5u * 1000000u;
+    while (de_time_now_ns() < later)
+        de_session_lan_browser_poll(b);
+    put_advert_id(t, &l, "2", "c3");
+    fake_mdns_inject(net, type, DE_MDNS_FOUND, "Cy's phone", "10.0.0.9:4000", t, l);
+    de_session_lan_browser_poll(b);
+    ASSERT_TRUE(de_session_lan_browser_get(b, 0, &hi));
+    EXPECT_EQ(hi.advert.seats_open, 2u);
+    EXPECT_EQ(hi.found_after_ms, first);
+
+    de_session_lan_browser_destroy(b);
+    de_mdns_backend_destroy(&dev);
+    fake_mdns_net_destroy(net);
 }
 
 TEST(session_lan, browser_found_lost_filter) {
@@ -436,13 +599,13 @@ TEST(session_lan, advert_has_no_secret) {
     u32 len = 0;
     const u8 *txt = fake_mdns_last_txt(f.net, &len);
     ASSERT_TRUE(de_mdns_txt_valid(txt, len));
-    EXPECT_LE(len, 96u);
-    /* Every string is one of the six public keys with a short value. */
-    const char *keys[] = {"v=", "g=", "gv=", "so=", "st=", "p="};
+    EXPECT_LE(len, 128u);
+    /* Every string is one of the seven public keys with a short value. */
+    const char *keys[] = {"v=", "g=", "gv=", "so=", "st=", "p=", "id="};
     for (u32 at = 0; at < len;) {
         const u32 n = txt[at];
         bool known = false;
-        for (u32 k = 0; k < 6; ++k) {
+        for (u32 k = 0; k < 7; ++k) {
             const size_t kl = strlen(keys[k]);
             known |= n > kl && memcmp(txt + at + 1, keys[k], kl) == 0;
         }
@@ -451,6 +614,55 @@ TEST(session_lan, advert_has_no_secret) {
         at += 1u + n;
     }
     lan_close(&f);
+}
+
+/* DENG-944: the host advertises a random public id unless the game sets one; the browser on the
+ * other device reads it back. */
+TEST(session_lan, host_advert_session_id) {
+    lan_fx f;
+    lan_open(&f, 2, true);
+    de_session_lan_advert a;
+    ASSERT_TRUE(de_session_lan_host_advert(f.lan, &a));
+    EXPECT_NE(a.session_id, 0u);
+    EXPECT_FALSE(de_session_lan_host_advert(NULL, &a));
+    EXPECT_FALSE(de_session_lan_host_advert(f.lan, NULL));
+    de_session_lan_browser *b = NULL;
+    const de_session_lan_browser_desc bd = {.mdns = f.join_dev};
+    ASSERT_EQ(de_session_lan_browser_create(&bd, &b), DE_OK);
+    de_session_lan_browser_poll(b);
+    ASSERT_EQ(de_session_lan_browser_count(b), 1u);
+    de_session_lan_host_info hi;
+    ASSERT_TRUE(de_session_lan_browser_get(b, 0, &hi));
+    EXPECT_EQ(hi.advert.session_id, a.session_id);
+    /* set_seats keeps the id. */
+    ASSERT_EQ(de_session_lan_host_set_seats(f.lan, 0, 2), DE_OK);
+    de_session_lan_browser_poll(b);
+    ASSERT_TRUE(de_session_lan_browser_get(b, 0, &hi));
+    EXPECT_EQ(hi.advert.seats_open, 0u);
+    EXPECT_EQ(hi.advert.session_id, a.session_id);
+    de_session_lan_browser_destroy(b);
+    lan_close(&f);
+
+    /* A game-chosen id (for example from a backend lobby) is advertised as given. */
+    fake_mdns_net *net = fake_mdns_net_create();
+    ASSERT_TRUE(net != NULL);
+    de_mdns_backend dev = fake_mdns_backend(net, "127.0.0.1");
+    de_session_lan_host_desc ld = {.mdns = dev, .advert = sample_advert(),
+                                   .bind_address = "127.0.0.1:0"};
+    ld.advert.session_id = 0x5eedu;
+    de_session_lan_host *lan = NULL;
+    de_session_transport t;
+    ASSERT_EQ(de_session_lan_host_create(&ld, &lan, &t), DE_OK);
+    ASSERT_TRUE(de_session_lan_host_advert(lan, &a));
+    EXPECT_EQ(a.session_id, 0x5eedu);
+    u32 len = 0;
+    const u8 *txt = fake_mdns_last_txt(net, &len);
+    de_session_lan_advert got;
+    ASSERT_EQ(de_session_lan_advert_decode(txt, len, &got), DE_OK);
+    EXPECT_EQ(got.session_id, 0x5eedu);
+    de_session_lan_host_destroy(lan);
+    de_mdns_backend_destroy(&dev);
+    fake_mdns_net_destroy(net);
 }
 
 TEST(session_lan, refused_when_full) {
