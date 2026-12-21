@@ -765,3 +765,72 @@ TEST_F(rt_reflections, textured_sprite_hit, reflection_fixture) {
     EXPECT_TRUE(hits_sprite > 10);
     EXPECT_TRUE(colored > 10);
 }
+/* DENG-1402: the RT shadow-ray loops run to a capacity bound, but each light iteration's GPU work
+ * follows the live counts in the lighting counters: iterations past them get zero groups. */
+static void light_args_case(reflection_fixture *f, u32 local, u32 directional, u32 capacity,
+                            u32 iterations, u32 *out) {
+    rt_fixture *r = &f->shadow.rt;
+    de_gpu_buffer counters = de_gpu_buffer_create(
+        r->d, &(de_gpu_buffer_desc){.size = 16,
+                                    .usage = DE_USAGE_STORAGE,
+                                    .memory = DE_MEM_UPLOAD,
+                                    .name = "DENG-1402 counters"});
+    ASSERT_TRUE(counters.id);
+    u32 *c = de_gpu_buffer_map(r->d, counters);
+    c[0] = local;
+    c[1] = directional;
+    c[2] = c[3] = 0;
+    de_gpu_buffer args = {0};
+    u32 args_capacity = 0;
+    ASSERT_TRUE(de__rt_light_args_reserve(r->r, &args, &args_capacity, iterations));
+    const u64 bytes = (u64)iterations * DE__RT_LIGHT_ARGS_STRIDE;
+    de_gpu_buffer rb = de_gpu_buffer_create(
+        r->d, &(de_gpu_buffer_desc){
+                  .size = bytes, .usage = DE_USAGE_COPY_DST, .memory = DE_MEM_READBACK});
+    ASSERT_TRUE(rb.id);
+    const u32 kernel[2] = {8, 9}, trace[2] = {65535, 2};
+    de_gpu_cmd *cmd = de_gpu_cmd_begin(r->d, DE_QUEUE_GRAPHICS, "DENG-1402 light args");
+    de__rt_light_args_write(r->r, cmd, args, de_gpu_buffer_bindless(r->d, counters), iterations,
+                            capacity, kernel, trace);
+    de_gpu_barrier b = {.buffer = args, .before = DE_ACCESS_INDIRECT, .after = DE_ACCESS_COPY_SRC};
+    de_gpu_cmd_barriers(cmd, &b, 1);
+    de_gpu_cmd_copy_buffer(cmd, rb, 0, args, 0, bytes);
+    ASSERT_EQ(de_gpu_queue_submit(r->d, DE_QUEUE_GRAPHICS,
+                                  &(de_gpu_submit){.cmds = &cmd, .cmd_count = 1}),
+              DE_OK);
+    de_gpu_wait_idle(r->d);
+    memcpy(out, de_gpu_buffer_map(r->d, rb), bytes);
+    de_gpu_buffer_destroy(r->d, rb);
+    de_gpu_buffer_destroy(r->d, args);
+    de_gpu_buffer_destroy(r->d, counters);
+}
+TEST_F(rt_reflections, light_iterations_bounded_by_live_count, reflection_fixture) {
+    reflection_frame(f); /* creates the RT scene and its pipelines */
+    ASSERT_TRUE(f->shadow.rt.r->rt_scene && f->shadow.rt.r->rt_scene->light_args.id);
+    /* {local, directional, local capacity, expected live directional, expected live local} */
+    const u32 cases[][5] = {{3, 1, 64, 1, 3}, {100, 9, 5, 4, 5}, {0, 0, 64, 0, 0}};
+    enum { ITERATIONS = 4 + 200 };
+    static u32 out[ITERATIONS * 6];
+    for (u32 k = 0; k < 3; ++k) {
+        light_args_case(f, cases[k][0], cases[k][1], cases[k][2], ITERATIONS, out);
+        u32 live = 0;
+        for (u32 i = 0; i < ITERATIONS; ++i) {
+            const u32 *e = out + i * 6;
+            const bool expect = i < 4 ? i < cases[k][3] : i - 4 < cases[k][4];
+            live += expect;
+            if (expect) {
+                EXPECT_EQ(e[0], 8u);
+                EXPECT_EQ(e[1], 9u);
+                EXPECT_EQ(e[2], 1u);
+                EXPECT_EQ(e[3], 65535u);
+                EXPECT_EQ(e[4], 2u);
+                EXPECT_EQ(e[5], 1u);
+            } else {
+                for (u32 j = 0; j < 6; ++j)
+                    EXPECT_EQ(e[j], 0u);
+            }
+        }
+        printf("DENG-1402 case %u: %u of %u light iterations dispatch work\n", k, live,
+               (u32)ITERATIONS);
+    }
+}

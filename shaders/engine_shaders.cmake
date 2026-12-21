@@ -77,6 +77,8 @@ de_engine_shader(rt_scene_instances rt/scene_instances.slang)
 # Vulkan/DXR use the same opacity helper in RayQuery candidate loops. Metal's explicit IFT
 # batch adapter is embedded by render/CMakeLists from the generated shared opacity MSL.
 de_engine_shader(rt_trace rt/trace.slang)
+# DENG-1402: indirect args that bound the RT shadow-ray light loops by the live light count.
+de_engine_shader(rt_light_args rt/light_args.slang)
 
 de_engine_shader(rt_shadows rt/rt_shadows.slang)
 

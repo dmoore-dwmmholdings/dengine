@@ -23,7 +23,8 @@ typedef struct reflection_view {
     de_gpu_buffer rays, hits, sun_rays, sun_hits, params;
     void *map;
     de_gpu_texture raw, output, distance;
-    u32 width, height;
+    de_gpu_buffer light_args; /* DENG-1402: per-light indirect groups */
+    u32 width, height, light_args_capacity;
     bool valid;
     de__rt_reflections_info info;
 } reflection_view;
@@ -43,11 +44,12 @@ typedef struct reflection_pass {
     de__rt_context context;
     reflection_params params;
     de_rg_resource reads[14];
-    u32 kind, local_lights;
+    u32 kind, local_lights, light_capacity;
 } reflection_pass;
 static void release(de__rt_reflections *s, reflection_view *v) {
-    de_gpu_buffer buffers[] = {v->rays, v->hits, v->sun_rays, v->sun_hits, v->params};
-    for (u32 i = 0; i < 5; ++i)
+    de_gpu_buffer buffers[] = {v->rays,     v->hits,   v->sun_rays,
+                               v->sun_hits, v->params, v->light_args};
+    for (u32 i = 0; i < 6; ++i)
         de_gpu_buffer_destroy(s->r->dev, buffers[i]);
     de_gpu_texture_destroy(s->r->dev, v->raw);
     de_gpu_texture_destroy(s->r->dev, v->output);
@@ -179,6 +181,12 @@ static void dispatch(de_gpu_cmd *cmd, reflection_pass *p, u32 kernel, u32 *push)
     de_gpu_cmd_push_constants(cmd, push, 16);
     de_gpu_cmd_dispatch(cmd, (p->params.width + 7) / 8, (p->params.height + 7) / 8, 1);
 }
+/* DENG-1402: one light iteration's shading kernel, with groups read from the light args. */
+static void dispatch_light(de_gpu_cmd *cmd, reflection_pass *p, u32 kernel, u32 *push) {
+    de_gpu_cmd_set_pipeline(cmd, p->s->kernels[kernel]);
+    de_gpu_cmd_push_constants(cmd, push, 16);
+    de_gpu_cmd_dispatch_indirect(cmd, p->v->light_args, (u64)push[2] * DE__RT_LIGHT_ARGS_STRIDE);
+}
 static void barrier(de_gpu_cmd *cmd, de_gpu_buffer buffer, u32 before, u32 after) {
     de_gpu_barrier b = {.buffer = buffer, .before = before, .after = after};
     de_gpu_cmd_barriers(cmd, &b, 1);
@@ -219,7 +227,11 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     u32 entry = (u32)(p->context.frame % 8);
     memcpy((u8 *)v->map + entry * sizeof pc, &pc, sizeof pc);
     u32 push[] = {de_gpu_buffer_bindless(d, v->params), entry, 0, 0};
-    u32 count = pc.width * pc.height;
+    u32 count = pc.width * pc.height, lights = 4 + p->local_lights;
+    u32 groups[2] = {(pc.width + 7) / 8, (pc.height + 7) / 8}, trace[2];
+    de__rt_trace_groups(count, trace);
+    de__rt_light_args_write(p->s->r, cmd, v->light_args, pc.counters, lights,
+                            p->light_capacity, groups, trace);
     for (u32 sample = 0; sample < pc.samples; ++sample) {
         push[3] = sample;
         dispatch(cmd, p, 0, push);
@@ -228,20 +240,33 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         barrier(cmd, v->hits, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
         dispatch(cmd, p, 1, push);
         image_barrier(cmd, v->raw);
-        for (u32 sun = 0; sun < 4 + p->local_lights; ++sun) {
+        /* DENG-1402: lights past the live count dispatch zero groups (see light_args.slang). */
+        for (u32 sun = 0; sun < lights; ++sun) {
             push[2] = sun;
-            dispatch(cmd, p, 2, push);
+            const u64 at = (u64)sun * DE__RT_LIGHT_ARGS_STRIDE;
+            dispatch_light(cmd, p, 2, push);
             barrier(cmd, v->sun_rays, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
-            de__rt_trace(p->s->r, cmd, &p->context, v->sun_rays, v->sun_hits, count,
-                         DE__RT_CAST_SHADOWS | DE__RT_ACCEPT_FIRST_HIT);
+            de__rt_trace_indirect(p->s->r, cmd, &p->context, v->sun_rays, v->sun_hits, count,
+                                  DE__RT_CAST_SHADOWS | DE__RT_ACCEPT_FIRST_HIT, v->light_args,
+                                  at + DE__RT_LIGHT_ARGS_TRACE);
             barrier(cmd, v->sun_hits, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
-            dispatch(cmd, p, 3, push);
-            image_barrier(cmd, v->raw);
-            barrier(cmd, v->sun_rays, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
-            barrier(cmd, v->sun_hits, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
+            dispatch_light(cmd, p, 3, push);
+            const de_gpu_barrier after[] = {
+                {.texture = v->raw,
+                 .before = DE_ACCESS_SHADER_WRITE,
+                 .after = DE_ACCESS_SHADER_READ | DE_ACCESS_SHADER_WRITE},
+                {.buffer = v->sun_rays,
+                 .before = DE_ACCESS_SHADER_READ,
+                 .after = DE_ACCESS_SHADER_WRITE},
+                {.buffer = v->sun_hits,
+                 .before = DE_ACCESS_SHADER_READ,
+                 .after = DE_ACCESS_SHADER_WRITE}};
+            de_gpu_cmd_barriers(cmd, after, 3);
         }
-        barrier(cmd, v->rays, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
-        barrier(cmd, v->hits, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
+        const de_gpu_barrier reuse[] = {
+            {.buffer = v->rays, .before = DE_ACCESS_SHADER_READ, .after = DE_ACCESS_SHADER_WRITE},
+            {.buffer = v->hits, .before = DE_ACCESS_SHADER_READ, .after = DE_ACCESS_SHADER_WRITE}};
+        de_gpu_cmd_barriers(cmd, reuse, 2);
     }
 }
 de_result de__rt_reflections_build(de__rt_reflections *s, de_rg *g, de__vis_context *vc,
@@ -292,6 +317,10 @@ de_result de__rt_reflections_build(de__rt_reflections *s, de_rg *g, de__vis_cont
                   lc->counters, lc->ltc1, lc->ltc2, vc->scene_views}};
     if (p->local_lights > lc->local_capacity)
         p->local_lights = lc->local_capacity;
+    p->light_capacity = lc->local_capacity;
+    if (!de__rt_light_args_reserve(s->r, &v->light_args, &v->light_args_capacity,
+                                   4 + p->local_lights))
+        return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "RT reflection light arguments");
     de_rg_resource raw = de_rg_import_texture(g, v->raw, DE_ACCESS_SHADER_READ),
                    output = de_rg_import_texture(g, v->output, DE_ACCESS_SHADER_READ),
                    distance = de_rg_import_texture(g, v->distance, DE_ACCESS_SHADER_READ);
