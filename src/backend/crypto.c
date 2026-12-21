@@ -26,6 +26,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#endif
+
 #if defined(_WIN32)
 /* rand_s is in <stdlib.h>. */
 #elif defined(__APPLE__)
@@ -54,6 +58,27 @@ static const u32 k_sha256_k[64] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
     0xc67178f2u};
 
+#if defined(__ARM_FEATURE_SHA2)
+/* The ARMv8 SHA-256 instructions (every Apple arm64 target has them): the same compression
+ * function as the portable rounds below, several times faster. */
+static void sha256_block(u32 h[8], const u8 *p) {
+    const uint32x4_t abcd0 = vld1q_u32(h), efgh0 = vld1q_u32(h + 4);
+    uint32x4_t abcd = abcd0, efgh = efgh0, w[4];
+    for (u32 i = 0; i < 4; ++i)
+        w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16u * i)));
+    for (u32 i = 0; i < 16; ++i) { /* four rounds each */
+        const uint32x4_t wk = vaddq_u32(w[i & 3u], vld1q_u32(k_sha256_k + 4u * i));
+        if (i < 12) /* the schedule words of rounds 4i+16 .. 4i+19 */
+            w[i & 3u] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3u], w[(i + 1u) & 3u]),
+                                        w[(i + 2u) & 3u], w[(i + 3u) & 3u]);
+        const uint32x4_t prev = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, prev, wk);
+    }
+    vst1q_u32(h, vaddq_u32(abcd, abcd0));
+    vst1q_u32(h + 4, vaddq_u32(efgh, efgh0));
+}
+#else
 static u32 ror32(u32 x, u32 n) {
     return (x >> n) | (x << (32u - n));
 }
@@ -94,6 +119,7 @@ static void sha256_block(u32 h[8], const u8 *p) {
     h[6] += g;
     h[7] += hh;
 }
+#endif
 
 void de__sha256_init(de__sha256_ctx *s) {
     static const u32 iv[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
