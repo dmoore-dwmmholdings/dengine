@@ -36,6 +36,32 @@ void de__barena_reset(de__barena *a); /* frees every chunk */
 
 u32 de__backend_tag(void);
 
+/* ---------- Prepared-statement cache (db.c, DENG-1427) ----------
+ * Each de_backend_db caches up to DE__BACKEND_STMT_CACHE_CAP DML statements keyed by SQL text;
+ * de_backend_stmt_finalize returns a cached statement (reset, bindings cleared) to the cache. */
+#define DE__BACKEND_STMT_CACHE_CAP 64u
+
+typedef struct de__backend_db_cache_stats {
+    u64 hits;      /* prepares served by an idle cached statement */
+    u64 misses;    /* cacheable prepares that called sqlite3_prepare_v3 */
+    u64 evictions; /* idle statements finalized to make room */
+    u32 cached;    /* statements in the cache now */
+    u32 in_use;    /* of those, handed out and not yet finalized */
+} de__backend_db_cache_stats;
+
+void de__backend_db_cache_stats_get(const de_backend_db *db, de__backend_db_cache_stats *out);
+/* Off: every prepare calls sqlite3_prepare_v3 and idle statements are finalized (benchmarks). */
+void de__backend_db_set_cache(de_backend_db *db, bool on);
+struct sqlite3 *de__backend_db_handle(de_backend_db *db);
+
+/* A check on the SQL text run before preparing. `known_ok` is true when a cached statement with
+ * the same SQL already passed the check with the same tag, so the check may skip its scan. */
+typedef de_result (*de__backend_sql_check_fn)(const char *sql, bool known_ok, void *user);
+/* de_backend_db_prepare with a check; a statement that passed is tagged with `tag` (non-zero). */
+de_result de__backend_db_prepare_checked(de_backend_db *db, const char *sql, u32 tag,
+                                         de__backend_sql_check_fn check, void *user,
+                                         de_backend_stmt **out);
+
 /* ---------- JSON ---------- */
 
 /* The backend's JSON is core's parser and writer (DENG-986): a de_backend_json is a core de_json

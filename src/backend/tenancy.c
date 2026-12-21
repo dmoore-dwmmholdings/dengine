@@ -910,19 +910,27 @@ de_result de_backend_tenancy_grant_operator_db(de_backend_db *db, i64 account_id
 
 /* ---------- Data-access layer (DBE-R10, DBE-R41) ---------- */
 
-de_result de_backend_tenant_prepare(de_backend_db *db, const char *sql, de_str tenant,
-                                    de_backend_stmt **out) {
-    if (!db || !sql || !out)
-        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenant_prepare: NULL argument");
-    const bool scoped = strstr(sql, "tenant = ?1") != NULL ||
+#define TENANT_SCOPED_TAG 1u
+
+/* The tenant-scope scan runs once per cached SQL text (DENG-1427); the tenant id every call. */
+static de_result tenant_sql_check(const char *sql, bool known_ok, void *user) {
+    const bool scoped = known_ok || strstr(sql, "tenant = ?1") != NULL ||
                         (strstr(sql, "(tenant") != NULL && strstr(sql, "VALUES(?1") != NULL);
     if (!scoped)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
                        "de_backend_tenant_prepare: the statement is not scoped to tenant ?1");
-    if (!valid_tenant_id(tenant))
+    if (!valid_tenant_id(*(const de_str *)user))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenant_prepare: no tenant");
+    return DE_OK;
+}
+
+de_result de_backend_tenant_prepare(de_backend_db *db, const char *sql, de_str tenant,
+                                    de_backend_stmt **out) {
+    if (!db || !sql || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_backend_tenant_prepare: NULL argument");
     de_backend_stmt *st = NULL;
-    DE_TRY(de_backend_db_prepare(db, sql, &st));
+    DE_TRY(de__backend_db_prepare_checked(db, sql, TENANT_SCOPED_TAG, tenant_sql_check, &tenant,
+                                          &st));
     const de_result r = de_backend_stmt_bind_text(st, 1, tenant);
     if (r != DE_OK) {
         de_backend_stmt_finalize(st);
