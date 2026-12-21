@@ -464,3 +464,47 @@ TEST_F(ui_style_resolve, live_entry_after_dead_slot_keeps_pin_and_has_no_duplica
     EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
     EXPECT_EQ(style_cache_entries_for(s, cap, e), 1u);
 }
+/* DENG-1406: an unchanged node never reaches the cascade; every input change does. */
+static u32 style_visits(ui_fx *f) { return de_ui_get_style_stats(f->ui).cascade_rules_visited; }
+TEST_F(ui_style_resolve, unchanged_tick_skips_cascade_and_each_change_does_not, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, "[style.button]\nopacity=0.1\n[style.\".a\"]\nopacity=0.2\n"
+                                   "[style.\"button:hover\"]\nopacity=0.9\n[style.panel]\n"
+                                   "radius=3"),
+              DE_OK);
+    de_entity root = ui_node(f, (de_entity){0}), b = style_button(f, root, NULL),
+              p = ui_node(f, root);
+    style_step(f, 0);
+    EXPECT_TRUE(style_visits(f) > 0u);
+    EXPECT_FLOAT_EQ(style_get(f, b).opacity, .1f, .00001f);
+    style_step(f, 0); /* Nothing changed. */
+    EXPECT_EQ(style_visits(f), 0u);
+    EXPECT_EQ(de_ui_get_style_stats(f->ui).entities_restyled, 0u);
+    /* State change. */
+    ((DeUiInteractionState *)de_entity_add(f->world, b, f->ui->ids.state))->hovered = true;
+    style_step(f, 0);
+    EXPECT_TRUE(style_visits(f) > 0u);
+    EXPECT_FLOAT_EQ(style_get(f, b).opacity, .9f, .00001f);
+    style_step(f, 0);
+    EXPECT_EQ(style_visits(f), 0u);
+    /* Class change. */
+    ui_node_edit(f, b)->style_class = de_name_from("a");
+    style_step(f, 0);
+    EXPECT_TRUE(style_visits(f) > 0u);
+    EXPECT_FLOAT_EQ(style_get(f, b).opacity, .2f, .00001f);
+    style_step(f, 0);
+    EXPECT_EQ(style_visits(f), 0u);
+    /* Pin change. */
+    ASSERT_EQ(de_ui_set_background(f->ui, p, (de_vec4){1, 0, 0, 1}), DE_OK);
+    style_step(f, 0); /* The cascade may come from the memo, but the node restyles. */
+    EXPECT_EQ(de_ui_get_style_stats(f->ui).entities_restyled, 1u);
+    EXPECT_FLOAT_EQ(style_get(f, p).background.x, 1.f, 0);
+    style_step(f, 0);
+    EXPECT_EQ(style_visits(f), 0u);
+    /* Sheet (revision) change, as a hot reload or theme switch does. */
+    ASSERT_EQ(style_install(f->ui, "[style.\".a\"]\nopacity=0.4"), DE_OK);
+    style_step(f, 0);
+    EXPECT_TRUE(style_visits(f) > 0u);
+    EXPECT_FLOAT_EQ(style_get(f, b).opacity, .4f, .00001f);
+    style_step(f, 0);
+    EXPECT_EQ(style_visits(f), 0u);
+}

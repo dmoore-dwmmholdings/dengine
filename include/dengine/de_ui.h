@@ -197,6 +197,8 @@ typedef struct de_ui_theme_state {
 DE_API de_result de_ui_get_theme_state(const de_ui *ui, de_ui_theme_state *out);
 typedef struct de_ui_style_stats {
     u32 entities_restyled, active_tweens;
+    /* DENG-1406: stylesheet rules visited by the last style tick (0 when nothing changed). */
+    u32 cascade_rules_visited;
 } de_ui_style_stats;
 DE_API de_ui_style_stats de_ui_get_style_stats(const de_ui *ui);
 

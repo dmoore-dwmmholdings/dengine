@@ -27,6 +27,15 @@ if(TARGET de_ui)
  endif()
 endif()
 
+# DENG-1406 steady-frame style resolve bench: opt-in, label bench.
+if(TARGET de_ui)
+ de_add_test(NAME ui_style_resolve_bench SOURCES test_style_resolve_bench.c LIBS de_ui de_platform de_ecs de_reflect de_tp_tomlc17 de_test_support
+  LABELS bench ui CONFIGURATIONS Dev Release Shipping)
+ if(TARGET test_ui_style_resolve_bench)
+  target_include_directories(test_ui_style_resolve_bench PRIVATE "${DE_ROOT_DIR}/src")
+ endif()
+endif()
+
 # DENG-317 real retained commands, ownership and allocation/performance checks.
 if(TARGET de_ui)
  de_add_test(NAME ui_draw SOURCES test_draw_list.c LIBS de_ui de_platform de_ecs de_reflect de_test_support LABELS unit ui)
