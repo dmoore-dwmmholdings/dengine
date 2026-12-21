@@ -115,7 +115,21 @@ de_result de__rt_scene_create(de_renderer *r, de__rt_scene **out) {
                                                                    .threadgroup_size = {64, 1, 1},
                                                                    .name = "RT alpha batch query"});
     de__engine_shader_code_free(&trace_code);
-    if (!s->trace.id || !s->sampler.id) {
+    if (s->trace.id) {
+        /* DENG-1402: per-light indirect arguments for the RT shadow-ray loops. */
+        const char *args_entries[] = {"cs_light_args"};
+        de__engine_shader_code args_code = {0};
+        if (de__engine_shader_load(r->dev, r->alloc, "rt_light_args", 0, args_entries, 1,
+                                   &args_code, why, sizeof why) == DE_OK)
+            s->light_args = de_gpu_pipeline_create(
+                r->dev, &(de_gpu_pipeline_desc){.kind = DE_PIPE_COMPUTE,
+                                                .cs = args_code.entries[0].blob,
+                                                .push_constant_bytes = 32,
+                                                .threadgroup_size = {64, 1, 1},
+                                                .name = "RT per-light indirect arguments"});
+        de__engine_shader_code_free(&args_code);
+    }
+    if (!s->trace.id || !s->light_args.id || !s->sampler.id) {
         r->rt_scene = s;
         de__rt_scene_destroy(r);
         return DE_FAIL(DE_ERR_UNSUPPORTED, "RT alpha query pipeline: %s", why);
@@ -289,6 +303,7 @@ void de__rt_scene_destroy(de_renderer *r) {
     for (u32 i = 0; i < DE__RT_RING; ++i)
         de_gpu_buffer_destroy(r->dev, s->metadata[i]);
     de_gpu_pipeline_destroy(r->dev, s->trace);
+    de_gpu_pipeline_destroy(r->dev, s->light_args);
     de_gpu_sampler_destroy(r->dev, s->sampler);
     de_gpu_pipeline_destroy(r->dev, s->decode);
     de_gpu_pipeline_destroy(r->dev, s->generate);

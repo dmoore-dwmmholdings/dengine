@@ -200,8 +200,62 @@ void de__rt_trace(de_renderer *r, de_gpu_cmd *cmd, const de__rt_context *context
                        count, flags};
     de_gpu_cmd_set_pipeline(cmd, r->rt_scene->trace);
     de_gpu_cmd_push_constants(cmd, pc, sizeof pc);
+    u32 groups[2];
+    de__rt_trace_groups(count, groups);
+    de_gpu_cmd_dispatch(cmd, groups[0], groups[1], 1);
+}
+void de__rt_trace_groups(u32 count, u32 out[2]) {
     const u32 groups = (u32)(((u64)count + 63) / 64);
-    de_gpu_cmd_dispatch(cmd, groups < 65535 ? groups : 65535, (groups + 65534) / 65535, 1);
+    out[0] = groups < 65535 ? groups : 65535;
+    out[1] = (groups + 65534) / 65535;
+}
+void de__rt_trace_indirect(de_renderer *r, de_gpu_cmd *cmd, const de__rt_context *context,
+                           de_gpu_buffer rays, de_gpu_buffer hits, u32 count, u32 flags,
+                           de_gpu_buffer args, u64 offset) {
+    if (!r || !r->rt_scene || !context || !context->tlas.id || !count || !args.id)
+        return;
+    const u32 pc[5] = {de_gpu_buffer_bindless(r->dev, context->query),
+                       de_gpu_buffer_bindless(r->dev, rays), de_gpu_buffer_bindless(r->dev, hits),
+                       count, flags};
+    de_gpu_cmd_set_pipeline(cmd, r->rt_scene->trace);
+    de_gpu_cmd_push_constants(cmd, pc, sizeof pc);
+    de_gpu_cmd_dispatch_indirect(cmd, args, offset);
+}
+bool de__rt_light_args_reserve(de_renderer *r, de_gpu_buffer *args, u32 *capacity,
+                               u32 iterations) {
+    if (!r || !args || !capacity || !iterations)
+        return false;
+    if (args->id && *capacity >= iterations)
+        return true;
+    de_gpu_buffer_destroy(r->dev, *args);
+    *capacity = 0;
+    *args = de_gpu_buffer_create(
+        r->dev, &(de_gpu_buffer_desc){.size = (u64)iterations * DE__RT_LIGHT_ARGS_STRIDE,
+                                      .usage = DE_USAGE_STORAGE | DE_USAGE_INDIRECT |
+                                               DE_USAGE_COPY_SRC,
+                                      .name = "RT per-light indirect arguments"});
+    if (!args->id)
+        return false;
+    *capacity = iterations;
+    return true;
+}
+void de__rt_light_args_write(de_renderer *r, de_gpu_cmd *cmd, de_gpu_buffer args, u32 counters,
+                             u32 iterations, u32 local_capacity, const u32 kernel[2],
+                             const u32 trace[2]) {
+    if (!r || !r->rt_scene || !args.id || !iterations)
+        return;
+    de_gpu_barrier b = {.buffer = args, .before = DE_ACCESS_INDIRECT, .after = DE_ACCESS_SHADER_WRITE};
+    de_gpu_cmd_barriers(cmd, &b, 1);
+    const u32 pc[8] = {counters,  de_gpu_buffer_bindless(r->dev, args),
+                       iterations, local_capacity,
+                       kernel[0], kernel[1],
+                       trace[0],  trace[1]};
+    de_gpu_cmd_set_pipeline(cmd, r->rt_scene->light_args);
+    de_gpu_cmd_push_constants(cmd, pc, sizeof pc);
+    de_gpu_cmd_dispatch(cmd, (iterations + 63) / 64, 1, 1);
+    b.before = DE_ACCESS_SHADER_WRITE;
+    b.after = DE_ACCESS_INDIRECT;
+    de_gpu_cmd_barriers(cmd, &b, 1);
 }
 
 u64 de__rt_sample_frame(const de_renderer *r, u64 frame) {

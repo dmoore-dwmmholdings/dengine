@@ -77,6 +77,8 @@ typedef struct ddgi_view {
     ddgi_volume volumes[DDGI_VOLUMES];
     u32 count, total, cursor, capacity;
     de_gpu_buffer rays, hits, shadow_rays, shadow_hits, radiance, ray_info, params;
+    de_gpu_buffer light_args; /* DENG-1402: per-light indirect groups */
+    u32 light_args_capacity;
     ddgi_params *params_map;
     de_gpu_buffer metadata[DDGI_RING][2];
     de__gi_gpu *metadata_map[DDGI_RING][2];
@@ -102,7 +104,7 @@ typedef struct ddgi_pass {
     de__rt_context context;
     ddgi_params pc;
     de_rg_resource reads[8];
-    u32 entry, kind, local_bound;
+    u32 entry, kind, local_bound, light_capacity;
 } ddgi_pass;
 static bool enabled(const de_render_settings *s) {
     return s && s->tier == DE_TIER_RT && s->rt_gi && s->gi != DE_QUALITY_OFF &&
@@ -133,8 +135,8 @@ static void release_view(de__rt_gi *s, ddgi_view *v) {
     for (u32 i = 0; i < 8; ++i)
         release_volume(s, &v->volumes[i]);
     de_gpu_buffer buffers[] = {v->rays,     v->hits,     v->shadow_rays, v->shadow_hits,
-                               v->radiance, v->ray_info, v->params};
-    for (u32 i = 0; i < 7; ++i)
+                               v->radiance, v->ray_info, v->params,      v->light_args};
+    for (u32 i = 0; i < 8; ++i)
         de_gpu_buffer_destroy(s->r->dev, buffers[i]);
     for (u32 ring = 0; ring < 8; ++ring)
         for (u32 set = 0; set < 2; ++set)
@@ -383,6 +385,13 @@ static void dispatch(de_gpu_cmd *cmd, ddgi_pass *p, u32 kernel, u32 light) {
         de_gpu_cmd_dispatch(cmd, groups < 65535 ? groups : 65535, (groups + 65534) / 65535, 1);
     }
 }
+/* DENG-1402: one light iteration's shadow kernel, with groups read from the light args. */
+static void dispatch_light(de_gpu_cmd *cmd, ddgi_pass *p, u32 kernel, u32 light, u64 offset) {
+    u32 push[] = {de_gpu_buffer_bindless(p->s->r->dev, p->v->params), p->entry, light, 0};
+    de_gpu_cmd_set_pipeline(cmd, p->s->kernels[kernel]);
+    de_gpu_cmd_push_constants(cmd, push, sizeof push);
+    de_gpu_cmd_dispatch_indirect(cmd, p->v->light_args, offset);
+}
 static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
     ddgi_pass *p = user;
     ddgi_view *v = p->v;
@@ -436,17 +445,33 @@ static void execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         barrier(cmd, v->radiance, DE_ACCESS_SHADER_WRITE,
                 DE_ACCESS_SHADER_READ | DE_ACCESS_SHADER_WRITE);
         barrier(cmd, v->ray_info, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
-        for (u32 light = 0; light < 4 + p->local_bound; ++light) {
-            dispatch(cmd, p, K_SHADOW_RAY, light);
+        /* DENG-1402: lights past the live count dispatch zero groups (see light_args.slang).
+         * The shadow kernels use the trace grid, so both halves of each entry match. */
+        const u32 lights = 4 + p->local_bound;
+        u32 groups[2];
+        de__rt_trace_groups(count, groups);
+        de__rt_light_args_write(p->s->r, cmd, v->light_args, pc.counters, lights,
+                                p->light_capacity, groups, groups);
+        for (u32 light = 0; light < lights; ++light) {
+            const u64 at = (u64)light * DE__RT_LIGHT_ARGS_STRIDE;
+            dispatch_light(cmd, p, K_SHADOW_RAY, light, at);
             barrier(cmd, v->shadow_rays, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
-            de__rt_trace(p->s->r, cmd, &p->context, v->shadow_rays, v->shadow_hits, count,
-                         DE__RT_CAST_SHADOWS | DE__RT_ACCEPT_FIRST_HIT);
+            de__rt_trace_indirect(p->s->r, cmd, &p->context, v->shadow_rays, v->shadow_hits,
+                                  count, DE__RT_CAST_SHADOWS | DE__RT_ACCEPT_FIRST_HIT,
+                                  v->light_args, at + DE__RT_LIGHT_ARGS_TRACE);
             barrier(cmd, v->shadow_hits, DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
-            dispatch(cmd, p, K_SHADOW_ADD, light);
-            barrier(cmd, v->radiance, DE_ACCESS_SHADER_WRITE,
-                    DE_ACCESS_SHADER_READ | DE_ACCESS_SHADER_WRITE);
-            barrier(cmd, v->shadow_rays, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
-            barrier(cmd, v->shadow_hits, DE_ACCESS_SHADER_READ, DE_ACCESS_SHADER_WRITE);
+            dispatch_light(cmd, p, K_SHADOW_ADD, light, at);
+            const de_gpu_barrier after[] = {{.buffer = v->radiance,
+                                             .before = DE_ACCESS_SHADER_WRITE,
+                                             .after = DE_ACCESS_SHADER_READ |
+                                                      DE_ACCESS_SHADER_WRITE},
+                                            {.buffer = v->shadow_rays,
+                                             .before = DE_ACCESS_SHADER_READ,
+                                             .after = DE_ACCESS_SHADER_WRITE},
+                                            {.buffer = v->shadow_hits,
+                                             .before = DE_ACCESS_SHADER_READ,
+                                             .after = DE_ACCESS_SHADER_WRITE}};
+            de_gpu_cmd_barriers(cmd, after, 3);
         }
         dispatch(cmd, p, K_RELOCATE, 0);
         barrier(cmd, volume->state[write], DE_ACCESS_SHADER_WRITE, DE_ACCESS_SHADER_READ);
@@ -648,6 +673,10 @@ static de_result build(void *user, de_rg *g, de__vis_context *vc, de__lighting_c
                          .local_bound = lc->view.light_slots + lc->view.proxy_capacity};
         if (p->local_bound > lc->local_capacity)
             p->local_bound = lc->local_capacity;
+        p->light_capacity = lc->local_capacity;
+        if (!de__rt_light_args_reserve(s->r, &view->light_args, &view->light_args_capacity,
+                                       4 + p->local_bound))
+            return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "DDGI light arguments");
         de_rg_pass *pass = de_rg_add_pass(g, "RT.GI.TraceUpdate", DE_QUEUE_GRAPHICS, execute, p);
         if (!pass)
             return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "DDGI trace/update pass");
