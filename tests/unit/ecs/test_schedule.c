@@ -21,17 +21,6 @@
 /** Hash of sched.deterministic_spawn_ids_workers (see the file comment). */
 #define SCHED_SPAWN_TRACE 0x1EAA06802F2C4340ull
 
-static de_task_system *make_ts(u32 workers) {
-    de_fp_env_init_thread();
-    de_task_system_desc d;
-    memset(&d, 0, sizeof d);
-    d.worker_count = workers;
-    d.background_worker_count = 1;
-    de_task_system *ts = NULL;
-    ASSERT_EQ(de_task_system_create(&d, &ts), DE_OK);
-    return ts;
-}
-
 static u32 parallel_workers(void) {
     const u32 cores = de_cpu_logical_cores();
     return cores > 3u ? cores - 1u : 2u;
@@ -117,7 +106,7 @@ static void meet_fn(de_system_ctx *ctx) {
 /* ---- sched.conflict_serialized -------------------------------------------------------------- */
 
 TEST_F(sched, conflict_serialized, ecs_fx) {
-    de_task_system *ts = make_ts(parallel_workers());
+    de_task_system *ts = ecs_test_make_ts(parallel_workers());
     rebuild_world(f, ts, 0);
     probe_shared sh;
     memset(&sh, 0, sizeof sh);
@@ -150,7 +139,7 @@ TEST_F(sched, conflict_serialized, ecs_fx) {
 /* ---- sched.readers_parallel ----------------------------------------------------------------- */
 
 TEST_F(sched, readers_parallel, ecs_fx) {
-    de_task_system *ts = make_ts(parallel_workers());
+    de_task_system *ts = ecs_test_make_ts(parallel_workers());
     ASSERT_GE(de_task_worker_count(ts), 2u);
     rebuild_world(f, ts, 0);
     probe_shared sh;
@@ -222,7 +211,7 @@ TEST_F(sched, before_after, ecs_fx) {
     const de_query_term wpos = {f->pos, DE_WRITE};
     const de_query_desc qw = {&wpos, 1, NULL, 0};
     for (u32 pass = 0; pass < 2u; ++pass) {
-        de_task_system *ts = pass == 0 ? NULL : make_ts(parallel_workers());
+        de_task_system *ts = pass == 0 ? NULL : ecs_test_make_ts(parallel_workers());
         rebuild_world(f, ts, 0);
         /* All write pos: by default registration order A, B, C. */
         ASSERT_TRUE(DE_HANDLE_VALID(add_ordered(f->w, "A", &sa, &qw, NULL, 0, NULL, 0)));
@@ -598,7 +587,7 @@ static void add_vel_without_range_scratch(de_system_ctx *ctx) {
 }
 
 TEST_F(sched, range_scratch_oom_preserves_commands, ecs_fx) {
-    de_task_system *ts = make_ts(4);
+    de_task_system *ts = ecs_test_make_ts(4);
     rebuild_world(f, ts, 0);
     sync_ctx s = {.pos = f->pos, .vel = f->vel};
     de_entity entities[8];
@@ -622,7 +611,7 @@ TEST_F(sched, range_scratch_oom_preserves_commands, ecs_fx) {
 }
 
 TEST_F(sched, commands_sync_point, ecs_fx) {
-    de_task_system *ts = make_ts(parallel_workers());
+    de_task_system *ts = ecs_test_make_ts(parallel_workers());
     rebuild_world(f, ts, 0);
     sync_ctx s;
     memset(&s, 0, sizeof s);
@@ -870,7 +859,7 @@ TEST_F(sched, deterministic_spawn_ids_workers, ecs_fx) {
     EXPECT_GT(alive0, 50u);
     static const u32 workers[] = {1u, 2u, 8u};
     for (u32 wi = 0; wi < 3u; ++wi) {
-        de_task_system *ts = make_ts(workers[wi]);
+        de_task_system *ts = ecs_test_make_ts(workers[wi]);
         for (u32 run = 0; run < 5u; ++run) {
             u32 alive = 0;
             const u64 t = det_spawn_run(f, ts, &alive);
@@ -1002,7 +991,7 @@ static void rows_then_get_fn(de_system_ctx *ctx) {
 }
 
 TEST_F(sched, change_window_per_system, ecs_fx) {
-    de_task_system *ts = make_ts(parallel_workers());
+    de_task_system *ts = ecs_test_make_ts(parallel_workers());
     rebuild_world(f, ts, 0);
     de_entity e[10];
     for (u32 i = 0; i < 10u; ++i) {
@@ -1110,7 +1099,7 @@ static void spin_system(de_system_ctx *ctx) {
 }
 
 TEST_F(sched, minimal_game_systems, ecs_fx) {
-    de_task_system *ts = make_ts(4);
+    de_task_system *ts = ecs_test_make_ts(4);
     rebuild_world(f, ts, 0);
     game_state gs;
     memset(&gs, 0, sizeof gs);

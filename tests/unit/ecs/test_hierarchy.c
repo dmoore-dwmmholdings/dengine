@@ -611,14 +611,6 @@ static bool rm_check_model(ecs_fx *f, const rmodel *m) {
     return true;
 }
 
-static u64 fnv(u64 h, u64 v) {
-    for (u32 i = 0; i < 8; ++i) {
-        h ^= (v >> (8u * i)) & 0xFFu;
-        h *= 0x100000001B3ull;
-    }
-    return h;
-}
-
 TEST_F(hier, random_ops_invariants, ecs_fx) {
     const de_builtin_component_ids ids = builtins(f);
     rmodel *m = (rmodel *)calloc(1, sizeof *m);
@@ -752,14 +744,14 @@ TEST_F(hier, random_ops_invariants, ecs_fx) {
 
     u64 h = 0xCBF29CE484222325ull;
     for (u32 s = 0; s < m->n; ++s) {
-        h = fnv(h, m->alive[s] ? 1u : 0u);
+        h = ecs_test_fnv_u64(h, m->alive[s] ? 1u : 0u);
         if (!m->alive[s])
             continue;
-        h = fnv(h, m->e[s].bits);
-        h = fnv(h, de_entity_parent(f->w, m->e[s]).bits);
+        h = ecs_test_fnv_u64(h, m->e[s].bits);
+        h = ecs_test_fnv_u64(h, de_entity_parent(f->w, m->e[s]).bits);
         for (de_entity c = de_entity_children_first(f->w, m->e[s]); c.bits != 0;
              c = de_entity_children_next(f->w, c))
-            h = fnv(h, c.bits);
+            h = ecs_test_fnv_u64(h, c.bits);
     }
     printf("[hier] random ops: %u spawns, %u set_parent, %u cycles rejected, %u despawns "
            "(plain and recursive), %u command batches, %u spawns skipped (full); mean %.1f alive, "

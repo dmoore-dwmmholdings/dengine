@@ -35,41 +35,12 @@ static f32 rf(de_rng *r, f32 lo, f32 hi) {
     return lo + (hi - lo) * u;
 }
 
-static de_vec3 v3(f32 x, f32 y, f32 z) {
-    de_vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
-    return v;
-}
-
 static de_dvec3 dv3(f64 x, f64 y, f64 z) {
     de_dvec3 v;
     v.x = x;
     v.y = y;
     v.z = z;
     return v;
-}
-
-static de_quat quat_identity(void) {
-    de_quat q;
-    q.x = 0.0f;
-    q.y = 0.0f;
-    q.z = 0.0f;
-    q.w = 1.0f;
-    return q;
-}
-
-static de_quat quat_axis_angle(de_vec3 axis, f32 angle) {
-    const de_vec3 a = de_dnormalize_v3(axis);
-    f32 s, c;
-    de_dsincos(angle * 0.5f, &s, &c);
-    de_quat q;
-    q.x = a.x * s;
-    q.y = a.y * s;
-    q.z = a.z * s;
-    q.w = c;
-    return q;
 }
 
 /* a * b (apply b, then a): + - * only. */

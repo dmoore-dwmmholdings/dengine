@@ -67,6 +67,8 @@
 
 #include <dengine/de_physics.h>
 
+#include <string.h>
+
 /** Default seed of a scenario (de_phys_det_scenario.seed = 0). */
 #define DE_PHYS_DET_DEFAULT_SEED 0x5EED0136ull
 /** Default body pool size of a scenario's physics world (de_phys_det_scenario.max_bodies = 0). */
@@ -225,5 +227,47 @@ bool de_phys_det_update_mode(void);
     TEST(name, workers_4) {                                                                        \
         de_phys_det_check(&de_phys_det_scenario_##name, 4u);                                       \
     }
+
+/*
+ * Scenario helpers shared by every scenarios_*.c file (DENG-1426). Static inline so each file
+ * keeps its own copy of the code, as before; unused ones are not warned about.
+ */
+static inline de_vec3 v3(f32 x, f32 y, f32 z) {
+    de_vec3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+static inline de_quat quat_identity(void) {
+    de_quat q;
+    q.x = 0.0f;
+    q.y = 0.0f;
+    q.z = 0.0f;
+    q.w = 1.0f;
+    return q;
+}
+
+static inline de_quat quat_axis_angle(de_vec3 axis, f32 angle) {
+    const de_vec3 a = de_dnormalize_v3(axis);
+    f32 s, c;
+    de_dsincos(angle * 0.5f, &s, &c);
+    de_quat q;
+    q.x = a.x * s;
+    q.y = a.y * s;
+    q.z = a.z * s;
+    q.w = c;
+    return q;
+}
+
+static inline de_shape box_shape(de_physics_world *p, f32 hx, f32 hy, f32 hz) {
+    de_shape_desc d;
+    memset(&d, 0, sizeof d);
+    d.kind = DE_SHAPE_BOX;
+    d.half_extents = v3(hx, hy, hz);
+    return de_shape_create(p, &d);
+}
+
 
 #endif /* DE_PHYS_DET_HARNESS_H */

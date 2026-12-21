@@ -36,7 +36,7 @@
 #define SUBPATH_MAX (DE_FS_PATH_MAX + 128)
 #define MS          1000000ull
 /* How long to wait for an expected event (FSEvents and loaded CI machines can be slow). */
-#define WAIT_TIMEOUT_MS 10000u
+#define WAIT_TIMEOUT_MS 30000u
 
 #if DE__WATCH_ENABLED
 

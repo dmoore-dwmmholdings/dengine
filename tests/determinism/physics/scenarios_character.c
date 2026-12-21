@@ -30,15 +30,7 @@ typedef struct cc_state {
     de_body box_light, box_heavy;
 } cc_state;
 
-static de_vec3 v3(f32 x, f32 y, f32 z) {
-    de_vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
-    return v;
-}
-
-static de_quat quat_axis_angle(f32 ax, f32 ay, f32 az, f32 angle) {
+static de_quat char_quat_axis_angle(f32 ax, f32 ay, f32 az, f32 angle) {
     f32 s, c;
     de_dsincos(0.5f * angle, &s, &c);
     de_quat q;
@@ -61,7 +53,7 @@ static de_transform xform(f64 x, f64 y, f64 z, de_quat q) {
 }
 
 static de_quat identity(void) {
-    return quat_axis_angle(0.0f, 0.0f, 1.0f, 0.0f);
+    return char_quat_axis_angle(0.0f, 0.0f, 1.0f, 0.0f);
 }
 
 static de_body box_body(de_physics_world *p, de_body_type type, f32 hx, f32 hy, f32 hz,
@@ -91,7 +83,7 @@ static de_body ramp(de_physics_world *p, f64 foot_x, f64 y, f32 degrees, f32 hal
     const f64 cx = foot_x + (f64)c * (f64)half_len + (f64)s * (f64)t;
     const f64 cz = (f64)s * (f64)half_len - (f64)c * (f64)t;
     return box_body(p, DE_BODY_STATIC, half_len, 3.0f, t,
-                    xform(cx, y, cz, quat_axis_angle(0.0f, 1.0f, 0.0f, -a)), 0.0f, 0u);
+                    xform(cx, y, cz, char_quat_axis_angle(0.0f, 1.0f, 0.0f, -a)), 0.0f, 0u);
 }
 
 static DeCharacter params(void) {

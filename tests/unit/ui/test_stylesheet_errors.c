@@ -211,7 +211,7 @@ TEST_F(ui_stylesheet_files, asset_sheets_report_source_and_errors, ui_fx) {
     de_sleep_ns(200000000);
     write_file("uisheets:/table.uistyle.toml", "[style.text]\n\n\nopacity=");
     STYLE_TEST_NOTIFY_CHANGE(f->assets, "uisheets:/table.uistyle.toml");
-    u64 end = de_time_now_ns() + 5000000000ULL;
+    u64 end = de_time_now_ns() + STYLE_TEST_RELOAD_WAIT_NS;
     const de_ui_sheet_status *r = NULL;
     do {
         de_asset_system_update(f->assets, f->world);
@@ -229,7 +229,7 @@ TEST_F(ui_stylesheet_files, asset_sheets_report_source_and_errors, ui_fx) {
     EXPECT_EQ(r->error.column, 9u);
     write_file("uisheets:/table.uistyle.toml", "[style.text]\nopacity=0.6\n");
     STYLE_TEST_NOTIFY_CHANGE(f->assets, "uisheets:/table.uistyle.toml");
-    end = de_time_now_ns() + 5000000000ULL;
+    end = de_time_now_ns() + STYLE_TEST_RELOAD_WAIT_NS;
     do {
         de_asset_system_update(f->assets, f->world);
         de_ui__sheets_refresh(f->ui->style);

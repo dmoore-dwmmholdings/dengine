@@ -49,14 +49,6 @@ static f32 rf(de_rng *r, f32 lo, f32 hi) {
     return lo + (hi - lo) * u;
 }
 
-static de_vec3 v3(f32 x, f32 y, f32 z) {
-    de_vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
-    return v;
-}
-
 static de_dvec3 dv3(f64 x, f64 y, f64 z) {
     de_dvec3 v;
     v.x = x;

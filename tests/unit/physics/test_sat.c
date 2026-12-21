@@ -1,6 +1,7 @@
 /* test_sat.c: box-box and hull SAT, face clipping, feature ids and their stability (DENG-134,
  * SPEC §13.1). */
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_physics.h>
 
@@ -68,9 +69,6 @@ static de__pose pose(f64 x, f64 y, f64 z, de_quat q) {
     r.position = (de_dvec3){x, y, z};
     r.rotation = q;
     return r;
-}
-static f32 rnd(de_rng *r, f32 lo, f32 hi) {
-    return lo + (hi - lo) * de_rng_f32(r);
 }
 /* Draws are sequenced statement by statement: C leaves the evaluation order of function
  * arguments and initializers unspecified (GCC and MSVC differ from Clang), and the random
