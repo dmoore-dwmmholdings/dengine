@@ -172,9 +172,9 @@ static void print_hosts(de_session_lan_browser *b) {
     for (u32 i = 0; i < n; i++) {
         de_session_lan_host_info hi;
         if (de_session_lan_browser_get(b, i, &hi))
-            printf("FOUND name=\"%s\" address=%s game=%s seats=%u/%u\n", hi.name, hi.address,
-                   hi.advert.game, (unsigned)hi.advert.seats_open,
-                   (unsigned)hi.advert.seats_total);
+            printf("FOUND name=\"%s\" address=%s game=%s seats=%u/%u found_after_ms=%u\n",
+                   hi.name, hi.address, hi.advert.game, (unsigned)hi.advert.seats_open,
+                   (unsigned)hi.advert.seats_total, (unsigned)hi.found_after_ms);
     }
     fflush(stdout);
 }
