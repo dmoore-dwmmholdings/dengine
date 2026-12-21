@@ -85,3 +85,29 @@ TEST(audio_buses, stereo_voice_preserves_each_speaker) {
     de_audio_destroy(a);
     EXPECT_EQ(test_src_closes(&source), 1u);
 }
+/* DENG-1408: the mixer clears only active buses. Output across late bus creation, a voice that
+ * ends and a second voice on another bus has no stale data and matches the expected mix. */
+TEST(audio_buses, late_bus_and_ended_voice_leave_no_stale_data) {
+    de_audio *a = test_audio_manual(4, 0);
+    de__audio_null_pump(a, 512, NULL); /* blocks with only the master bus */
+    de_bus x = de_audio_bus_create(a, "X", de_audio_master(a));
+    de_bus y = de_audio_bus_create(a, "Y", x);
+    ASSERT_TRUE(x.id && y.id);
+    test_source s1, s2;
+    test_src_init(&s1, TSRC_CONST, 1, 256, 1);
+    test_src_init(&s2, TSRC_CONST, 0.5f, 0, 1);
+    de_play_desc d = {0};
+    d.bus = x;
+    ASSERT_TRUE(de__voice_play_source(a, &s1.base, &d).id != 0);
+    f32 out[512];
+    de__audio_null_pump(a, 256, out);
+    EXPECT_FLOAT_EQ(out[0], G, 1e-6);
+    de__audio_null_pump(a, 256, out); /* the voice has ended: nothing left in bus X */
+    for (u32 i = 0; i < 512; ++i)
+        EXPECT_FLOAT_EQ(out[i], 0, 0);
+    d.bus = y;
+    ASSERT_TRUE(de__voice_play_source(a, &s2.base, &d).id != 0);
+    de__audio_null_pump(a, 256, out);
+    EXPECT_FLOAT_EQ(out[0], G * 0.5f, 1e-6);
+    de_audio_destroy(a);
+}

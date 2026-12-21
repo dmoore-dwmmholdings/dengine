@@ -1,0 +1,144 @@
+tomlc17: hash index for large tables (O(1) key lookup)
+
+DENG-1442: tab_find scanned a table's keys linearly, and the parser calls it for every
+key and table header, so a table of n keys cost O(n^2) memcmp calls. A scene text with
+16k [entity.0x...] tables spent about 500 ms there. A table of 32 keys or more now
+builds a hash index (open addressing, FNV-1a) on its first lookup and keeps it current
+in tab_emplace. The index hangs off a new `aux` field in the internal cell header of the
+table's len[] array, so toml_datum_t and the public header are unchanged. datum_free
+releases it. Lookup results (the first matching key, key order, TABLE_MAX) are unchanged.
+
+Engine-local extension; remove if upstream indexes its tables itself.
+
+diff --git a/src/tomlc17.c b/src/tomlc17.c
+index b1fe3915..9b9111fa 100644
+--- a/src/tomlc17.c
++++ b/src/tomlc17.c
+@@ -204,6 +204,7 @@ static char *pool_alloc(pool_t *pool, int n) {
+ typedef struct cell_t cell_t;
+ struct cell_t {
+   uint32_t top, max;
++  void *aux; // engine: key index of a table (owned by the table's len[] cell)
+   // first byte of data starts here (i.e. &(*this)[1])
+ };
+ 
+@@ -218,6 +219,7 @@ static char *cell_realloc(char *p, int size) {
+     cell_t *cp = tmp;
+     cp->max = size;
+     cp->top = size;
++    cp->aux = NULL;
+     return (char *)&cp[1];
+   }
+ 
+@@ -391,10 +393,82 @@ struct parser_t {
+   ebuf_t ebuf;          // buffer to store last error message
+ };
+ 
++// Engine extension: a large table keeps a hash index of its keys (open
++// addressing, slot = key index + 1) so tab_find is O(1) instead of a scan. It
++// hangs off the cell header of the table's len[] array, so toml_datum_t is
++// unchanged. idx[0] is the slot count (a power of 2); slots follow.
++#define TAB_INDEX_MIN 32
++
++static uint32_t tab_hash(const char *p, int len) {
++  uint32_t h = 2166136261u;
++  for (int i = 0; i < len; i++) {
++    h = (h ^ (uint8_t)p[i]) * 16777619u;
++  }
++  return h;
++}
++
++static void tab_index_drop(int *len) {
++  if (len) {
++    cell_t *cp = (cell_t *)((char *)len - sizeof(cell_t));
++    FREE(cp->aux);
++    cp->aux = NULL;
++  }
++}
++
++// Insert key number i into idx (which has room).
++static void tab_index_put(uint32_t *idx, const toml_datum_t *tab, int i) {
++  uint32_t mask = idx[0] - 1;
++  uint32_t h = tab_hash(tab->u.tab.key[i], tab->u.tab.len[i]) & mask;
++  while (idx[1 + h]) {
++    h = (h + 1) & mask;
++  }
++  idx[1 + h] = (uint32_t)i + 1;
++}
++
++// The index of tab, built on first use; NULL if out of memory.
++static uint32_t *tab_index(toml_datum_t *tab) {
++  cell_t *cp = (cell_t *)((char *)tab->u.tab.len - sizeof(cell_t));
++  if (cp->aux) {
++    return (uint32_t *)cp->aux;
++  }
++  uint32_t n = (uint32_t)tab->u.tab.size, cap = 64;
++  while (cap < n * 4) {
++    cap <<= 1;
++  }
++  uint32_t *idx = (uint32_t *)REALLOC(NULL, sizeof(uint32_t) * (cap + 1));
++  if (!idx) {
++    return NULL;
++  }
++  memset(idx, 0, sizeof(uint32_t) * (cap + 1));
++  idx[0] = cap;
++  for (uint32_t i = 0; i < n; i++) {
++    tab_index_put(idx, tab, (int)i);
++  }
++  cp->aux = idx;
++  return idx;
++}
++
+ // Find key in tab and return its index. If not found, return -1.
+ static int tab_find(toml_datum_t *tab, span_t key) {
+   assert(tab->type == TOML_TABLE);
+-  for (int i = 0, top = tab->u.tab.size; i < top; i++) {
++  int top = tab->u.tab.size;
++  if (top >= TAB_INDEX_MIN) {
++    uint32_t *idx = tab_index(tab);
++    if (idx) {
++      uint32_t mask = idx[0] - 1;
++      for (uint32_t h = tab_hash(key.ptr, key.len) & mask;; h = (h + 1) & mask) {
++        uint32_t v = idx[1 + h];
++        if (!v) {
++          return -1;
++        }
++        if (tab->u.tab.len[v - 1] == key.len &&
++            0 == memcmp(tab->u.tab.key[v - 1], key.ptr, key.len)) {
++          return (int)v - 1;
++        }
++      }
++    }
++  }
++  for (int i = 0; i < top; i++) {
+     if (tab->u.tab.len[i] == key.len &&
+         0 == memcmp(tab->u.tab.key[i], key.ptr, key.len)) {
+       return i;
+@@ -460,6 +534,19 @@ static toml_datum_t *tab_emplace(toml_datum_t *tab, span_t key,
+   tab->u.tab.key[N] = (char *)key.ptr;
+   tab->u.tab.len[N] = key.len;
+   tab->u.tab.value[N] = DATUM_ZERO;
++  {
++    // Keep the index current; drop it when it gets over half full (the next
++    // tab_find rebuilds it larger).
++    cell_t *cp = (cell_t *)((char *)tab->u.tab.len - sizeof(cell_t));
++    if (cp->aux) {
++      uint32_t *idx = (uint32_t *)cp->aux;
++      if ((uint64_t)(N + 1) * 2 > idx[0]) {
++        tab_index_drop(tab->u.tab.len);
++      } else {
++        tab_index_put(idx, tab, N);
++      }
++    }
++  }
+   return &tab->u.tab.value[N];
+ }
+ 
+@@ -539,6 +626,7 @@ static void datum_free(toml_datum_t *datum) {
+       datum_free(&datum->u.tab.value[i]);
+     }
+     cell_free((char *)(void *)datum->u.tab.key);
++    tab_index_drop(datum->u.tab.len);
+     cell_free((char *)datum->u.tab.len);
+     cell_free((char *)datum->u.tab.value);
+   } else if (datum->type == TOML_ARRAY) {
