@@ -96,8 +96,6 @@ de_result de__nav_mesh_set_tile(de__nav_mesh *m, i32 tx, i32 tz, u8 *data, i32 s
 u64 de__nav_mesh_tile_ref(const de__nav_mesh *m, i32 tx, i32 tz);
 /** Tiles with data. */
 u32 de__nav_mesh_tile_count(const de__nav_mesh *m);
-/** Polygons over every tile. */
-u32 de__nav_mesh_poly_count(const de__nav_mesh *m);
 /**
  * true when the Recast-space point `p` lies over a polygon of the tile that contains it, in the
  * xz plane, and within `max_dy` m of the polygon's height range.

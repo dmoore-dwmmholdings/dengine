@@ -727,10 +727,6 @@ u32 de__net_server_connected_count(const de__net_server *s) {
     return n;
 }
 
-u32 de__net_server_max_peers(const de__net_server *s) {
-    return s != NULL ? s->max_peers : 0u;
-}
-
 const de__net_conn_stats *de__net_server_stats(const de__net_server *s) {
     return &s->stats;
 }

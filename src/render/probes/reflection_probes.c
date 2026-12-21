@@ -325,16 +325,6 @@ void de__probes_after_views(de_renderer *r, de_arena *arena, u64 frame) {
         p->active = DE__PROBE_NONE;
     }
 }
-bool de__probes_capture_view(const de_renderer *r, de_view view) {
-    if (!r || !r->probes)
-        return false;
-    for (u32 c = 0; c < 3; ++c)
-        for (u32 i = 0; i < 6; ++i)
-            if (r->probes->captures[c].views[i].id == view.id)
-                return true;
-    return false;
-}
-
 /* Cluster list producer. It shares S14's grid and bounds, but publishes the existing RGBA
  * indirect-specular contract before lighting, so SSR can composite over it later. */
 void de__probe_cluster_bounds(const de__cluster_grid *grid, const de_mat4 *proj, f32 *bounds);
