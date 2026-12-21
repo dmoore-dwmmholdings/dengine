@@ -23,15 +23,30 @@ typedef struct de_ui_measure_entry {
     de_component component;
     de_ui_measure_fn measure;
 } de_ui_measure_entry;
+/* DENG-1399: one cached measure result. A record is measured with several keys in one pass
+ * (plain measure, then each assigned-axis re-measure of flex and squeezed rows); one slot made
+ * those keys evict each other, so nested rows re-measured their subtrees exponentially. */
+#define DE_UI_MEASURE_SLOTS 4u
+typedef struct de_ui_measure_slot {
+    de_vec2 available, assigned, result;
+    u32 axes;
+    u32 used; /**< 0: empty; else a stamp from de_ui.measure_clock, larger is more recent */
+} de_ui_measure_slot;
 typedef struct de_ui_record {
     de_entity entity, parent;
     u64 seen, text_hash;
     u32 hash_slot, first_child, next_sibling, previous_parent;
     DeUiNode node;
-    de_vec2 intrinsic;
-    de_vec2 measured_available;
-    de_vec2 measured_assigned;
-    u32 measured_axes;
+    de_vec2 intrinsic; /**< the most recent measure result */
+    de_ui_measure_slot measured[DE_UI_MEASURE_SLOTS];
+    /* DENG-1399: text sizes by wrap width. Text depends on the width only, so a node measured
+     * at one width and several heights (measure, then arrange) shapes its text once. Cleared
+     * with `measured`. */
+    struct {
+        f32 width;
+        u32 used;
+        de_vec2 size;
+    } text_sizes[DE_UI_MEASURE_SLOTS];
     u32 font_generation, component_mask, measure_mask;
     u32 image_width, image_height; /**< last texture size seen for a DeUiImage (DENG-1145) */
     f32 border_width;
@@ -72,6 +87,8 @@ struct de_ui {
     u8 direction;     /**< de_ui_set_direction value (DENG-1355) */
     bool default_rtl; /**< the root direction resolved by the last layout pass */
     de_ui_layout_stats stats;
+    u32 measure_clock;        /**< stamps de_ui_measure_slot.used (DENG-1399) */
+    u64 text_measure_calls;   /**< de_ui__measure_text text layouts built, for tests (DENG-1399) */
     void *render;
     struct de_ui_style_system *style;
     struct de_ui_widgets *widgets;
