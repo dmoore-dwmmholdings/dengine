@@ -18,6 +18,7 @@
 #define _CRT_SECURE_NO_WARNINGS /* getenv */
 #endif
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_math.h>
 #include <dengine/de_platform.h>
@@ -40,15 +41,6 @@ static de_atomic_u32 g_fail; /* invariant violations seen by tasks */
                 printf("stress: check failed: %s (%s:%d)\n", #c, __FILE__, __LINE__);              \
         }                                                                                          \
     } while (0)
-
-static u64 rng_next(u64 *s) {
-    u64 x = *s;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *s = x;
-    return x;
-}
 
 static u32 rng_below(u64 *s, u32 n) {
     return (u32)((rng_next(s) >> 32) % n);

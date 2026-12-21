@@ -19,17 +19,6 @@
 /** Hash of xform.bitwise_across_workers (see the file comment). */
 #define XFORM_FOREST_TRACE 0x8F335C9DC283A891ull
 
-static de_task_system *make_ts(u32 workers) {
-    de_fp_env_init_thread();
-    de_task_system_desc d;
-    memset(&d, 0, sizeof d);
-    d.worker_count = workers;
-    d.background_worker_count = 1;
-    de_task_system *ts = NULL;
-    ASSERT_EQ(de_task_system_create(&d, &ts), DE_OK);
-    return ts;
-}
-
 static void rebuild_world(ecs_fx *f, de_task_system *ts) {
     ecs_fx_destroy_world(f);
     de_world_desc d;
@@ -325,7 +314,7 @@ TEST_F(xform, bitwise_across_workers, ecs_fx) {
     u64 hashes[CONFIGS];
     u64 full_ns[CONFIGS], idle_ns[CONFIGS];
     for (u32 k = 0; k < CONFIGS; ++k) {
-        de_task_system *ts = workers[k] ? make_ts(workers[k]) : NULL;
+        de_task_system *ts = workers[k] ? ecs_test_make_ts(workers[k]) : NULL;
         if (ts == NULL)
             de_fp_env_init_thread();
         rebuild_world(f, ts);
@@ -395,7 +384,7 @@ static bool all_match_reference(ecs_fx *f, const de_builtin_component_ids *ids, 
 }
 
 TEST_F(xform, skip_unchanged_subtrees, ecs_fx) {
-    de_task_system *ts = make_ts(4);
+    de_task_system *ts = ecs_test_make_ts(4);
     rebuild_world(f, ts);
     const de_builtin_component_ids ids = builtins(f);
     enum { N = SKIP_ROOTS * SKIP_TREE };

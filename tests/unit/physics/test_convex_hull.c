@@ -11,6 +11,7 @@
 #define _CRT_SECURE_NO_WARNINGS /* getenv, fopen */
 #endif
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_physics.h>
 
@@ -110,10 +111,6 @@ static void check_hull(const de__hull *h, const de_vec3 *pts, u32 n, bool all_in
         EXPECT_LT(j, n);
         ++j;
     }
-}
-
-static f32 rnd(de_rng *r, f32 lo, f32 hi) {
-    return lo + (hi - lo) * de_rng_f32(r);
 }
 
 /* The 20 point sets of the golden vector (and of random_clouds): size and distribution vary. */

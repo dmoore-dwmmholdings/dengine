@@ -284,3 +284,28 @@ TEST_F(anim, second_animation_system_cannot_replace_world_owner, anim_fixture) {
     ASSERT_TRUE(de_anim_bone_transform(f->world, entity, de_name_from("joint0"), &bone));
     EXPECT_TRUE(fabs(bone.position.x - .2) < 1e-5);
 }
+
+/* DENG-1431: per-frame scans walk live entries, not the power-of-two capacity. */
+TEST_F(anim, entry_scans_are_bounded_by_live_entries_not_capacity, anim_fixture) {
+    load_assets(f, 2);
+    de_component transform = de_builtin_components(f->world).transform;
+    for (u32 i = 0; i < 3000; ++i) {
+        de_entity filler;
+        ASSERT_EQ(de_entity_spawn_with(f->world, &transform, 1, &filler), DE_OK);
+    }
+    de_entity live[3];
+    for (u32 i = 0; i < 3; ++i)
+        live[i] = spawn_animator(f);
+    anim_frame(f, .1f);
+    EXPECT_TRUE(f->anim->capacity >= 3000u);
+    EXPECT_EQ(f->anim->live.count, 3u);
+    for (u32 i = 1; i < f->anim->live.count; ++i)
+        EXPECT_TRUE(f->anim->live.list[i - 1] < f->anim->live.list[i]);
+    de_entity_despawn(f->world, live[1]);
+    anim_frame(f, .1f);
+    EXPECT_EQ(f->anim->live.count, 2u);
+    de_entity_despawn(f->world, live[0]);
+    de_entity_despawn(f->world, live[2]);
+    anim_frame(f, .1f);
+    EXPECT_EQ(f->anim->live.count, 0u);
+}

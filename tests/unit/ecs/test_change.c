@@ -415,14 +415,6 @@ static void par_count_fn(const de_query_chunk *ch, void *user) {
     de_atomic_fetch_add_u32(&((par_count *)user)->rows, ch->count, DE_ATOMIC_RELAXED);
 }
 
-static u64 fnv(u64 h, u64 v) {
-    for (u32 i = 0; i < 8; ++i) {
-        h ^= (v >> (8u * i)) & 0xFFu;
-        h *= 0x100000001B3ull;
-    }
-    return h;
-}
-
 TEST_F(change, write_iter_marks, ecs_fx) {
     /* Serial: DE_WRITE and DE_OPTIONAL_WRITE data columns of the yielded rows are marked with the
      * system's tick; read terms, absent optionals, tags and rows not yielded are not. */
@@ -588,7 +580,7 @@ TEST_F(change, write_iter_marks, ecs_fx) {
             const bool marked = ch == fwv.this_run;
             EXPECT_EQ(marked, (i % 3u) == 0u && de_entity_has(f->w, g_par_e[i], f->pos));
             seen_vel += marked ? 1u : 0u;
-            h = fnv(h, ((u64)i << 1) | (marked ? 1u : 0u));
+            h = ecs_test_fnv_u64(h, ((u64)i << 1) | (marked ? 1u : 0u));
         }
         EXPECT_EQ(seen_vel, expect_vel);
         if (cfg == 0)
@@ -755,9 +747,9 @@ static void wrap_simulate(ecs_fx *f, u32 start, wrap_trace *out) {
             wrap_mutate(f, ents, &rng);
         const u32 n = sys_run(f->w, &sys[k], &g_seen);
         out->rows[k] += n;
-        out->hash = fnv(out->hash, ((u64)r << 32) | n);
+        out->hash = ecs_test_fnv_u64(out->hash, ((u64)r << 32) | n);
         for (u32 i = 0; i < n; ++i)
-            out->hash = fnv(out->hash, g_seen.e[i].bits);
+            out->hash = ecs_test_fnv_u64(out->hash, g_seen.e[i].bits);
     }
     /* Every stored tick, relative to the start. */
     for (u32 ai = 0; ai < ecs_archetype_count(f->w); ++ai) {
@@ -767,7 +759,7 @@ static void wrap_simulate(ecs_fx *f, u32 start, wrap_trace *out) {
             for (u32 col = 0; col < a->column_count; ++col)
                 for (u32 row = 0; row < ch->count; ++row)
                     out->hash =
-                        fnv(out->hash, ((u64)(ecs_chunk_added(a, ch, col)[row] - start) << 32) |
+                        ecs_test_fnv_u64(out->hash, ((u64)(ecs_chunk_added(a, ch, col)[row] - start) << 32) |
                                            (ecs_chunk_changed(a, ch, col)[row] - start));
         }
     }

@@ -21,6 +21,7 @@ struct de__sprite_runtime {
     de_component sprite;
     sprite_entry *entries;
     u32 capacity;
+    de__anim_live live;
     u64 epoch, type_hash, aseprite_type_hash;
     f32 dt;
 };
@@ -41,6 +42,10 @@ static bool reserve(struct de__sprite_runtime *r, u32 index) {
     sprite_entry *p = DE_ALLOC(r->owner->alloc, (size_t)capacity * sizeof *p, 16, DE_MEM_GENERAL);
     if (!p)
         return false;
+    if (!de__anim_live_reserve(r->owner->alloc, &r->live, capacity)) {
+        DE_FREE(r->owner->alloc, p, (size_t)capacity * sizeof *p);
+        return false;
+    }
     memset(p, 0, (size_t)capacity * sizeof *p);
     if (r->entries) {
         memcpy(p, r->entries, (size_t)r->capacity * sizeof *p);
@@ -151,6 +156,8 @@ static void gather(const de_query_chunk *c, void *user) {
         sprite_entry *e = &r->entries[index];
         const DeSpriteAnimator *a = &input[i];
         if (e->entity.bits != entity.bits || e->handle != a->clip.id) {
+            if (!e->entity.bits)
+                de__anim_live_add(&r->live, index);
             f32 published = e->entity.bits == entity.bits ? e->published : 0;
             release(r, e);
             e->entity = entity;
@@ -336,13 +343,16 @@ static void update(de_system_ctx *ctx) {
     else
         de_query_each(ctx->world, ctx->queries[0], compute, r);
     /* Component writes are disjoint. Events alone need canonical publication. */
-    for (u32 i = 0; i < r->capacity; ++i) {
-        sprite_entry *e = &r->entries[i];
-        if (e->entity.bits && e->seen != r->epoch) {
+    de__anim_live_merge(&r->live);
+    u32 kept = 0;
+    for (u32 n = 0; n < r->live.count; ++n) {
+        sprite_entry *e = &r->entries[r->live.list[n]];
+        if (e->seen != r->epoch) {
             release(r, e);
             continue;
         }
-        if (!e->ready || e->seen != r->epoch)
+        r->live.list[kept++] = r->live.list[n];
+        if (!e->ready)
             continue;
         events(r, e);
         if (e->end_event) {
@@ -351,6 +361,7 @@ static void update(de_system_ctx *ctx) {
         }
         e->initial = false;
     }
+    r->live.count = r->live.sorted = kept;
 }
 de_result de_anim__sprite_init(de_anim_system *s, de_world *w) {
     struct de__sprite_runtime *r = DE_NEW(s->alloc, struct de__sprite_runtime, DE_MEM_GENERAL);
@@ -383,10 +394,15 @@ void de__sprite_shutdown(de_anim_system *s) {
     if (!r)
         return;
     de_system_remove(r->world, r->system);
-    for (u32 i = 0; i < r->capacity; ++i)
-        release(r, &r->entries[i]);
+    for (u32 n = 0; n < r->live.count; ++n)
+        release(r, &r->entries[r->live.list[n]]);
+    de__anim_live_free(s->alloc, &r->live);
     if (r->entries)
         DE_FREE(s->alloc, r->entries, (size_t)r->capacity * sizeof *r->entries);
     DE_FREE(s->alloc, r, sizeof *r);
     s->sprites = NULL;
+}
+void de__sprite_scan_stats(const de_anim_system *s, u32 *live, u32 *capacity) {
+    *live = s->sprites ? s->sprites->live.count : 0;
+    *capacity = s->sprites ? s->sprites->capacity : 0;
 }
