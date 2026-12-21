@@ -425,6 +425,49 @@ TEST_F(ui_text_metrics, nested_squeezed_rows_shape_text_linearly_in_leaves, ui_f
     SKIP("font cooker disabled");
 #endif
 }
+#if defined(DE_UI_TEST_FONTS)
+/* Text layouts built and nodes measured by the first layout pass of `depth` nested rows. */
+static u64 nested_depth_calls(ui_fx *f, runtime_fx *fonts, u32 depth, u32 *nodes) {
+    de_entity root = ui_node(f, (de_entity){0});
+    ui_node_edit(f, root)->direction = DE_UI_COLUMN;
+    nested_squeezed_rows(f, fonts, root, depth, 1);
+    u64 before = f->ui->text_measure_calls;
+    ui_frame(f);
+    u64 calls = f->ui->text_measure_calls - before;
+    *nodes = de_ui_get_layout_stats(f->ui).nodes_measured;
+    ui_node_edit(f, root)->display = DE_UI_NONE;
+    ui_frame(f);
+    return calls;
+}
+#endif
+TEST_F(ui_text_metrics, nested_squeezed_rows_measure_linearly_in_depth, ui_fx) {
+    /* DENG-1445: a squeezed row measured each child in full at the row's width and again at the
+     * squeezed width, and each full measure squeezed the child's own rows, so a leaf under d
+     * squeezed rows was measured at about 2^d widths. At this viewport depth 7 built 829 text
+     * layouts and measured nodes 2163 times. A row's flex bases now need widths only, which
+     * never squeeze, and a text leaf reuses its size at any width its lines still fit: about one
+     * text layout per leaf, and node measures bounded by a small multiple of depth^2. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_ui_set_viewport(f->ui, 1000, 100, (de_window_insets){0});
+    u64 calls[9] = {0};
+    u32 nodes[9] = {0};
+    for (u32 depth = 1; depth <= 8; ++depth)
+        calls[depth] = nested_depth_calls(f, &fonts, depth, &nodes[depth]);
+    for (u32 depth = 1; depth <= 8; ++depth) {
+        /* One text leaf per level: text layouts grow linearly with the depth. */
+        EXPECT_TRUE(calls[depth] >= depth);
+        EXPECT_TRUE(calls[depth] <= 6u * depth);
+        EXPECT_TRUE(nodes[depth] <= 12u * depth * depth);
+    }
+    f->ui->desc.text = NULL;
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
 static u32 title_nodes(void *user) {
     (void)user;
     return 1;
