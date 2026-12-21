@@ -1099,7 +1099,24 @@ typedef struct de_standard_material {
     /* DENG-302: KHR_materials_diffuse_transmission's colour factor, linear (cooked default white;
      * a zeroed struct is black). */
     de_vec3 diffuse_transmission_color;
+    /* DENG-1179: how a blended material (alpha_mode blend) composites in the forward transparent
+     * pass, a de_material_blend. Zero (OVER) is the default and the behaviour before this field;
+     * ignored for opaque and mask materials. */
+    u32 blend;
 } de_standard_material;
+
+/* de_standard_material.blend (DENG-1179). Colours are premultiplied by alpha a; c is the shaded
+ * colour (Unlit: base colour x vertex colour x texture, plus emission for OVER and ADD).
+ *   OVER      dst = c*a + dst*(1 - a)          the default: a black material at alpha a darkens
+ *                                             the image by (1 - a), Unlit or not.
+ *   ADD       dst = c*a + dst                  light only (glows, flares); never darkens.
+ *   MULTIPLY  dst = dst*(1 - a + a*base)       tints or darkens: base = base colour x vertex
+ *                                             colour x texture, no lighting or emission. */
+typedef enum de_material_blend {
+    DE_MATERIAL_BLEND_OVER = 0,
+    DE_MATERIAL_BLEND_ADD = 1,
+    DE_MATERIAL_BLEND_MULTIPLY = 2
+} de_material_blend;
 
 /* ---------- Material instances (SPEC §12.6; DENG-302) ----------
  * Every material is a parameter block in one bindless buffer: a loaded `material` asset (cooked
