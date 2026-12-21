@@ -95,7 +95,6 @@ typedef struct rc_state {
     u32 draw_push_bytes;
     rc_view views[DE__VIEW_MAX];
     de_cvar cv_tri_cull, cv_max_tris;
-    de__vis_raster_compute_debug debug;
 } rc_state;
 
 static const de__vis_layout_const k_consts[] = {
@@ -300,31 +299,24 @@ static u32 tri_capacity(de__vis_shared *s, rc_state *st, rc_view *pv, const de__
     if (m > (i64)DE__VIS_RASTER_COMPUTE_MAX_TRIS_LIMIT)
         m = (i64)DE__VIS_RASTER_COMPUTE_MAX_TRIS_LIMIT;
     const u32 max = (u32)m;
-    u32 cap;
-    if (st->debug.capacity_fixed != 0) {
-        cap = st->debug.capacity_fixed < max ? st->debug.capacity_fixed : max;
-    } else {
-        cap = pv->capacity > RC_MIN_CAPACITY ? pv->capacity : RC_MIN_CAPACITY;
-        const de__vis_raster_compute_stats *rs = &pv->stats;
-        if (rs->valid && rs->triangles > rs->capacity) {
-            const u32 want = pow2_at_least((u64)rs->triangles + rs->triangles / 4u,
-                                           DE__VIS_RASTER_COMPUTE_MAX_TRIS_LIMIT);
-            if (want > cap && cap < max) {
-                const u32 to = want < max ? want : max;
-                DE_WARN(s->log,
-                        "vis: view slot %u: the compute raster's triangle buffer overflowed in "
-                        "frame %llu (%u triangles for %u slots; the rest were not drawn); it "
-                        "grows to %u",
-                        vc->view_slot, (unsigned long long)rs->frame, rs->triangles, rs->capacity,
-                        to);
-                cap = to;
-            }
-        }
-        if (cap > max)
-            cap = max;
-    }
-    /* At the ceiling: say once per ceiling value that triangles are not drawn. */
+    u32 cap = pv->capacity > RC_MIN_CAPACITY ? pv->capacity : RC_MIN_CAPACITY;
     const de__vis_raster_compute_stats *rs = &pv->stats;
+    if (rs->valid && rs->triangles > rs->capacity) {
+        const u32 want = pow2_at_least((u64)rs->triangles + rs->triangles / 4u,
+                                       DE__VIS_RASTER_COMPUTE_MAX_TRIS_LIMIT);
+        if (want > cap && cap < max) {
+            const u32 to = want < max ? want : max;
+            DE_WARN(s->log,
+                    "vis: view slot %u: the compute raster's triangle buffer overflowed in "
+                    "frame %llu (%u triangles for %u slots; the rest were not drawn); it "
+                    "grows to %u",
+                    vc->view_slot, (unsigned long long)rs->frame, rs->triangles, rs->capacity, to);
+            cap = to;
+        }
+    }
+    if (cap > max)
+        cap = max;
+    /* At the ceiling: say once per ceiling value that triangles are not drawn. */
     if (rs->valid && rs->triangles > rs->capacity && rs->capacity >= cap && pv->warned_max != max) {
         DE_WARN(s->log,
                 "vis: view slot %u: %u triangles do not fit the compute raster's buffers (%u "
