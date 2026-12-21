@@ -54,6 +54,7 @@
 #include "render/materials/brdf_luts.h"
 #include "render/materials/material_instances.h"
 #include "render/materials/material_models.h"
+#include "render/materials/material_params.h"
 #include "render/passes/forward/forward.h"
 #include "render/passes/vis/gbuffer.h"
 #include "render/passes/vis/vis_stages.h"
@@ -1126,7 +1127,7 @@ static void routing(lx *f, de_gpu_backend b) {
  * view: still no pass. The pipeline count never changes (pre-warmed at create). */
 static void zero_work(lx *f, de_gpu_backend b) {
     lx_open(f, b);
-    EXPECT_EQ(de__forward_pipeline_count(f->fw), 2u);
+    EXPECT_EQ(de__forward_pipeline_count(f->fw), 3u);
     lx_floor(f, mat_unlit(0.2f, 0.2f, 0.2f, 1.0f, 0));
     const u32 quad = mat_standard(0.6f, 1.0f, DE_COOKED_ALPHA_OPAQUE, false);
     world_set(&f->w, 1, lx_mesh_plane(f, 1, 1, 2.0f), at(0, 0, 3), quad);
@@ -1145,7 +1146,7 @@ static void zero_work(lx *f, de_gpu_backend b) {
     EXPECT_TRUE(f->res.forward);
     EXPECT_EQ(f->res.forward_passes, 1u);
     EXPECT_FALSE(f->res.scene_color);
-    EXPECT_EQ(de__forward_pipeline_count(f->fw), 2u);
+    EXPECT_EQ(de__forward_pipeline_count(f->fw), 3u);
 }
 
 /* Three overlapping Unlit quads of alpha 0.5, listed out of depth order (slot 1 the nearest, slot
@@ -1486,6 +1487,129 @@ static void sprite_base_specialization(lx *f, de_gpu_backend b) {
     EXPECT_GT(visible, 100u);
 }
 
+/* DENG-1179: de_material_blend. Four 1 m quads over an opaque grey floor, no lights: OVER black
+ * darkens by 1 - a, MULTIPLY (unlit and standard) scales the floor by the tint at coverage, ADD
+ * brightens. Read back in HDR and compared per pixel. */
+static void blend_modes(lx *f, de_gpu_backend b) {
+    lx_open(f, b);
+    const f32 bg = 0.4f;
+    lx_floor(f, mat_unlit(bg, bg, bg, 1.0f, DE_COOKED_ALPHA_OPAQUE));
+    const u32 mesh = lx_mesh_plane(f, 1, 1, 1.0f);
+    static const f32 cx[4] = {-1.8f, -0.6f, 0.6f, 1.8f};
+    const u32 mats[4] = {mat_unlit(0.0f, 0.0f, 0.0f, 0.5f, DE_COOKED_ALPHA_BLEND),
+                         mat_unlit(1.0f, 0.5f, 0.0f, 1.0f, DE_COOKED_ALPHA_BLEND),
+                         mat_unlit(0.2f, 0.2f, 0.2f, 0.5f, DE_COOKED_ALPHA_BLEND),
+                         mat_standard(0.5f, 0.5f, DE_COOKED_ALPHA_BLEND, false)};
+    mat_of(mats[1])->standard.blend = DE_MATERIAL_BLEND_MULTIPLY;
+    mat_of(mats[2])->standard.blend = DE_MATERIAL_BLEND_ADD;
+    mat_of(mats[3])->standard.blend = DE_MATERIAL_BLEND_MULTIPLY;
+    for (u32 i = 0; i < 4; ++i)
+        world_set(&f->w, 1u + i, mesh, at(cx[i], 0, 3), mats[i]);
+    lx_run(f);
+    const fx_result *r = &f->res;
+    ASSERT_TRUE(r->forward);
+    ASSERT_EQ(r->draw_count, 4u);
+    for (u32 i = 0; i < r->draw_count; ++i) {
+        const u32 q = r->draws[i].instance - 1u;
+        EXPECT_EQ(r->draws[i].multiply, q == 1u || q == 3u);
+    }
+    const f32 e = r->pre_exposure;
+    /* want = dst * mul + add, per quad. */
+    static const f32 mul[4][3] = {{.5f, .5f, .5f}, {1, .5f, 0}, {1, 1, 1}, {.75f, .75f, .75f}};
+    static const f32 add[4] = {0, 0, 0.1f, 0};
+    u32 inside[4] = {0}, bad = 0, checked = 0;
+    for (u32 y = 0; y < f->height; ++y)
+        for (u32 x = 0; x < f->width; ++x) {
+            if (covers(f, x, y, 0, 0, 0, 6.0f, 0.03f) != 1)
+                continue;
+            f32 want[3] = {bg * e, bg * e, bg * e};
+            bool edge = false;
+            for (u32 q = 0; q < 4; ++q) {
+                const i32 c = covers(f, x, y, cx[q], 0, 3, 0.5f, 0.03f);
+                edge |= c < 0;
+                if (c != 1)
+                    continue;
+                inside[q]++;
+                for (u32 ch = 0; ch < 3; ++ch)
+                    want[ch] = want[ch] * mul[q][ch] + add[q] * e;
+            }
+            if (edge)
+                continue;
+            checked++;
+            const f32 *got = px_of(r->lighting, f, x, y);
+            bool ok = true;
+            for (u32 ch = 0; ch < 3; ++ch)
+                ok &= close_to(got[ch], want[ch], 0.01f, 2e-3f * e);
+            if (!ok && bad++ < 4)
+                printf("pixel %u,%u: got %.4f %.4f %.4f want %.4f %.4f %.4f\n", x, y, got[0],
+                       got[1], got[2], want[0], want[1], want[2]);
+        }
+    printf("blend modes: checked %u, inside %u %u %u %u, bad %u\n", checked, inside[0], inside[1],
+           inside[2], inside[3], bad);
+    EXPECT_GT(checked, 10000u);
+    for (u32 q = 0; q < 4; ++q)
+        EXPECT_GT(inside[q], 200u);
+    EXPECT_EQ(bad, 0u);
+}
+
+/* DENG-1179: a double-sided MULTIPLY quad (h 2) under a red OVER quad (h 4) that half overlaps
+ * it. The multiply draws (back then front faces) sort before the nearer OVER draw, so the overlap
+ * is (floor x tint) then red over, not the reverse. */
+static void blend_order(lx *f, de_gpu_backend b) {
+    lx_open(f, b);
+    const f32 bg = 0.4f;
+    lx_floor(f, mat_unlit(bg, bg, bg, 1.0f, DE_COOKED_ALPHA_OPAQUE));
+    const u32 mesh = lx_mesh_plane(f, 1, 1, 2.0f);
+    const u32 mul = mat_unlit(0.5f, 0.5f, 0.5f, 1.0f, DE_COOKED_ALPHA_BLEND);
+    mat_of(mul)->standard.blend = DE_MATERIAL_BLEND_MULTIPLY;
+    mat_of(mul)->standard.double_sided = true;
+    world_set(&f->w, 1, mesh, at(0, 0, 2), mul);
+    world_set(&f->w, 2, mesh, at(1.0f, 0, 4),
+              mat_unlit(1.0f, 0.0f, 0.0f, 0.5f, DE_COOKED_ALPHA_BLEND));
+    lx_run(f);
+    const fx_result *r = &f->res;
+    ASSERT_TRUE(r->forward);
+    ASSERT_EQ(r->draw_count, 3u);
+    EXPECT_EQ(r->draws[0].instance, 1u);
+    EXPECT_EQ(r->draws[0].side, (u32)DE__FWD_SIDE_BACK);
+    EXPECT_TRUE(r->draws[0].multiply);
+    EXPECT_EQ(r->draws[1].instance, 1u);
+    EXPECT_EQ(r->draws[1].side, (u32)DE__FWD_SIDE_FRONT);
+    EXPECT_TRUE(r->draws[1].multiply);
+    EXPECT_EQ(r->draws[2].instance, 2u);
+    EXPECT_FALSE(r->draws[2].multiply);
+    const f32 e = r->pre_exposure;
+    u32 overlap = 0, bad = 0, checked = 0;
+    for (u32 y = 0; y < f->height; ++y)
+        for (u32 x = 0; x < f->width; ++x) {
+            const i32 fl = covers(f, x, y, 0, 0, 0, 6.0f, 0.03f);
+            const i32 m = covers(f, x, y, 0, 0, 2, 1.0f, 0.03f);
+            const i32 o = covers(f, x, y, 1.0f, 0, 4, 1.0f, 0.03f);
+            if (fl != 1 || m < 0 || o < 0)
+                continue;
+            f32 want[3] = {bg * e, bg * e, bg * e};
+            if (m == 1)
+                for (u32 ch = 0; ch < 3; ++ch)
+                    want[ch] *= 0.5f;
+            if (o == 1)
+                for (u32 ch = 0; ch < 3; ++ch)
+                    want[ch] = want[ch] * 0.5f + (ch == 0 ? 0.5f * e : 0.0f);
+            overlap += m == 1 && o == 1;
+            checked++;
+            const f32 *got = px_of(r->lighting, f, x, y);
+            bool ok = true;
+            for (u32 ch = 0; ch < 3; ++ch)
+                ok &= close_to(got[ch], want[ch], 0.01f, 2e-3f * e);
+            if (!ok && bad++ < 4)
+                printf("pixel %u,%u: got %.4f %.4f %.4f want %.4f %.4f %.4f\n", x, y, got[0],
+                       got[1], got[2], want[0], want[1], want[2]);
+        }
+    printf("blend order: checked %u, overlap %u, bad %u\n", checked, overlap, bad);
+    EXPECT_GT(checked, 10000u);
+    EXPECT_GT(overlap, 500u);
+    EXPECT_EQ(bad, 0u);
+}
+
 /* A quad turned away from the camera: double-sided, it draws twice (back faces, then front
  * faces) and is seen; single-sided, it draws once (front faces) and is culled. */
 static void double_sided(lx *f, de_gpu_backend b) {
@@ -1646,6 +1770,12 @@ HIDDEN_FORWARD_TEST(d3d12, DE_GPU_D3D12)
     }                                                                                              \
     TEST_F(forward, forward_scene_color_copy_##sfx, lx) {                                          \
         scene_color(f, backend);                                                                   \
+    }                                                                                              \
+    TEST_F(forward, forward_blend_modes_##sfx, lx) {                                               \
+        blend_modes(f, backend);                                                                   \
+    }                                                                                              \
+    TEST_F(forward, forward_blend_order_##sfx, lx) {                                               \
+        blend_order(f, backend);                                                                   \
     }
 
 GPU_TESTS(metal, DE_GPU_METAL)
@@ -1876,6 +2006,29 @@ static i64 const_of(const char *text, const char *name) {
     return p != NULL ? (i64)strtoul(p + strlen(head), NULL, 0) : -1;
 }
 
+/* forward.blend_flags_pack (DENG-1179): de_material_blend becomes a block flag only for BLEND. */
+TEST(forward, blend_flags_pack) {
+    const u32 both = DE__MATERIAL_FLAG_BLEND_ADD | DE__MATERIAL_FLAG_BLEND_MULTIPLY;
+    const u32 modes[3] = {DE_COOKED_ALPHA_OPAQUE, DE_COOKED_ALPHA_MASK, DE_COOKED_ALPHA_BLEND};
+    for (u32 a = 0; a < 3; ++a)
+        for (u32 b = 0; b <= DE_MATERIAL_BLEND_MULTIPLY; ++b) {
+            de_render_material rec;
+            memset(&rec, 0, sizeof rec);
+            rec.standard.base_color = (de_vec4){1.0f, 1.0f, 1.0f, 0.5f};
+            rec.standard.alpha_mode = modes[a];
+            rec.alpha_mode = modes[a]; /* the record keeps both in step */
+            rec.standard.blend = b;
+            de__material_params o;
+            de__material_pack(&rec, NULL, NULL, NULL, &o);
+            u32 want = 0u;
+            if (modes[a] == DE_COOKED_ALPHA_BLEND)
+                want = b == DE_MATERIAL_BLEND_ADD        ? DE__MATERIAL_FLAG_BLEND_ADD
+                       : b == DE_MATERIAL_BLEND_MULTIPLY ? DE__MATERIAL_FLAG_BLEND_MULTIPLY
+                                                         : 0u;
+            EXPECT_EQ(o.flags & both, want);
+        }
+}
+
 /* forward.layout_match: the shader constants and ForwardParams against forward.h. */
 TEST(forward, layout_match) {
     /* DENG-1317: the constants and ForwardParams moved to the shared module. */
@@ -1885,6 +2038,8 @@ TEST(forward, layout_match) {
     ASSERT_TRUE(t != NULL && r != NULL && c != NULL);
     EXPECT_EQ(const_of(t, "DE_FWD_SIDE_FRONT"), (i64)DE__FWD_SIDE_FRONT);
     EXPECT_EQ(const_of(t, "DE_FWD_SIDE_BACK"), (i64)DE__FWD_SIDE_BACK);
+    EXPECT_EQ(const_of(t, "DE_FWD_SIDE_MASK"), (i64)DE__FWD_SIDE_MASK);
+    EXPECT_EQ(const_of(t, "DE_FWD_SIDE_MULTIPLY"), (i64)DE__FWD_SIDE_MULTIPLY);
     EXPECT_EQ(const_of(t, "DE_FWD_VERTICES"), (i64)DE__FWD_VERTICES);
     EXPECT_EQ(const_of(t, "DE_FWD_SCENE_COLOR_BPP"), (i64)DE__FWD_SCENE_COLOR_BPP);
     EXPECT_TRUE(strstr(r, "DE_MATERIAL_FEATURE_FORWARD") != NULL); /* the routing bit */

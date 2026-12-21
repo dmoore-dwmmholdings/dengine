@@ -13,8 +13,8 @@
  * first), blending into the HDR target while testing reverse-Z depth without writing it.
  *
  * No pass at all when nothing transparent is in view (the list is empty, or no material in the
- * scene is forward). Both material pipelines are made at create (pre-warmed): a transparent object
- * appearing never creates one. The pass reads the cluster lists, the LTC tables, the environment
+ * scene is forward). The three material pipelines (full, base and DENG-1179's multiply class) are
+ * made at create (pre-warmed): a transparent object appearing never creates one. The pass reads the cluster lists, the LTC tables, the environment
  * strip and the lighting constants of the view's lighting context (lighting.h), as the deferred
  * pass does.
  *
@@ -49,6 +49,7 @@ struct de__forward {
     de_gpu_pipeline pipeline; /**< vs_forward + ps_forward */
     de_gpu_pipeline capture;
     de_gpu_pipeline base_pipeline;
+    de_gpu_pipeline multiply_pipeline; /**< DENG-1179: vs_forward + ps_forward_multiply */
     u32 push_bytes;
     de_gpu_sampler sampler; /**< the material sampler (as the resolve's) */
     u32 sampler_bindless;
@@ -101,10 +102,10 @@ de_result de__forward_pipelines(de__forward *fw) {
         !vis->renderer->caps.ray_query || DE_HANDLE_VALID(fw->capture) ||
         !DE_HANDLE_VALID(fw->pipeline))
         return DE_OK;
-    static const char *const k_entries[4] = {"vs_forward", "ps_forward", "ps_capture_refraction",
-                                             "ps_forward_base"};
+    static const char *const k_entries[5] = {"vs_forward", "ps_forward", "ps_capture_refraction",
+                                             "ps_forward_base", "ps_forward_multiply"};
     de__engine_shader_code code;
-    de_result r = de__vis_shader_load(vis, "forward_transparent", k_entries, 4, &code);
+    de_result r = de__vis_shader_load(vis, "forward_transparent", k_entries, 5, &code);
     if (r != DE_OK)
         return r;
     fw->capture = make_capture(fw, &code);
@@ -144,13 +145,14 @@ de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de_
                       ? DE_OK
                       : DE_FAIL_WRAP(DE_ERR_INTERNAL, "forward: the material sampler");
     if (r == DE_OK) {
-        static const char *const k_entries[4] = {"vs_forward", "ps_forward",
-                                                 "ps_capture_refraction", "ps_forward_base"};
+        static const char *const k_entries[5] = {"vs_forward", "ps_forward",
+                                                 "ps_capture_refraction", "ps_forward_base",
+                                                 "ps_forward_multiply"};
         de__engine_shader_code code;
-        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 4, &code);
+        r = de__vis_shader_load(vis, "forward_transparent", k_entries, 5, &code);
         if (r == DE_OK) {
             u32 reflected = code.entries[0].push_constant_bytes;
-            for (u32 i = 1; i < 4; ++i)
+            for (u32 i = 1; i < 5; ++i)
                 if (code.entries[i].push_constant_bytes > reflected)
                     reflected = code.entries[i].push_constant_bytes;
             fw->push_bytes = push_of(reflected, (u32)sizeof(de__fwd_params));
@@ -170,6 +172,11 @@ de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de_
             pipeline.ps = code.entries[3].blob;
             pipeline.name = "forward transparent base";
             fw->base_pipeline = de_gpu_pipeline_create(fw->dev, &pipeline);
+            /* DENG-1179: the multiply class: dst x (base colour at its coverage). */
+            pipeline.ps = code.entries[4].blob;
+            pipeline.blend[0] = DE_BLEND_MULTIPLY;
+            pipeline.name = "forward transparent multiply";
+            fw->multiply_pipeline = de_gpu_pipeline_create(fw->dev, &pipeline);
             /* DENG-1322: the RT refraction capture waits for de__forward_pipelines when the vis
              * frame defers its pipelines (a forward renderer: RT is off there). */
             if (vis->renderer && vis->renderer->caps.ray_query && !vis->stages_pending)
@@ -178,7 +185,8 @@ de_result de__forward_create_ex(de__vis_shared *vis, de__lighting *lighting, de_
             if (r == DE_OK && vis->renderer && vis->renderer->caps.ray_query &&
                 !vis->stages_pending && !fw->capture.id)
                 r = DE_FAIL(DE_ERR_INTERNAL, "forward: RT capture pipeline");
-            if (!DE_HANDLE_VALID(fw->pipeline) || !DE_HANDLE_VALID(fw->base_pipeline)) {
+            if (!DE_HANDLE_VALID(fw->pipeline) || !DE_HANDLE_VALID(fw->base_pipeline) ||
+                !DE_HANDLE_VALID(fw->multiply_pipeline)) {
                 const de_error *e = de_error_last();
                 r = DE_FAIL_WRAP(e != NULL && e->result != DE_OK ? e->result : DE_ERR_INTERNAL,
                                  "forward: the pipeline");
@@ -212,6 +220,7 @@ void de__forward_destroy(de__forward *fw) {
             de_gpu_buffer_destroy(fw->dev, fw->indirect[v][f]);
     de_gpu_pipeline_destroy(fw->dev, fw->capture);
     de_gpu_pipeline_destroy(fw->dev, fw->base_pipeline);
+    de_gpu_pipeline_destroy(fw->dev, fw->multiply_pipeline);
     if (DE_HANDLE_VALID(fw->pipeline))
         de_gpu_pipeline_destroy(fw->dev, fw->pipeline);
     if (DE_HANDLE_VALID(fw->sampler))
@@ -224,7 +233,7 @@ bool de__forward_enabled(const de__forward *fw) {
 }
 
 u32 de__forward_pipeline_count(const de__forward *fw) {
-    return de__forward_enabled(fw) ? 2u : 0u;
+    return de__forward_enabled(fw) ? 3u : 0u;
 }
 
 /* =================================================================================================
@@ -281,9 +290,15 @@ static void draw_execute(de_gpu_cmd *cmd, const de_rg_pass *pass, void *user) {
         const de__forward_draw *d = &p->draws[i];
         pc.instance = d->instance;
         pc.meshlet_first = d->meshlet_first;
-        pc.side = de__fwd_side_key(d->side, d->depth_key);
-        const de_gpu_pipeline pipeline = d->base_standard ? p->fw->base_pipeline : p->fw->pipeline;
-        if (p->rt) {
+        pc.side = de__fwd_side_key(d->side | (d->multiply ? DE__FWD_SIDE_MULTIPLY : 0u),
+                                   d->depth_key);
+        const de_gpu_pipeline pipeline = d->multiply        ? p->fw->multiply_pipeline
+                                         : d->base_standard ? p->fw->base_pipeline
+                                                            : p->fw->pipeline;
+        /* DENG-1179: a multiply draw refracts nothing, so it captures and traces nothing. */
+        if (p->rt && d->multiply) {
+            de_gpu_cmd_begin_render(cmd, &color, 1, &depth);
+        } else if (p->rt) {
             de__rt_refraction_clear(cmd, p->rt, &pc);
             de_gpu_cmd_begin_render(cmd, &color, 1, &depth);
             de_gpu_cmd_set_pipeline(cmd, p->fw->capture);
@@ -388,8 +403,9 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
         return DE_OK; /* nothing transparent in view */
     de__transparent_item *scratch =
         (de__transparent_item *)de_arena_push(vc->arena, (size_t)n * sizeof *scratch, 16);
+    /* Up to two sides x two blend classes (DENG-1179) per item. */
     de__forward_draw *draws =
-        (de__forward_draw *)de_arena_push(vc->arena, (size_t)n * 2u * sizeof *draws, 16);
+        (de__forward_draw *)de_arena_push(vc->arena, (size_t)n * 4u * sizeof *draws, 16);
     de__forward_context *fc = (de__forward_context *)de_arena_push_zero(vc->arena, sizeof *fc, 16);
     fw_pass *pd = (fw_pass *)de_arena_push_zero(vc->arena, sizeof *pd, 16);
     if (scratch == NULL || draws == NULL || fc == NULL || pd == NULL)
@@ -404,21 +420,22 @@ de_result de__forward_build(de__forward *fw, de_rg *g, de__vis_context *vc,
                                              .participant_item = it->participant_item};
             continue;
         }
-        if (it->flags & DE__FWD_ITEM_DOUBLE_SIDED)
-            draws[nd++] =
-                (de__forward_draw){.instance = it->instance,
-                                   .side = DE__FWD_SIDE_BACK,
-                                   .depth_key = it->depth_key,
-                                   .meshlet_first = it->meshlet_first,
-                                   .meshlet_count = it->meshlet_count,
-                                   .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};
-        draws[nd++] =
-            (de__forward_draw){.instance = it->instance,
-                               .side = DE__FWD_SIDE_FRONT,
-                               .depth_key = it->depth_key,
-                               .meshlet_first = it->meshlet_first,
-                               .meshlet_count = it->meshlet_count,
-                               .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u};
+        /* Back faces first (double-sided), then front faces. DENG-1179: per side, the
+         * premultiplied class, then the multiply class, so each of the item's surfaces composites
+         * over what is behind it within the instance as well as across the list. */
+        for (u32 side = (it->flags & DE__FWD_ITEM_DOUBLE_SIDED) ? 0u : 1u; side < 2u; ++side)
+            for (u32 cls = 0; cls < 2u; ++cls) {
+                if ((it->flags & (cls ? DE__FWD_ITEM_MULTIPLY : DE__FWD_ITEM_PREMUL)) == 0u)
+                    continue;
+                draws[nd++] = (de__forward_draw){
+                    .instance = it->instance,
+                    .side = side == 0u ? DE__FWD_SIDE_BACK : DE__FWD_SIDE_FRONT,
+                    .depth_key = it->depth_key,
+                    .meshlet_first = it->meshlet_first,
+                    .meshlet_count = it->meshlet_count,
+                    .base_standard = (it->flags & DE__FWD_ITEM_BASE_STANDARD) != 0u,
+                    .multiply = cls != 0u};
+            }
         transmissive |= (it->flags & DE__FWD_ITEM_TRANSMISSIVE) != 0u;
     }
 
