@@ -1,5 +1,6 @@
 #include "layout_internal.h"
 #include <math.h>
+#include <string.h>
 f32 de_ui__length(de_ui_len length, f32 available, f32 scale, f32 automatic) {
     if (!isfinite(length.value))
         return automatic;
@@ -29,6 +30,56 @@ static de_result build_text(de_ui *ui, de_str utf8, const de_text_style *source,
                                 .direction = direction};
     return de_text_layout_build(ui->desc.text, &desc, ui->alloc, out);
 }
+/* LRU stamp for the measure caches (DENG-1399). On wrap every stamp is reset to 1, so the
+ * order is lost once in four billion measures; only the eviction choice depends on it. */
+static u32 measure_stamp(de_ui *ui) {
+    if (ui->measure_clock == UINT32_MAX) {
+        for (u32 r = 0; r < ui->record_count; ++r)
+            for (u32 i = 0; i < DE_UI_MEASURE_SLOTS; ++i) {
+                de_ui_record *record = &ui->records[r];
+                if (record->measured[i].used)
+                    record->measured[i].used = 1;
+                if (record->text_sizes[i].used)
+                    record->text_sizes[i].used = 1;
+            }
+        ui->measure_clock = 1;
+    }
+    return ++ui->measure_clock;
+}
+static de_vec2 measure_text_layout(de_ui *ui, const DeUiText *text, f32 wrap,
+                                   de_text_dir direction) {
+    ++ui->text_measure_calls;
+    de_text_layout *layout = NULL;
+    if (build_text(ui, de_ui__text_content(ui, text), &text->style, text->align, wrap, ui->scale,
+                   direction, &layout) != DE_OK)
+        return (de_vec2){0};
+    de_vec2 size = de_text_layout_size(layout);
+    /* Centered, end-aligned and justified lines make the layout as wide as the wrap width, which
+     * made DE_UI_AUTO fill the row (DENG-1378). START in an RTL paragraph is the right edge, so
+     * it does too. Content width is the widest visible line. */
+    if ((text->align != DE_ALIGN_START || direction == DE_DIR_RTL) && wrap > 0 && isfinite(wrap) &&
+        size.x > 0) {
+        /* DENG-1399: most paragraphs fit the stack buffer; only longer ones allocate. */
+        de_text_line stack[32];
+        u32 count = de_text_layout_lines(layout, NULL, 0);
+        de_text_line *lines = count <= sizeof stack / sizeof *stack
+                                  ? stack
+                                  : DE_ALLOC(ui->alloc, (u64)count * sizeof *lines,
+                                             _Alignof(de_text_line), DE_MEM_UI);
+        if (count && lines) {
+            de_text_layout_lines(layout, lines, count);
+            f32 widest = 0;
+            for (u32 i = 0; i < count; ++i)
+                widest = fmaxf(widest, lines[i].width);
+            if (lines != stack)
+                DE_FREE(ui->alloc, lines, (u64)count * sizeof *lines);
+            if (widest > 0 && widest < size.x)
+                size.x = widest;
+        }
+    }
+    de_text_layout_free(layout);
+    return size;
+}
 de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {
     const DeUiText *text = de_entity_get_const(ui->world, entity, ui->ids.text);
     if (!text || !ui->desc.text || !text->style.font.id)
@@ -39,31 +90,26 @@ de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {
     const u32 index = de_ui__find(ui, entity);
     const de_text_dir direction =
         index != DE_UI_NONE_INDEX && ui->records[index].rtl ? DE_DIR_RTL : DE_DIR_AUTO;
-    de_text_layout *layout = NULL;
-    if (build_text(ui, de_ui__text_content(ui, text), &text->style, text->align, available.x,
-                   ui->scale, direction, &layout) != DE_OK)
-        return (de_vec2){0};
-    de_vec2 size = de_text_layout_size(layout);
-    /* Centered, end-aligned and justified lines make the layout as wide as the wrap width, which
-     * made DE_UI_AUTO fill the row (DENG-1378). START in an RTL paragraph is the right edge, so
-     * it does too. Content width is the widest visible line. */
-    if ((text->align != DE_ALIGN_START || direction == DE_DIR_RTL) && available.x > 0 && isfinite(available.x) && size.x > 0) {
-        u32 count = de_text_layout_lines(layout, NULL, 0);
-        de_text_line *lines =
-            count ? DE_ALLOC(ui->alloc, (u64)count * sizeof *lines, _Alignof(de_text_line),
-                             DE_MEM_UI)
-                  : NULL;
-        if (lines) {
-            de_text_layout_lines(layout, lines, count);
-            f32 widest = 0;
-            for (u32 i = 0; i < count; ++i)
-                widest = fmaxf(widest, lines[i].width);
-            DE_FREE(ui->alloc, lines, (u64)count * sizeof *lines);
-            if (widest > 0 && widest < size.x)
-                size.x = widest;
+    /* DENG-1399: the size depends on the wrap width only, so reuse it across heights. A dirty
+     * record's sizes are stale; de_ui__measure_assigned clears them before it calls us. */
+    de_ui_record *record =
+        index != DE_UI_NONE_INDEX && !ui->records[index].measure_dirty ? &ui->records[index] : NULL;
+    if (!record)
+        return measure_text_layout(ui, text, available.x, direction);
+    u32 slot = 0;
+    for (u32 i = 0; i < DE_UI_MEASURE_SLOTS; ++i) {
+        if (record->text_sizes[i].used && record->text_sizes[i].width == available.x) {
+            record->text_sizes[i].used = measure_stamp(ui);
+            return record->text_sizes[i].size;
         }
+        const u32 used = record->text_sizes[i].used, oldest = record->text_sizes[slot].used;
+        if (oldest && (!used || used < oldest))
+            slot = i;
     }
-    de_text_layout_free(layout);
+    de_vec2 size = measure_text_layout(ui, text, available.x, direction);
+    record->text_sizes[slot].width = available.x;
+    record->text_sizes[slot].size = size;
+    record->text_sizes[slot].used = measure_stamp(ui);
     return size;
 }
 de_result de_ui_measure_text(de_ui *ui, const de_ui_text_measure_desc *desc, de_text_line *lines,
@@ -211,10 +257,26 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
     const DeUiNode *node = &record->node;
     if (node->display == DE_UI_NONE)
         return (de_vec2){0};
-    if (!record->measure_dirty && record->measured_available.x == available.x &&
-        record->measured_available.y == available.y && record->measured_axes == axes &&
-        record->measured_assigned.x == assigned.x && record->measured_assigned.y == assigned.y)
-        return record->intrinsic;
+    /* Only the assigned axes take part in the key: the others are not read. */
+    if (!(axes & 1u))
+        assigned.x = 0;
+    if (!(axes & 2u))
+        assigned.y = 0;
+    if (record->measure_dirty) {
+        memset(record->measured, 0, sizeof record->measured);
+        memset(record->text_sizes, 0, sizeof record->text_sizes);
+        record->measure_dirty = false;
+    } else
+        for (u32 i = 0; i < DE_UI_MEASURE_SLOTS; ++i) {
+            de_ui_measure_slot *slot = &record->measured[i];
+            if (slot->used && slot->axes == axes && slot->available.x == available.x &&
+                slot->available.y == available.y && slot->assigned.x == assigned.x &&
+                slot->assigned.y == assigned.y) {
+                slot->used = measure_stamp(ui);
+                record->intrinsic = slot->result;
+                return slot->result;
+            }
+        }
     ++ui->stats.nodes_measured;
     f32 top = de_ui__length(node->padding[0], available.y, ui->scale, 0),
         right = de_ui__length(node->padding[1], available.x, ui->scale, 0),
@@ -326,9 +388,15 @@ dimensions:
     if (axes & 2u)
         intrinsic.y = assigned.y;
     record->intrinsic = intrinsic;
-    record->measured_available = available;
-    record->measured_assigned = assigned;
-    record->measured_axes = axes;
-    record->measure_dirty = false;
+    /* Store in an empty slot, else evict the least recently used one. */
+    de_ui_measure_slot *slot = &record->measured[0];
+    for (u32 i = 1; i < DE_UI_MEASURE_SLOTS && slot->used; ++i)
+        if (!record->measured[i].used || record->measured[i].used < slot->used)
+            slot = &record->measured[i];
+    *slot = (de_ui_measure_slot){.available = available,
+                                 .assigned = assigned,
+                                 .result = intrinsic,
+                                 .axes = axes,
+                                 .used = measure_stamp(ui)};
     return intrinsic;
 }
