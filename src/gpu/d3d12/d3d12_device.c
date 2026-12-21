@@ -86,7 +86,6 @@ static void count_message(d3d12_device *dd, D3D12_MESSAGE_SEVERITY sev, D3D12_ME
         de_atomic_fetch_add_u32(&dd->debug_errors, 1, DE_ATOMIC_RELAXED);
         DE_ERROR(dd->log, "d3d12 debug layer: %s (message %d)", text ? text : "?", (int)id);
     } else if (sev == D3D12_MESSAGE_SEVERITY_WARNING) {
-        de_atomic_fetch_add_u32(&dd->debug_warnings, 1, DE_ATOMIC_RELAXED);
         DE_WARN(dd->log, "d3d12 debug layer: %s (message %d)", text ? text : "?", (int)id);
     }
 }
@@ -484,7 +483,6 @@ static de_result d3d12_device_create(de_gpu_device *d, const de_gpu_device_desc 
     d3d12_device *dd = de__d3d12(d);
     dd->log = d->log;
     de_atomic_init_u32(&dd->debug_errors, 0);
-    de_atomic_init_u32(&dd->debug_warnings, 0);
     de_mutex_init(&dd->info_lock);
     const bool debug = desc->debug_layer || desc->gpu_validation;
     if (debug)
@@ -738,16 +736,6 @@ bool de__d3d12_debug_layer_active(de_gpu_device *d) {
     return dd && dd->info;
 }
 
-ID3D12Device *de__d3d12_native_device(de_gpu_device *d) {
-    d3d12_device *dd = as_d3d12(d);
-    return dd ? dd->dev : NULL;
-}
-
-ID3D12Resource *de__d3d12_buffer_resource(de_gpu_device *d, de_gpu_buffer b) {
-    de__gpu_buffer *rec = as_d3d12(d) ? de__gpu_get_buffer(d, b) : NULL;
-    return rec ? DE__GPU_PAYLOAD(d3d12_buffer, rec)->res : NULL;
-}
-
 D3D12_GPU_VIRTUAL_ADDRESS de__d3d12_buffer_address(de_gpu_device *d, de_gpu_buffer b) {
     de__gpu_buffer *rec = as_d3d12(d) ? de__gpu_get_buffer(d, b) : NULL;
     return rec && DE__GPU_PAYLOAD(d3d12_buffer, rec)->res ? de__d3d12_buffer_va(rec) : 0;
@@ -761,11 +749,6 @@ bool de__d3d12_buffer_pooled(de_gpu_device *d, de_gpu_buffer b) {
 u32 de__d3d12_buffer_resource_count(de_gpu_device *d) {
     d3d12_device *dd = as_d3d12(d);
     return dd ? de_atomic_load_u32(&dd->buffer_resources, DE_ATOMIC_ACQUIRE) : 0u;
-}
-
-ID3D12Resource *de__d3d12_texture_resource(de_gpu_device *d, de_gpu_texture t) {
-    de__gpu_texture *rec = as_d3d12(d) ? de__gpu_get_texture(d, t) : NULL;
-    return rec ? DE__GPU_PAYLOAD(d3d12_texture, rec)->res : NULL;
 }
 
 void de__d3d12_runtime_path(char *out, size_t cap) {

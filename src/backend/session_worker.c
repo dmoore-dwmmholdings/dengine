@@ -193,8 +193,7 @@ typedef struct sw_chan {
 struct de__sw {
     const de_allocator *alloc;
     sw_bucket log_bucket;
-    u32 log_lost;     /* log records dropped here, not yet reported to ev.log */
-    u32 log_rejected; /* malformed LOG frames */
+    u32 log_lost; /* log records dropped here, not yet reported to ev.log */
     de__sw_events ev;
     u32 timeout_ms;
     sw_chan ch;
@@ -778,7 +777,6 @@ static void on_event(de__sw *w, u32 type, const u8 *p, u32 size) {
 static void forward_log(de__sw *w, const u8 *p, u32 size) {
     de__sw_log l;
     if (!de__sw_log_parse(p, size, &l)) {
-        ++w->log_rejected;
         sat_add(&w->log_lost, 1);
         return;
     }

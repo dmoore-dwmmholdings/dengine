@@ -401,6 +401,7 @@ if(TARGET de_render)
 endif()
 
 # DENG-339: reusable final-depth pyramid and lit HDR scene history, with SSR consumers.
+# ssr.c also holds the SSGI trace (DENG-341), which shares the SSR implementation.
 if(TARGET de_render)
     target_sources(de_render PRIVATE passes/ssr/scene_history.c passes/ssr/ssr.c)
 endif()
@@ -408,10 +409,6 @@ endif()
 # DENG-341: DDGI-compatible irradiance volumes and screen-space diffuse GI.
 if(TARGET de_render)
     target_sources(de_render PRIVATE probes/irradiance_volume.c)
-endif()
-
-if(TARGET de_render)
-    target_sources(de_render PRIVATE passes/ssgi/ssgi.c)
 endif()
 
 if(TARGET de_render)
@@ -463,11 +460,8 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
             "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal" -o "${_de_rt_library}"
         DEPENDS "${DE_ROOT_DIR}/shaders/rt/trace_metal.metal"
             "${DE_ROOT_DIR}/shaders/rt/rt_opacity_metal.generated" VERBATIM)
-    add_custom_command(OUTPUT "${_de_rt_embed}"
-        COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${_de_rt_library}" "-DOUT=${_de_rt_embed}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/rt/embed_metal.cmake"
-        DEPENDS "${_de_rt_library}" "${CMAKE_CURRENT_SOURCE_DIR}/rt/embed_metal.cmake" VERBATIM)
-    target_sources(de_render PRIVATE "${_de_rt_embed}")
+    de_embed_file(de_render INPUT "${_de_rt_library}" OUTPUT "${_de_rt_embed}"
+        SYMBOL de__rt_metal_library SIZE_SYMBOL de__rt_metal_library_bytes)
 endif()
 
 if(TARGET de_render)
@@ -509,11 +503,8 @@ if(TARGET de_render AND APPLE AND DE_GPU_METAL)
         DEPENDS "${DE_ROOT_DIR}/shaders/pathtracer/pt_raygen.metal"
             "${DE_ROOT_DIR}/shaders/pathtracer/pt_metal.generated"
             "${DE_ROOT_DIR}/shaders/common/rt_pipeline_metal.h" VERBATIM)
-    add_custom_command(OUTPUT "${_de_pt_embed}"
-        COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${_de_pt_library}" "-DOUT=${_de_pt_embed}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/pathtracer/embed_metal.cmake"
-        DEPENDS "${_de_pt_library}" "${CMAKE_CURRENT_SOURCE_DIR}/pathtracer/embed_metal.cmake" VERBATIM)
-    target_sources(de_render PRIVATE "${_de_pt_embed}")
+    de_embed_file(de_render INPUT "${_de_pt_library}" OUTPUT "${_de_pt_embed}"
+        SYMBOL de__pt_metal_library SIZE_SYMBOL de__pt_metal_library_bytes)
 endif()
 
 # DENG-73: homogeneous participating media, RGB random walks and retained fog uploads.

@@ -886,11 +886,6 @@ typedef struct de__vis_raster_compute_stats {
 } de__vis_raster_compute_stats;
 /** The latest stats raster_compute read back for view slot `slot` (zeroed when none). */
 de__vis_raster_compute_stats de__vis_view_raster_compute_stats(const de__vis_shared *s, u32 slot);
-/** Test overrides of the compute path (zero: none). */
-typedef struct de__vis_raster_compute_debug {
-    u32 capacity_fixed; /**< a fixed triangle capacity (0: grow as needed), still at most
-                             r.raster_compute_max_tris */
-} de__vis_raster_compute_debug;
 /** The `public static const uint` values of vis_expand.slang. */
 const de__vis_layout_const *de__vis_raster_compute_layout_consts(u32 *count);
 

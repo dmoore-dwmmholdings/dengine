@@ -75,7 +75,6 @@ typedef enum de_tex_source_kind {
 } de_tex_source_kind;
 
 de_tex_source_kind de_tex_sniff(const void *data, u64 size);
-const char *de_tex_source_kind_name(de_tex_source_kind k);
 
 /**
  * A decoded image: `layers` images of width x height texels, f32 RGBA, rows top to bottom, layer
@@ -231,12 +230,10 @@ bool de_tex_can_encode(de_gpu_format format);
  * Encodes one subresource: `rgba` (width x height f32 RGBA, values as stored: sRGB formats get
  * linear values and encode them; UNORM formats get values in [0, 1]) into rows of the format at
  * `dst`, `row_pitch` bytes apart. Bytes past each row's end are not written (the DTEX writer
- * zero-fills them). DE_ERR_UNSUPPORTED when no encoder exists.
+ * zero-fills them). DE_ERR_UNSUPPORTED when no encoder exists. Encoder options (DENG-99:
+ * quality, rate-distortion, tasks): NULL `opts` means `(de_tex_encode_opts){0}`. Encoders
+ * allocate (the BC block buffers) from `a`.
  */
-de_result de_tex_encode(de_gpu_format format, const f32 *rgba, u32 width, u32 height, u8 *dst,
-                        u32 row_pitch);
-/** de_tex_encode with encoder options (DENG-99: quality, rate-distortion, tasks). NULL `opts`
- * means `(de_tex_encode_opts){0}`. Encoders allocate (the BC block buffers) from `a`. */
 de_result de_tex_encode_ex(const de_allocator *a, de_gpu_format format, const f32 *rgba, u32 width,
                            u32 height, u8 *dst, u32 row_pitch, const de_tex_encode_opts *opts);
 

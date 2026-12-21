@@ -38,21 +38,6 @@ de_tex_source_kind de_tex_sniff(const void *data, u64 size) {
     return DE_TEX_SOURCE_UNKNOWN;
 }
 
-const char *de_tex_source_kind_name(de_tex_source_kind k) {
-    switch (k) {
-    case DE_TEX_SOURCE_PNG:
-        return "PNG";
-    case DE_TEX_SOURCE_JPEG:
-        return "JPEG";
-    case DE_TEX_SOURCE_EXR:
-        return "EXR";
-    case DE_TEX_SOURCE_KTX2:
-        return "KTX2";
-    default:
-        return "unknown";
-    }
-}
-
 /* ---- Images ---------------------------------------------------------------------------------- */
 
 void de_tex_image_free(const de_allocator *a, de_tex_image *img) {
