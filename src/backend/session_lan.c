@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L /* strnlen under -std=c11 */
 #endif
 #include <dengine/de_memory.h>
+#include <dengine/de_platform.h>
 #include <dengine/de_session_lan.h>
 
 #include "backend_internal.h"
@@ -77,6 +78,28 @@ static bool parse_u32(de_str s, u32 *out) {
 
 /* A numeric `ip:port` or `[ipv6]:port` with a port of 1..65535. An IPv6 address may end in
  * `%scope`, a decimal interface index (DENG-1111): `[fe80::1%4]:7777`. */
+/* 1..16 hex digits, not 0 (the advert's `id`). */
+static bool parse_id(de_str s, u64 *out) {
+    if (s.len == 0 || s.len > 16)
+        return false;
+    u64 v = 0;
+    for (size_t i = 0; i < s.len; ++i) {
+        const char c = s.ptr[i];
+        u32 d;
+        if (c >= '0' && c <= '9')
+            d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (u32)(c - 'A' + 10);
+        else
+            return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return v != 0;
+}
+
 static bool address_parse(const char *s, size_t n, u16 *out_port) {
     if (!s || n == 0 || n >= DE_MDNS_ADDRESS_MAX)
         return false;
@@ -149,6 +172,11 @@ de_result de_session_lan_advert_encode(const de_session_lan_advert *a, u8 *txt, 
         if (r != DE_OK)
             return r;
     }
+    if (a->session_id) { /* DENG-944: the public session id, lowercase hex */
+        char id[17];
+        snprintf(id, sizeof id, "%llx", (unsigned long long)a->session_id);
+        DE_TRY(de_mdns_txt_add(txt, cap, &len, "id", id));
+    }
     *out_len = len;
     return DE_OK;
 }
@@ -181,6 +209,9 @@ de_result de_session_lan_advert_decode(const u8 *txt, u32 len, de_session_lan_ad
     if (a.seats_total == 0 || a.seats_total > DE_SESSION_SEATS_MAX ||
         a.seats_open > a.seats_total)
         return DE_FAIL(DE_ERR_PARSE, "lan advert: bad seat counts");
+    de_str id;
+    if (de_mdns_txt_find(txt, len, "id", &id) && !parse_id(id, &a.session_id))
+        return DE_FAIL(DE_ERR_PARSE, "lan advert: bad session id");
     memcpy(a.game, g.ptr, g.len);
     *out = a;
     return DE_OK;
@@ -318,12 +349,20 @@ struct de_session_lan_browser {
     u64 browse_id;
     char game[DE_SESSION_LAN_GAME_MAX + 1];
     u32 count, generation;
+    u64 created_ns;
     de_session_lan_host_info hosts[DE_SESSION_LAN_HOSTS_MAX];
 };
 
 static u32 browser_find(const de_session_lan_browser *b, const char *name) {
     for (u32 i = 0; i < b->count; ++i)
         if (strcmp(b->hosts[i].name, name) == 0)
+            return i;
+    return b->count;
+}
+
+static u32 browser_find_id(const de_session_lan_browser *b, u64 id) {
+    for (u32 i = 0; id && i < b->count; ++i)
+        if (b->hosts[i].advert.session_id == id)
             return i;
     return b->count;
 }
@@ -340,7 +379,7 @@ static void browser_event(void *user, const de_mdns_event *ev) {
     de_session_lan_browser *b = (de_session_lan_browser *)user;
     if (!ev || !ev->name || strlen(ev->name) > DE_MDNS_NAME_MAX)
         return;
-    const u32 at = browser_find(b, ev->name);
+    u32 at = browser_find(b, ev->name);
     if (ev->kind == DE_MDNS_LOST) {
         browser_remove(b, at);
         return;
@@ -360,7 +399,10 @@ static void browser_event(void *user, const de_mdns_event *ev) {
     }
     memcpy(info.name, ev->name, strlen(ev->name) + 1);
     memcpy(info.address, ev->address, strlen(ev->address) + 1);
+    if (at >= b->count) /* DENG-944: the same session under a new instance name */
+        at = browser_find_id(b, info.advert.session_id);
     if (at < b->count) {
+        info.found_after_ms = b->hosts[at].found_after_ms;
         if (memcmp(&b->hosts[at], &info, sizeof info) != 0) {
             b->hosts[at] = info;
             ++b->generation;
@@ -369,6 +411,8 @@ static void browser_event(void *user, const de_mdns_event *ev) {
     }
     if (b->count >= DE_SESSION_LAN_HOSTS_MAX)
         return;
+    const u64 ms = (de_time_now_ns() - b->created_ns) / 1000000u;
+    info.found_after_ms = ms > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)ms;
     b->hosts[b->count++] = info;
     ++b->generation;
 }
@@ -394,6 +438,7 @@ de_result de_session_lan_browser_create(const de_session_lan_browser_desc *desc,
     memset(b, 0, sizeof *b);
     b->alloc = a;
     b->mdns = d.mdns;
+    b->created_ns = de_time_now_ns();
     if (gl)
         memcpy(b->game, d.game, gl);
     const de_result r = d.mdns.browse(d.mdns.user, type, browser_event, b, &b->browse_id);
@@ -637,6 +682,9 @@ static u32 ticket_make(de_session_lan_host *lan, u64 conn, const de_session_lan_
     u64 client_id = 0;
     bool ok = de_session_issue_ticket(lan->host, lan->session_id, seat, raw_ticket) == DE_OK &&
               de__backend_random(&client_id, sizeof client_id) == DE_OK;
+    if (ok) /* DENG-1396: every device shows this name; an unusable name is dropped, not refused */
+        if (de_session_set_seat_name(lan->host, lan->session_id, seat, req->player_name) != DE_OK)
+            de_error_clear();
     client_id |= 1u; /* never 0: 0 is a direct connect */
     ok = ok && de_net_connect_token_generate(lan->server_key, client_id,
                                              (u64)time(NULL) + lan->token_ttl_s,
@@ -810,6 +858,9 @@ de_result de_session_lan_host_create(const de_session_lan_host_desc *desc,
         lan->advert.version = DE_SESSION_LAN_ADVERT_VERSION;
     if (!lan->advert.protocol)
         lan->advert.protocol = DE_SESSION_PROTOCOL_VERSION;
+    while (!lan->advert.session_id) /* DENG-944: a random public id when the game gives none */
+        if (de__backend_random(&lan->advert.session_id, sizeof lan->advert.session_id) != DE_OK)
+            break;
     lan->token_ttl_s = d.connect_token_ttl_s ? d.connect_token_ttl_s : 60u;
     lan->ticket_ttl_s = (d.ticket_ttl_ms ? d.ticket_ttl_ms : 60000u) / 1000u;
     lan->choose_seat = d.choose_seat;
@@ -884,6 +935,13 @@ void de_session_lan_host_poll(de_session_lan_host *lan) {
 }
 
 u16 de_session_lan_host_port(const de_session_lan_host *lan) { return lan ? lan->port : 0; }
+
+bool de_session_lan_host_advert(const de_session_lan_host *lan, de_session_lan_advert *out) {
+    if (!lan || !out)
+        return false;
+    *out = lan->advert;
+    return true;
+}
 
 u32 de_session_lan_host_tickets_issued(const de_session_lan_host *lan) {
     return lan ? lan->tickets : 0;
@@ -1159,6 +1217,10 @@ u16 de_session_lan_host_port(const de_session_lan_host *lan) {
 u32 de_session_lan_host_tickets_issued(const de_session_lan_host *lan) {
     (void)lan;
     return 0;
+}
+bool de_session_lan_host_advert(const de_session_lan_host *lan, de_session_lan_advert *out) {
+    (void)lan, (void)out;
+    return false;
 }
 de_result de_session_lan_join_create(const de_session_lan_join_desc *desc,
                                      de_session_lan_join **out) {
