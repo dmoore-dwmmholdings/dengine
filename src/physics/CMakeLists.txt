@@ -103,8 +103,7 @@ if(TARGET de_physics)
         islands.h
         sleep.c
         solver/graph_color.h
-        solver/graph_color.c
-        solver/solver_parallel.c)
+        solver/graph_color.c)
 endif()
 
 # DENG-220: joints (fixed, hinge, ball, slider, distance, cone-twist, 6-DOF; limits, motors,
