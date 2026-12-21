@@ -45,8 +45,10 @@
 /* FSEvents latency: changes after the first one of a quiet period are batched this long. The
  * common debounce window does the real coalescing. */
 #define FSE_LATENCY_S 0.02
-/* Longest wait for the start-up barrier event before giving up on it. */
-#define FSE_BARRIER_TIMEOUT_NS 2000000000ll
+/* Longest wait for the start-up barrier event before giving up on it. Start does not wait for
+ * it (DENG-1447): the stream stays in priming until the marker's event arrives, so this only
+ * bounds how long a lost marker can hide real events. A loaded fseventsd can take seconds. */
+#define FSE_BARRIER_TIMEOUT_NS 30000000000ll
 
 /* What was last reported for a (path, inode) pair: here, DELETED, CREATED + DELETED (a new
  * path that was gone already), or MOVED_FROM. */
@@ -78,6 +80,10 @@ struct de__watch_backend {
     char barrier[MAXPATHLEN];
     size_t barrier_len;
     bool priming; /* read and written on the queue */
+    /* The marker and the barrier directory are still on disk (removed on the queue when the
+     * marker's event arrives, else by stop). */
+    bool barrier_live;
+    dispatch_source_t barrier_timer; /* ends priming if the marker's event never comes */
     /* Inode of the barrier marker when it is on the watched volume, else 0. APFS and HFS+
      * hand out file IDs in increasing order, so an item with a lower ID existed before the
      * start: its ItemCreated flag is stale even when the item is gone and cannot be stat'ed. */
@@ -132,18 +138,41 @@ static bool under(const char *path, const char *dir, size_t n) {
     return n > 0 && strncmp(path, dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
 }
 
+/* Removes the marker and the barrier directory. Their own events are still dropped: barrier
+ * and barrier_len stay set. */
+static void remove_barrier(de__watch_backend *b) {
+    if (!b->barrier_live)
+        return;
+    b->barrier_live = false;
+    char marker[MAXPATHLEN + 16];
+    snprintf(marker, sizeof marker, "%s/marker", b->barrier);
+    unlink(marker);
+    rmdir(b->barrier);
+}
+
+/* Priming is over: events from now on are reported. On the queue. */
+static void end_priming(de__watch_backend *b) {
+    if (!b->priming)
+        return;
+    b->priming = false;
+    if (b->barrier_timer != NULL)
+        dispatch_source_cancel(b->barrier_timer);
+    remove_barrier(b);
+    dispatch_semaphore_signal(b->barrier_seen);
+}
+
 static void handle_event(de__watch_backend *b, const char *path, FSEventStreamEventFlags f,
                          u64 ev_ino) {
     de_file_watch *w = b->w;
     if (under(path, b->barrier, b->barrier_len)) {
-        if (b->priming && strcmp(path + b->barrier_len, "/marker") == 0) {
-            b->priming = false;
-            dispatch_semaphore_signal(b->barrier_seen);
-        }
+        if (b->priming && strcmp(path + b->barrier_len, "/marker") == 0)
+            end_priming(b);
         return;
     }
     if (f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
              kFSEventStreamEventFlagKernelDropped)) {
+        /* The marker's event may be among the dropped ones; the rescan covers the rest. */
+        end_priming(b);
         de__watch_post(w, DE__WATCH_RAW_RESCAN, "", 0, true, 0);
         return;
     }
@@ -277,8 +306,26 @@ static void fse_run_inject(void *ctx) {
     handle_event(j->b, j->path, (FSEventStreamEventFlags)j->flags, j->ino);
 }
 
+typedef struct fse_priming_query {
+    de__watch_backend *b;
+    bool priming;
+} fse_priming_query;
+
+static void fse_read_priming(void *ctx) {
+    fse_priming_query *q = (fse_priming_query *)ctx;
+    q->priming = q->b->priming;
+}
+
 void de__watch_fsevents_inject(de_file_watch *w, const char *rel, u32 flags, u64 ino) {
     de__watch_backend *b = de__watch_backend_of(w);
+    /* An injected event stands for one after the start: wait until priming is over. The
+     * semaphore is signalled once, so pass the signal on for the next caller. */
+    fse_priming_query q = {b, true};
+    dispatch_sync_f(b->queue, &q, fse_read_priming);
+    if (q.priming) {
+        dispatch_semaphore_wait(b->barrier_seen, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(b->barrier_seen);
+    }
     char path[MAXPATHLEN * 2];
     snprintf(path, sizeof path, "%s/%s", b->canon, rel);
     fse_inject j = {b, path, flags, ino};
@@ -300,7 +347,11 @@ static void fse_set_floor(void *ctx) {
 }
 
 static void fse_end_priming(void *ctx) {
-    ((de__watch_backend *)ctx)->priming = false;
+    end_priming((de__watch_backend *)ctx);
+}
+
+static void fse_set_barrier_live(void *ctx) {
+    ((de__watch_backend *)ctx)->barrier_live = true;
 }
 
 /* F_GETPATH spelling of the directory `path` (real case, /private prefix), or false. */
@@ -330,7 +381,7 @@ static void make_barrier_dir(de__watch_backend *b) {
      * volume went by, and only there can the inode floor be taken (DENG-894: with the
      * barrier on the user temp volume, a file created just before the start and renamed
      * right after it was reported before its stale ItemCreated flag could be discarded).
-     * It exists for the duration of de__watch_backend_start only. */
+     * It exists until the marker's event arrives (or the watch is destroyed). */
     snprintf(dir, sizeof dir, "%s/.de-watch-%d-%u", b->canon, (int)getpid(), n_id);
     if (mkdir(dir, 0700) == 0) {
         if (canonical_dir(dir, b->barrier, &b->barrier_len))
@@ -352,8 +403,12 @@ static void make_barrier_dir(de__watch_backend *b) {
     }
 }
 
-/* Waits until the events from before the start have gone by (see `priming`). */
-static void pass_barrier(de__watch_backend *b) {
+/* Arms the barrier: events up to the marker's are from before the start (see `priming`). It
+ * does not wait for the marker. FSEvents orders the events of a volume, so every change made
+ * after this returns comes after the marker and is reported, only later. Waiting here used to
+ * block the caller (the first de_asset_system_update makes its watches) for up to the old 2 s
+ * timeout, and after the timeout the events from before the start were reported (DENG-1447). */
+static void arm_barrier(de__watch_backend *b) {
     if (b->barrier_len == 0) {
         /* No barrier directory: flush what fseventsd already has, and hope for the best. */
         FSEventStreamFlushSync(b->stream);
@@ -375,14 +430,25 @@ static void pass_barrier(de__watch_backend *b) {
     }
     char marker[MAXPATHLEN + 16];
     snprintf(marker, sizeof marker, "%s/marker", b->barrier);
+    /* Live before the marker exists: its event can be handled before open returns. */
+    dispatch_sync_f(b->queue, b, fse_set_barrier_live);
     fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd >= 0)
-        close(fd);
-    dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)FSE_BARRIER_TIMEOUT_NS);
-    if (fd < 0 || dispatch_semaphore_wait(b->barrier_seen, limit) != 0)
+    if (fd < 0) {
         dispatch_sync_f(b->queue, b, fse_end_priming);
-    unlink(marker);
-    rmdir(b->barrier);
+        return;
+    }
+    close(fd);
+    /* The timer is created on the start thread and owned by stop; its handler runs on the
+     * queue. If the marker's event came already, end_priming has nothing left to do. */
+    b->barrier_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, b->queue);
+    if (b->barrier_timer == NULL)
+        return; /* the marker still ends priming */
+    dispatch_source_set_timer(b->barrier_timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)FSE_BARRIER_TIMEOUT_NS),
+                              DISPATCH_TIME_FOREVER, 0);
+    dispatch_set_context(b->barrier_timer, b);
+    dispatch_source_set_event_handler_f(b->barrier_timer, fse_end_priming);
+    dispatch_resume(b->barrier_timer);
 }
 
 de_result de__watch_backend_start(de_file_watch *w, const de__watch_info *info,
@@ -452,7 +518,7 @@ de_result de__watch_backend_start(de_file_watch *w, const de__watch_info *info,
     }
     /* "Since now" still delivers changes made just before the start (fseventsd numbers events
      * when it receives them from the kernel), and their flags stick to the paths afterwards. */
-    pass_barrier(b);
+    arm_barrier(b);
     *out = b;
     return DE_OK;
 }
@@ -463,8 +529,14 @@ void de__watch_backend_stop(de__watch_backend *b) {
     FSEventStreamStop(b->stream);
     FSEventStreamInvalidate(b->stream);
     FSEventStreamRelease(b->stream);
+    if (b->barrier_timer != NULL)
+        dispatch_source_cancel(b->barrier_timer); /* its handler does not start after this */
     /* The queue is serial: once this empty item runs, a callback that was running has ended. */
     dispatch_sync_f(b->queue, NULL, fse_noop);
+    /* Destroyed before the marker's event came: the barrier is still on disk. */
+    remove_barrier(b);
+    if (b->barrier_timer != NULL)
+        dispatch_release(b->barrier_timer);
     dispatch_release(b->queue);
     dispatch_release(b->barrier_seen);
     DE_FREE(b->alloc, b, sizeof *b);
