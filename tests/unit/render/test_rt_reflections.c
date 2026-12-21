@@ -362,7 +362,8 @@ static void rough_sphere_accumulate(reflection_fixture *f, double *out) {
 }
 /* DENG-48 estimator acceptance. The 1024spp Hammersley reference bypasses the specular denoiser
  * (DENG-70), so the per-pixel L1 limit applies to the unfiltered 1spp estimator. The production
- * denoised output must still preserve energy within the same .03 limit (DENG-1443). */
+ * denoised output must still preserve energy within the same .03 limit (DENG-1443), and its
+ * history-aware spatial filter must converge to the reference per pixel as well (DENG-1448). */
 TEST_F(rt_reflections, rough_metal_sphere_multisample_reference, reflection_fixture) {
     add_sphere(f);
     de__rt_reflections *s = f->shadow.rt.r->rt_reflections;
@@ -393,13 +394,13 @@ TEST_F(rt_reflections, rough_metal_sphere_multisample_reference, reflection_fixt
     printf("Rough metal sphere: %u pixels, 64 accumulated 1spp frames vs 1024 spp Hammersley, "
            "mean relative error %.8g; normalized pixel L1 %.8g\n",
            count, error, absolute / expected);
-    printf("Rough metal sphere denoised: mean relative error %.8g; normalized pixel L1 %.8g "
-           "(informational)\n",
+    printf("Rough metal sphere denoised: mean relative error %.8g; normalized pixel L1 %.8g\n",
            production_error, production_absolute / expected);
     ASSERT_TRUE(count > 50 && expected > 1);
     EXPECT_TRUE(error <= .03);
     EXPECT_TRUE(absolute / expected <= .03);
     EXPECT_TRUE(production_error <= .03);
+    EXPECT_TRUE(production_absolute / expected <= .03);
     de__rt_reflections_reference(s, 0);
     ASSERT_TRUE(cvar_set("r.ambient_fallback", "0"));
 }

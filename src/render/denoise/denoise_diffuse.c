@@ -286,7 +286,11 @@ de_result de__reblur_build(de__radiance_denoiser *s, de_rg *g, const de__vis_con
                                    .iterations = base.pc.quality >= DE_QUALITY_HIGH ? 3u : 2u,
                                    .hit_distance_scale = 1,
                                    .roughness_threshold = kind ? .1f : 1,
-                                   .zero_radius_passthrough = kind != 0};
+                                   .zero_radius_passthrough = kind != 0,
+                                   /* Static rough reflections converged to a spatial bias with
+                                    * the full wavelet support at every history length
+                                    * (DENG-1448). ReSTIR DI specular keeps the full support. */
+                                   .history_blur_radius = kind == 2 ? 8.f : 0.f};
     de_denoise_ctx *ctx = NULL;
     DE_TRY(denoise_begin(s->r->denoise, &frame, &desc, &ctx));
     de_denoise_result result = denoise_add_reproject(ctx);

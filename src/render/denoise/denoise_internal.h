@@ -24,6 +24,11 @@ typedef struct de_denoise_signal_desc {
     bool propagate_variance;
     /** Use per-channel RGB variance and noise-corrected range weights. RGB signals only. */
     bool rgb_variance;
+    /** Gaussian radius in pixels of the a-trous window at one accumulated sample; 0 disables it.
+     * The window shrinks with the variance share left in the temporal mean (REBLUR-style), but not
+     * below the relative noise left in that mean, so converged static pixels are not overblurred
+     * (DENG-1448). Needs temporal history. */
+    f32 history_blur_radius;
 } de_denoise_signal_desc;
 /** Canonical motion is current-minus-previous NDC; normal is canonical encoded GB1.
  * material is RG32_FLOAT actual identity (low/high 16-bit words), never GB2's model id. Use the
