@@ -1,17 +1,18 @@
 {
-  "description": "DENG-72 production PT Cornell reference",
+  "description": "PT Cornell reference (DENG-72), re-captured for DENG-1443 after the DENG-443/DENG-454 emitter-sidedness and shadow-endpoint transport corrections",
   "format": "little-endian RGB float32, row-major, linear unexposed radiance",
   "width": 16,
   "height": 16,
   "samples_per_pixel": 4096,
   "seed": 0,
   "max_bounces": 8,
-  "device": "Apple M5 Pro, native Metal RT pipeline",
+  "device": "Apple M5 Pro, macOS 26.6.2, native Metal RT pipeline",
   "scene": "test_pathtracer.c cornell(); fixed full 16x16 image",
-  "generation": "DE_PT_RECORD_REFERENCE=1 ctest --preset dev -R ^render_pathtracer.pathtracer.cornell_reference$ -V --output-on-failure --no-tests=error",
+  "generation": "DE_PT_RECORD_REFERENCE=1 build/dev/tests/unit/render/test_render_pathtracer --filter=pathtracer.cornell_reference (writes /tmp/deng72-cornell-4096.f32)",
   "comparison": "1024 spp seed1; fixed Reinhard then sRGB display transform; FLIP mean <=0.02",
-  "sha256": "76b129752e95c52d3ad3bb0d47451fcdf5b6cc7256c3db3095e854a5e6365f71",
-  "provenance_log": "/tmp/deng72-cornell-record-fixed.log",
-  "sampling_correction": "/tmp/deng72-sampling-correction.json",
-  "historical_reference": "/tmp/deng72-cornell-old-frozen-sampling.f32"
+  "energy": 104.190549,
+  "sha256": "cf6a0571c05ec3d61d60cda8f8e31d0cba6cdb2bef79cc65fecda6a4299742b5",
+  "previous_sha256": "76b129752e95c52d3ad3bb0d47451fcdf5b6cc7256c3db3095e854a5e6365f71",
+  "previous_energy": 108.182260,
+  "recapture_reason": "The DENG-72 capture predates 8825cb90 (one-sided emitters no longer emit from their back face; the Cornell light is one-sided) and 68c860dc (shadow rays aim at the sampled emitter point). Both corrected the estimator, so the old frozen oracle encoded the old transport."
 }

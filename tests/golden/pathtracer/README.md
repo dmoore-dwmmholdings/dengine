@@ -168,3 +168,13 @@ comparison against it: FLIP 0.00934483 passes the original 0.02 limit. This
 qualifies a possible numeric reference replacement, not the existing frozen
 oracle: that original comparison still fails at 0.0869373. The stored F32 and
 PNG references remain unchanged pending their separate review decisions.
+
+Reference re-capture (DENG-1443): the frozen `pt_cornell_4096.f32` oracle (DENG-72, 2026-10-18)
+and the `pathtracer_cornell` Metal PNG predate the DENG-443/DENG-454 transport corrections above
+(`68c860dc` shadow segments aim at the sampled emitter point; `8825cb90` one-sided emitters do not
+emit from their back face). The Cornell light is one-sided and sits .02 below the ceiling, so the
+old estimator also lit the ceiling from the light's back face. Both references were re-captured
+with the unchanged scene, sample counts, seeds and limits on Apple M5 Pro, macOS 26.6.2.
+Reference energy falls from 108.182260 to 104.190549 (the value recorded above). The unchanged
+1024-spp seed-1 comparison now gives FLIP 0.00934483 (limit .02), and the strict 4096-sample
+Cornell golden passes. The gallery reference is unchanged.

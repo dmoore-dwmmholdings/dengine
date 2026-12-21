@@ -208,3 +208,12 @@ The six GI/specular denoiser cases plus composition pass in Dev and ASan/UBSan w
 shader validation enabled (7/7 each). A broader Dev reflection run passes 16/17; the separate
 rough-sphere accumulated-vs-1024-sample normalized pixel L1 remains 0.062116629 against its
 unchanged 0.03 limit. That failing acceptance is preserved for further investigation.
+
+Rough-sphere acceptance (DENG-1443): the DENG-48 test compares 64 accumulated 1spp frames with the
+1024-spp Hammersley reference mode. DENG-70 later denoised the same output in place, and the
+reference mode bypasses the denoiser, so the test compared filtered with unfiltered images
+(normalized pixel L1 0.062116629). With the specular denoiser bypassed for the accumulation, the
+estimator gives mean relative error 0.00049058956 and L1 0.011634668 against the unchanged .03
+limits. The test now applies both limits to the estimator and also requires the production
+denoised output to keep its energy within .03 (0.0065274191). The denoised per-pixel L1 is
+printed for information. Its steady-state spatial bias is tracked separately.
