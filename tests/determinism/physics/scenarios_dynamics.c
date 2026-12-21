@@ -65,41 +65,12 @@ static f32 rf(de_rng *r, f32 lo, f32 hi) {
     return lo + (hi - lo) * u;
 }
 
-static de_vec3 v3(f32 x, f32 y, f32 z) {
-    de_vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
-    return v;
-}
-
 static de_dvec3 d3(f64 x, f64 y, f64 z) {
     de_dvec3 v;
     v.x = x;
     v.y = y;
     v.z = z;
     return v;
-}
-
-static de_quat quat_axis_angle(de_vec3 axis, f32 angle) {
-    const de_vec3 a = de_dnormalize_v3(axis);
-    f32 s, c;
-    de_dsincos(0.5f * angle, &s, &c);
-    de_quat q;
-    q.x = a.x * s;
-    q.y = a.y * s;
-    q.z = a.z * s;
-    q.w = c;
-    return q;
-}
-
-static de_quat quat_identity(void) {
-    de_quat q;
-    q.x = 0.0f;
-    q.y = 0.0f;
-    q.z = 0.0f;
-    q.w = 1.0f;
-    return q;
 }
 
 static de_transform xform(f64 x, f64 y, f64 z, de_quat q) {
@@ -109,14 +80,6 @@ static de_transform xform(f64 x, f64 y, f64 z, de_quat q) {
     t.rotation = q;
     t.scale = v3(1.0f, 1.0f, 1.0f);
     return t;
-}
-
-static de_shape box_shape(de_physics_world *p, f32 hx, f32 hy, f32 hz) {
-    de_shape_desc d;
-    memset(&d, 0, sizeof d);
-    d.kind = DE_SHAPE_BOX;
-    d.half_extents = v3(hx, hy, hz);
-    return de_shape_create(p, &d);
 }
 
 static de_shape round_shape(de_physics_world *p, de_shape_kind kind, f32 r, f32 half_height) {

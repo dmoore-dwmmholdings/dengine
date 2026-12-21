@@ -26,17 +26,6 @@
 #define CHECKS_ON 0
 #endif
 
-static de_task_system *make_ts(u32 workers) {
-    de_fp_env_init_thread();
-    de_task_system_desc d;
-    memset(&d, 0, sizeof d);
-    d.worker_count = workers;
-    d.background_worker_count = 1;
-    de_task_system *ts = NULL;
-    ASSERT_EQ(de_task_system_create(&d, &ts), DE_OK);
-    return ts;
-}
-
 static void rebuild_world(ecs_fx *f, de_task_system *ts) {
     ecs_fx_destroy_world(f);
     de_world_desc d;
@@ -189,7 +178,7 @@ TEST_F(sysdefer, order_serial, ecs_fx) {
 }
 
 TEST_F(sysdefer, order_task_system, ecs_fx) {
-    de_task_system *ts = make_ts(4);
+    de_task_system *ts = ecs_test_make_ts(4);
     rebuild_world(f, ts);
     check_order(f);
     ecs_fx_destroy_world(f);

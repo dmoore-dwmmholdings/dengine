@@ -8,6 +8,7 @@
  * platforms until that is replaced; the queries use de_dmath (de_detour_math.h). */
 #include "de_det_harness.h"
 #include "de_test.h"
+#include "de_test_util.h"
 #include "gameplay/nav/nav_internal.h"
 
 #include <dengine/de_gameplay.h>
@@ -41,15 +42,6 @@ static void block(de_nav *n, f64 x0, f64 y0, f64 x1, f64 y1, f64 h) {
     quad(n, P(x1, y1, 0), P(x0, y1, 0), P(x0, y1, h), P(x1, y1, h));
     quad(n, P(x0, y1, 0), P(x0, y0, 0), P(x0, y0, h), P(x0, y1, h));
     quad(n, P(x1, y0, 0), P(x1, y1, 0), P(x1, y1, h), P(x1, y0, h));
-}
-
-static u64 fnv(u64 h, const void *data, size_t size) {
-    const u8 *p = (const u8 *)data;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ull;
-    }
-    return h;
 }
 
 static u64 fnv_point(u64 h, de_dvec3 p) {

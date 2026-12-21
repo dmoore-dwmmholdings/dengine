@@ -20,6 +20,7 @@
 #endif
 
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_base.h>
 #include <dengine/de_debug.h>
@@ -134,23 +135,6 @@ static void rm_tree(const char *path) {
         rm_tree_w(w);
 }
 #else
-static void rm_tree(const char *path) {
-    DIR *dir = opendir(path);
-    if (dir == NULL) {
-        (void)unlink(path);
-        return;
-    }
-    struct dirent *e;
-    char p[1024];
-    while ((e = readdir(dir)) != NULL) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        snprintf(p, sizeof p, "%s/%s", path, e->d_name);
-        rm_tree(p);
-    }
-    closedir(dir);
-    (void)rmdir(path);
-}
 #endif
 
 /* DE_TEST_KEEP=1 keeps the test directories for a look afterwards. */
