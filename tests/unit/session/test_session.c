@@ -1204,3 +1204,136 @@ TEST(session, file_log_survives_without_end) {
     EXPECT_EQ(remove(path), 0);
 }
 #endif
+
+/* ---- seat names in WELCOME (DENG-1396) ---- */
+
+/* Connects and joins `seat` with a fresh ticket; returns WELCOME's size and bytes. */
+static u32 join_raw(fx *f, u32 sid, u32 seat, u8 *welcome, u32 cap, u64 *conn) {
+    u8 ticket[DE_SESSION_TICKET_BYTES], msg[64];
+    ASSERT_EQ(de_session_issue_ticket(f->host, sid, seat, ticket), DE_OK);
+    ASSERT_EQ(de_session_loopback_connect(f->lb, conn), DE_OK);
+    ASSERT_EQ(de_session_loopback_send(f->lb, *conn, msg, join_msg(msg, ticket, sizeof ticket)),
+              DE_OK);
+    return de_session_loopback_recv(f->lb, *conn, welcome, cap);
+}
+
+TEST(session, welcome_without_names_is_the_old_42_bytes) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    u32 sid = start(&f, NULL, 2);
+    u8 w[256];
+    u64 c = 0;
+    ASSERT_EQ(join_raw(&f, sid, 0, w, sizeof w, &c), 42u);
+    de_session_welcome p;
+    ASSERT_EQ(de_session_welcome_parse(w, 42, &p), DE_OK);
+    EXPECT_FALSE(p.has_names);
+    EXPECT_EQ(p.seats, 2u);
+    EXPECT_EQ(p.seat, 0u);
+    EXPECT_EQ(p.session_id, sid);
+    EXPECT_EQ(p.protocol, DE_SESSION_PROTOCOL_VERSION);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 1), "");
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 99), "");
+    fx_close(&f);
+}
+
+TEST(session, welcome_names_round_trip) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    u32 sid = start(&f, NULL, 3);
+    ASSERT_EQ(de_session_set_seat_name(f.host, sid, 0, "Ana"), DE_OK);
+    ASSERT_EQ(de_session_set_seat_name(f.host, sid, 2, "Zo\xC3\xAB \xE6\x97\xA5\xE6\x9C\xAC"), DE_OK);
+    u8 w[512];
+    u64 c = 0;
+    u32 n = join_raw(&f, sid, 1, w, sizeof w, &c);
+    ASSERT_GT(n, 42u);
+    de_session_welcome p;
+    ASSERT_EQ(de_session_welcome_parse(w, n, &p), DE_OK);
+    EXPECT_TRUE(p.has_names);
+    EXPECT_EQ(p.seat, 1u);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 0), "Ana");
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 1), "");
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 2), "Zo\xC3\xAB \xE6\x97\xA5\xE6\x9C\xAC");
+    /* seat 1 names itself later; announce_names sends everyone the full set */
+    ASSERT_EQ(de_session_set_seat_name(f.host, sid, 1, "Ben"), DE_OK);
+    u8 v[64];
+    ASSERT_GT(de_session_loopback_recv(f.lb, c, v, sizeof v), 0u); /* the first VIEW */
+    ASSERT_EQ(de_session_announce_names(f.host, sid), DE_OK);
+    u8 m[512];
+    n = de_session_loopback_recv(f.lb, c, m, sizeof m);
+    ASSERT_GT(n, 1u);
+    EXPECT_EQ(m[0], 0x85);
+    ASSERT_EQ(de_session_names_parse(m, n, &p), DE_OK);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 1), "Ben");
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 0), "Ana");
+    /* clearing a name */
+    ASSERT_EQ(de_session_set_seat_name(f.host, sid, 0, NULL), DE_OK);
+    ASSERT_EQ(de_session_announce_names(f.host, sid), DE_OK);
+    n = de_session_loopback_recv(f.lb, c, m, sizeof m);
+    ASSERT_EQ(de_session_names_parse(m, n, &p), DE_OK);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 0), "");
+    fx_close(&f);
+}
+
+TEST(session, seat_name_bad_input_refused_and_keeps_old_name) {
+    fx f;
+    fx_open(&f, DE_SESSION_MODE_LOCAL, 0, NULL);
+    u32 sid = start(&f, NULL, 2);
+    ASSERT_EQ(de_session_set_seat_name(f.host, sid, 0, "Keep"), DE_OK);
+    char longname[DE_SESSION_SEAT_NAME_MAX + 2];
+    memset(longname, 'a', sizeof longname);
+    longname[sizeof longname - 1] = '\0'; /* 33 bytes */
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 0, longname), DE_ERR_INVALID_ARGUMENT);
+    longname[DE_SESSION_SEAT_NAME_MAX] = '\0'; /* exactly 32 bytes is fine */
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 1, longname), DE_OK);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 0, "\xC3\x28"), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 0, "\xC0\xAF"), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 0, "\xED\xA0\x80"), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 0, "a\nb"), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid, 2, "x"), DE_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(de_session_set_seat_name(f.host, sid + 9, 0, "x"), DE_ERR_NOT_FOUND);
+    de_error_clear();
+    u8 w[512];
+    u64 c = 0;
+    u32 n = join_raw(&f, sid, 1, w, sizeof w, &c);
+    de_session_welcome p;
+    ASSERT_EQ(de_session_welcome_parse(w, n, &p), DE_OK);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 0), "Keep");
+    fx_close(&f);
+}
+
+TEST(session, welcome_parse_refuses_malformed_name_blocks) {
+    u8 w[42 + 64];
+    memset(w, 0, sizeof w);
+    w[0] = 0x81;
+    w[1] = (u8)DE_SESSION_PROTOCOL_VERSION;
+    w[4] = 2; /* two seats, we are seat 0 */
+    de_session_welcome p;
+    ASSERT_EQ(de_session_welcome_parse(w, 42, &p), DE_OK); /* old form accepted */
+    EXPECT_FALSE(p.has_names);
+    /* valid block: "ab", "" */
+    u8 *b = w + 42;
+    b[0] = 2, b[1] = 'a', b[2] = 'b', b[3] = 0;
+    ASSERT_EQ(de_session_welcome_parse(w, 42 + 4, &p), DE_OK);
+    ASSERT_STREQ(de_session_welcome_seat_name(&p, 0), "ab");
+    /* truncated, one byte too many, length over the maximum, invalid UTF-8, control byte */
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 3, &p), DE_ERR_PARSE);
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 5, &p), DE_ERR_PARSE);
+    b[0] = 33;
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 4, &p), DE_ERR_PARSE);
+    memset(b, 'x', 40);
+    b[0] = 33;
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 36, &p), DE_ERR_PARSE);
+    b[0] = 2, b[1] = 0xC3, b[2] = 0x28, b[3] = 0;
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 4, &p), DE_ERR_PARSE);
+    b[1] = 'a', b[2] = 0x01;
+    EXPECT_EQ(de_session_welcome_parse(w, 42 + 4, &p), DE_ERR_PARSE);
+    /* too short for even the old form, wrong type, bad seat counts */
+    EXPECT_EQ(de_session_welcome_parse(w, 41, &p), DE_ERR_PARSE);
+    w[0] = 0x82;
+    EXPECT_EQ(de_session_welcome_parse(w, 42, &p), DE_ERR_PARSE);
+    w[0] = 0x81, w[4] = 0;
+    EXPECT_EQ(de_session_welcome_parse(w, 42, &p), DE_ERR_PARSE);
+    w[4] = 65;
+    EXPECT_EQ(de_session_welcome_parse(w, 42, &p), DE_ERR_PARSE);
+    de_error_clear();
+}

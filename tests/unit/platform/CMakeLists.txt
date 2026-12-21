@@ -189,3 +189,29 @@ de_add_test(NAME present_stats SOURCES test_present_stats.c LIBS de_platform LAB
 if(TARGET test_present_stats)
     target_include_directories(test_present_stats PRIVATE "${DE_ROOT_DIR}/src")
 endif()
+
+# HTTPS client (DENG-943, PFL-R89). test_http drives the client core with a fake backend.
+de_add_test(NAME http SOURCES test_http.c LIBS de_platform)
+if(TARGET test_http)
+    target_include_directories(test_http PRIVATE "${DE_ROOT_DIR}/src")
+    target_compile_definitions(test_http PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+# test_http_loopback runs the platform backend against http_test_server.py on 127.0.0.1: the happy
+# path over plain http, and the refusal of a self-signed certificate (PFL-R89.AC1). No internet.
+if(NOT Python3_EXECUTABLE)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+endif()
+if(Python3_EXECUTABLE)
+    de_add_test(NAME http_loopback SOURCES test_http_loopback.c LIBS de_platform)
+    if(TARGET test_http_loopback)
+        target_compile_definitions(test_http_loopback PRIVATE _CRT_SECURE_NO_WARNINGS
+            "DE_HTTP_TEST_PYTHON=\"${Python3_EXECUTABLE}\""
+            "DE_HTTP_TEST_SERVER=\"${CMAKE_CURRENT_SOURCE_DIR}/http_test_server.py\"")
+    endif()
+endif()
+# Public-host checks (example.com, badssl.com). Off by default: the default ctest needs no network.
+option(DE_TEST_INTERNET "Build tests that need internet access (label: internet)" OFF)
+if(DE_TEST_INTERNET)
+    de_add_test(NAME http_internet SOURCES test_http_internet.c LIBS de_platform
+                LABELS internet TIMEOUT 180)
+endif()

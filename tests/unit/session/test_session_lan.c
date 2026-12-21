@@ -400,9 +400,15 @@ TEST(session_lan, join_over_udp) {
     EXPECT_TRUE(de_session_lan_join_take_client(j) == NULL);
     de_session_lan_join_destroy(j);
     u8 m[128];
-    ASSERT_EQ(wait_msg(&f, c, m, sizeof m), 42u);
+    /* DENG-1396: the host recorded the joiner's name, so WELCOME carries it (seat 0: no name). */
+    const u32 wn = wait_msg(&f, c, m, sizeof m);
+    ASSERT_EQ(wn, 42u + 1u + 1u + 3u);
     EXPECT_EQ(m[0], 0x81);
     EXPECT_EQ((u32)(m[2] | (m[3] << 8)), 1u);
+    de_session_welcome wp;
+    ASSERT_EQ(de_session_welcome_parse(m, wn, &wp), DE_OK);
+    EXPECT_STREQ(de_session_welcome_seat_name(&wp, 0), "");
+    EXPECT_STREQ(de_session_welcome_seat_name(&wp, 1), "Ana");
     ASSERT_EQ(wait_msg(&f, c, m, sizeof m), 25u);
     EXPECT_EQ(m[0], 0x82);
     EXPECT_EQ(de_session_lan_host_tickets_issued(f.lan), 1u);
