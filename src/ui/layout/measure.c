@@ -78,6 +78,9 @@ static de_vec2 measure_text_layout(de_ui *ui, const DeUiText *text, f32 wrap,
         }
     }
     de_text_layout_free(layout);
+    /* DENG-1438: layout rounds a rect to whole pixels, so an AUTO box around 59.02 px of text
+     * would get 59 px and the text would wrap when measured again. Round the width up. */
+    size.x = ceilf(size.x);
     return size;
 }
 de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {

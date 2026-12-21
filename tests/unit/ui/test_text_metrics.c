@@ -1,6 +1,7 @@
 /* test_text_metrics.c: de_ui_measure_text, the editor's text metrics with the game's fonts
  * (DENG-782). The fixture's live viewport is 400x100 with reference height 100 (scale 1). */
 #include "ui_test_util.h"
+#include "ui/layout/layout_internal.h"
 #include "ui/widgets/advanced_internal.h"
 #if defined(DE_UI_TEST_FONTS)
 #include "../text/runtime_test_util.h"
@@ -299,8 +300,9 @@ TEST_F(ui_text_metrics, auto_width_text_in_row_fits_content_when_centered, ui_fx
         if (!align)
             reference = width;
         EXPECT_TRUE(reference > 0.f && reference < 200.f);
-        EXPECT_FLOAT_EQ(width, reference, .5f);
-        EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, .5f);
+        /* Aligned text can measure a fraction wider; the box rounds each width up (DENG-1438). */
+        EXPECT_FLOAT_EQ(width, reference, 1.f);
+        EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, 1.f);
     }
     runtime_fx_teardown(&fonts);
 #else
@@ -573,8 +575,8 @@ TEST_F(ui_text_metrics, rtl_node_measures_in_its_draw_direction, ui_fx) {
     d.direction = DE_DIR_RTL;
     ASSERT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_OK);
     EXPECT_FLOAT_EQ(m.size.x, rtl.x, .001f);
-    /* An AUTO box around the text of an RTL node is as wide as the RTL line. (The box checks
-     * use the rounded rect; the text itself wraps when rounding takes off a fraction, DENG-1438.) */
+    /* An AUTO box around the text of an RTL node is as wide as the RTL line. (DENG-1438: the
+     * box is the width rounded up, so the text does not wrap.) */
     de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root), text = ui_node(f, box);
     ui_node_edit(f, root)->direction = DE_UI_ROW;
     DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
@@ -582,20 +584,23 @@ TEST_F(ui_text_metrics, rtl_node_measures_in_its_draw_direction, ui_fx) {
     label->style.size_px = 20;
     memcpy(label->text, s, strlen(s));
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(ltr.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(ltr.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, ltr.y, .5f);
     /* An ancestor's DeUiDirection changes the measure in the same pass (DENG-1388). */
     DeUiDirection *dir = de_entity_add(f->world, root, f->ui->ids.direction);
     dir->direction = DE_UI_DIRECTION_RTL;
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(rtl.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, rtl.y, .5f);
     /* The UI direction does too. */
     de_entity_remove(f->world, root, f->ui->ids.direction);
     de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(rtl.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, rtl.y, .5f);
     const u32 index = de_ui__find(f->ui, box);
     ASSERT_TRUE(index != DE_UI_NONE_INDEX);
-    EXPECT_FLOAT_EQ(f->ui->records[index].intrinsic.x, rtl.x, .001f);
+    EXPECT_FLOAT_EQ(f->ui->records[index].intrinsic.x, ceilf(rtl.x), .001f);
     de_ui_set_direction(f->ui, DE_UI_DIRECTION_INHERIT);
     runtime_fx_teardown(&fonts);
 #else
