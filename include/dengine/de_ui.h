@@ -276,10 +276,17 @@ typedef enum de_ui_layout_direction {
  * its widget drawn left to right (media controls, clocks, game boards), while text keeps the
  * RTL paragraph direction. The opt-out holds for the whole subtree, except below a node whose
  * DeUiDirection sets LTR or RTL explicitly (that node uses its own `no_mirror`). The node's own
- * position is set by its parent, so an opted-out node still sits at the mirrored place. */
+ * position is set by its parent, so an opted-out node still sits at the mirrored place.
+ * `place_physical` (DENG-1386) keeps the node's own place unmirrored: under a mirrored parent
+ * (or an RTL viewport for a root) the node sits where its parent laid it out left to right, so
+ * DeUiAnchor anchors and offsets are physical (a tip at the pointer, a plate under a seat), and a
+ * popup aligns to its anchor's left edge without swapping LEFT and RIGHT. It does not change the
+ * node's direction: its content still mirrors unless `no_mirror` is set. It applies to that
+ * node only, not to its subtree. */
 typedef struct DeUiDirection {
     u8 direction; /**< de_ui_layout_direction */
     bool no_mirror;
+    bool place_physical; /**< DENG-1386: the node's own place is not mirrored by its parent */
 } DeUiDirection;
 /** Sets the direction of the UI roots. INHERIT (the default) follows the locale of
  * de_ui_desc.text: the preview locale while one is active, else the de_loc_set_locale choice
@@ -290,11 +297,14 @@ DE_API void de_ui_set_direction(de_ui *ui, de_ui_layout_direction direction);
 DE_API de_ui_layout_direction de_ui_get_direction(const de_ui *ui);
 /** The resolved root direction now: LTR or RTL, never INHERIT. */
 DE_API de_ui_layout_direction de_ui_resolved_direction(const de_ui *ui);
-/** True when the node's resolved direction was RTL at the last layout pass (text direction).
- * False for an unknown entity or before its first layout. */
+/** True when the node's resolved direction is RTL (text direction). Resolved now from the
+ * DeUiDirection components on the node and its DeUiNode ancestors and from
+ * de_ui_resolved_direction() for the root, so it needs no layout pass: a node made this frame
+ * and a node in a hidden (display none) subtree read the current direction (DENG-1388). False
+ * for an entity without a DeUiNode. Main thread. */
 DE_API bool de_ui_node_is_rtl(const de_ui *ui, de_entity entity);
-/** True when the node's children and widget drawing were mirrored at the last layout pass: the
- * node is RTL and not opted out with DeUiDirection.no_mirror. */
+/** True when the node's children and widget drawing are mirrored: the node is RTL and not opted
+ * out with DeUiDirection.no_mirror. Resolved now, as de_ui_node_is_rtl (DENG-1388). */
 DE_API bool de_ui_node_is_mirrored(const de_ui *ui, de_entity entity);
 /** True for a BCP 47 tag (case-insensitive, '-' or '_' separators) of a right-to-left locale.
  * A script subtag decides when present: Arab, Hebr, Thaa, Syrc, Nkoo and Adlm are RTL, other
@@ -347,6 +357,10 @@ typedef struct de_ui_text_measure_desc {
     f32 wrap_width; /**< Zero: no wrap. */
     f32 box_height; /**< Zero: no height limit, overflow_y stays false. */
     f32 scale;      /**< Layout scale, from de_ui_layout_preview; <= 0: current (1 before layout). */
+    de_text_dir direction; /**< Paragraph direction, as the text is drawn: DE_DIR_RTL for the
+                            * text of an RTL node (de_ui_node_is_rtl), else DE_DIR_AUTO (zero).
+                            * Bidi run edges change kerning, so a different direction can measure
+                            * a pixel or two off (DENG-1389). */
 } de_ui_text_measure_desc;
 typedef struct de_ui_text_metrics {
     de_vec2 size; /**< Width and height of the laid-out text. */
@@ -361,7 +375,8 @@ typedef struct de_ui_text_metrics {
  * line breaks (de_text_layout_lines). For the editor's overflow preview. Main thread.
  * @return DE_OK, DE_ERR_INVALID_ARGUMENT (NULL `ui`, `desc`, `desc->style` or `out`, `lines` NULL
  *         with a capacity, a negative or non-finite wrap_width or box_height, a non-finite scale,
- *         or no text system in de_ui_desc.text), or the de_text_layout_build error.
+ *         an unknown direction, or no text system in de_ui_desc.text), or the
+ *         de_text_layout_build error.
  */
 DE_API de_result de_ui_measure_text(de_ui *ui, const de_ui_text_measure_desc *desc,
                                     de_text_line *lines, u32 capacity, de_ui_text_metrics *out);

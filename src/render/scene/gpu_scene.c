@@ -2164,14 +2164,52 @@ const void *de__gpu_scene_entry(const de__gpu_scene *gs, de__gs_table_id t, u32 
     return slot < tb->count ? tb->shadow + (size_t)slot * tb->stride : NULL;
 }
 
-/* ReSTIR's alias distribution changes with sources, never with camera/frame-only constants. */
-static u64 source_hash(u64 h, const void *data, size_t size) {
-    const u8 *bytes = data;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ull;
+/* ReSTIR's alias distribution changes with sources, never with camera/frame-only constants.
+ *
+ * DENG-1413: the signature is only compared for equality. Each block (one packed instance or
+ * light, or a run of a shadow table) hashes to a 64-bit digest, 8 bytes per step on four
+ * independent lanes (the multiply chain of one lane is not the bottleneck). Every step is a
+ * bijection of the lane for a fixed word, and the digest is a bijection of each lane for fixed
+ * others, so a change confined to one 8-byte word of a block always changes its digest, and a
+ * changed digest always changes the chained signature: no single-word change can collide. The
+ * bytes hashed are exactly the bytes the previous bytewise FNV-1a covered. */
+#define SIG_P 0x9e3779b97f4a7c15ull
+#define SIG_K 0xff51afd7ed558ccdull
+static inline u64 sig_step(u64 lane, u64 w) {
+    lane = (lane ^ w) * SIG_P;
+    return lane ^ (lane >> 32);
+}
+static u64 sig_block(const void *data, size_t size) {
+    const u8 *p = data;
+    u64 l[4] = {0x243f6a8885a308d3ull, 0x13198a2e03707344ull, 0xa4093822299f31d0ull,
+                0x082efa98ec4e6c89ull};
+    u64 w[4];
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        memcpy(w, p + i, 32);
+        l[0] = sig_step(l[0], w[0]);
+        l[1] = sig_step(l[1], w[1]);
+        l[2] = sig_step(l[2], w[2]);
+        l[3] = sig_step(l[3], w[3]);
     }
-    return h;
+    for (u32 k = 0; i + 8 <= size; i += 8, ++k) {
+        memcpy(&w[0], p + i, 8);
+        l[k] = sig_step(l[k], w[0]);
+    }
+    if (i < size) { /* a tail below 8 bytes (none of the tables has one): zero padded + its size */
+        w[0] = 0;
+        memcpy(&w[0], p + i, size - i);
+        l[0] = sig_step(l[0], w[0] ^ ((u64)(size - i) << 56));
+    }
+    u64 d = l[0] * SIG_K;
+    d = (d ^ l[1]) * SIG_K;
+    d = (d ^ l[2]) * SIG_K;
+    d = (d ^ l[3]) * SIG_K;
+    return d ^ (d >> 32);
+}
+static inline u64 source_hash(u64 h, const void *data, size_t size) {
+    h = (h ^ sig_block(data, size)) * 1099511628211ull;
+    return h ^ (h >> 29);
 }
 u64 de__gpu_scene_source_signature(const de__gpu_scene *gs) {
     if (!gs)
@@ -2196,8 +2234,8 @@ u64 de__gpu_scene_source_signature(const de__gpu_scene *gs) {
     for (u32 i = 0; i < 2; ++i) {
         const de__gpu_table *t = &gs->tables[tables[i]];
         h = source_hash(h, &t->count, sizeof t->count);
-        if (t->count)
-            h = source_hash(h, t->shadow, (size_t)t->count * t->stride);
+        for (u32 e = 0; e < t->count; ++e) /* per entry: each digest chains, none is lost */
+            h = source_hash(h, t->shadow + (size_t)e * t->stride, t->stride);
     }
     return h;
 }

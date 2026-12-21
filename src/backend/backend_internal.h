@@ -927,9 +927,7 @@ de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now);
  * events. DE_OK when none are outstanding; DE_ERR_IO when the child died or one reply was later
  * than timeout_ms after its request was written or the previous frame arrived. */
 de_result de__sw_sync(de__sw *w);
-u32 de__sw_inflight(const de__sw *w); /* requests written, replies not yet read */
 bool de__sw_alive(const de__sw *w);
-u32 de__sw_log_rejected(const de__sw *w); /* malformed LOG frames received */
 int de__sw_signal(const de__sw *w);    /* the signal that ended a dead worker, or 0 (Windows: 0) */
 int de__sw_exit_code(const de__sw *w); /* its exit code (Windows: the process exit code), or -1 */
 void de__sw_stop(de__sw *w);           /* asks the child to quit, waits, frees */

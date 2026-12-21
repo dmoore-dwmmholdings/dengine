@@ -149,6 +149,13 @@ size = [256, 192]
 threshold_mean = 0.001  # Metal vs lavapipe and WARP: mean 0.000003, p99 0
 threshold_p99 = 0.01
 
+[scene.materials_metal_furnace]
+description = "white metal spheres (roughness 0.05, 0.5, 1), Standard on top and the layered model (a black base under one full white metal layer) below, in a uniform 256 px environment: every sphere interior within 2 % of the environment radiance x exposure, checked in C (DENG-1011)"
+size = [256, 192]
+backends = ["metal"]  # the C furnace check is backend-neutral; D3D12 and Vulkan references to come
+threshold_mean = 0.001
+threshold_p99 = 0.01
+
 [scene.materials_khr_samples]
 description = "procedural stand-ins for the Khronos ClearCoatTest, SheenChair, IridescenceLamp, TransmissionTest and AnisotropyBarnLamp sample models (DENG-307)"
 size = [448, 256]

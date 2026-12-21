@@ -79,8 +79,6 @@ de_result de__decal_pipelines(de__decal *d);
 /** Unregisters the stage and frees the per-view buffers. The caller waited for the GPU. NULL is
  * ignored. */
 void de__decal_destroy(struct de_renderer *r, de__decal *d);
-/** Passes the stage added since creation (for tests). */
-u32 de__decal_passes_added(const de__decal *d);
 
 DE_EXTERN_C_END
 

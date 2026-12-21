@@ -356,7 +356,6 @@ void de__net_server_kick(de__net_server *s, u32 slot, u8 code);
 de__net_slot_info de__net_server_slot(const de__net_server *s, u32 slot);
 /** Number of CONNECTED slots. */
 u32 de__net_server_connected_count(const de__net_server *s);
-u32 de__net_server_max_peers(const de__net_server *s);
 const de__net_conn_stats *de__net_server_stats(const de__net_server *s);
 /** Test and debug access to a slot's keys (NULL out of range). */
 const de__net_keys *de__net_server_slot_keys(const de__net_server *s, u32 slot);

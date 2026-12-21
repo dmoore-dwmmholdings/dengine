@@ -348,7 +348,13 @@ def toml_value(v):
 def mat_file(name, kv):
     lines = ["# %s (DENG-307 materials gallery; written by gen_assets.py)" % name]
     for k in sorted(kv):
-        lines.append("%s = %s" % (k, toml_value(kv[k])))
+        if k != "layers":
+            lines.append("%s = %s" % (k, toml_value(kv[k])))
+    for layer in kv.get("layers", []):
+        lines.append("")
+        lines.append("[[layers]]")
+        for k in sorted(layer):
+            lines.append("%s = %s" % (k, toml_value(layer[k])))
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
@@ -596,6 +602,28 @@ def scene_layers_furnace():
     return sc
 
 
+def scene_metal_furnace():
+    """DENG-1011: white metal spheres (perceptual roughness 0.05, 0.5, 1) in a uniform environment
+    cooked at a production size (256 px faces, as Playfoil's studio environment): Standard on the
+    top row, the layered model on the bottom row. Every sphere must render 1 / 1.2 of the
+    environment within 2 %, like the furnace."""
+    sc = Scene("metal furnace")
+    camera(sc, (0.0, -6.0, 0.0), 0.0, 30.0, 0.0)
+    rough = [("r05", 0.05), ("r5", 0.5), ("r1", 1.0)]
+    for k, (tag, r) in enumerate(rough):
+        standard = mat("furnace_metal_" + tag, base_color=[1.0, 1.0, 1.0], metallic=1.0,
+                       roughness=r)
+        # The layered model (as card finishes use it): a black dielectric base under one full
+        # white metal layer. The layer's colour, metallic and roughness replace the base's, so a
+        # sphere that drops the layer (or its image-based specular) renders dark.
+        layered = mat("furnace_layered_metal_" + tag, base_color=[0.0, 0.0, 0.0], roughness=0.5,
+                      layers=[{"color": [1.0, 1.0, 1.0], "metallic": 1.0, "roughness": r}])
+        sc.entity([xf(((k - 1) * 1.2, 0.0, 0.6)), mesh_renderer(SPHERE, standard)])
+        sc.entity([xf(((k - 1) * 1.2, 0.0, -0.6)), mesh_renderer(SPHERE, layered)])
+    environment(sc, "env/uniform256", 1.0)
+    return sc
+
+
 # DENG-770: a material graph asset (type material_graph). The cook generates its Slang model,
 # compiles cs_resolve_model per target, and registers it at load; its `#material` holds the
 # parameter defaults at their rows. Parameters take rows in node-id order: tint = row 0 xyz,
@@ -784,6 +812,7 @@ def main():
         "gallery_lights": scene_gallery(rows, True),
         "furnace": scene_furnace(),
         "layers_furnace": scene_layers_furnace(),
+        "metal_furnace": scene_metal_furnace(),
         "khr_samples": scene_khr(),
         "graph": scene_graph(),
         "triplanar": scene_triplanar(),
@@ -812,6 +841,8 @@ def main():
              'env_size = 32, env_samples = 256, compression = "none" }')
     m.append('"env/uniform" = { type = "texture", source = "env/uniform.exr", '
              'usage = "environment", env_size = 8, env_samples = 64, compression = "none" }')
+    m.append('"env/uniform256" = { type = "texture", source = "env/uniform.exr", '
+             'usage = "environment", env_size = 256, env_samples = 1024, compression = "none" }')
     for name in sorted(MATS):
         m.append('"mat/%s" = { type = "material", source = "materials/%s.mat.toml" }'
                  % (name, name))

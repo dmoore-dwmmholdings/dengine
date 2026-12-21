@@ -37,9 +37,11 @@ typedef struct de_ui_record {
     f32 border_width;
     u64 locale_generation;
     bool dirty, measure_dirty, alive;
-    /* DENG-1355: the authored DeUiDirection (direction | no_mirror << 2, 0 without one), and the
-     * values resolved by the last arrange: rtl (text direction), keep (inherited no_mirror) and
-     * mirror (children and widget drawing are mirrored: rtl && !keep). */
+    /* DENG-1355: the authored DeUiDirection (direction | no_mirror << 2 | place_physical << 3
+     * (DENG-1386), 0 without one), and the resolved values: rtl (text direction), keep
+     * (inherited no_mirror) and mirror (children and widget drawing are mirrored: rtl && !keep).
+     * The layout pass resolves them for every node, hidden ones too, before it measures
+     * (DENG-1388), so text is measured in the direction it is drawn (DENG-1389). */
     u8 direction_bits;
     bool rtl, keep, mirror;
 } de_ui_record;

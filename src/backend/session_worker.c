@@ -1675,10 +1675,6 @@ de_result de__sw_sync(de__sw *w) {
     return r;
 }
 
-u32 de__sw_inflight(const de__sw *w) {
-    return w ? w->ring_count : 0u;
-}
-
 /* One request: write it, take events until the reply. DE_ERR_IO when the worker died or did not
  * answer in time (it is killed then). */
 static de_result sw_call(de__sw *w, u32 type, i64 now, const void *a, u32 a_size, const void *b,
@@ -1835,10 +1831,6 @@ de_result de__sw_update(de__sw *w, u32 dt_ms, i64 now) {
 
 bool de__sw_alive(const de__sw *w) {
     return w && !w->dead;
-}
-
-u32 de__sw_log_rejected(const de__sw *w) {
-    return w ? w->log_rejected : 0u;
 }
 
 void de__sw_stop(de__sw *w) {

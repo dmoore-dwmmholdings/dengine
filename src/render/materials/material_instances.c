@@ -49,6 +49,8 @@ static const de__material_layout_const k_consts[] = {
     {"DE_GPU_MATERIAL_UNLIT", DE__MATERIAL_FLAG_UNLIT},
     {"DE_GPU_MATERIAL_SPRITE", DE__MATERIAL_FLAG_SPRITE},
     {"DE_GPU_MATERIAL_LAYERED", DE__MATERIAL_FLAG_LAYERED},
+    {"DE_GPU_MATERIAL_BLEND_ADD", DE__MATERIAL_FLAG_BLEND_ADD},
+    {"DE_GPU_MATERIAL_BLEND_MULTIPLY", DE__MATERIAL_FLAG_BLEND_MULTIPLY},
     {"DE_GPU_MATERIAL_ALPHA_OPAQUE", DE_COOKED_ALPHA_OPAQUE},
     {"DE_GPU_MATERIAL_ALPHA_MASK", DE_COOKED_ALPHA_MASK},
     {"DE_GPU_MATERIAL_ALPHA_BLEND", DE_COOKED_ALPHA_BLEND},
@@ -237,6 +239,10 @@ void de__material_pack(const de_render_material *m, const de__material_models *m
     }
     o->flags = DE__MATERIAL_FLAG_READY | (s->double_sided ? DE__MATERIAL_FLAG_DOUBLE_SIDED : 0u) |
                (o->model == DE__GS_MATERIAL_MODEL_UNLIT ? DE__MATERIAL_FLAG_UNLIT : 0u);
+    if (o->alpha_mode == DE_COOKED_ALPHA_BLEND) /* DENG-1179: OVER (0) sets no flag */
+        o->flags |= s->blend == DE_MATERIAL_BLEND_ADD        ? DE__MATERIAL_FLAG_BLEND_ADD
+                    : s->blend == DE_MATERIAL_BLEND_MULTIPLY ? DE__MATERIAL_FLAG_BLEND_MULTIPLY
+                                                             : 0u;
     f4(&o->base_color, s->base_color.x, s->base_color.y, s->base_color.z, s->base_color.w);
     f4(&o->emissive, s->emissive.x, s->emissive.y, s->emissive.z, s->emissive_strength);
     f4(&o->pbr, s->metallic, s->roughness, s->normal_scale, s->alpha_cutoff);
@@ -511,6 +517,10 @@ de_result de_material_set_params(de_renderer *r, de_material m,
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
                        "de_material_set_params: alpha_mode %u (0 opaque, 1 mask, 2 blend)",
                        params->alpha_mode);
+    if (params->blend > DE_MATERIAL_BLEND_MULTIPLY)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
+                       "de_material_set_params: blend %u (0 over, 1 add, 2 multiply)",
+                       params->blend);
     de_render_material *rec = api_record(r, m, "de_material_set_params");
     if (rec == NULL) {
         const de_error *e = de_error_last();

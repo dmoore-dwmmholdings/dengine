@@ -37,6 +37,7 @@ if(TARGET de_physics)
     target_sources(de_physics PRIVATE
         broadphase/aabb_tree.h
         broadphase/aabb_tree.c
+        broadphase/aabb_tree_impl.inl
         broadphase/broadphase.h
         broadphase/broadphase.c)
 endif()
@@ -102,8 +103,7 @@ if(TARGET de_physics)
         islands.h
         sleep.c
         solver/graph_color.h
-        solver/graph_color.c
-        solver/solver_parallel.c)
+        solver/graph_color.c)
 endif()
 
 # DENG-220: joints (fixed, hinge, ball, slider, distance, cone-twist, 6-DOF; limits, motors,

@@ -380,7 +380,7 @@ appended, so scenes saved before it load with no overrides.
   name no declared param, and non-finite components, are ignored.
 - `de_particle_system_set_param` and `de_particle_system_clear_param` edit the slots from game code.
 
-There is no 3D particle simulation yet (`src/world/vfx` is a stub). The simulation calls
+There is no 3D particle simulation yet. The simulation calls
 `de_particle_resolve_params` once per instance when it is built.
 
 ## Card-table GPU gate (DENG-1348)

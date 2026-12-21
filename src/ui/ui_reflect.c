@@ -146,7 +146,9 @@ static const de_field_info direction_fields[] = {
     F(DeUiDirection, direction, DE_FK_ENUM, AUTH, 0, 2, NULL,
       "Layout direction;INHERIT keeps the parent's", "de_ui_layout_direction", 0),
     F(DeUiDirection, no_mirror, DE_FK_BOOL, AUTH, 0, 0, NULL,
-      "Lay out children and draw the widget left to right under RTL", NULL, 0)};
+      "Lay out children and draw the widget left to right under RTL", NULL, 0),
+    F(DeUiDirection, place_physical, DE_FK_BOOL, AUTH, 0, 0, NULL,
+      "Keep this node's own place unmirrored under an RTL parent", NULL, 0)};
 static const de_field_info style_fields[] = {
     F(DeUiStyle, background_image, DE_FK_ASSET, AUTH | DE_FIELD_ASSET_REF, 0, 0, NULL,
       "Background image", "texture", 0),

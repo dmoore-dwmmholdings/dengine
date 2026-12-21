@@ -62,6 +62,11 @@ public static const uint DE_FWD_SIDE_FRONT = 0;
 public static const uint DE_FWD_SIDE_BACK = 1;
 /// DENG-1311: the opaque path's single draw: front faces, and back faces of double-sided materials.
 public static const uint DE_FWD_SIDE_ANY = 2;
+/// DENG-1179: the low 4 bits of the side field are the side; this bit selects the multiply class
+/// (DE_GPU_MATERIAL_BLEND_MULTIPLY materials, the multiply pipeline). A transparent draw without
+/// it draws every other forward material.
+public static const uint DE_FWD_SIDE_MASK = 0xF;
+public static const uint DE_FWD_SIDE_MULTIPLY = 0x10;
 /// Vertices per meshlet instance of a draw (3 x DE_VIS_MESHLET_MAX_TRIANGLES).
 public static const uint DE_FWD_VERTICES = 372;
 /// Bytes per pixel of the scene-colour copy (RGBA16F).
@@ -166,9 +171,13 @@ public FwdVertex fwd_vertex(uint vid, uint iid, ForwardParams pc, bool opaque)
                : !de_material_forward(mat))
         return o;
     bool double_sided = (mat.flags & DE_GPU_MATERIAL_DOUBLE_SIDED) != 0u;
-    // DENG-1320: ForwardParams.side = side (low 8 bits) | signed depth key << 8.
-    uint side = pc.side & 0xFFu;
+    // DENG-1320: ForwardParams.side = side (low 8 bits) | signed depth key << 8. DENG-1179: the
+    // side is the low 4 bits; a transparent draw keeps only its blend class's submeshes.
+    uint side = pc.side & DE_FWD_SIDE_MASK;
     int depth_key = int(pc.side) >> 8;
+    if (!opaque && ((mat.flags & DE_GPU_MATERIAL_BLEND_MULTIPLY) != 0u) !=
+                       ((pc.side & DE_FWD_SIDE_MULTIPLY) != 0u))
+        return o;
     if (side == DE_FWD_SIDE_BACK && !double_sided)
         return o;
     uint3 lv = de_vis_meshlet_triangle(mesh, m, tri);
@@ -294,6 +303,38 @@ float4 fwd_aerial(FwdVertex i, ForwardParams pc, DeSceneConstants sc, uint2 px, 
     return froxel_apply(pc.fog, pc.entry, uv, -dot(sc.view[2], float4(i.world, 1.0)), rgb, alpha);
 }
 
+/// DENG-1179: the output of a surface of premultiplied `rgb` and coverage `alpha` under the
+/// transparent pass's DE_BLEND_PREMUL. An ADD material (DE_GPU_MATERIAL_BLEND_ADD) keeps the
+/// destination: (rgb T, 0) adds its light seen through the aerial perspective and fog, nothing
+/// more. Every other material composites over: fwd_aerial unchanged, bit for bit.
+float4 fwd_out(FwdVertex i, ForwardParams pc, DeSceneConstants sc, uint2 px, float3 rgb,
+               float alpha, bool add)
+{
+    return fwd_aerial(i, pc, sc, px, rgb, add ? 0.0 : alpha);
+}
+
+/// DENG-1179: the multiply class (ps_forward_multiply, DE_BLEND_MULTIPLY: src dst + dst (1 - sa)).
+/// The factor is the surface's base colour c = base colour x vertex colour x base-colour texture
+/// (no lighting, no emission, any model), at coverage a: dst' = dst (1 - a + a c). Seen through the
+/// aerial perspective and fog the coverage is a T (scalar transmittance), so a far surface fades
+/// out; without either T is 1 and the product is exact.
+public float4 shade_forward_multiply(FwdVertex i, ForwardParams pc)
+{
+    DeSceneConstants sc = de_robuffer<DeSceneConstants>(pc.scene)[pc.view_slot];
+    uint2 px = uint2(i.pos.xy);
+    DeGpuMaterial m;VertexAttribs v;TextureLodInfo lod;float curvature,alpha;
+    fwd_resolve_surface(i,pc,sc,m,v,lod,curvature,alpha);
+    VertexAttribs bv = v;
+    bv.uv[0] = de_sprite_uv(m, v.uv[0]);
+    float3 c = saturate(m.base_color.xyz * i.color.xyz *
+                        de_resolve_sample(m, DE_RESOLVE_TEX_BASE_COLOR, bv, lod,
+                                          float4(1.0, 1.0, 1.0, 1.0)).xyz);
+    float a = alpha;
+    if (pc.aerial != 0u || pc.fog != 0u)
+        a *= saturate(fwd_aerial(i, pc, sc, px, float3(1.0, 1.0, 1.0), 0.0).x);
+    return float4(c * a, a);
+}
+
 /// Shades fragment `i`: MODE 0 resolves with M from the Standard view of the material, MODE 1 (the
 /// finish tier) resolves a layered material with LayeredModel from the raw block and the rest with M,
 /// MODE 2 (a game's forward hook) resolves with M from the raw block. The lighting is always
@@ -350,10 +391,12 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
     }
     float3 base_normal=v.normal;
     float e = lv.pre_exposure;
+    // DENG-1179: an ADD material adds its light and keeps what is behind it (see fwd_out).
+    bool add = OPAQUE == 0u && (m.flags & DE_GPU_MATERIAL_BLEND_ADD) != 0u;
     if ((m.model & (DE_GPU_MATERIAL_MODELS - 1u)) == DE_GPU_MATERIAL_MODEL_UNLIT)
     {
         SurfaceData u = UnlitModel.resolve_gbuffer(UnlitModel.load_params(m), v, lod);
-        return fwd_aerial(i, pc, sc, px, u.emissive * e * alpha, alpha);
+        return fwd_out(i, pc, sc, px, u.emissive * e * alpha, alpha, add);
     }
     SurfaceData s;
     if (MODE == 0u)
@@ -370,7 +413,9 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
             s = M.resolve_gbuffer(M.load_params(m), v, lod);
     }
     // A model resolved from its own rows never transmits in the opaque path (no scene copy).
-    float t = ((s.features & DE_MATERIAL_FEATURE_TRANSMISSION) != 0u && (MODE == 0u || OPAQUE == 0u))
+    // An ADD material keeps the background itself, so it transmits nothing on top of it.
+    float t = ((s.features & DE_MATERIAL_FEATURE_TRANSMISSION) != 0u && (MODE == 0u || OPAQUE == 0u) &&
+               !add)
                   ? saturate(s.transmission) * (1.0 - saturate(s.metallic))
                   : 0.0;
     // Only an effectively transmitting volume backface represents the glass-to-air
@@ -384,7 +429,7 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
     // specular 0) adds no light, only coverage. Skip the light loop and the indirect lookups; the
     // lit result is exactly 0, as the unlit path above returns for no emission.
     if (OPAQUE == 0u && fwd_zero_radiance(s, lv))
-        return fwd_aerial(i, pc, sc, px, float3(0.0, 0.0, 0.0), alpha);
+        return fwd_out(i, pc, sc, px, float3(0.0, 0.0, 0.0), alpha, add);
     s.brdf_lut = lv.brdf_lut;
     s.brdf_sampler = pc.cl.sampler; // DENG-1348: the LTC tables' linear clamp sampler
     // DENG-1311: the deferred path shades opaque surfaces from the thin G-buffer, which has no
@@ -466,7 +511,7 @@ public float4 shade_forward<let FEATURES : uint, let OPAQUE : uint, let MODE : u
             rgb += ray.radiance * through;
         }
     }
-    return fwd_aerial(i, pc, sc, px, rgb * alpha, alpha);
+    return fwd_out(i, pc, sc, px, rgb * alpha, alpha, add);
 }
 
 // Neither display entry writes depth or feedback. Keep opaque-hidden rejection early.
