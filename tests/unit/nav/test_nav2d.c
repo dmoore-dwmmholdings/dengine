@@ -16,6 +16,7 @@
  *   test_nav2d_plane_mapping       plane <-> world for DE_PLANE_SIDE_XZ and DE_PLANE_TOP_XY
  */
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include "core/test_counting_alloc.h"
 
@@ -512,15 +513,6 @@ typedef struct order_ctx {
     u64 hash[OQ];
     bool reverse;
 } order_ctx;
-
-static u64 fnv(u64 h, const void *data, size_t size) {
-    const u8 *p = (const u8 *)data;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ull;
-    }
-    return h;
-}
 
 static void run_one(order_ctx *c, u32 q) {
     u64 h = 0xcbf29ce484222325ull;

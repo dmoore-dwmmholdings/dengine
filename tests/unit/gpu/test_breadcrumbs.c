@@ -36,6 +36,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_debug.h>
 #include <dengine/de_gpu.h>
@@ -539,24 +540,6 @@ static const char *read_file(const char *path) {
     fclose(fp);
     g_file[n] = '\0';
     return g_file;
-}
-
-static void rm_tree(const char *path) {
-    DIR *dir = opendir(path);
-    if (dir == NULL) {
-        (void)unlink(path);
-        return;
-    }
-    struct dirent *e;
-    char p[1024];
-    while ((e = readdir(dir)) != NULL) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        snprintf(p, sizeof p, "%s/%s", path, e->d_name);
-        rm_tree(p);
-    }
-    closedir(dir);
-    (void)rmdir(path);
 }
 
 /* The child: crash handling, a device lost in a frame, then a crash. */

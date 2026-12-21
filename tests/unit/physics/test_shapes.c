@@ -1,6 +1,7 @@
 /* test_shapes.c: shape building, AABBs, support functions, mesh BVH and adjacency, heightfield
  * blocks, compound bounds (DENG-132, SPEC §13.1). */
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include <dengine/de_physics.h>
 
@@ -45,10 +46,6 @@ static const de__shape *create(de_physics_world *p, const de_shape_desc *d) {
     const de__shape *s = de__shape_get(p, h);
     ASSERT_TRUE(s != NULL);
     return s;
-}
-
-static f32 rnd(de_rng *r, f32 lo, f32 hi) {
-    return lo + (hi - lo) * de_rng_f32(r);
 }
 
 static de_quat rnd_quat(de_rng *r) {

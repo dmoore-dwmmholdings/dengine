@@ -4,6 +4,7 @@
  * No clock: every test feeds de__timing_advance() frame deltas it chose itself.
  */
 #include "de_test.h"
+#include "de_test_util.h"
 
 #include "host/timing.h"
 
@@ -23,15 +24,6 @@ static de_timing timing(de_timing_mode mode, u32 hz, u32 catchup, f32 scale) {
 }
 
 /* xorshift64: deterministic "arbitrary" frame deltas. */
-static u64 rng_next(u64 *s) {
-    u64 x = *s;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *s = x;
-    return x;
-}
-
 /* Feeds `total_ns` in random deltas of 0..max_dt_ns (the last one cut to fit). Returns the steps;
  * checks every alpha is in [0, 1) and every step dt is 1/hz. */
 static u64 feed_random(de__timing_state *s, u64 total_ns, u64 max_dt_ns, u64 seed, u32 *frames) {

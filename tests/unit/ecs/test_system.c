@@ -21,17 +21,6 @@
 #define CHECKS_ON 0
 #endif
 
-static de_task_system *make_ts(u32 workers) {
-    de_fp_env_init_thread();
-    de_task_system_desc d;
-    memset(&d, 0, sizeof d);
-    d.worker_count = workers;
-    d.background_worker_count = 1;
-    de_task_system *ts = NULL;
-    ASSERT_EQ(de_task_system_create(&d, &ts), DE_OK);
-    return ts;
-}
-
 /* Recreates the fixture's world on `ts` (may be NULL). */
 static void rebuild_world(ecs_fx *f, de_task_system *ts) {
     ecs_fx_destroy_world(f);
@@ -401,7 +390,7 @@ static void busy_fn(de_system_ctx *ctx) {
 }
 
 TEST_F(system, main_thread_flag, ecs_fx) {
-    de_task_system *ts = make_ts(4);
+    de_task_system *ts = ecs_test_make_ts(4);
     rebuild_world(f, ts);
     thread_probe p;
     de_atomic_init_u32(&p.runs, 0);

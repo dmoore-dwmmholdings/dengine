@@ -20,14 +20,6 @@
 
 #include <string.h>
 
-static de_vec3 v3(f32 x, f32 y, f32 z) {
-    de_vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
-    return v;
-}
-
 static de_transform xform_at(f64 x, f64 y, f64 z) {
     de_transform t;
     memset(&t, 0, sizeof t);
@@ -37,14 +29,6 @@ static de_transform xform_at(f64 x, f64 y, f64 z) {
     t.rotation.w = 1.0f;
     t.scale = v3(1.0f, 1.0f, 1.0f);
     return t;
-}
-
-static de_shape box_shape(de_physics_world *p, f32 hx, f32 hy, f32 hz) {
-    de_shape_desc d;
-    memset(&d, 0, sizeof d);
-    d.kind = DE_SHAPE_BOX;
-    d.half_extents = v3(hx, hy, hz);
-    return de_shape_create(p, &d);
 }
 
 static de_shape sphere_shape(de_physics_world *p, f32 r) {

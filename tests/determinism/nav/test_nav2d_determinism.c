@@ -6,6 +6,7 @@
  * DE_DET_UPDATE_NAV2D_GOLDEN=1, only for an intended change of the algorithms or the queries. */
 #include "de_det_harness.h"
 #include "de_test.h"
+#include "de_test_util.h"
 #include "gameplay/nav/nav2d_internal.h"
 
 #include <dengine/de_gameplay.h>
@@ -22,15 +23,6 @@
 #define GW     128u
 #define HX     5u
 #define HY     3u
-
-static u64 fnv(u64 h, const void *data, size_t size) {
-    const u8 *p = (const u8 *)data;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ull;
-    }
-    return h;
-}
 
 static de_vec2 v2(f32 x, f32 y) {
     de_vec2 v;

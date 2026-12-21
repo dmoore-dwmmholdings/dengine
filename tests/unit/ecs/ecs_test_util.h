@@ -20,6 +20,7 @@
 
 #include <dengine/de_ecs.h>
 #include <dengine/de_math.h>
+#include <dengine/de_task.h>
 
 #include "ecs/ecs_internal.h"
 
@@ -143,6 +144,27 @@ static inline ecs_archetype *ecs_test_archetype_of(de_world *w, de_entity e) {
     ecs_record *rec = ecs_entity_record(w, e);
     ASSERT_TRUE(rec != NULL);
     return ecs_archetype_at(w, rec->archetype);
+}
+
+/** A task system with `workers` workers and one background worker. */
+static inline de_task_system *ecs_test_make_ts(u32 workers) {
+    de_fp_env_init_thread();
+    de_task_system_desc d;
+    memset(&d, 0, sizeof d);
+    d.worker_count = workers;
+    d.background_worker_count = 1;
+    de_task_system *ts = NULL;
+    ASSERT_EQ(de_task_system_create(&d, &ts), DE_OK);
+    return ts;
+}
+
+/** FNV-1a step over the 8 little-endian bytes of `v`. */
+static inline u64 ecs_test_fnv_u64(u64 h, u64 v) {
+    for (u32 i = 0; i < 8; ++i) {
+        h ^= (v >> (8u * i)) & 0xFFu;
+        h *= 0x100000001B3ull;
+    }
+    return h;
 }
 
 #endif /* DE_ECS_TEST_UTIL_H */
