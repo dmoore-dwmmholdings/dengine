@@ -303,9 +303,13 @@ static bool mix_voice(de_audio *a, de__voice *v, f32 *out, u32 frames) {
 }
 void de__voice_mix_all(de_audio *a, f32 *out, u32 frames, u64 sample) {
     (void)sample;
+    /* DENG-1408: clear only the active buses. Buses are never removed, an inactive bus is never
+     * written (voices fall back to bus 0), mixed or used as a sidechain key, and a bus is
+     * cleared in the first block after it activates (commands drain before the mix). */
     for (u32 id = 0; id < 64; ++id)
-        memset(a->bus_buf + (size_t)id * a->block_frames * a->channels, 0,
-               (size_t)frames * a->channels * 4);
+        if (a->buses[id].active)
+            memset(a->bus_buf + (size_t)id * a->block_frames * a->channels, 0,
+                   (size_t)frames * a->channels * 4);
     for (u32 i = a->active_count; i-- > 0;) {
         u32 slot = a->active[i];
         de__voice *v = &a->voices[slot];
