@@ -146,7 +146,9 @@ enum {
     MAT_FINISH = 32u, /* DENG-1317: a layered (finish, holo) material, within the finish shader */
     MAT_CUSTOM = 64u, /* DENG-1317: a model with a forward hook (de_material_model_set_forward) */
     MAT_COAT = 128u,  /* DENG-1348: a layered-tier material with clearcoat */
-    MAT_SHEEN = 256u  /* DENG-1348: a layered-tier material with sheen */
+    MAT_SHEEN = 256u, /* DENG-1348: a layered-tier material with sheen */
+    MAT_MULTIPLY = 512u, /* DENG-1179: a multiply-blend forward material (its own draw class) */
+    MAT_PREMUL = 1024u   /* DENG-1179: any other forward material (the premultiplied class) */
 };
 
 /* The material bits of slot `m` for the list kind: the transparent list takes forward materials,
@@ -172,7 +174,12 @@ static u16 material_bits(const de__gs_material *m, bool opaque, u32 hook_models)
     }
     if (!de__forward_material(m))
         return 0u;
-    return (u16)(MAT_FORWARD | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
+    /* DENG-1179: a multiply material shades no light and transmits nothing: it sets no shader
+     * tier or scene-colour bit of the premultiplied class. */
+    if ((m->flags & DE__MATERIAL_FLAG_BLEND_MULTIPLY) != 0u)
+        return (u16)(MAT_FORWARD | MAT_MULTIPLY |
+                     ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u));
+    return (u16)(MAT_FORWARD | MAT_PREMUL | (de__forward_base_material(m) ? 0u : MAT_FULL_MODEL) |
                 ((m->flags & DE__GS_MATERIAL_DOUBLE_SIDED) != 0u ? MAT_DOUBLE_SIDED : 0u) |
                 ((m->features & DE__MATERIAL_FEATURE_TRANSMISSION) != 0u ? MAT_TRANSMISSIVE : 0u));
 }
@@ -315,7 +322,9 @@ static u32 gather(const de__transparent_view *v, de_arena *arena, de__transparen
                      ((bits & MAT_COAT) != 0u ? (u32)DE__FWD_ITEM_COAT : 0u) |
                      ((bits & MAT_SHEEN) != 0u ? (u32)DE__FWD_ITEM_SHEEN : 0u) |
                      ((bits & MAT_DOUBLE_SIDED) != 0u ? (u32)DE__FWD_ITEM_DOUBLE_SIDED : 0u) |
-                     ((bits & MAT_TRANSMISSIVE) != 0u ? (u32)DE__FWD_ITEM_TRANSMISSIVE : 0u),
+                     ((bits & MAT_TRANSMISSIVE) != 0u ? (u32)DE__FWD_ITEM_TRANSMISSIVE : 0u) |
+                     ((bits & MAT_MULTIPLY) != 0u ? (u32)DE__FWD_ITEM_MULTIPLY : 0u) |
+                     ((bits & MAT_PREMUL) != 0u ? (u32)DE__FWD_ITEM_PREMUL : 0u),
             .custom_model = custom,
             .meshlet_first = mesh->lods[lod].meshlet_first,
             .meshlet_count = mesh->lods[lod].meshlet_count};

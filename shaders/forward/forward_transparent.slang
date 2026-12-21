@@ -1,6 +1,6 @@
 // shaders/forward/forward_transparent.slang: the forward transparent pass (SPEC §12.5 step 6;
 // DENG-305). Engine shader `forward_transparent`; src/render/passes/forward/forward_transparent.c
-// makes one DE_PIPE_GRAPHICS pipeline of vs_forward and ps_forward (pre-warmed at renderer
+// makes DE_PIPE_GRAPHICS pipelines of vs_forward and ps_forward (pre-warmed at renderer
 // creation): the view's RGBA16F HDR lighting target with DE_BLEND_PREMUL, the view's D32 reverse-Z
 // depth tested (GREATER_EQUAL) and not written, no hardware cull (the vertex shader culls).
 //
@@ -24,7 +24,10 @@
 // current opaque HDR Gaussian pyramid along a bounded two-interface volume proxy and opaque
 // depth trace (DENG-342), with raw incident probe/sky fallback, times transmission x (1 - metallic)
 // x base colour x (1 - Fresnel) x Beer over travelled world distance. r.refraction=0 preserves
-// the historical same-pixel/nominal-thickness path. Unlit (model 1) blends its emission only. Game
+// the historical same-pixel/nominal-thickness path. Unlit (model 1) shades its emission only and
+// composites it over like any other (a black Unlit surface at alpha a darkens by 1 - a). DENG-1179:
+// de_material_blend picks the composite of a blended material: over (the default), add (the light
+// only, alpha 0 under PREMUL) or multiply (ps_forward_multiply, its own pipeline and draws). Game
 // models shade as Standard (as deferred lighting does). With the physical sky, the result is seen
 // through the sky's aerial perspective (DENG-840: sky_aerial_perspective at the fragment's
 // distance; the atlas the sky stage built this frame).
@@ -86,6 +89,17 @@ float4 ps_forward(FwdVertex i, uniform ForwardParams pc) : SV_Target
 float4 ps_forward_base(FwdVertex i, uniform ForwardParams pc) : SV_Target
 {
     return shade_forward<0, 0, 0, StandardModelT<0>>(i, pc);
+}
+// DENG-1179: the multiply class (DE_GPU_MATERIAL_BLEND_MULTIPLY), a third pipeline with
+// DE_BLEND_MULTIPLY: the destination times the surface's base colour at its coverage
+// (forward_shade.slang shade_forward_multiply). It shades no light, so no other entry is needed.
+#if defined(DE_SHADER_TARGET_METAL)
+[earlydepthstencil]
+#endif
+[shader("fragment")]
+float4 ps_forward_multiply(FwdVertex i, uniform ForwardParams pc) : SV_Target
+{
+    return shade_forward_multiply(i, pc);
 }
 
 // DENG-1311: the opaque forward path. The colour pipelines write no depth, so forcing the depth
