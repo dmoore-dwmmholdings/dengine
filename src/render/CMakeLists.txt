@@ -401,6 +401,7 @@ if(TARGET de_render)
 endif()
 
 # DENG-339: reusable final-depth pyramid and lit HDR scene history, with SSR consumers.
+# ssr.c also holds the SSGI trace (DENG-341), which shares the SSR implementation.
 if(TARGET de_render)
     target_sources(de_render PRIVATE passes/ssr/scene_history.c passes/ssr/ssr.c)
 endif()
@@ -408,10 +409,6 @@ endif()
 # DENG-341: DDGI-compatible irradiance volumes and screen-space diffuse GI.
 if(TARGET de_render)
     target_sources(de_render PRIVATE probes/irradiance_volume.c)
-endif()
-
-if(TARGET de_render)
-    target_sources(de_render PRIVATE passes/ssgi/ssgi.c)
 endif()
 
 if(TARGET de_render)
