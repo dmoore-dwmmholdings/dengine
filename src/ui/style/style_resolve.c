@@ -163,11 +163,15 @@ static void transition(de_ui_style_system *state, de_entity entity, const de_ui_
         (void)de_ui__tween_field(state, entity, component, base + sub, b, seconds, easing, true);
     }
 }
-/* A single bounded memo benefits contiguous widget batches without introducing per-frame
- * allocations or sharing authored values, bindings, component handles or tween ownership. */
+/* A small direct-mapped memo keyed by (widget, class, state, revision) serves mixed trees,
+ * where a one-entry memo missed on almost every node. It is fixed-size, so there are no
+ * per-frame allocations, and it never shares authored values, bindings, component handles or
+ * tween ownership. */
 static const de_ui_style_cascade *cascade_for(de_ui_style_system *state, u32 type,
                                               de_name class_name, u32 bits) {
-    de_ui_style_cascade *result = &state->last_cascade;
+    u32 key = type * 0x9e3779b1u ^ (u32)class_name.hash * 0x85ebca6bu ^ bits * 0xc2b2ae35u;
+    key ^= key >> 15;
+    de_ui_style_cascade *result = &state->cascades[key % DE_UI_STYLE_CASCADES];
     if (result->revision == state->revision && result->widget == type &&
         result->class_name.hash == class_name.hash && result->state == bits)
         return result;
@@ -187,6 +191,7 @@ static const de_ui_style_cascade *cascade_for(de_ui_style_system *state, u32 typ
         de_ui_style_sheet_slot *slot = &state->sheets[s];
         for (u32 r = 0; r < slot->sheet->rule_count; ++r) {
             de_ui_style_rule *rule = &slot->sheet->rules[r];
+            ++state->cascade_rules_visited;
             if ((rule->widget.hash && rule->widget.hash != widget_name.hash) ||
                 (rule->class_name.hash && rule->class_name.hash != class_name.hash) ||
                 (rule->state && (bits & rule->state) != rule->state))
@@ -228,20 +233,33 @@ static void resolve(de_ui_style_system *state, de_entity entity) {
     if (de_ui_focused(ui).bits == entity.bits && !de_ui_focus_visible(ui))
         bits &= ~2u;
 #endif
+    /* DENG-1406: the unchanged check comes first, so a steady frame never runs the cascade.
+     * It compares every input of cascade_for (widget, class, state bits, sheet/theme revision)
+     * plus the binding revision. Pins and tweens reset cache->revision, so they miss here. */
+    u64 binding_revision = 0;
+    bool binding_known = false;
+    de_ui_style_cache *cache = cached(state, entity, false);
+    if (cache) {
+#if defined(DE_UI_BINDING)
+        binding_revision = de_ui__binding_style(ui, entity, NULL);
+#endif
+        binding_known = true;
+        if (cache->initialized && cache->class_name.hash == current_node->style_class.hash &&
+            cache->widget == type && cache->state == bits && cache->revision == state->revision &&
+            cache->binding_revision == binding_revision)
+            return;
+    }
     const de_ui_style_cascade *cascade = cascade_for(state, type, current_node->style_class, bits);
     /* Untouched nodes with no matching rules need no authored/applied snapshot. Existing
      * caches must still resolve when their last matching rule disappears. */
-    de_ui_style_cache *cache = cached(state, entity, cascade->matches);
+    cache = cached(state, entity, cascade->matches);
     if (!cache)
         return;
-    u64 binding_revision = 0;
+    if (!binding_known) {
 #if defined(DE_UI_BINDING)
-    binding_revision = de_ui__binding_style(ui, entity, NULL);
+        binding_revision = de_ui__binding_style(ui, entity, NULL);
 #endif
-    if (cache->initialized && cache->class_name.hash == current_node->style_class.hash &&
-        cache->widget == type && cache->state == bits && cache->revision == state->revision &&
-        cache->binding_revision == binding_revision)
-        return;
+    }
     /* A restyle replaces prior automatic motion, including properties that no longer have
      * a winning rule or now have zero duration. Explicit API tweens keep their ownership. */
     for (u32 t = 0; state->active_tweens && t < DE_UI_STYLE_TWEENS; ++t)
@@ -429,6 +447,7 @@ de_result de_ui_set_background(de_ui *ui, de_entity e, de_vec4 color) {
 void de_ui__style_tick(de_system_ctx *ctx) {
     de_ui_style_system *state = ctx->user;
     state->entities_restyled = 0;
+    state->cascade_rules_visited = 0;
     de_ui__sheets_refresh(state);
     state->entity_count = 0;
     if (state->sheet_count)
@@ -439,7 +458,8 @@ void de_ui__style_tick(de_system_ctx *ctx) {
 }
 de_ui_style_stats de_ui_get_style_stats(const de_ui *ui) {
     return ui && ui->style
-               ? (de_ui_style_stats){ui->style->entities_restyled, ui->style->active_tweens}
+               ? (de_ui_style_stats){ui->style->entities_restyled, ui->style->active_tweens,
+                                   ui->style->cascade_rules_visited}
                : (de_ui_style_stats){0};
 }
 de_result de_ui__style_init(de_ui *ui) {

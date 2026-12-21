@@ -98,6 +98,7 @@ typedef struct de_ui_style_cascade {
     f32 duration;
     de_ui_easing easing;
 } de_ui_style_cascade;
+#define DE_UI_STYLE_CASCADES 256u
 typedef struct de_ui_style_system {
     de_ui *ui;
     de_ui_style_sheet_slot sheets[DE_UI_STYLE_SHEETS];
@@ -122,7 +123,9 @@ typedef struct de_ui_style_system {
     de_query nodes;
     de_system system;
     u32 entities_restyled, active_tweens;
-    de_ui_style_cascade last_cascade;
+    /* DENG-1406: rule visits by cascade_for since de_ui__style_tick began. */
+    u32 cascade_rules_visited;
+    de_ui_style_cascade cascades[DE_UI_STYLE_CASCADES];
 } de_ui_style_system;
 extern const de_ui_style_property de_ui__style_properties[];
 extern const u32 de_ui__style_property_count;
