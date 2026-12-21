@@ -1,39 +1,13 @@
 /* crypto.c: the net module's crypto primitives over Monocypher (DENG-52). See crypto.h. */
 
-/* getentropy() is not POSIX: ask for the platform extensions (glibc >= 2.25, macOS 10.12). */
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
-#define _DEFAULT_SOURCE
-#endif
-/* rand_s (the UCRT wrapper around RtlGenRandom, a CSPRNG) is declared only with _CRT_RAND_S. */
-#if defined(_WIN32) && !defined(_CRT_RAND_S)
-#define _CRT_RAND_S
-#endif
-
 #include "net/crypto.h"
+
+#include "platform/os_random.h"
 
 #include <monocypher.h>
 
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-/* rand_s is in <stdlib.h>. */
-#elif defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <sys/types.h>
-#if TARGET_OS_IPHONE
-/* iOS and iPadOS have no <sys/random.h>; arc4random_buf is the kernel CSPRNG (DENG-885). */
-#include <stdlib.h>
-#define DE__ENTROPY_ARC4RANDOM 1
-#else
-#include <sys/random.h>
-#endif
-#else
-#include <unistd.h>
-#endif
 
 /* ---------- Little-endian helpers ---------- */
 
@@ -244,35 +218,9 @@ void de__net_wipe(void *p, size_t bytes) {
 }
 
 de_result de__net_random(void *out, size_t bytes) {
-    u8 *p = (u8 *)out;
-    size_t done = 0;
-#if defined(_WIN32)
-    while (done < bytes) {
-        unsigned int v = 0;
-        if (rand_s(&v) != 0)
-            break;
-        size_t n = bytes - done < sizeof v ? bytes - done : sizeof v;
-        memcpy(p + done, &v, n);
-        crypto_wipe(&v, sizeof v);
-        done += n;
-    }
-#elif defined(DE__ENTROPY_ARC4RANDOM)
-    arc4random_buf(p, bytes); /* never fails (the kernel CSPRNG) */
-    done = bytes;
-#else
-    /* getentropy returns at most 256 bytes per call. */
-    while (done < bytes) {
-        size_t n = bytes - done < 256u ? bytes - done : 256u;
-        if (getentropy(p + done, n) != 0)
-            break;
-        done += n;
-    }
-#endif
-    if (done < bytes) {
-        crypto_wipe(out, bytes);
-        return DE_FAIL(DE_ERR_INTERNAL, "net: the OS random source failed");
-    }
-    return DE_OK;
+    if (de__os_random(out, bytes))
+        return DE_OK;
+    return DE_FAIL(DE_ERR_INTERNAL, "net: the OS random source failed");
 }
 
 /* ---------- Replay window ---------- */

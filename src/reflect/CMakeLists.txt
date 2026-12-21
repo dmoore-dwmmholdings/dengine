@@ -14,7 +14,7 @@ de_add_module(
         ser_common.c
         ser_text_writer.c
         ser_text_reader.c
-    DEPS core
+    DEPS core platform
 )
 
 # DENG-295: the text serializer parses TOML with the vendored tomlc17, through core's entry point
