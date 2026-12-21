@@ -6,7 +6,7 @@ public struct DenoiseParams {
     public uint previous,previous_moments,previous_length,previous_depth,previous_normal,previous_material;
     public uint output,moments,length,validity,variance,out_depth,out_normal,out_material;
     public uint reset,linear_depth,clamp_mode,step,scene,slot,visible,reserved;
-    public float alpha_min,depth_relative,normal_cos,normal_power,luminance_scale,hit_scale,roughness_threshold,unused;
+    public float alpha_min,depth_relative,normal_cos,normal_power,luminance_scale,hit_scale,roughness_threshold,history_blur_radius;
     public float4 inverse[4],previous_inverse[4];
     public float4 camera,origin_delta;
     public uint key,previous_key,out_key,zero_radius_passthrough;
@@ -30,6 +30,12 @@ public float3 dn_position(DenoiseParams p,int2 xy,float depth,bool previous){
     return world.xyz/(abs(world.w)>1e-20?world.w:1e-20)+(previous?p.origin_delta.xyz:float3(0));
 }
 public DeGbSurface dn_surface(DenoiseParams p,uint normal,int2 xy){float4 v=de_tex2d(normal).Load(int3(xy,0));if(p.normal_world!=0){DeGbSurface s=(DeGbSurface)0;s.normal=dot(v.xyz,v.xyz)>1e-12?normalize(v.xyz):float3(0,0,1);s.roughness=v.w;return s;}return gb_decode(float4(0),v,float4(0));}
+// Share of one sample's variance left in the temporal mean after `samples` accumulated frames:
+// 1/N while the blend is a running average, then a/(2-a) once alpha reaches its floor.
+public float dn_history_share(DenoiseParams p,int2 xy,float samples){
+    float minimum=p.temporal_alpha!=0?max(p.alpha_min,de_tex2d(p.temporal_alpha).Load(int3(xy,0)).x):p.alpha_min;
+    float n=max(samples,1.0),a=max(1/n,minimum);return max(1/n,a/(2-a));
+}
 public float dn_luma(float3 c){return dot(c,float3(.2126,.7152,.0722));}
 // Visibility and distance are independent scalars, not red/green radiance.
 public bool dn_scalar_signal(DenoiseParams p){return p.channels==1||p.channels==2;}

@@ -13,7 +13,7 @@ typedef struct dn_params {
     u32 output, moments, length, validity, variance, out_depth, out_normal, out_material;
     u32 reset, linear_depth, clamp_mode, step, scene, slot, visible, reserved;
     f32 alpha_min, depth_relative, normal_cos, normal_power, luminance_scale, hit_scale,
-        roughness_threshold, unused;
+        roughness_threshold, history_blur_radius;
     f32 inverse[4][4], previous_inverse[4][4];
     f32 camera[4], origin_delta[4];
     u32 key, previous_key, out_key, zero_radius_passthrough;
@@ -385,6 +385,7 @@ static dn_pass *add(de_denoise_ctx *c, de_gpu_pipeline pipeline, const char *nam
     x->pc.clamp_mode = c->desc.clamp;
     x->pc.channels = c->desc.channels;
     x->pc.rgb_variance = c->desc.rgb_variance;
+    x->pc.history_blur_radius = c->desc.history_blur_radius;
     x->pc.reset = c->reset;
     x->pc.linear_depth = c->frame.inputs.linear_depth;
     x->pc.normal_world = c->frame.inputs.normal_is_world;
@@ -515,6 +516,8 @@ de_denoise_result denoise_add_atrous(de_denoise_ctx *c, de_denoise_result r) {
         if (!x)
             return (de_denoise_result){0};
         x->pc.step = 1u << i;
+        if (c->desc.history_blur_radius > 0)
+            x->previous_length = r.history_length;
         x->input = r.color;
         x->variance = r.variance;
         x->output = transient(c, i + 1 == c->desc.iterations ? c->desc.format : DE_FMT_RGBA32_FLOAT,
