@@ -30,11 +30,47 @@ u32 de_ui__find(const de_ui *ui, de_entity entity) {
         u32 value = ui->hash[slot];
         if (!value)
             return DE_UI_NONE_INDEX;
-        if (value != UINT32_MAX && ui->records[value - 1].entity.bits == entity.bits)
+        if (ui->records[value - 1].entity.bits == entity.bits)
             return value - 1;
         slot = (slot + 1) & mask;
     }
     return DE_UI_NONE_INDEX;
+}
+/* DENG-1398: linear probing with backward-shift deletion, so the table never holds tombstones and a
+ * miss always ends at the first empty slot. */
+void de_ui__hash_insert(de_ui *ui, u32 index) {
+    u32 mask = ui->hash_capacity - 1, slot = hash_entity(ui->records[index].entity) & mask;
+    while (ui->hash[slot])
+        slot = (slot + 1) & mask;
+    ui->hash[slot] = index + 1;
+    ui->records[index].hash_slot = slot;
+}
+void de_ui__hash_remove(de_ui *ui, u32 index) {
+    u32 mask = ui->hash_capacity - 1, hole = ui->records[index].hash_slot, j = hole;
+    for (;;) {
+        j = (j + 1) & mask;
+        u32 value = ui->hash[j];
+        if (!value)
+            break;
+        u32 home = hash_entity(ui->records[value - 1].entity) & mask;
+        /* The entry may move into the hole unless its home lies cyclically in (hole, j]. */
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            ui->hash[hole] = value;
+            ui->records[value - 1].hash_slot = hole;
+            hole = j;
+        }
+    }
+    ui->hash[hole] = 0;
+}
+/* Slots visited by a lookup of `entity` (a hit or a miss), for tests. */
+u32 de_ui__probe_length(const de_ui *ui, de_entity entity) {
+    u32 mask = ui->hash_capacity - 1, slot = hash_entity(entity) & mask, n = 1;
+    while (ui->hash[slot] && ui->records[ui->hash[slot] - 1].entity.bits != entity.bits &&
+           n < ui->hash_capacity) {
+        slot = (slot + 1) & mask;
+        ++n;
+    }
+    return n;
 }
 static u32 insert_record(de_ui *ui, de_entity entity) {
     u32 index = ui->free_count ? ui->free_records[--ui->free_count] : ui->record_count++;
@@ -59,11 +95,7 @@ static u32 insert_record(de_ui *ui, de_entity entity) {
     record->alive = true;
     record->dirty = record->measure_dirty = true;
     record->first_child = record->next_sibling = DE_UI_NONE_INDEX;
-    u32 slot = hash_entity(entity) & (ui->hash_capacity - 1);
-    while (ui->hash[slot] && ui->hash[slot] != UINT32_MAX)
-        slot = (slot + 1) & (ui->hash_capacity - 1);
-    ui->hash[slot] = index + 1;
-    record->hash_slot = slot;
+    de_ui__hash_insert(ui, index);
     return index;
 }
 void de_ui__dirty(de_ui *ui, u32 index) {
@@ -532,7 +564,7 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
             continue;
         if (r->seen != ui->frame) {
             de_ui__dirty(ui, de_ui__find(ui, r->parent));
-            ui->hash[r->hash_slot] = UINT32_MAX;
+            de_ui__hash_remove(ui, i);
             r->alive = false;
             ui->free_records[ui->free_count++] = i;
             continue;
