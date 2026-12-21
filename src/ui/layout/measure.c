@@ -18,7 +18,7 @@ static f32 clamp_axis(f32 value, de_ui_len min, de_ui_len max, f32 available, f3
 }
 /* Shared by node measuring and de_ui_measure_text, so the editor sees the widget's size. */
 static de_result build_text(de_ui *ui, de_str utf8, const de_text_style *source, de_text_align align,
-                            f32 wrap, f32 scale, de_text_layout **out) {
+                            f32 wrap, f32 scale, de_text_dir direction, de_text_layout **out) {
     de_text_style style = *source;
     style.size_px = (style.size_px > 0 ? style.size_px : 16) * scale;
     style.letter_spacing *= scale;
@@ -26,21 +26,28 @@ static de_result build_text(de_ui *ui, de_str utf8, const de_text_style *source,
                                 .style = &style,
                                 .max_width = wrap > 0 && isfinite(wrap) ? wrap : 0,
                                 .align = align,
-                                .direction = DE_DIR_AUTO};
+                                .direction = direction};
     return de_text_layout_build(ui->desc.text, &desc, ui->alloc, out);
 }
 de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {
     const DeUiText *text = de_entity_get_const(ui->world, entity, ui->ids.text);
     if (!text || !ui->desc.text || !text->style.font.id)
         return (de_vec2){0};
+    /* DENG-1389: measure in the direction the draw list lays the text out in (an RTL node's
+     * paragraphs are RTL), or bidi run edges kern differently and an AUTO box wraps. The layout
+     * pass resolves the record's direction before it measures (DENG-1388). */
+    const u32 index = de_ui__find(ui, entity);
+    const de_text_dir direction =
+        index != DE_UI_NONE_INDEX && ui->records[index].rtl ? DE_DIR_RTL : DE_DIR_AUTO;
     de_text_layout *layout = NULL;
     if (build_text(ui, de_ui__text_content(ui, text), &text->style, text->align, available.x,
-                   ui->scale, &layout) != DE_OK)
+                   ui->scale, direction, &layout) != DE_OK)
         return (de_vec2){0};
     de_vec2 size = de_text_layout_size(layout);
     /* Centered, end-aligned and justified lines make the layout as wide as the wrap width, which
-     * made DE_UI_AUTO fill the row (DENG-1378). Content width is the widest visible line. */
-    if (text->align != DE_ALIGN_START && available.x > 0 && isfinite(available.x) && size.x > 0) {
+     * made DE_UI_AUTO fill the row (DENG-1378). START in an RTL paragraph is the right edge, so
+     * it does too. Content width is the widest visible line. */
+    if ((text->align != DE_ALIGN_START || direction == DE_DIR_RTL) && available.x > 0 && isfinite(available.x) && size.x > 0) {
         u32 count = de_text_layout_lines(layout, NULL, 0);
         de_text_line *lines =
             count ? DE_ALLOC(ui->alloc, (u64)count * sizeof *lines, _Alignof(de_text_line),
@@ -67,12 +74,15 @@ de_result de_ui_measure_text(de_ui *ui, const de_ui_text_measure_desc *desc, de_
         desc->box_height < 0 || !isfinite(desc->scale))
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT,
                        "de_ui_measure_text: wrap_width, box_height or scale is not valid");
+    if ((u32)desc->direction > DE_DIR_RTL)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_ui_measure_text: direction is not valid");
     if (!ui->desc.text)
         return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "de_ui_measure_text: the UI has no text system");
     /* ui->scale is zero until the first layout runs. */
     f32 scale = desc->scale > 0 ? desc->scale : ui->scale > 0 ? ui->scale : 1;
     de_text_layout *layout = NULL;
-    DE_TRY(build_text(ui, desc->utf8, desc->style, desc->align, desc->wrap_width, scale, &layout));
+    DE_TRY(build_text(ui, desc->utf8, desc->style, desc->align, desc->wrap_width, scale,
+                      desc->direction, &layout));
     de_vec2 size = de_text_layout_size(layout);
     u32 count = de_text_layout_lines(layout, lines, capacity);
     de_text_layout_free(layout);
