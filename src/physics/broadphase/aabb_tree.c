@@ -25,16 +25,16 @@ static bool box_ordered(const de_aabb *b) {
     return b->min.x <= b->max.x && b->min.y <= b->max.y && b->min.z <= b->max.z;
 }
 
-#define TREE_(x) de__tree_##x
-#define TREE_T de__tree
-#define TREE_NULL DE__TREE_NULL
-#define TREE_NAME "de__tree"
-#define TREE_BOX de_aabb
-#define TREE_VEC de_vec3
-#define TREE_DIM 3
-#define TREE_AXES(v) (f64)(v).x, (f64)(v).y, (f64)(v).z
-#define TREE_VSUB de__v3_sub
-#define TREE_VDOT de__v3_dot
-#define TREE_OVERLAP de__aabb_overlap
+#define TREE_(x)      de__tree_##x
+#define TREE_T        de__tree
+#define TREE_NULL     DE__TREE_NULL
+#define TREE_NAME     "de__tree"
+#define TREE_BOX      de_aabb
+#define TREE_VEC      de_vec3
+#define TREE_DIM      3
+#define TREE_AXES(v)  (f64)(v).x, (f64)(v).y, (f64)(v).z
+#define TREE_VSUB     de__v3_sub
+#define TREE_VDOT     de__v3_dot
+#define TREE_OVERLAP  de__aabb_overlap
 #define TREE_RAY_AABB de__ray_aabb
 #include "physics/broadphase/aabb_tree_impl.inl"

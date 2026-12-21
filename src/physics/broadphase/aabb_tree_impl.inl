@@ -15,6 +15,12 @@
  *                           cost: half the surface area in 3D, half the perimeter in 2D)
  */
 
+/* The node, pool and ray types as plain names, so "TREE_NODE *n" reads as a declaration (also to
+ * clang-format, which takes "TREE_(node) *n" for a product). */
+#define TREE_NODE TREE_(node)
+#define TREE_POOL TREE_(pool)
+#define TREE_RAY  TREE_(ray)
+
 static bool box_equal(const TREE_BOX *a, const TREE_BOX *b) {
     return memcmp(a, b, sizeof *a) == 0;
 }
@@ -25,27 +31,27 @@ static u32 max_u32(u32 a, u32 b) {
 
 /* ---- Pool -------------------------------------------------------------------------------- */
 
-de_result TREE_(pool_init)(TREE_(pool) *pool, const de_allocator *a, u32 capacity) {
+de_result TREE_(pool_init)(TREE_POOL *pool, const de_allocator *a, u32 capacity) {
     memset(pool, 0, sizeof *pool);
     pool->free_head = TREE_NULL;
     if (capacity == 0)
         return DE_OK;
-    pool->nodes = (TREE_(node) *)DE_ALLOC(a, sizeof(TREE_(node)) * (size_t)capacity,
-                                            DE_ALIGNOF(TREE_(node)), DE_MEM_PHYSICS);
+    pool->nodes = (TREE_NODE *)DE_ALLOC(a, sizeof(TREE_NODE) * (size_t)capacity,
+                                        DE_ALIGNOF(TREE_NODE), DE_MEM_PHYSICS);
     if (pool->nodes == NULL)
         return DE_FAIL(DE_ERR_OUT_OF_MEMORY, "broadphase: tree pool of %u nodes", capacity);
     pool->capacity = capacity;
     return DE_OK;
 }
 
-void TREE_(pool_free)(TREE_(pool) *pool, const de_allocator *a) {
+void TREE_(pool_free)(TREE_POOL *pool, const de_allocator *a) {
     if (pool->nodes != NULL)
-        DE_FREE(a, pool->nodes, sizeof(TREE_(node)) * (size_t)pool->capacity);
+        DE_FREE(a, pool->nodes, sizeof(TREE_NODE) * (size_t)pool->capacity);
     memset(pool, 0, sizeof *pool);
     pool->free_head = TREE_NULL;
 }
 
-static u32 node_alloc(TREE_(pool) *pool) {
+static u32 node_alloc(TREE_POOL *pool) {
     u32 n;
     if (pool->free_head != TREE_NULL) {
         n = pool->free_head;
@@ -55,7 +61,7 @@ static u32 node_alloc(TREE_(pool) *pool) {
         n = pool->high_water++;
     }
     ++pool->used;
-    TREE_(node) *x = &pool->nodes[n];
+    TREE_NODE *x = &pool->nodes[n];
     x->parent = TREE_NULL;
     x->child1 = TREE_NULL;
     x->child2 = TREE_NULL;
@@ -64,8 +70,8 @@ static u32 node_alloc(TREE_(pool) *pool) {
     return n;
 }
 
-static void node_free(TREE_(pool) *pool, u32 n) {
-    TREE_(node) *x = &pool->nodes[n];
+static void node_free(TREE_POOL *pool, u32 n) {
+    TREE_NODE *x = &pool->nodes[n];
     x->parent = pool->free_head;
     x->child1 = TREE_NULL;
     x->child2 = TREE_NULL;
@@ -75,7 +81,7 @@ static void node_free(TREE_(pool) *pool, u32 n) {
     --pool->used;
 }
 
-void TREE_(init)(TREE_T *t, TREE_(pool) *pool) {
+void TREE_(init)(TREE_T *t, TREE_POOL *pool) {
     t->pool = pool;
     t->root = TREE_NULL;
     t->leaf_count = 0;
@@ -86,12 +92,13 @@ void TREE_(init)(TREE_T *t, TREE_(pool) *pool) {
 
 /*
  * The sibling with the lowest SAH cost for a new leaf with box d (Box2D v3 b2FindBestSibling,
- * with box_area: surface area in 3D, half perimeter in 2D). Cost of making node x the sibling: area(x ∪ d) (the new parent)
- * plus the growth of every ancestor of x ("inherited" cost). The descent follows one path and
- * stops when neither child can beat the best cost found so far (lower bound).
+ * with box_area: surface area in 3D, half perimeter in 2D). Cost of making node x the sibling:
+ * area(x ∪ d) (the new parent) plus the growth of every ancestor of x ("inherited" cost). The
+ * descent follows one path and stops when neither child can beat the best cost found so far (lower
+ * bound).
  */
 static u32 find_best_sibling(const TREE_T *t, const TREE_BOX *d) {
-    const TREE_(node) *nodes = t->pool->nodes;
+    const TREE_NODE *nodes = t->pool->nodes;
     const TREE_VEC center_d = box_center2(d);
     const f32 area_d = box_area(d);
 
@@ -171,8 +178,8 @@ static u32 find_best_sibling(const TREE_T *t, const TREE_BOX *d) {
 }
 
 /* Node a's height and box from its children. */
-static void refit(TREE_(node) *nodes, u32 a) {
-    TREE_(node) *n = &nodes[a];
+static void refit(TREE_NODE *nodes, u32 a) {
+    TREE_NODE *n = &nodes[a];
     n->box = box_union(&nodes[n->child1].box, &nodes[n->child2].box);
     n->height = 1u + max_u32(nodes[n->child1].height, nodes[n->child2].height);
 }
@@ -182,19 +189,19 @@ static void refit(TREE_(node) *nodes, u32 a) {
  * grandchild on the other side, and keep the swap that lowers the summed area of A's children
  * the most (A's own box does not change). Ties keep the earlier candidate (none, BF, BG, CD, CE).
  */
-static void rotate(TREE_(node) *nodes, u32 ia) {
-    TREE_(node) *A = &nodes[ia];
+static void rotate(TREE_NODE *nodes, u32 ia) {
+    TREE_NODE *A = &nodes[ia];
     if (A->height < 2)
         return;
     const u32 ib = A->child1, ic = A->child2;
-    TREE_(node) *B = &nodes[ib];
-    TREE_(node) *C = &nodes[ic];
+    TREE_NODE *B = &nodes[ib];
+    TREE_NODE *C = &nodes[ic];
 
     if (B->height == 0) {
         /* B leaf, C internal: swap B with a child of C. */
         const u32 i_f = C->child1, ig = C->child2;
-        TREE_(node) *F = &nodes[i_f];
-        TREE_(node) *G = &nodes[ig];
+        TREE_NODE *F = &nodes[i_f];
+        TREE_NODE *G = &nodes[ig];
         const f32 cost_base = box_area(&C->box);
         const TREE_BOX bg = box_union(&B->box, &G->box);
         const f32 cost_bf = box_area(&bg);
@@ -222,8 +229,8 @@ static void rotate(TREE_(node) *nodes, u32 ia) {
     } else if (C->height == 0) {
         /* C leaf, B internal: swap C with a child of B. */
         const u32 id = B->child1, ie = B->child2;
-        TREE_(node) *D = &nodes[id];
-        TREE_(node) *E = &nodes[ie];
+        TREE_NODE *D = &nodes[id];
+        TREE_NODE *E = &nodes[ie];
         const f32 cost_base = box_area(&B->box);
         const TREE_BOX ce = box_union(&C->box, &E->box);
         const f32 cost_cd = box_area(&ce);
@@ -250,10 +257,10 @@ static void rotate(TREE_(node) *nodes, u32 ia) {
         }
     } else {
         const u32 id = B->child1, ie = B->child2, i_f = C->child1, ig = C->child2;
-        TREE_(node) *D = &nodes[id];
-        TREE_(node) *E = &nodes[ie];
-        TREE_(node) *F = &nodes[i_f];
-        TREE_(node) *G = &nodes[ig];
+        TREE_NODE *D = &nodes[id];
+        TREE_NODE *E = &nodes[ie];
+        TREE_NODE *F = &nodes[i_f];
+        TREE_NODE *G = &nodes[ig];
         const f32 area_b = box_area(&B->box);
         const f32 area_c = box_area(&C->box);
         enum { ROT_NONE, ROT_BF, ROT_BG, ROT_CD, ROT_CE } best = ROT_NONE;
@@ -328,7 +335,7 @@ static void rotate(TREE_(node) *nodes, u32 ia) {
 
 /* Links an allocated leaf node into the tree. */
 static void insert_leaf(TREE_T *t, u32 leaf) {
-    TREE_(node) *nodes = t->pool->nodes;
+    TREE_NODE *nodes = t->pool->nodes;
     if (t->root == TREE_NULL) {
         t->root = leaf;
         nodes[leaf].parent = TREE_NULL;
@@ -339,7 +346,7 @@ static void insert_leaf(TREE_T *t, u32 leaf) {
 
     const u32 old_parent = nodes[sibling].parent;
     const u32 new_parent = node_alloc(t->pool);
-    TREE_(node) *np = &nodes[new_parent];
+    TREE_NODE *np = &nodes[new_parent];
     np->parent = old_parent;
     np->value = TREE_NULL;
     np->box = box_union(&leaf_box, &nodes[sibling].box);
@@ -367,7 +374,7 @@ static void insert_leaf(TREE_T *t, u32 leaf) {
 
 /* Unlinks a leaf (its node stays allocated) and frees its parent. */
 static void remove_leaf(TREE_T *t, u32 leaf) {
-    TREE_(node) *nodes = t->pool->nodes;
+    TREE_NODE *nodes = t->pool->nodes;
     if (leaf == t->root) {
         t->root = TREE_NULL;
         return;
@@ -393,12 +400,12 @@ static void remove_leaf(TREE_T *t, u32 leaf) {
 }
 
 u32 TREE_(insert)(TREE_T *t, TREE_BOX box, u32 value) {
-    TREE_(pool) *pool = t->pool;
+    TREE_POOL *pool = t->pool;
     /* A leaf and (unless the tree is empty) a new parent. */
     if (pool->capacity - pool->used < 2u)
         return TREE_NULL;
     const u32 leaf = node_alloc(pool);
-    TREE_(node) *n = &pool->nodes[leaf];
+    TREE_NODE *n = &pool->nodes[leaf];
     n->box = box;
     n->value = value;
     n->height = 0;
@@ -434,7 +441,7 @@ u32 TREE_(height)(const TREE_T *t) {
  * is a child2 (or the root), then step to the sibling. TREE_NULL when the walk is over.
  */
 static u32 next_skip(const TREE_T *t, u32 n) {
-    const TREE_(node) *nodes = t->pool->nodes;
+    const TREE_NODE *nodes = t->pool->nodes;
     while (n != t->root) {
         const u32 par = nodes[n].parent;
         if (nodes[par].child1 == n)
@@ -446,7 +453,7 @@ static u32 next_skip(const TREE_T *t, u32 n) {
 
 f64 TREE_(area_cost)(const TREE_T *t) {
     f64 sum = 0.0;
-    const TREE_(node) *nodes = t->pool->nodes;
+    const TREE_NODE *nodes = t->pool->nodes;
     u32 n = t->root;
     while (n != TREE_NULL) {
         if (nodes[n].height > 0) {
@@ -460,10 +467,10 @@ f64 TREE_(area_cost)(const TREE_T *t) {
 }
 
 bool TREE_(query)(const TREE_T *t, TREE_BOX box, TREE_(query_fn) fn, void *user) {
-    const TREE_(node) *nodes = t->pool->nodes;
+    const TREE_NODE *nodes = t->pool->nodes;
     u32 n = t->root;
     while (n != TREE_NULL) {
-        const TREE_(node) *x = &nodes[n];
+        const TREE_NODE *x = &nodes[n];
         if (TREE_OVERLAP(&x->box, &box)) {
             if (x->height == 0) {
                 if (!fn(user, n, x->value))
@@ -478,7 +485,7 @@ bool TREE_(query)(const TREE_T *t, TREE_BOX box, TREE_(query_fn) fn, void *user)
     return true;
 }
 
-bool TREE_RAY_AABB(const TREE_(ray) *ray, f32 max_fraction, const TREE_BOX *box, f64 *t_enter) {
+bool TREE_RAY_AABB(const TREE_RAY *ray, f32 max_fraction, const TREE_BOX *box, f64 *t_enter) {
     const f64 o[TREE_DIM] = {TREE_AXES(ray->origin)};
     const f64 d[TREE_DIM] = {TREE_AXES(ray->delta)};
     const f64 lo[TREE_DIM] = {TREE_AXES(box->min)};
@@ -508,12 +515,12 @@ bool TREE_RAY_AABB(const TREE_(ray) *ray, f32 max_fraction, const TREE_BOX *box,
     return true;
 }
 
-f32 TREE_(raycast)(const TREE_T *t, const TREE_(ray) *ray, TREE_(ray_fn) fn, void *user) {
-    const TREE_(node) *nodes = t->pool->nodes;
+f32 TREE_(raycast)(const TREE_T *t, const TREE_RAY *ray, TREE_(ray_fn) fn, void *user) {
+    const TREE_NODE *nodes = t->pool->nodes;
     f32 max_fraction = ray->max_fraction;
     u32 n = t->root;
     while (n != TREE_NULL) {
-        const TREE_(node) *x = &nodes[n];
+        const TREE_NODE *x = &nodes[n];
         f64 t_enter;
         if (TREE_RAY_AABB(ray, max_fraction, &x->box, &t_enter)) {
             if (x->height == 0) {
@@ -537,14 +544,14 @@ f32 TREE_(raycast)(const TREE_T *t, const TREE_(ray) *ray, TREE_(ray_fn) fn, voi
 #define TREE_CHECK(cond, ...)                                                                      \
     do {                                                                                           \
         if (!(cond)) {                                                                             \
-            DE_WARN(de__physics_log(), TREE_NAME "_validate: " __VA_ARGS__);                         \
+            DE_WARN(de__physics_log(), TREE_NAME "_validate: " __VA_ARGS__);                       \
             return false;                                                                          \
         }                                                                                          \
     } while (0)
 
 bool TREE_(validate)(const TREE_T *t) {
-    const TREE_(pool) *pool = t->pool;
-    const TREE_(node) *nodes = pool->nodes;
+    const TREE_POOL *pool = t->pool;
+    const TREE_NODE *nodes = pool->nodes;
     if (t->root == TREE_NULL) {
         TREE_CHECK(t->leaf_count == 0 && t->node_count == 0, "empty tree with %u leaves %u nodes",
                    t->leaf_count, t->node_count);
@@ -556,13 +563,12 @@ bool TREE_(validate)(const TREE_T *t) {
     u32 n = t->root;
     while (n != TREE_NULL) {
         TREE_CHECK(n < pool->high_water, "node %u out of range", n);
-        const TREE_(node) *x = &nodes[n];
+        const TREE_NODE *x = &nodes[n];
         TREE_CHECK(x->height != TREE_NULL, "node %u is on the free list", n);
         ++count;
         TREE_CHECK(count <= pool->used, "more nodes than allocated (cycle?)");
         if (x->height == 0) {
-            TREE_CHECK(x->child1 == TREE_NULL && x->child2 == TREE_NULL,
-                       "leaf %u has children", n);
+            TREE_CHECK(x->child1 == TREE_NULL && x->child2 == TREE_NULL, "leaf %u has children", n);
             TREE_CHECK(box_ordered(&x->box), "leaf %u has an inverted box", n);
             ++leaves;
             n = next_skip(t, n);
