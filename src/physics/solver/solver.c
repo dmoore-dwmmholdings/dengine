@@ -5,7 +5,7 @@
  *
  * Records are added in a stable order (classes in ascending id, each in its own stable order) and
  * colored in that order once per step (graph_color.c); every constraint stage runs the colors in
- * order and splits each color into fixed chunks on p->tasks (solver_parallel.c). The per-body
+ * order and splits each color into fixed chunks on p->tasks (graph_color.c). The per-body
  * kernels run in fixed ranges of slots (ascending body index). Results do not depend on the worker
  * count or on tasks == NULL (SPEC §13.2, §5.7 rule 5).
  */

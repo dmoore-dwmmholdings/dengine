@@ -26,3 +26,14 @@ compiler, before UI execution, matching DENG-508. Thresholds were unchanged. Vul
 and D3D12 image references still require their target hardware (existing DENG-496).
 Test-only renderer-private headers provide the unchanged S10 host-kick/readback path;
 production controls use public text/input APIs and the existing CPU draw emitter.
+
+## ui_color_picker (DENG-960)
+
+`ui_color_picker` (1280×720, base tier, same thresholds) shows a default-styled
+DeUiColorPicker at #3A8FD9 with five swatches, and three DeUiGradient nodes: four corners,
+an alpha fade to transparent, and a two-stop fill inside a rounded 2px border. The HSV
+area is one gradient quad and the hue strip is six (one per sector). The gradient shader
+interpolates the sRGB-encoded corners bilinearly per pixel with premultiplied alpha, then
+decodes to linear, so the area is exactly rgb = v·lerp(white, hue, s) with no banding
+from geometry. Reference: `tests/golden/refs/metal/base/ui_color_picker.png` (native Metal).
+Vulkan and D3D12 references still require their target hardware (DENG-496).
