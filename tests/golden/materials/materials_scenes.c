@@ -98,6 +98,7 @@ typedef struct mg_opts {
     u32 samples;
     u32 rt_effect;
     bool base_fallback;
+    bool layered; /**< register the layered model before the scene loads (DENG-1011) */
 } mg_opts;
 
 #if DE_GOLDEN_COOK && MG_RUNTIME_COOKS
@@ -535,6 +536,13 @@ static void mg_run(de_golden_ctx *ctx, const mg_opts *o) {
         return;
     }
 
+    /* Cooked layered materials render as Standard until the model is registered (DENG-1011). */
+    if (o->layered && !DE_HANDLE_VALID(de_material_model_layered(m.r))) {
+        de_golden_fail(ctx, "the layered model: %s", mg_err());
+        mg_close(&m);
+        return;
+    }
+
     /* The scene: its meshes, materials, textures and environment load (and cook) as its
      * dependencies before it is READY. */
     if (de_asset_manifest_load(m.assets, "galmat:/assets.toml") != DE_OK) {
@@ -700,6 +708,15 @@ DE_GOLDEN_SCENE(materials_gallery_lights) {
 
 DE_GOLDEN_SCENE(materials_furnace) {
     mg_run(ctx, &(mg_opts){.scene = "scenes/furnace", .furnace = true});
+}
+
+/* DENG-1011: white metal spheres (top row Standard, bottom row the layered model: a black
+ * dielectric base under one full white metal layer) in a uniform environment cooked at a
+ * production size (256 px). Image-based specular is the only light on the metal, so every sphere
+ * must render the furnace value; a sphere that loses its prefiltered specular, or a layer that
+ * drops its metal, renders dark. */
+DE_GOLDEN_SCENE(materials_metal_furnace) {
+    mg_run(ctx, &(mg_opts){.scene = "scenes/metal_furnace", .furnace = true, .layered = true});
 }
 
 DE_GOLDEN_SCENE(materials_khr_samples) {

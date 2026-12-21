@@ -162,7 +162,7 @@ typedef struct ck_stream {
     u8 buf[CK_BLOCK];
 } ck_stream;
 
-static void ck_put(ck_stream *s, const void *data, size_t len) {
+static void ck_put_split(ck_stream *s, const void *data, size_t len) {
     const u8 *p = (const u8 *)data;
     while (len > 0) {
         size_t take = CK_BLOCK - s->n;
@@ -179,7 +179,17 @@ static void ck_put(ck_stream *s, const void *data, size_t len) {
     }
 }
 
-static void ck_put_u32(ck_stream *s, u32 v) {
+/* Appends `len` bytes; ck_put_split hashes each block as it fills. */
+static inline void ck_put(ck_stream *s, const void *data, size_t len) {
+    if (len < CK_BLOCK - s->n) {
+        memcpy(s->buf + s->n, data, len);
+        s->n += (u32)len;
+    } else {
+        ck_put_split(s, data, len);
+    }
+}
+
+static inline void ck_put_u32(ck_stream *s, u32 v) {
     const u8 b[4] = {(u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24)};
     ck_put(s, b, sizeof b);
 }
@@ -218,16 +228,22 @@ u64 de_world_checksum(de_world *w, u32 component_flags_mask) {
 
     u32 alive = 0;
     const ecs_record *recs = DE_ARRAY_DATA(&w->records, ecs_record);
+    u32 arch = ECS_INVALID_INDEX; /* the archetype `a` and `n` belong to */
+    const ecs_archetype *a = NULL;
+    u32 n = 0;
     for (u32 index = 0; index < w->records.count; ++index) {
         const ecs_record *rec = &recs[index];
         if (rec->archetype == ECS_INVALID_INDEX)
             continue;
         ++alive;
-        const ecs_archetype *a = ecs_archetype_at(w, rec->archetype);
-        u32 n = 0;
-        for (u32 i = 0; i < a->component_count; ++i) {
-            if ((ecs_component_get(w, a->components[i])->flags & component_flags_mask) != 0)
-                ++n;
+        if (rec->archetype != arch) {
+            arch = rec->archetype;
+            a = ecs_archetype_at(w, arch);
+            n = 0;
+            for (u32 i = 0; i < a->component_count; ++i) {
+                if ((ecs_component_get(w, a->components[i])->flags & component_flags_mask) != 0)
+                    ++n;
+            }
         }
         ck_put_u32(&s, index);
         ck_put_u32(&s, rec->generation);
