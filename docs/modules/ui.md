@@ -556,11 +556,20 @@ per node.
   not. LTR output is unchanged.
 - Opt-out: `DeUiDirection.no_mirror` keeps a node's content in LTR order (for example a media
   transport bar or a graph). `de_ui_node_is_rtl()` and `de_ui_node_is_mirrored()` query a node.
+  They resolve now from the `DeUiDirection` chain and the UI direction, without a layout pass, so a
+  new node and a node in a hidden subtree read the current direction (DENG-1388). The layout pass
+  also resolves every record's direction (hidden ones too) before it measures.
+- Physical place: `DeUiDirection.place_physical` keeps a node's own place unmirrored under an RTL
+  parent, so its `DeUiAnchor` is physical (a tip at the pointer, a plate under a seat). A popup with
+  it aligns to its anchor's start edge and keeps LEFT and RIGHT. Its content still mirrors
+  (DENG-1386).
 - Widgets: scroll bars move to the left and scrolled content starts at the right; single-line text
   inputs align right, shape as RTL and swap the arrow keys; sliders, progress bars and toggles fill
   from the right, and slider arrow keys swap; data grid columns and the sort arrow mirror; popups
   align to the anchor's end; floating panels start at the right and store logical anchor offsets.
 - Accessibility: the AppKit and UIKit bridges get mirrored frames, because they read computed rects.
-- Text: text nodes in an RTL node shape with `DE_DIR_RTL`; alignment left and right swap.
+- Text: text nodes in an RTL node shape with `DE_DIR_RTL`; alignment left and right swap. They
+  are measured with `DE_DIR_RTL` too, so an AUTO box is exactly as wide as the drawn line
+  (DENG-1389); `de_ui_text_measure_desc.direction` does the same for `de_ui_measure_text()`.
 - Tests: `tests/unit/ui/test_rtl.c` plus RTL cases in the data grid, text input, floating panel and
   a11y tests.

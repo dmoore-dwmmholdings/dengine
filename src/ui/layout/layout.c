@@ -32,8 +32,9 @@ void de_ui__arrange(de_ui_layout *layout, u32 index, de_vec4 rect, bool force) {
         return;
     }
     /* DENG-1355: the parent laid this rect out left to right; under a mirrored parent it moves to
-     * the other side of the parent's rect. Then the node resolves its own direction. */
-    if (layout->flip)
+     * the other side of the parent's rect, unless the node keeps its physical place (DENG-1386).
+     * Then the node resolves its own direction. */
+    if (layout->flip && !(record->direction_bits & 8u))
         rect.x = 2 * layout->flip_box.x + layout->flip_box.z - rect.x - fmaxf(0, rect.z);
     const u8 authored = record->direction_bits & 3u;
     const bool rtl = authored == DE_UI_DIRECTION_INHERIT ? layout->rtl

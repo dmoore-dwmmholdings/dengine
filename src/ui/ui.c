@@ -157,7 +157,7 @@ static void gather(const de_query_chunk *chunk, void *user) {
             const DeUiDirection *d = de_entity_get_const(ui->world, entity, ui->ids.direction);
             if (d)
                 direction_bits = (u8)((d->direction <= DE_UI_DIRECTION_RTL ? d->direction : 0) |
-                                      (d->no_mirror ? 4u : 0u));
+                                      (d->no_mirror ? 4u : 0u) | (d->place_physical ? 8u : 0u));
         }
         if (direction_bits != record->direction_bits) {
             record->direction_bits = direction_bits;
@@ -208,6 +208,27 @@ static void propagate(de_ui *ui, u32 index) {
         record->dirty = record->measure_dirty = true;
         parent = de_ui__find(ui, record->parent);
     }
+}
+/* DENG-1388: resolves rtl, keep and mirror for record `index` and its subtree from the parent's
+ * values, as de_ui__arrange does, but for hidden subtrees too and before measuring. A node whose
+ * values change is laid out and measured again (its text measures in the new direction). */
+static void resolve_direction(de_ui *ui, u32 index, bool parent_rtl, bool parent_keep) {
+    de_ui_record *record = &ui->records[index];
+    const u8 authored = record->direction_bits & 3u;
+    const bool no_mirror = (record->direction_bits & 4u) != 0;
+    const bool rtl = authored == DE_UI_DIRECTION_INHERIT ? parent_rtl
+                                                         : authored == DE_UI_DIRECTION_RTL;
+    const bool keep = authored == DE_UI_DIRECTION_INHERIT ? parent_keep || no_mirror : no_mirror;
+    if (rtl != record->rtl || keep != record->keep) {
+        record->rtl = rtl;
+        record->keep = keep;
+        record->mirror = rtl && !keep;
+        record->dirty = record->measure_dirty = true;
+        propagate(ui, index);
+    }
+    for (u32 child = record->first_child; child != DE_UI_NONE_INDEX;
+         child = ui->records[child].next_sibling)
+        resolve_direction(ui, child, rtl, keep);
 }
 static void detach(de_ui *ui) {
     if (ui->world) {
@@ -548,6 +569,11 @@ static void layout_pass(de_ui *ui, de_query all, const de_query *changes, u32 ch
             last = index;
         }
     }
+    /* DENG-1388: directions are resolved before measuring. Roots, parentless popups and world
+     * panels take the UI's direction. */
+    for (u32 i = 0; i < ui->record_count; ++i)
+        if (ui->records[i].alive && de_ui__find(ui, ui->records[i].parent) == DE_UI_NONE_INDEX)
+            resolve_direction(ui, i, default_rtl, false);
     for (u32 i = 0; i < change_count; ++i)
         de_query_each(ui->world, changes[i], changed, ui);
     for (u32 i = 0; i < ui->record_count; ++i)
@@ -662,13 +688,40 @@ de_ui_layout_direction de_ui_resolved_direction(const de_ui *ui) {
     }
     return de_ui_locale_is_rtl(locale) ? DE_UI_DIRECTION_RTL : DE_UI_DIRECTION_LTR;
 }
+/* DENG-1388: the node's direction now, from the ECS rather than the last layout pass. Walking up,
+ * `keep` collects no_mirror up to and including the nearest explicit LTR or RTL, which sets the
+ * direction; without one the root takes de_ui_resolved_direction(). The same rule as
+ * de_ui__arrange. Returns false for an entity that is not a UI node. */
+static bool node_direction(const de_ui *ui, de_entity entity, bool *rtl, bool *keep) {
+    *rtl = *keep = false;
+    if (!ui || !ui->world || !ui->ids.node.id || !entity.bits ||
+        !de_entity_has(ui->world, entity, ui->ids.node))
+        return false;
+    de_entity e = entity;
+    for (u32 depth = 0; depth < 4096 && e.bits && de_entity_has(ui->world, e, ui->ids.node);
+         ++depth) {
+        const DeUiDirection *d = ui->ids.direction.id
+                                     ? de_entity_get_const(ui->world, e, ui->ids.direction)
+                                     : NULL;
+        if (d) {
+            *keep = *keep || d->no_mirror;
+            if (d->direction == DE_UI_DIRECTION_LTR || d->direction == DE_UI_DIRECTION_RTL) {
+                *rtl = d->direction == DE_UI_DIRECTION_RTL;
+                return true;
+            }
+        }
+        e = de_entity_parent(ui->world, e);
+    }
+    *rtl = de_ui_resolved_direction(ui) == DE_UI_DIRECTION_RTL;
+    return true;
+}
 bool de_ui_node_is_rtl(const de_ui *ui, de_entity entity) {
-    u32 index = ui ? de_ui__find(ui, entity) : DE_UI_NONE_INDEX;
-    return index != DE_UI_NONE_INDEX && ui->records[index].rtl;
+    bool rtl, keep;
+    return node_direction(ui, entity, &rtl, &keep) && rtl;
 }
 bool de_ui_node_is_mirrored(const de_ui *ui, de_entity entity) {
-    u32 index = ui ? de_ui__find(ui, entity) : DE_UI_NONE_INDEX;
-    return index != DE_UI_NONE_INDEX && ui->records[index].mirror;
+    bool rtl, keep;
+    return node_direction(ui, entity, &rtl, &keep) && rtl && !keep;
 }
 void de_ui__layout_system(de_system_ctx *ctx) {
     de_ui *ui = ctx->user;
@@ -732,7 +785,9 @@ static de_result text_overflow(de_ui *ui, u32 index, de_ui_text_overflow *out, b
                                                          .style = &text->style,
                                                          .align = text->align,
                                                          .wrap_width = box.x,
-                                                         .scale = scale},
+                                                         .scale = scale,
+                                                         .direction = record->rtl ? DE_DIR_RTL
+                                                                                  : DE_DIR_AUTO},
                               NULL, 0, &m));
     /* Node rects are rounded to whole pixels: half a pixel is not an overflow. */
     const bool x = m.size.x > box.x + .5f, y = m.size.y > box.y + .5f;
