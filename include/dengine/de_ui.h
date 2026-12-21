@@ -407,6 +407,25 @@ typedef struct DeUiImage {
     de_vec4 tint;
 } DeUiImage;
 /**
+ * Four-corner colour gradient fill (DENG-960). Each corner is a packed 0xRRGGBBAA colour in the
+ * usual de_ui form: sRGB-encoded, straight (not premultiplied) alpha. The fill covers the node's
+ * padding box (computed_rect less the DeUiStyle border), with the style's corner radius less the
+ * border, and draws after the DeUiStyle background and background_image and before DeUiImage,
+ * widget content and DeUiText. Node opacity applies.
+ *
+ * Interpolation: bilinear per pixel in sRGB-encoded space with premultiplied alpha (as CSS and
+ * design tools blend), then decoded to linear for the render target. So a white-to-black fill
+ * looks like a CSS linear-gradient, and an alpha fade never darkens toward a transparent corner's
+ * RGB. For a horizontal two-stop fill set both left corners to one colour and both right corners
+ * to the other; for a vertical fill, both top corners and both bottom corners.
+ */
+typedef struct DeUiGradient {
+    u32 top_left;
+    u32 top_right;
+    u32 bottom_left;
+    u32 bottom_right;
+} DeUiGradient;
+/**
  * Vertical placement of a DeUiText node's text (DENG-1234). DEFAULT (zero) keeps the behaviour
  * from before DENG-1234: the text starts at the top-left corner of computed_rect, ignores padding
  * and border, and wraps at the rect's width. TOP, CENTER and BOTTOM lay the text out in the
