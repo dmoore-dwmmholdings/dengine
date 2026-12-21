@@ -542,6 +542,13 @@ if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
     target_compile_definitions(test_editor_scene_text PRIVATE
         DE_SCENE_TEXT_GOLDEN="${DE_ROOT_DIR}/tests/unit/host/data/scene_text/golden.scene.toml")
 endif()
+# DENG-1414: indexed editor scene membership (results, saved text) and the 20k-entity bench.
+if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
+    de_add_test(NAME editor_scene_members SOURCES test_editor_scene_members.c
+        LIBS de_host de_tp_dide_protocol LABELS unit host perf
+        CONFIGURATIONS Debug Dev Release)
+    target_include_directories(test_editor_scene_members PRIVATE "${DE_ROOT_DIR}/src")
+endif()
 # DENG-784: the editor IPC on its own service thread (latency, frame queueing, races).
 if(NOT DE_IS_SHIPPING AND TARGET de_tp_dide_protocol)
     de_add_test(NAME editor_ipc SOURCES test_editor_ipc.c

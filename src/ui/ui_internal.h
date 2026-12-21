@@ -8,14 +8,15 @@
 #define DE_UI_STYLE_SYSTEM   "ui.style"
 #define DE_UI_EXTRACT_SYSTEM "ui.extract"
 #define DE_UI_MAX_MEASURES   32u
-#define DE_UI_COMPONENTS     10u
+#define DE_UI_COMPONENTS     11u
 #define DE_UI_NONE_INDEX     UINT32_MAX
 /* de_ui_record.component_mask bits, in the optional-column order of the gather query. They
  * describe the record's archetype as gathered by this frame's layout pass. */
 #define DE_UI_HAS_ANCHOR (1u << 0)
 #define DE_UI_HAS_POPUP  (1u << 3)
 typedef struct de_ui_components {
-    de_component node, anchor, grid, grid_item, popup, style, state, image, text, direction;
+    de_component node, anchor, grid, grid_item, popup, style, state, image, text, direction,
+        gradient;
 } de_ui_components;
 typedef de_vec2 (*de_ui_measure_fn)(de_ui *ui, de_entity entity, de_vec2 available);
 typedef struct de_ui_measure_entry {

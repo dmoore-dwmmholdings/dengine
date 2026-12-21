@@ -179,6 +179,47 @@ bool de_ui__emit_line(de_ui_draw_emitter *emitter, de_vec2 a, de_vec2 b, f32 wid
                                 .flags = DE_UI_QUAD_FLAG_SEGMENT};
     return true;
 }
+de_vec4 de_ui__color_encoded(u32 rgba) {
+    return (de_vec4){(f32)(rgba >> 24 & 0xFF) / 255.f, (f32)(rgba >> 16 & 0xFF) / 255.f,
+                     (f32)(rgba >> 8 & 0xFF) / 255.f, (f32)(rgba & 0xFF) / 255.f};
+}
+static de_ui_gpu_quad gradient_quad(de_vec4 rect, const de_vec4 corners[4], f32 radius,
+                                    f32 opacity) {
+    return (de_ui_gpu_quad){.rect = rect,
+                            .color = tint_alpha(corners[DE_UI_CORNER_TL], opacity),
+                            .border = tint_alpha(corners[DE_UI_CORNER_TR], opacity),
+                            .outline = tint_alpha(corners[DE_UI_CORNER_BL], opacity),
+                            .shadow = tint_alpha(corners[DE_UI_CORNER_BR], opacity),
+                            .params = {radius > 0 ? radius : 0, 0, 0, 0},
+                            .kind = DE_UI_QUAD_RECT,
+                            .flags = DE_UI_QUAD_FLAG_GRADIENT};
+}
+bool de_ui__emit_gradient(de_ui_draw_emitter *emitter, de_vec4 rect, const de_vec4 corners[4],
+                          f32 radius) {
+    if (!emitter || !corners || !(rect.z > 0) || !(rect.w > 0))
+        return true;
+    de_ui_draw_cmd *cmd = push(emitter->owner, emitter->node);
+    if (!cmd)
+        return false;
+    cmd->gpu = gradient_quad(rect, corners, radius, emitter->opacity);
+    return true;
+}
+/* DeUiGradient fills the padding box (the rect less the style border) with the inner radius, so
+ * a styled border stays visible around it. */
+static void gradient(struct de_ui_render *r, const de_ui_draw_node *node, const DeUiGradient *g,
+                     const DeUiStyle *style, de_vec4 rect, f32 opacity) {
+    f32 border = style && style->border_width > 0 ? style->border_width * r->ui->scale : 0,
+        radius = style && style->corner_radius > 0 ? style->corner_radius * r->ui->scale : 0;
+    de_vec4 box = {rect.x + border, rect.y + border, rect.z - 2 * border, rect.w - 2 * border};
+    if (!(box.z > 0) || !(box.w > 0))
+        return;
+    const de_vec4 corners[4] = {de_ui__color_encoded(g->top_left), de_ui__color_encoded(g->top_right),
+                                de_ui__color_encoded(g->bottom_left),
+                                de_ui__color_encoded(g->bottom_right)};
+    de_ui_draw_cmd *cmd = push(r, node);
+    if (cmd)
+        cmd->gpu = gradient_quad(box, corners, fmaxf(0, radius - border), opacity);
+}
 static void image(struct de_ui_render *r, const de_ui_draw_node *node, const DeUiImage *image,
                   de_vec4 rect, f32 opacity) {
     de_ui_gpu_quad quads[9];
@@ -430,6 +471,10 @@ void de_ui__build_draw_list(de_system_ctx *ctx) {
                                     .tint = {1, 1, 1, 1}};
             image(r, node, &background, rect, opacity);
         }
+        const DeUiGradient *fill =
+            de_entity_get_const(ui->world, record->entity, ui->ids.gradient);
+        if (fill)
+            gradient(r, node, fill, style, rect, opacity);
         const DeUiImage *im = de_entity_get_const(ui->world, record->entity, ui->ids.image);
         if (im)
             image(r, node, im, rect, opacity);
