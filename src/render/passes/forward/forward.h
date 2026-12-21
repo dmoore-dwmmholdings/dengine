@@ -53,6 +53,10 @@ struct de__lighting_context;
 
 /** Which faces a draw keeps (ForwardParams.side). */
 enum { DE__FWD_SIDE_FRONT = 0u, DE__FWD_SIDE_BACK = 1u, DE__FWD_SIDE_ANY = 2u /* DENG-1311 */ };
+/** DENG-1179: the side is the low 4 bits; this bit makes a transparent draw the multiply class
+ * (only submeshes of DE__MATERIAL_FLAG_BLEND_MULTIPLY materials, the multiply pipeline). A draw
+ * without it keeps every other forward submesh. */
+enum { DE__FWD_SIDE_MASK = 0xFu, DE__FWD_SIDE_MULTIPLY = 0x10u };
 
 /** DENG-1320: ForwardParams.side holds the side in its low 8 bits and the signed depth key (the
  * clamped DeMeshRenderer.sort_key) in the bits above; the vertex shader moves the surface towards
@@ -101,7 +105,12 @@ enum {
      * (SHEEN). The two bits, shifted down by DE__FWD_ITEM_LAYER_SHIFT, are a DE__FWD_LAYER_* mask. */
     DE__FWD_ITEM_COAT = 32u,
     DE__FWD_ITEM_SHEEN = 64u,
-    DE__FWD_ITEM_LAYER_SHIFT = 5u
+    DE__FWD_ITEM_LAYER_SHIFT = 5u,
+    /** DENG-1179, transparent only: a submesh has a multiply-blend material (a multiply-class draw
+     * per side), and a submesh has another forward material (a premultiplied draw per side). The
+     * item's flags above describe only the premultiplied class. */
+    DE__FWD_ITEM_MULTIPLY = 128u,
+    DE__FWD_ITEM_PREMUL = 256u
 };
 
 /** DENG-1348: de__forward_draw.layers, the layers an opaque layered or finish draw needs. Each
@@ -242,6 +251,7 @@ typedef struct de__forward_draw {
     bool finish;  /**< DENG-1317, opaque only: the finish tier (layered materials; wins over layered) */
     u8 layers;    /**< DENG-1348, opaque layered and finish tiers: a DE__FWD_LAYER_* mask */
     u8 custom_model; /**< DENG-1317, opaque only: 1 + the model whose forward hook draws it; 0: none */
+    bool multiply; /**< DENG-1179, transparent only: the multiply class (DE__FWD_SIDE_MULTIPLY) */
 } de__forward_draw;
 
 /** What one view's pass did this frame (the graph's frame arena). */
@@ -269,7 +279,8 @@ de_result de__forward_create_ex(de__vis_shared *vis, struct de__lighting *lighti
                                 de__forward **out);
 void de__forward_destroy(de__forward *fw);
 bool de__forward_enabled(const de__forward *fw);
-/** Pipelines the pass holds (DENG-302's permutation count): 1 when enabled. */
+/** Pipelines the pass holds (DENG-302's permutation count): 3 when enabled (full, base and
+ * multiply; the RT capture is not counted). */
 u32 de__forward_pipeline_count(const de__forward *fw);
 
 /**

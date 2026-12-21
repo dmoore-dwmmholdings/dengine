@@ -61,7 +61,11 @@ enum {
      * subsurface the tilt and layer count, texture slots 5..13 the mask, layer and pattern
      * textures (render/materials/layered_material.h). Every reader but the layered resolve sees
      * the Standard view of the block (de_material_standard_view in material_params.slang). */
-    DE__MATERIAL_FLAG_LAYERED = 16u
+    DE__MATERIAL_FLAG_LAYERED = 16u,
+    /** DENG-1179: a blended material's de_material_blend (only with alpha mode blend): ADD keeps
+     * the destination (light only), MULTIPLY draws in the forward pass's multiply class. */
+    DE__MATERIAL_FLAG_BLEND_ADD = 32u,
+    DE__MATERIAL_FLAG_BLEND_MULTIPLY = 64u
 };
 /** Texture slots of a block (DE_GPU_MATERIAL_TEXTURES = DE_COOKED_TEX_COUNT). */
 #define DE__MATERIAL_TEXTURES 19u

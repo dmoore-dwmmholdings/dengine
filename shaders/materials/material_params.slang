@@ -29,6 +29,10 @@ public static const uint DE_GPU_MATERIAL_SPRITE = 8; // a DeSprite's block (atla
 // the layer stack (materials/layered/layered.slang); readers other than the layered resolve use
 // de_material_standard_view
 public static const uint DE_GPU_MATERIAL_LAYERED = 16;
+// DENG-1179: a blended material's composite (de_material_blend; none = over). ADD adds light only;
+// MULTIPLY draws in the forward pass's multiply class (forward_transparent.slang)
+public static const uint DE_GPU_MATERIAL_BLEND_ADD = 32;
+public static const uint DE_GPU_MATERIAL_BLEND_MULTIPLY = 64;
 
 /// DeGpuMaterial.alpha_mode (de_cooked_alpha_mode)
 public static const uint DE_GPU_MATERIAL_ALPHA_OPAQUE = 0;

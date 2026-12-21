@@ -580,7 +580,7 @@ TEST_F(materials, material_set_params_no_pipeline_rebuild, mfx) {
     const de_render_stats st0 = *de_renderer_stats(f->r);
     EXPECT_EQ(st0.permutations_per_model[0], 5u);
     EXPECT_EQ(st0.permutations_per_model[1], 1u);
-    EXPECT_EQ(st0.material_pipelines, 8u); /* + full and base forward pipelines */
+    EXPECT_EQ(st0.material_pipelines, 9u); /* + full, base and multiply forward pipelines */
     for (u32 n = 0; n < 8; ++n) {
         for (u32 i = 0; i < 1000; ++i) {
             de_standard_material p;
@@ -643,6 +643,18 @@ TEST_F(materials, material_incremental_upload, mfx) {
     }
     /* Errors. */
     EXPECT_EQ(de_material_set_params(f->r, f->mats[0], NULL), DE_ERR_INVALID_ARGUMENT);
+    /* DENG-1179: the blend mode round-trips; past MULTIPLY it is refused. */
+    p.alpha_mode = DE_COOKED_ALPHA_BLEND;
+    p.blend = DE_MATERIAL_BLEND_MULTIPLY;
+    ASSERT_EQ(de_material_set_params(f->r, f->mats[3], &p), DE_OK);
+    de_standard_material back;
+    ASSERT_EQ(de_material_get_params(f->r, f->mats[3], &back), DE_OK);
+    EXPECT_EQ(back.blend, (u32)DE_MATERIAL_BLEND_MULTIPLY);
+    p.blend = DE_MATERIAL_BLEND_MULTIPLY + 1u;
+    EXPECT_EQ(de_material_set_params(f->r, f->mats[3], &p), DE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(de_material_get_params(f->r, f->mats[3], &back), DE_OK);
+    EXPECT_EQ(back.blend, (u32)DE_MATERIAL_BLEND_MULTIPLY); /* unchanged */
+    p.blend = DE_MATERIAL_BLEND_OVER;
     p.alpha_mode = 3u;
     EXPECT_EQ(de_material_set_params(f->r, f->mats[0], &p), DE_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(de_material_set_params(f->r, (de_material){0}, &p), DE_ERR_INVALID_ARGUMENT);
@@ -672,7 +684,7 @@ TEST_F(materials, material_permutation_switch_counted, mfx) {
     const de_render_stats *st = de_renderer_stats(f->r);
     EXPECT_EQ(st->material_permutation_switches, 1u);
     EXPECT_EQ(st->permutations_per_model[0], 5u);
-    EXPECT_EQ(st->material_pipelines, 8u); /* + full and base forward pipelines */
+    EXPECT_EQ(st->material_pipelines, 9u); /* + full, base and multiply forward pipelines */
     EXPECT_EQ(live_pipelines(f), pipes);
     EXPECT_EQ(de__gpu_scene_material_permutation(f->r->gpu_scene, 0), 1u); /* CLEARCOAT */
     de__material_params b;
