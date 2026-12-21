@@ -13,6 +13,9 @@
 #define DEFAULT_ROW_HEIGHT 28.f
 #define GUTTER 10.f
 #define CELL_PAD 6.f
+/* DENG-1407: a wrapped grid with at most this many rows measures them all (cached per row); a
+ * larger one measures the rows near the viewport and estimates the rest. */
+#define GRID_EAGER_ROWS 256
 #define CELL_VPAD 4.f /* DENG-1381: above and below the text of a wrapping cell */
 #define MIN_AUTO_WIDTH 40.f
 #define SORT_ZONE 24.f
@@ -69,6 +72,11 @@ typedef struct de_ui_grid_tops {
     de_entity owner;
     f32 *values;
     u32 capacity;
+    /* DENG-1407: the last known height of each row in reference pixels, and whether it was
+     * measured against the current inputs. An invalid height is a stale estimate. */
+    f32 *heights;
+    u8 *valid;
+    u32 hcapacity;
 } de_ui_grid_tops;
 static bool var_rows(const de_ui_grid_state *s, const DeUiDataGrid *g) {
     return g->wrap_cells && s->rows_valid && s->rows_y && s->rows_count == g->row_count &&
@@ -124,6 +132,10 @@ static void tops_release(de_ui *ui, u32 index) {
     de_ui_grid_tops *t = &a->grid_tops[index];
     if (t->values)
         DE_FREE(ui->alloc, t->values, (u64)t->capacity * sizeof(f32));
+    if (t->heights)
+        DE_FREE(ui->alloc, t->heights, (u64)t->hcapacity * sizeof(f32));
+    if (t->valid)
+        DE_FREE(ui->alloc, t->valid, (u64)t->hcapacity);
     *t = a->grid_tops[--a->grid_tops_count];
 }
 void de_ui__grid_free_tops(de_ui *ui) {
@@ -487,6 +499,14 @@ static void close_edit(de_ui *ui, de_entity e, bool refocus) {
 }
 /* Offer the editor text to the source. A rejected Return keeps the editor open with an error
  * border; a rejected blur or scroll-away discards the text. */
+/* DENG-1407: an edit changes the text of one row only; prepare re-measures just that row. */
+static void mark_row_dirty(de_ui_grid_state *s, u32 row) {
+    if (!s->dirty_any || row < s->dirty_lo)
+        s->dirty_lo = row;
+    if (!s->dirty_any || row > s->dirty_hi)
+        s->dirty_hi = row;
+    s->dirty_any = true;
+}
 static bool commit_edit(de_ui *ui, de_entity e, u32 mode) {
     const de_ui_grid_state *s = state_const(ui, e);
     if (!s->edit_live || !de_entity_alive(ui->world, s->editor)) {
@@ -511,6 +531,7 @@ static bool commit_edit(de_ui *ui, de_entity e, u32 mode) {
     }
     close_edit(ui, e, mode != COMMIT_BLUR);
     state_of(ui, e)->generation++;
+    mark_row_dirty(state_of(ui, e), row);
     const DeUiDataGrid *g = grid_of(ui, e);
     de_name id = column < DE_UI_GRID_COLUMN_MAX ? g->column_ids[column] : (de_name){0};
     de_ui__widget_event(ui, DE_UI_EV_CHANGED, e, id, (f32)row);
@@ -825,6 +846,33 @@ static void drop_rows(de_ui *ui, de_entity e, de_entity body) {
     if (ls)
         ls->tops = NULL, ls->tops_rows = 0;
 }
+/* Height of one row in reference pixels: the tallest wrapped cell plus padding, never below
+ * `rh`. `wrap` is the wrap width of each column in physical pixels. */
+static f32 measure_row(de_ui *ui, const de_ui_data_grid_source *source, const de_text_style *font,
+                       bool rtl, f32 scale, const f32 *wrap, u32 n, f32 rh, u32 r) {
+    f32 h = rh;
+    for (u32 c = 0; c < n && source->cell; ++c) {
+        char text[DE_UI_GRID_CELL_TEXT_MAX];
+        text[0] = '\0';
+        source->cell(source->user, r, c, text, sizeof text);
+        text[sizeof text - 1] = '\0';
+        size_t len = utf8_trim(text, sizeof text);
+        if (!len)
+            continue;
+        de_ui_text_metrics m = {0};
+        de_ui_text_measure_desc d = {.utf8 = {text, len},
+                                     .style = font,
+                                     .wrap_width = wrap[c],
+                                     .scale = scale,
+                                     .direction = rtl ? DE_DIR_RTL : DE_DIR_AUTO};
+        if (de_ui_measure_text(ui, &d, NULL, 0, &m) != DE_OK) {
+            de_error_clear();
+            continue;
+        }
+        h = fmaxf(h, m.size.y / scale + 2 * CELL_VPAD);
+    }
+    return h;
+}
 static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
     de_ui_advanced *a = ui->advanced;
     de_ui_grid_state *s = state_of(ui, e);
@@ -842,64 +890,129 @@ static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
     const f32 size = font.size_px, spacing = font.letter_spacing;
     /* DENG-1389: cells measure in the direction they are drawn in. */
     const bool rtl = de_ui_node_is_rtl(ui, e);
-    bool same = s->rows_valid && s->rows_rtl == rtl && s->rows_count == rows &&
-                s->rows_generation == s->generation &&
-                s->rows_scale == ui->scale && s->rows_min == rh && s->rows_font.id == font.font.id &&
-                s->rows_font_size == size && s->rows_letter_spacing == spacing &&
-                !memcmp(s->rows_widths, s->widths, sizeof s->widths);
-    if (!same) {
-        de_ui_grid_tops *slot = tops_slot(ui, e, true);
-        if (!slot) {
+    const f32 scale = ui->scale;
+    /* DENG-1407: the inputs that change what a row measures. A cell edit, set_source and
+     * invalidate are not among them: they invalidate rows, not the whole table. */
+    bool inputs_same = s->rows_valid && s->rows_rtl == rtl && s->rows_count == rows &&
+                       s->rows_scale == scale && s->rows_min == rh &&
+                       s->rows_font.id == font.font.id && s->rows_font_size == size &&
+                       s->rows_letter_spacing == spacing &&
+                       !memcmp(s->rows_widths, s->widths, sizeof s->widths);
+    de_ui_grid_tops *slot = tops_slot(ui, e, true);
+    if (!slot) {
+        drop_rows(ui, e, body);
+        return;
+    }
+    if (slot->capacity < rows + 1) {
+        f32 *grown = DE_ALLOC(ui->alloc, (u64)(rows + 1) * sizeof(f32), _Alignof(f32), DE_MEM_UI);
+        if (!grown) {
             drop_rows(ui, e, body);
             return;
         }
-        if (slot->capacity < rows + 1) {
-            f32 *grown = DE_ALLOC(ui->alloc, (u64)(rows + 1) * sizeof(f32), _Alignof(f32), DE_MEM_UI);
-            if (!grown) {
-                drop_rows(ui, e, body);
-                return;
-            }
-            if (slot->values)
-                DE_FREE(ui->alloc, slot->values, (u64)slot->capacity * sizeof(f32));
-            slot->values = grown;
-            slot->capacity = rows + 1;
+        if (slot->values)
+            DE_FREE(ui->alloc, slot->values, (u64)slot->capacity * sizeof(f32));
+        slot->values = grown;
+        slot->capacity = rows + 1;
+        inputs_same = false;
+    }
+    if (slot->hcapacity < rows) {
+        f32 *h = DE_ALLOC(ui->alloc, (u64)rows * sizeof(f32), _Alignof(f32), DE_MEM_UI);
+        u8 *v = DE_ALLOC(ui->alloc, (u64)rows, _Alignof(u8), DE_MEM_UI);
+        if (!h || !v) {
+            if (h)
+                DE_FREE(ui->alloc, h, (u64)rows * sizeof(f32));
+            if (v)
+                DE_FREE(ui->alloc, v, (u64)rows);
+            drop_rows(ui, e, body);
+            return;
         }
-        f32 *y = slot->values;
-        const de_ui_data_grid_source source = s->source;
-        const f32 scale = ui->scale;
-        f32 wrap[DE_UI_GRID_COLUMN_MAX];
-        for (u32 c = 0; c < n; ++c)
-            wrap[c] = fmaxf(1.f, s->widths[c] - 2 * CELL_PAD) * scale;
-        y[0] = 0;
+        if (slot->heights)
+            DE_FREE(ui->alloc, slot->heights, (u64)slot->hcapacity * sizeof(f32));
+        if (slot->valid)
+            DE_FREE(ui->alloc, slot->valid, (u64)slot->hcapacity);
+        slot->heights = h;
+        slot->valid = v;
+        slot->hcapacity = rows;
+        for (u32 r = 0; r < rows; ++r)
+            h[r] = rh, v[r] = 0;
+        inputs_same = false;
+    }
+    f32 *y = slot->values, *hs = slot->heights;
+    u8 *ok = slot->valid;
+    bool rebuild = !inputs_same;
+    if (!inputs_same) {
+        /* Every row needs measuring again; the old heights stay as estimates (never below
+         * the minimum), so the extent does not collapse while the new ones come in. */
         for (u32 r = 0; r < rows; ++r) {
-            f32 h = rh;
-            for (u32 c = 0; c < n && source.cell; ++c) {
-                char text[DE_UI_GRID_CELL_TEXT_MAX];
-                text[0] = '\0';
-                source.cell(source.user, r, c, text, sizeof text);
-                text[sizeof text - 1] = '\0';
-                size_t len = utf8_trim(text, sizeof text);
-                if (!len)
-                    continue;
-                de_ui_text_metrics m = {0};
-                de_ui_text_measure_desc d = {.utf8 = {text, len},
-                                             .style = &font,
-                                             .wrap_width = wrap[c],
-                                             .scale = scale,
-                                             .direction = rtl ? DE_DIR_RTL : DE_DIR_AUTO};
-                if (de_ui_measure_text(ui, &d, NULL, 0, &m) != DE_OK) {
-                    de_error_clear();
-                    continue;
-                }
-                h = fmaxf(h, m.size.y / scale + 2 * CELL_VPAD);
+            ok[r] = 0;
+            hs[r] = fmaxf(hs[r], rh);
+        }
+    } else if (s->content_epoch != s->rows_content_epoch) {
+        memset(ok, 0, rows);
+        rebuild = true;
+    } else if (s->dirty_any) {
+        for (u32 r = s->dirty_lo; r <= s->dirty_hi && r < rows; ++r)
+            ok[r] = 0;
+        rebuild = true;
+    }
+    {
+        de_ui_grid_state *w = state_of(ui, e);
+        w->dirty_any = false;
+        w->rows_content_epoch = w->content_epoch;
+    }
+    const de_ui_data_grid_source source = s->source;
+    f32 wrap[DE_UI_GRID_COLUMN_MAX];
+    for (u32 c = 0; c < n; ++c)
+        wrap[c] = fmaxf(1.f, s->widths[c] - 2 * CELL_PAD) * scale;
+    /* Offsets from the heights as they stand: measured or estimated. */
+#define BUILD_TOPS()                                                                             \
+    do {                                                                                         \
+        y[0] = 0;                                                                                \
+        for (u32 r = 0; r < rows; ++r)                                                           \
+            y[r + 1] = y[r] + ceilf(hs[r] * scale - .001f) / scale;                              \
+    } while (0)
+    const DeUiScroll *v = de_entity_get_const(ui->world, body, a->scroll);
+    f32 offset = v ? fmaxf(0, v->offset.y) : 0;
+    f32 view = rect_of(ui, body).w;
+    if (!(view > 0))
+        view = rect_of(ui, e).w;
+    if (!(view > 0))
+        view = 1024.f * scale;
+    if (rebuild || !s->rows_valid)
+        BUILD_TOPS();
+    u32 first = 0, last = rows - 1;
+    if (rows > GRID_EAGER_ROWS) {
+        /* Rows in view plus a viewport above and below. */
+        f32 lo = fmaxf(0, offset - view) / scale, hi = (offset + 2 * view) / scale;
+        first = row_for_offset(y, rows, fminf(lo, y[rows] > 0 ? y[rows] - .01f : 0));
+        last = row_for_offset(y, rows, fminf(hi, y[rows] > 0 ? y[rows] - .01f : 0));
+    }
+    bool need = false;
+    for (u32 r = first; r <= last && !need; ++r)
+        need = !ok[r];
+    if (need || rebuild || !s->rows_valid) {
+        u32 anchor = row_for_offset(y, rows, offset / scale);
+        f32 within = offset / scale - y[anchor];
+        const bool at_end = offset > 0 && offset + view >= y[rows] * scale - .5f;
+        for (u32 r = first; r <= last; ++r)
+            if (!ok[r]) {
+                hs[r] = measure_row(ui, &source, &font, rtl, scale, wrap, n, rh, r);
+                ok[r] = 1;
             }
-            /* Whole layout pixels, so adjacent rows meet without a gap. */
-            y[r + 1] = y[r] + ceilf(h * scale - .001f) / scale;
+        BUILD_TOPS();
+        /* DENG-1407: keep the row at the top of the view where it was when rows above it
+         * were measured, so the content does not jump under the user. */
+        if (v && offset > 0) {
+            /* A view at the end of the content stays at the end. */
+            f32 target = at_end ? fmaxf(0, y[rows] * scale - view) : (y[anchor] + within) * scale;
+            if (fabsf(target - offset) > .001f) {
+                DeUiScroll *wv = de_entity_get(ui->world, body, a->scroll);
+                wv->offset.y = target;
+            }
         }
         s = state_of(ui, e);
         s->rows_y = y;
         s->rows_count = rows;
-        s->rows_generation = s->generation;
         s->rows_scale = scale;
         s->rows_min = rh;
         s->rows_font = font.font;
@@ -909,6 +1022,8 @@ static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
         memcpy(s->rows_widths, s->widths, sizeof s->widths);
         s->rows_valid = true;
     }
+#undef BUILD_TOPS
+    s = state_of(ui, e);
     de_ui_list_state *ls = de_entity_get(ui->world, body, a->list_state);
     ls->tops = s->rows_y;
     ls->tops_rows = rows;
@@ -1574,18 +1689,39 @@ de_result de_ui_data_grid_set_source(de_ui *ui, de_entity grid,
     de_ui_grid_state *s = state_of(ui, grid);
     s->source = source ? *source : (de_ui_data_grid_source){0};
     s->generation++;
+    s->content_epoch++;
     return DE_OK;
 }
 void de_ui_data_grid_invalidate(de_ui *ui, de_entity grid) {
-    if (ensure(ui, grid))
+    if (ensure(ui, grid)) {
         state_of(ui, grid)->generation++;
+        state_of(ui, grid)->content_epoch++;
+    }
 }
 f32 de_ui_data_grid_row_height(const de_ui *ui, de_entity grid, u32 row) {
     const de_ui_grid_state *s = state_const(ui, grid);
     const DeUiDataGrid *g = s ? grid_of(ui, grid) : NULL;
     if (!g || !de_entity_alive(ui->world, grid) || row >= g->row_count)
         return 0;
-    return var_rows(s, g) ? s->rows_y[row + 1] - s->rows_y[row] : row_height(g);
+    if (!var_rows(s, g))
+        return row_height(g);
+    /* DENG-1407: a row outside the measured window is measured now (not cached), so the answer is
+     * always the true height. */
+    const de_ui_grid_tops *slot = NULL;
+    const de_ui_advanced *a = ui->advanced;
+    for (u32 i = 0; i < a->grid_tops_count; ++i)
+        if (a->grid_tops[i].owner.bits == grid.bits)
+            slot = &a->grid_tops[i];
+    if (!slot || !slot->valid || row >= slot->hcapacity || slot->valid[row])
+        return s->rows_y[row + 1] - s->rows_y[row];
+    de_ui *mut = (de_ui *)ui;
+    de_text_style font = font_of(mut, grid);
+    u32 n = column_count(g);
+    f32 wrap[DE_UI_GRID_COLUMN_MAX];
+    for (u32 c = 0; c < n; ++c)
+        wrap[c] = fmaxf(1.f, s->widths[c] - 2 * CELL_PAD) * ui->scale;
+    f32 h = measure_row(mut, &s->source, &font, s->rows_rtl, ui->scale, wrap, n, row_height(g), row);
+    return ceilf(h * ui->scale - .001f) / ui->scale;
 }
 bool de_ui_data_grid_cursor(const de_ui *ui, de_entity grid, de_ui_data_grid_cell *out) {
     const de_ui_grid_state *s = live(ui, grid) ? state_const(ui, grid) : NULL;
