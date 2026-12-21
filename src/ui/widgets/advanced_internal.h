@@ -69,6 +69,7 @@ typedef struct de_ui_color_part {
 /* DeUiDataGrid (DENG-933). The source holds borrowed callbacks and a borrowed user pointer. */
 typedef struct de_ui_grid_state {
     de_entity header, body, editor;
+    de_entity hbar; /* DENG-963: horizontal scrollbar, spawned on the first column overflow */
     de_ui_data_grid_source source;
     u32 cursor_row, cursor_column, anchor_row, column_anchor, columns_selected;
     de_ui_data_grid_range ranges[DE_UI_GRID_RANGE_MAX];
@@ -89,16 +90,21 @@ typedef struct de_ui_grid_state {
     bool edit_pending, edit_live, edit_error;
     bool edit_focused; /* DENG-1350: the editor has held focus; losing it again is a blur */
     char edit_seed[32]; /* DENG-965: text typed to open the editor; replaces the cell text */
-    /* Pointer press. zone: 0 none, 1 header, 2 body. */
+    /* DENG-963: horizontal scroll in physical pixels; 0 shows the first column at the start edge.
+     * hscroll says the columns are wider than the body and the scroll is applied. */
+    f32 scroll_x;
+    bool hscroll;
+    /* Pointer press. zone: 0 none, 1 header, 2 body, 3 horizontal scrollbar. */
     de_vec2 press_at;
-    f32 press_offset;
+    f32 press_offset, press_scroll_x;
+    bool press_thumb;
     u32 press_row, press_column, press_zone, drag_row;
     bool press_touch, panned, press_add, press_double;
     u32 last_row, last_column;
     f32 last_time;
     bool last_valid;
 } de_ui_grid_state;
-enum { DE_UI__GRID_HEADER_CELL = 1, DE_UI__GRID_CELL, DE_UI__GRID_EDITOR };
+enum { DE_UI__GRID_HEADER_CELL = 1, DE_UI__GRID_CELL, DE_UI__GRID_EDITOR, DE_UI__GRID_HBAR };
 typedef struct de_ui_grid_part {
     de_entity owner;
     u32 kind, column, flags;

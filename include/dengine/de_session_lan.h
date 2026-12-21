@@ -15,6 +15,10 @@
  *                                                   de_session_udp_client_create_from_ticket()
  *     session host  <---- connection with the connect token, JOIN with the ticket ----
  *
+ * Libraries (DENG-1439): the joining side (the advert and request codecs, the browser and the
+ * join) is in de_session_client, which every platform builds, iOS included; the host
+ * (de_session_lan_host_*) is in de_backend, which iOS does not build.
+ *
  * Secrets. The advert (DNS-SD TXT record) is public and holds only: the advert version, the game
  * id and version, the open and total seats, the session protocol version and a public session id
  * (DENG-944; random per host unless the game sets it, for example from a de_backend lobby id).

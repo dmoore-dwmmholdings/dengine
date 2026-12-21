@@ -17,6 +17,9 @@
  * Client side: de_session_udp_client_* connects to a server, sends JOIN and ACTION messages and
  * pops WELCOME, VIEW, REJECT and END messages (the wire protocol in de_session.h).
  *
+ * Libraries (DENG-1439): the client side is in de_session_client, which every platform builds,
+ * iOS included; the server side is in de_backend, which iOS does not build.
+ *
  * Admission. The connection layer refuses a client before any session byte flows when its connect
  * token is forged, changed, expired or for another server key, when the client id is already
  * connected, or when the server is full. With `require_connect_token` false (the default, for a

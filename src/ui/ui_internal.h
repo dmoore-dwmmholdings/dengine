@@ -90,6 +90,9 @@ de_str de_ui__text_content(de_ui *ui, const DeUiText *text);
 void de_ui__layout_system(de_system_ctx *ctx);
 u32 de_ui__find(const de_ui *ui, de_entity entity);
 void de_ui__dirty(de_ui *ui, u32 index);
+void de_ui__hash_insert(de_ui *ui, u32 index);
+void de_ui__hash_remove(de_ui *ui, u32 index);
+u32 de_ui__probe_length(const de_ui *ui, de_entity entity);
 #if defined(DE_UI_RETAINED_RENDER)
 de_result de_ui__render_init(de_ui *ui);
 void de_ui__render_shutdown(de_ui *ui);

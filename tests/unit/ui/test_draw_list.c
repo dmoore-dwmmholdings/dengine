@@ -810,6 +810,115 @@ TEST_F(ui_draw, metal_rounded_clip_masks_text_glyphs, ui_fx) {
     de_text_destroy(text);
     ASSERT_EQ(de_fs_unmount("uitint", DE_UI_DRAW_ASSET_ROOT), DE_OK);
 }
+/* DENG-1400: a text-heavy screen takes the font/page locks once per run of glyphs sharing a
+ * page, and every glyph command still carries exactly what a per-glyph lookup resolves. */
+TEST_F(ui_draw, metal_text_extract_resolves_pages_once_per_run_and_matches_per_glyph, ui_fx) {
+    de_asset_system_desc assets = {.types = f->types};
+#if !DE_HAS_COOKER
+    assets.mode = DE_ASSET_MODE_PACKED;
+#endif
+    ASSERT_EQ(de_asset_system_create(&assets, &f->assets), DE_OK);
+    de_text_system *text = NULL;
+    ASSERT_EQ(de_text_create(NULL, f->assets, &text), DE_OK);
+    draw_renderer(f, DE_GPU_METAL);
+    ASSERT_EQ(de_text_attach(text, f->renderer, f->world), DE_OK);
+    f->ui->desc.text = text;
+    ASSERT_EQ(de_fs_mount("uiextract", DE_UI_DRAW_ASSET_ROOT, DE_MOUNT_READ_ONLY, 0), DE_OK);
+    ASSERT_EQ(de_asset_manifest_load(f->assets, "uiextract:/tests/golden/ui/assets.toml"), DE_OK);
+#if !DE_HAS_COOKER
+    text_fixture_pack(f->assets, "uiextract:/", f->asset_pack);
+#endif
+    de_asset_id id = de_asset_id_from("ui/font");
+    de_font font = de_asset_font(f->assets, id);
+    f->load = de_asset_load(f->assets, id, 0);
+    u64 deadline = de_time_now_ns() + 30000000000ULL;
+    while (de_asset_status(f->assets, f->load, NULL) != DE_LOAD_READY &&
+           de_time_now_ns() < deadline) {
+        de_asset_system_update(f->assets, NULL);
+        de_text_update(text);
+        de__renderer_kick_prepare(f->renderer);
+        de_sleep_ns(1000000);
+    }
+    ASSERT_EQ(de_asset_status(f->assets, f->load, NULL), DE_LOAD_READY);
+    de_entity root = ui_node(f, (de_entity){0});
+    for (u32 n = 0; n < 12; ++n) {
+        de_entity e = ui_node(f, root);
+        DeUiText *label = de_entity_add(f->world, e, f->ui->ids.text);
+        label->style = (de_text_style){.font = font, .size_px = 12, .color = {1, 1, 1, 1}};
+        for (u32 i = 0; i < 400; ++i)
+            label->text[i] = "MWAB"[(i * 7 + n) & 3];
+        label->text[400] = 0;
+    }
+    for (u32 frame = 0; frame < 6; ++frame) {
+        de_asset_system_update(f->assets, NULL);
+        de_text_update(text);
+        draw_kick(f);
+    }
+    struct de_ui_render *r = render(f);
+    const de_ui_draw_list *packet = &r->snapshots[r->published];
+    u32 glyphs = 0, unique = 0, runs = 0;
+    u64 last_font = 0;
+    u32 last_page = UINT32_MAX;
+    for (u32 i = 0; i < packet->count; ++i) {
+        const de_ui_draw_cmd *c = &packet->commands[i];
+        if (!c->font.id)
+            continue;
+        ++glyphs;
+        if (c->font.id != last_font || c->page != last_page)
+            ++runs;
+        last_font = c->font.id;
+        last_page = c->page;
+        /* Whatever the cache did, the command equals a fresh per-glyph resolve. */
+        de_text_page_info info = {0};
+        ASSERT_EQ(de_text_get_page_info(text, c->font, c->page, &info), DE_OK);
+        EXPECT_FLOAT_EQ(c->gpu.params.z, info.distance_range, 0);
+        EXPECT_EQ(c->gpu.flags & 1u, info.bitmap ? 1u : 0u);
+        u32 bindless = info.initialized && info.texture.id
+                           ? de_gpu_texture_bindless(f->device, info.texture, 0, false)
+                           : UINT32_MAX;
+        EXPECT_EQ(c->gpu.texture, bindless);
+        EXPECT_EQ(c->gpu.sampler, de_gpu_sampler_bindless(f->device, info.pixel ? r->nearest
+                                                                                  : r->linear));
+    }
+    unique = 1; /* one font */
+    for (u32 i = 0; i < packet->count; ++i)
+        if (packet->commands[i].font.id && packet->commands[i].page > unique - 1)
+            unique = packet->commands[i].page + 1;
+    EXPECT_GT(glyphs, 3000u);
+    /* Lookups scale with page runs (here at most the page changes), never with glyphs. */
+    EXPECT_EQ(r->extract_font_lookups, runs);
+    EXPECT_LE(r->extract_font_lookups, glyphs / 50u + unique);
+    /* Only a run's first command owns pins; the packet still unpins to nothing. */
+    u32 owners = 0;
+    for (u32 i = 0; i < packet->count; ++i)
+        owners += (packet->commands[i].pins & 2u) != 0;
+    EXPECT_EQ(owners, runs);
+    /* Micro-bench: Extract of the large text block. */
+    const u32 reps = 200;
+    f64 spent = 0;
+    for (u32 i = 0; i < reps; ++i) {
+        /* Retire every packet (untimed) so each rep does the full pin and resolve work. */
+        for (u32 s = 0; s < DE_UI_RENDER_SNAPSHOTS; ++s)
+            de_ui__packet_unpin(r, &r->snapshots[s]);
+        r->published = UINT32_MAX;
+        ui_frame(f);
+        const f32 before = r->stats.build_extract_ms;
+        ASSERT_EQ(de_world_run_schedule(f->world, DE_SCHEDULE_EXTRACT, 0, 0), DE_OK);
+        ASSERT_TRUE(r->published != UINT32_MAX);
+        /* build_extract_ms accumulates the UI Extract time within a frame; reset per run. */
+        spent += r->stats.build_extract_ms >= before ? r->stats.build_extract_ms - before
+                                                       : r->stats.build_extract_ms;
+    }
+    const f64 ms = spent / reps;
+    printf("Text extract bench: %u glyph commands, %u page runs, mean %.4fms per Extract\n",
+           glyphs, runs, ms);
+    de_gpu_device *device = f->device;
+    (void)device;
+    de_ui_destroy(f->ui);
+    f->ui = NULL;
+    de_text_destroy(text);
+    ASSERT_EQ(de_fs_unmount("uiextract", DE_UI_DRAW_ASSET_ROOT), DE_OK);
+}
 #endif
 #endif
 #endif

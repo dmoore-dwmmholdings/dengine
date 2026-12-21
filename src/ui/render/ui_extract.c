@@ -24,6 +24,13 @@ void de_ui__packet_unpin(struct de_ui_render *r, de_ui_draw_list *packet) {
     packet->count = packet->root_count = 0;
     packet->last_gpu_fence = 0;
 }
+/* The (font, page) the previous text command of this Extract resolved (DENG-1400). */
+typedef struct ui_text_run {
+    bool valid, device;
+    u64 font;
+    u32 page, bitmap, texture, sampler;
+    f32 distance_range;
+} ui_text_run;
 void de_ui__extract_draw_list(de_system_ctx *ctx) {
     de_ui *ui = ctx->user;
     struct de_ui_render *r = ui->render;
@@ -71,6 +78,8 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
     packet->generation = token;
     packet->last_gpu_fence = 0;
     packet->valid = true;
+    r->extract_font_lookups = 0;
+    ui_text_run text_run = {0};
     for (u32 i = 0; i < packet->count; ++i) {
         de_ui_draw_cmd *c = &packet->commands[i];
         if (c->gpu.kind != DE_UI_QUAD_RECT)
@@ -96,12 +105,36 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
                 de_gpu_sampler_bindless(r->device, ui->desc.pixel_art ? r->nearest : r->linear);
         }
 #endif
-        if (c->font.id && de_text_pin_font(ui->desc.text, c->font)) {
+        if (c->font.id) {
+            /* DENG-1400: a text run is a stream of one command per glyph that mostly shares one
+             * (font, page). The first command of a run pins the font and the page texture and owns
+             * both pins until the packet retires; later commands of the run copy the resolved
+             * values, so the packet takes the text/render locks once per run, not per glyph. */
+            if (text_run.valid && text_run.font == c->font.id && text_run.page == c->page) {
+                c->gpu.params.z = text_run.distance_range;
+                c->gpu.flags = (c->gpu.flags & ~1u) | text_run.bitmap;
+#if DE_HAS_RENDER
+                if (text_run.device) {
+                    c->gpu.texture = text_run.texture;
+                    c->gpu.sampler = text_run.sampler;
+                }
+#endif
+                continue;
+            }
+            text_run.valid = false;
+            if (!de_text_pin_font(ui->desc.text, c->font))
+                continue;
+            ++r->extract_font_lookups;
             c->pins |= 2u;
             de_text_page_info info = {0};
             if (de_text_get_page_info(ui->desc.text, c->font, c->page, &info) == DE_OK) {
                 c->gpu.params.z = info.distance_range;
                 c->gpu.flags = (c->gpu.flags & ~1u) | (info.bitmap ? 1u : 0); /* keeps the mask slot */
+                text_run = (ui_text_run){.valid = true,
+                                         .font = c->font.id,
+                                         .page = c->page,
+                                         .distance_range = info.distance_range,
+                                         .bitmap = info.bitmap ? 1u : 0};
 #if DE_HAS_RENDER
                 if (r->device) {
                     /* A page not yet uploaded draws nothing this frame; the text pass uploads
@@ -119,6 +152,9 @@ void de_ui__extract_draw_list(de_system_ctx *ctx) {
                         r->device, (info.pixel || ui->desc.pixel_art) ? r->nearest : r->linear);
                     if (ui->desc.pixel_art && !info.bitmap)
                         c->gpu.texture = UINT32_MAX;
+                    text_run.device = true;
+                    text_run.texture = c->gpu.texture;
+                    text_run.sampler = c->gpu.sampler;
                 }
 #endif
             }
