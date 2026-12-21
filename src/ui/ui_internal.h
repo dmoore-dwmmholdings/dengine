@@ -30,6 +30,7 @@ typedef struct de_ui_measure_entry {
 typedef struct de_ui_measure_slot {
     de_vec2 available, assigned, result;
     u32 axes;
+    bool width_only; /**< only result.x is valid (DENG-1445) */
     u32 used; /**< 0: empty; else a stamp from de_ui.measure_clock, larger is more recent */
 } de_ui_measure_slot;
 typedef struct de_ui_record {

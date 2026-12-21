@@ -51,7 +51,11 @@ void de_ui__flex(de_ui_layout *layout, u32 index, de_vec4 content) {
             de_ui__arrange(layout, c, absolute, false);
             continue;
         }
-        de_vec2 preferred = de_ui__measure(layout, c, (de_vec2){content.z, content.w});
+        /* DENG-1445: a row reads only the item's width here; its height is measured below at
+         * the distributed width. A width-only measure does not squeeze nested rows. */
+        de_vec2 preferred =
+            row ? (de_vec2){de_ui__measure_width(layout, c, (de_vec2){content.z, content.w}), 0}
+                : de_ui__measure(layout, c, (de_vec2){content.z, content.w});
         f32 margin[4];
         for (u32 edge = 0; edge < 4; ++edge)
             margin[edge] = de_ui__length(child->margin[edge], (edge & 1) ? content.z : content.w,
