@@ -30,6 +30,7 @@
 #define MSG_JOIN    1u
 #define MSG_ACTION  2u
 #define MSG_WELCOME 0x81u
+#define MSG_NAMES   0x85u
 #define MSG_VIEW    0x82u
 #define MSG_REJECT  0x83u
 #define MSG_END     0x84u
@@ -52,6 +53,8 @@ typedef struct sh_seat {
     bool view_sent;
     bool bot;          /* a bot plays this seat (grace policy BOT) */
     u32 timer_ms;      /* turn timer left; 0 = none */
+    u8 name_len;       /* display name (DENG-1396); 0 = none */
+    char name[DE_SESSION_SEAT_NAME_MAX];
 } sh_seat;
 
 typedef struct sh_session {
@@ -112,6 +115,8 @@ struct de_session_host {
 };
 
 /* ---------- small helpers ---------- */
+
+#define NAMES_MAX (DE_SESSION_SEATS_MAX * (1u + DE_SESSION_SEAT_NAME_MAX))
 
 static void put_u16(u8 *p, u32 v) {
     p[0] = (u8)v;
@@ -233,6 +238,32 @@ static sh_session *find_session(const de_session_host *h, u32 id) {
         return NULL;
     u32 slot = idmap_get(&h->session_map, id);
     return slot ? h->sessions[slot - 1u] : NULL;
+}
+
+/* Writes the seat-name block (u8 len + bytes per seat) and returns its size; 0 and nothing written
+ * when no seat has a name, so a session without names sends the old 42-byte WELCOME. */
+static u32 put_names(const sh_session *s, u8 *out) {
+    bool any = false;
+    for (u32 i = 0; i < s->seats; ++i)
+        any = any || s->seat[i].name_len;
+    if (!any)
+        return 0;
+    u32 at = 0;
+    for (u32 i = 0; i < s->seats; ++i) {
+        out[at++] = s->seat[i].name_len;
+        memcpy(out + at, s->seat[i].name, s->seat[i].name_len);
+        at += s->seat[i].name_len;
+    }
+    return at;
+}
+
+static bool seat_name_ok(const char *p, size_t n) {
+    if (n > DE_SESSION_SEAT_NAME_MAX)
+        return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((u8)p[i] < 0x20u || (u8)p[i] == 0x7Fu)
+            return false;
+    return de__utf8_valid(p, n);
 }
 
 static sh_conn *find_conn(de_session_host *h, u64 conn) {
@@ -650,6 +681,111 @@ de_result de_session_create(de_session_host *h, const de_session_desc *desc, u32
     return DE_OK;
 }
 
+de_result de_session_set_seat_name(de_session_host *h, u32 session_id, u32 seat,
+                                   const char *utf8) {
+    if (!h)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL host");
+    sh_session *s = find_session(h, session_id);
+    if (!s)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "no session %u", session_id);
+    if (seat >= s->seats)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "seat %u of %u", seat, s->seats);
+    const size_t n = utf8 ? strnlen(utf8, DE_SESSION_SEAT_NAME_MAX + 1u) : 0;
+    if (!seat_name_ok(utf8, n))
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "seat name: too long, not UTF-8 or has controls");
+    s->seat[seat].name_len = (u8)n;
+    if (n)
+        memcpy(s->seat[seat].name, utf8, n);
+    return DE_OK;
+}
+
+de_result de_session_announce_names(de_session_host *h, u32 session_id) {
+    if (!h)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL host");
+    sh_session *s = find_session(h, session_id);
+    if (!s)
+        return DE_FAIL(DE_ERR_NOT_FOUND, "no session %u", session_id);
+    u8 m[1u + NAMES_MAX];
+    m[0] = (u8)MSG_NAMES;
+    const u32 n = put_names(s, m + 1);
+    if (!n)
+        return DE_OK;
+    for (u32 i = 0; i < s->seats; ++i) {
+        const u64 conn = s->seat[i].conn;
+        if (conn)
+            send_msg(h, conn, m, 1u + n); /* a failed send kicks that connection only */
+    }
+    return DE_OK;
+}
+
+/* ---------- client side: WELCOME and NAMES parsing ---------- */
+
+/* Reads the name block at p (n bytes) into names; all-or-nothing. */
+static bool names_read(const u8 *p, u32 n, u32 seats,
+                       char names[DE_SESSION_SEATS_MAX][DE_SESSION_SEAT_NAME_MAX + 1]) {
+    u32 at = 0;
+    for (u32 i = 0; i < seats; ++i) {
+        if (at >= n)
+            return false;
+        const u32 l = p[at++];
+        if (l > DE_SESSION_SEAT_NAME_MAX || l > n - at ||
+            !seat_name_ok((const char *)p + at, l))
+            return false;
+        memcpy(names[i], p + at, l);
+        names[i][l] = '\0';
+        at += l;
+    }
+    return at == n;
+}
+
+de_result de_session_welcome_parse(const void *msg, u32 size, de_session_welcome *out) {
+    if (!msg || !out)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL argument");
+    const u8 *m = (const u8 *)msg;
+    if (size < WELCOME_SIZE || m[0] != MSG_WELCOME)
+        return DE_FAIL(DE_ERR_PARSE, "not a WELCOME message");
+    const u32 seats = m[4] | ((u32)m[5] << 8);
+    if (seats == 0 || seats > DE_SESSION_SEATS_MAX)
+        return DE_FAIL(DE_ERR_PARSE, "WELCOME: bad seat count");
+    de_session_welcome w;
+    memset(&w, 0, sizeof w);
+    w.protocol = m[1];
+    w.seat = m[2] | ((u32)m[3] << 8);
+    w.seats = seats;
+    w.session_id = m[6] | ((u32)m[7] << 8) | ((u32)m[8] << 16) | ((u32)m[9] << 24);
+    memcpy(w.commitment, m + 10, DE_SESSION_HASH_BYTES);
+    if (w.seat >= seats)
+        return DE_FAIL(DE_ERR_PARSE, "WELCOME: seat out of range");
+    if (size > WELCOME_SIZE) {
+        if (!names_read(m + WELCOME_SIZE, size - WELCOME_SIZE, seats, w.names))
+            return DE_FAIL(DE_ERR_PARSE, "WELCOME: bad seat name block");
+        w.has_names = true;
+    }
+    *out = w;
+    return DE_OK;
+}
+
+de_result de_session_names_parse(const void *msg, u32 size, de_session_welcome *w) {
+    if (!msg || !w)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NULL argument");
+    const u8 *m = (const u8 *)msg;
+    if (size < 2u || m[0] != MSG_NAMES)
+        return DE_FAIL(DE_ERR_PARSE, "not a NAMES message");
+    if (w->seats == 0 || w->seats > DE_SESSION_SEATS_MAX)
+        return DE_FAIL(DE_ERR_INVALID_ARGUMENT, "NAMES: w holds no parsed WELCOME");
+    char tmp[DE_SESSION_SEATS_MAX][DE_SESSION_SEAT_NAME_MAX + 1];
+    memset(tmp, 0, sizeof tmp);
+    if (!names_read(m + 1, size - 1u, w->seats, tmp))
+        return DE_FAIL(DE_ERR_PARSE, "NAMES: bad seat name block");
+    memcpy(w->names, tmp, sizeof tmp);
+    w->has_names = true;
+    return DE_OK;
+}
+
+const char *de_session_welcome_seat_name(const de_session_welcome *w, u32 seat) {
+    return (w && seat < w->seats && seat < DE_SESSION_SEATS_MAX) ? w->names[seat] : "";
+}
+
 void de_session_close(de_session_host *h, u32 session_id) {
     sh_session *s = h ? find_session(h, session_id) : NULL;
     if (s)
@@ -750,7 +886,7 @@ static void on_join(de_session_host *h, sh_conn *c, const u8 *m, u32 size) {
     st->held = true;
     st->away_ms = 0;
     st->bot = false; /* the player takes the seat back from the bot */
-    u8 w[WELCOME_SIZE];
+    u8 w[WELCOME_SIZE + NAMES_MAX];
     w[0] = (u8)MSG_WELCOME;
     w[1] = (u8)DE_SESSION_PROTOCOL_VERSION;
     put_u16(w + 2, info.seat);
@@ -758,7 +894,7 @@ static void on_join(de_session_host *h, sh_conn *c, const u8 *m, u32 size) {
     put_u32(w + 6, s->id);
     /* The commitment comes before any view, so before any action can be seen (DBE-R19). */
     memcpy(w + 10, s->commitment, DE_SESSION_HASH_BYTES);
-    send_msg(h, conn, w, sizeof w);
+    send_msg(h, conn, w, WELCOME_SIZE + put_names(s, w + WELCOME_SIZE));
     if (st->conn == conn)
         send_view(h, s, info.seat, true);
 }
