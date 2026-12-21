@@ -47,6 +47,51 @@ TEST_F(ui_draw, command_generation_opacity_sort_popup, ui_fx) {
     EXPECT_FLOAT_EQ(r->build.commands[2].gpu.color.w, .25f, 0);
     EXPECT_FLOAT_EQ(r->build.commands[3].gpu.color.z, 1, 0); /* popup wins despite low z */
 }
+/* DENG-960: DeUiGradient emits one gradient quad over the padding box, after the style quad, with
+ * sRGB-encoded straight corners whose alpha carries the node opacity. */
+TEST_F(ui_draw, gradient_component_fills_padding_box_with_encoded_corners, ui_fx) {
+    de_entity root = ui_node(f, (de_entity){0});
+    DeUiStyle *s = style(f, root, (de_vec4){.2f, .2f, .2f, 1}, .5f);
+    s->border_width = 2;
+    s->border_color = (de_vec4){1, 1, 1, 1};
+    s->corner_radius = 6;
+    de_component id = de_component_find(f->world, "DeUiGradient");
+    ASSERT_TRUE(id.id);
+    DeUiGradient *g = de_entity_add(f->world, root, id);
+    ASSERT_TRUE(g);
+    *g = (DeUiGradient){0xFF0000FFu, 0x00FF0080u, 0x0000FFFFu, 0xFFFFFF00u};
+    ui_frame(f);
+    struct de_ui_render *r = render(f);
+    ASSERT_EQ(r->build.count, 2u);
+    const de_ui_gpu_quad *box = &r->build.commands[0].gpu, *q = &r->build.commands[1].gpu;
+    EXPECT_EQ(box->flags & DE_UI_QUAD_FLAG_GRADIENT, 0u);
+    EXPECT_EQ(q->kind, (u32)DE_UI_QUAD_RECT);
+    EXPECT_EQ(q->flags, DE_UI_QUAD_FLAG_GRADIENT);
+    expect_rect(q->rect, box->rect.x + 2, box->rect.y + 2, box->rect.z - 4, box->rect.w - 4);
+    EXPECT_FLOAT_EQ(q->params.x, 4, 1e-6f);
+    EXPECT_FLOAT_EQ(q->params.y, 0, 0);
+    EXPECT_FLOAT_EQ(q->color.x, 1, 0);
+    EXPECT_FLOAT_EQ(q->color.w, .5f, 1e-6f);
+    EXPECT_FLOAT_EQ(q->border.y, 1, 0);
+    EXPECT_FLOAT_EQ(q->border.w, 128.f / 255.f * .5f, 1e-6f);
+    EXPECT_FLOAT_EQ(q->outline.z, 1, 0);
+    EXPECT_FLOAT_EQ(q->shadow.x, 1, 0);
+    EXPECT_FLOAT_EQ(q->shadow.w, 0, 0);
+    /* A border wider than half the node leaves no padding box: nothing to draw. */
+    ((DeUiStyle *)de_entity_get(f->world, root, f->ui->ids.style))->border_width =
+        box->rect.w * .5f + 1;
+    ui_frame(f);
+    EXPECT_EQ(render(f)->build.count, 1u);
+}
+TEST(ui_draw, emit_gradient_keeps_corners_and_tints_alpha) {
+    const de_vec4 corners[4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, .5f}, {1, 1, 1, 0}};
+    EXPECT_TRUE(de_ui__emit_gradient(NULL, (de_vec4){0, 0, 10, 10}, corners, 0));
+    de_vec4 e = de_ui__color_encoded(0x336699CCu);
+    EXPECT_FLOAT_EQ(e.x, 0x33 / 255.f, 1e-7f);
+    EXPECT_FLOAT_EQ(e.y, 0x66 / 255.f, 1e-7f);
+    EXPECT_FLOAT_EQ(e.z, 0x99 / 255.f, 1e-7f);
+    EXPECT_FLOAT_EQ(e.w, 0xCC / 255.f, 1e-7f);
+}
 TEST(ui_draw, nine_slice_three_sizes_and_small_destination) {
     de_ui_gpu_quad quads[9];
     for (u32 width = 100; width <= 300; width += 100) {
@@ -370,6 +415,38 @@ TEST_F(ui_draw, metal_paint_change_updates_pixels_without_geometry_relayout, ui_
     const de_vec4 blue = read_float_pixel(f, target, readback, 256, 256);
     EXPECT_FLOAT_EQ(blue.x, 0, .001f);
     EXPECT_FLOAT_EQ(blue.z, 1, .001f);
+    de_gpu_buffer_destroy(f->device, readback);
+    de_gpu_texture_destroy(f->device, target);
+}
+static f32 srgb_decode(f32 c) {
+    return c <= .04045f ? c / 12.92f : powf((c + .055f) / 1.055f, 2.4f);
+}
+/* DENG-960: the gradient shader interpolates the corners bilinearly per pixel in sRGB-encoded,
+ * premultiplied space and writes linear premultiplied colour. */
+TEST_F(ui_draw, metal_gradient_quad_interpolates_encoded_corners_per_pixel, ui_fx) {
+    draw_renderer(f, DE_GPU_METAL);
+    de_gpu_buffer readback;
+    de_view view;
+    de_gpu_texture target = floating_view(f, &readback, &view);
+    de_entity root = ui_node(f, (de_entity){0});
+    de_component id = de_component_find(f->world, "DeUiGradient");
+    ASSERT_TRUE(id.id);
+    DeUiGradient *g = de_entity_add(f->world, root, id);
+    ASSERT_TRUE(g);
+    /* Top: white to the pure hue (red); bottom: black, as the colour picker's HSV area. */
+    *g = (DeUiGradient){0xFFFFFFFFu, 0xFF0000FFu, 0x000000FFu, 0x000000FFu};
+    draw_kick(f);
+    const u32 xs[] = {0, 128, 256, 400, 511}, ys[] = {0, 100, 256, 511};
+    for (u32 j = 0; j < 4; ++j)
+        for (u32 i = 0; i < 5; ++i) {
+            f32 s = (xs[i] + .5f) / 512, v = 1 - (ys[j] + .5f) / 512;
+            f32 hi = v, lo = v * (1 - s); /* HSV on encoded channels: r = v, g = b = v(1-s) */
+            de_vec4 p = read_float_pixel(f, target, readback, xs[i], ys[j]);
+            EXPECT_FLOAT_EQ(p.x, srgb_decode(hi), 2e-3f);
+            EXPECT_FLOAT_EQ(p.y, srgb_decode(lo), 2e-3f);
+            EXPECT_FLOAT_EQ(p.z, srgb_decode(lo), 2e-3f);
+            EXPECT_FLOAT_EQ(p.w, 1, 1e-3f);
+        }
     de_gpu_buffer_destroy(f->device, readback);
     de_gpu_texture_destroy(f->device, target);
 }

@@ -73,6 +73,11 @@ typedef struct de__ed_scene {
     u64 next_scene;
     ed_member *members;
     u32 member_count, member_cap;
+    /* DENG-1414: open-addressing index over `members`: entity -> member position + 1 (0 is an
+     * empty slot). NULL means linear scan (few members, or out of memory); when set it is in step
+     * with `members`. `members` itself keeps its order, so saved output does not change. */
+    u32 *index;
+    u32 index_cap; /* a power of two */
     ed_instance *instances;
     u32 instance_count, instance_cap;
 } de__ed_scene;
@@ -84,7 +89,84 @@ static u64 g_scene_rev;
 
 /* ---------- Membership ---------- */
 
+#define ED_INDEX_MIN_MEMBERS 16u
+
+static u32 index_home(u64 entity, u32 cap) {
+    u64 x = entity + 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return (u32)x & (cap - 1);
+}
+
+static void index_free(void) {
+    if (g_scene.index != NULL)
+        DE_FREE(de_heap_allocator(), g_scene.index, sizeof(u32) * g_scene.index_cap);
+    g_scene.index = NULL;
+    g_scene.index_cap = 0;
+}
+
+/* Builds the index from `members`; on failure the index stays off and lookups scan. */
+static void index_rebuild(void) {
+    index_free();
+    if (g_scene.member_count < ED_INDEX_MIN_MEMBERS)
+        return;
+    u32 cap = 64;
+    while (cap < g_scene.member_count * 2u + 2u)
+        cap *= 2;
+    u32 *t = (u32 *)DE_ALLOC(de_heap_allocator(), sizeof(u32) * cap, 4, DE_MEM_GENERAL);
+    if (t == NULL)
+        return;
+    memset(t, 0, sizeof(u32) * cap);
+    for (u32 i = 0; i < g_scene.member_count; ++i) {
+        u32 h = index_home(g_scene.members[i].entity, cap);
+        while (t[h] != 0)
+            h = (h + 1) & (cap - 1);
+        t[h] = i + 1;
+    }
+    g_scene.index = t;
+    g_scene.index_cap = cap;
+}
+
+/* The slot holding member `entity`, or index_cap if there is none. Needs the index. */
+static u32 index_slot(u64 entity) {
+    const u32 mask = g_scene.index_cap - 1;
+    for (u32 h = index_home(entity, g_scene.index_cap);; h = (h + 1) & mask) {
+        const u32 v = g_scene.index[h];
+        if (v == 0)
+            return g_scene.index_cap;
+        if (g_scene.members[v - 1].entity == entity)
+            return h;
+    }
+}
+
+/* Empties slot `h`, shifting later entries of its probe run back (no tombstones). */
+static void index_erase(u32 h) {
+    const u32 mask = g_scene.index_cap - 1;
+    u32 *t = g_scene.index;
+    u32 j = h;
+    for (;;) {
+        t[h] = 0;
+        for (;;) {
+            j = (j + 1) & mask;
+            if (t[j] == 0)
+                return;
+            const u32 k = index_home(g_scene.members[t[j] - 1].entity, g_scene.index_cap);
+            /* t[j] may stay if its home lies cyclically in (h, j]. */
+            if (h <= j ? (h < k && k <= j) : (h < k || k <= j))
+                continue;
+            break;
+        }
+        t[h] = t[j];
+        h = j;
+    }
+}
+
 static ed_member *member_find(u64 entity) {
+    if (g_scene.index != NULL) {
+        const u32 h = index_slot(entity);
+        return h == g_scene.index_cap ? NULL : &g_scene.members[g_scene.index[h] - 1];
+    }
     for (u32 i = 0; i < g_scene.member_count; ++i)
         if (g_scene.members[i].entity == entity)
             return &g_scene.members[i];
@@ -113,6 +195,15 @@ static bool member_add(u64 entity, u64 scene, u64 sid) {
         g_scene.member_cap = cap;
     }
     g_scene.members[g_scene.member_count++] = (ed_member){entity, scene, sid};
+    if (g_scene.index != NULL && (u64)g_scene.member_count * 2 > g_scene.index_cap)
+        index_rebuild();
+    else if (g_scene.index != NULL) {
+        u32 h = index_home(entity, g_scene.index_cap);
+        while (g_scene.index[h] != 0)
+            h = (h + 1) & (g_scene.index_cap - 1);
+        g_scene.index[h] = g_scene.member_count;
+    } else if (g_scene.member_count >= ED_INDEX_MIN_MEMBERS)
+        index_rebuild();
     ++g_scene_rev;
     return true;
 }
@@ -124,7 +215,10 @@ static void members_prune(de__editor *ed) {
         if (de_entity_alive(ed->e->world, (de_entity){g_scene.members[i].entity}))
             g_scene.members[k++] = g_scene.members[i];
     g_scene_rev += k != g_scene.member_count;
+    const bool changed = k != g_scene.member_count;
     g_scene.member_count = k;
+    if (changed)
+        index_rebuild();
 }
 
 bool de__ed_scene_member(u64 entity, u64 *scene, u64 *sid) {
@@ -143,7 +237,17 @@ bool de__ed_scene_member_set(u64 entity, u64 scene, u64 sid) {
 void de__ed_scene_member_drop(u64 entity) {
     ed_member *m = member_find(entity);
     if (m != NULL) {
-        *m = g_scene.members[--g_scene.member_count];
+        if (g_scene.index != NULL) {
+            index_erase(index_slot(entity));
+            const u32 last = --g_scene.member_count;
+            const u32 pos = (u32)(m - g_scene.members);
+            if (pos != last) {
+                *m = g_scene.members[last];
+                g_scene.index[index_slot(m->entity)] = pos + 1;
+            }
+        } else {
+            *m = g_scene.members[--g_scene.member_count];
+        }
         ++g_scene_rev;
     }
 }
@@ -790,8 +894,19 @@ static void write_scene(de__editor *ed, u64 scene, const u64 *only, u32 only_cou
             /* Only a parent that is saved too: the text must reload on its own. */
             const ed_member *pm = member_find(p.bits);
             bool saved = false;
-            for (u32 k = 0; pm != NULL && k < n && !saved; ++k)
-                saved = list[k].entity == p.bits;
+            /* `list` is sorted by scene ID: look at the run holding the parent's ID. */
+            if (pm != NULL) {
+                u32 lo = 0, hi = n;
+                while (lo < hi) {
+                    const u32 mid = lo + (hi - lo) / 2;
+                    if (list[mid].sid < pm->sid)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                for (u32 k = lo; k < n && list[k].sid == pm->sid && !saved; ++k)
+                    saved = list[k].entity == p.bits;
+            }
             if (saved)
                 putf(out, "parent = \"0x%016llx\"\n", (unsigned long long)pm->sid);
         }
@@ -6209,6 +6324,7 @@ void de__ed_scene_register(de__editor *ed) {
     for (u32 i = 0; i < ED_MAX_SCENES; ++i)
         if (g_scene.scenes[i].isolated)
             session_free(&g_scene.scenes[i]);
+    index_free();
     memset(&g_scene, 0, sizeof g_scene);
     ed->scene = (struct de__ed_scene *)&g_scene;
     g_scene.next_scene = ED_GAME_SCENE;

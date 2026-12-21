@@ -428,6 +428,37 @@ static void grid_content(ui_scene *s) {
         s->error = DE_ERR_INTERNAL;
     de_ui_set_focus(s->ui, ltr);
 }
+/* DENG-960: the colour picker's HSV area and hue strip as smooth GPU gradient quads, plus
+ * DeUiGradient fills (four corners, a two-stop fill inside a rounded border, an alpha fade). */
+static void gradient(ui_scene *s, f32 x, f32 y, f32 width, f32 height, f32 border, f32 radius,
+                     DeUiGradient fill) {
+    de_entity e = node(s, s->root, x, y, width, height, (de_vec4){0}, border, radius);
+    DeUiGradient *g = add(s, e, "DeUiGradient");
+    if (g)
+        *g = fill;
+}
+static void picker(ui_scene *s) {
+    label(s, s->root, 40, 24, 1160, 48, "Colour picker and gradient fills", 30);
+    label(s, s->root, 40, 76, 1160, 30, "HSV area / hue strip / DeUiGradient", 18);
+    de_entity e = widget(s, "DeUiColorPicker", 40, 136, 560, 300, 0);
+    font(s, e, 20);
+    DeUiColorPicker *p = de_entity_get(s->world, e, component(s, "DeUiColorPicker"));
+    if (p) {
+        p->rgba = 0x3A8FD9FFu;
+        const u32 swatches[] = {0xE24B3BFFu, 0xF2A93BFFu, 0x5CB85CFFu, 0x3A8FD9FFu, 0x8E5CD9FFu};
+        p->swatch_count = 5;
+        memcpy(p->swatches, swatches, sizeof swatches);
+    }
+    label(s, s->root, 680, 136, 520, 28, "Four corners", 20);
+    gradient(s, 680, 176, 240, 160, 0, 0,
+             (DeUiGradient){0xFF3B30FFu, 0xFFD60AFFu, 0x0A84FFFFu, 0x30D158FFu});
+    label(s, s->root, 960, 136, 240, 28, "Alpha fade", 20);
+    gradient(s, 960, 176, 240, 160, 0, 0,
+             (DeUiGradient){0xF2A93BFFu, 0xF2A93B00u, 0xF2A93BFFu, 0xF2A93B00u});
+    label(s, s->root, 680, 376, 520, 28, "Rounded, bordered, two stops", 20);
+    gradient(s, 680, 416, 520, 64, 2, 16,
+             (DeUiGradient){0x1C1C2EFFu, 0x8E5CD9FFu, 0x1C1C2EFFu, 0x8E5CD9FFu});
+}
 static void output(de_golden_ctx *ctx, const u8 *pixels) {
     u32 bright = 0;
     for (u64 i = 0; i < (u64)UI_W * UI_H * 4; i += 4)
@@ -446,7 +477,7 @@ static void scene(de_golden_ctx *ctx, int mode) {
         return;
     }
     ui_scene s = {0};
-    if (mode == 2) {
+    if (mode == 3) {
         s.max_nodes = 2048; // the two wide grids need more than 256 nodes
         s.grid_rows = true;
     }
@@ -459,6 +490,8 @@ static void scene(de_golden_ctx *ctx, int mode) {
     de_result result = setup(&s, ctx, 1);
     if (result == DE_OK) {
         if (mode == 2)
+            picker(&s);
+        else if (mode == 3)
             grid_content(&s);
         else
             content(&s, mode == 1);
@@ -479,8 +512,11 @@ DE_GOLDEN_SCENE(ui_widgets_advanced_text) {
 DE_GOLDEN_SCENE(ui_widgets_advanced_controls) {
     scene(ctx, 0);
 }
-DE_GOLDEN_SCENE(ui_data_grid_hscroll) {
+DE_GOLDEN_SCENE(ui_color_picker) {
     scene(ctx, 2);
+}
+DE_GOLDEN_SCENE(ui_data_grid_hscroll) {
+    scene(ctx, 3);
 }
 
 #else
@@ -488,6 +524,9 @@ DE_GOLDEN_SCENE(ui_widgets_advanced_text) {
     de_golden_skip(ctx, "widgets require UI/render and source cooking");
 }
 DE_GOLDEN_SCENE(ui_widgets_advanced_controls) {
+    de_golden_skip(ctx, "requires UI/render cooking");
+}
+DE_GOLDEN_SCENE(ui_color_picker) {
     de_golden_skip(ctx, "requires UI/render cooking");
 }
 DE_GOLDEN_SCENE(ui_data_grid_hscroll) {

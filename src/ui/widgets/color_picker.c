@@ -416,10 +416,35 @@ bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker) {
         de_entity_get_const(ui->world, picker, ui->advanced->color_state);
     return s && s->sampling;
 }
-/* ---------- Drawing: solid quads only (a smooth gradient quad is a follow-up) ---------- */
-#define AREA_COLUMNS 16u
-#define AREA_ROWS 12u
-#define HUE_SEGMENTS 24u
+/* ---------- Drawing (DENG-960: GPU gradient quads) ----------
+ * HSV is defined on sRGB-encoded channels, and the gradient quad interpolates in that space, so
+ * both fills are exact per pixel: the area is rgb = v * lerp(white, hue, s), one quad with white
+ * top left, the pure hue top right and black bottom corners; the hue strip is piecewise linear
+ * between the six primaries, one quad per sector. */
+static de_vec4 hue_color(f32 hue) {
+    f32 h = isfinite(hue) ? fmodf(hue, 360.f) : 0;
+    if (h < 0)
+        h += 360;
+    f32 x = h / 60.f;
+    de_vec4 c = {fminf(fmaxf(fabsf(x - 3) - 1, 0), 1), fminf(fmaxf(2 - fabsf(x - 2), 0), 1),
+                 fminf(fmaxf(2 - fabsf(x - 4), 0), 1), 1};
+    return c;
+}
+static void hue_strip(de_ui_draw_emitter *em, de_vec4 r) {
+    static const de_vec4 primaries[7] = {{1, 0, 0, 1}, {1, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 1, 1},
+                                         {0, 0, 1, 1}, {1, 0, 1, 1}, {1, 0, 0, 1}};
+    f32 w = r.z / 6;
+    for (u32 i = 0; i < 6; ++i) {
+        de_vec4 a = primaries[i], b = primaries[i + 1];
+        /* Every sector but the last runs one pixel under its neighbour, with its colour carried
+         * on linearly (the shader clamps it), so the neighbour's anti-aliased edge blends over
+         * matching colour and no background shows at the seams. */
+        f32 extra = i < 5 ? 1.f : 0.f, k = (w + extra) / w;
+        de_vec4 end = {a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k, 1};
+        const de_vec4 corners[4] = {a, end, a, end};
+        de_ui__emit_gradient(em, (de_vec4){r.x + i * w, r.y, w + extra, r.w}, corners, 0);
+    }
+}
 static de_vec4 linear(u32 rgba) {
     return de_ui_color_linear(rgba);
 }
@@ -441,25 +466,16 @@ void de_ui__color_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em
     f32 knob = 10 * ui->scale;
     switch (part->kind) {
     case PART_AREA: {
-        f32 cw = r.z / AREA_COLUMNS, ch = r.w / AREA_ROWS;
-        for (u32 y = 0; y < AREA_ROWS; ++y)
-            for (u32 x = 0; x < AREA_COLUMNS; ++x) {
-                de_ui_hsv c = {s->hue, (x + .5f) / AREA_COLUMNS, 1 - (y + .5f) / AREA_ROWS};
-                de_ui__emit_rect(em, (de_vec4){r.x + x * cw, r.y + y * ch, cw + .5f, ch + .5f},
-                                 linear(de_ui_hsv_to_rgba(c, 0xFF)), (de_vec4){0}, 0, 0);
-            }
+        const de_vec4 white = {1, 1, 1, 1}, black = {0, 0, 0, 1};
+        const de_vec4 corners[4] = {white, hue_color(s->hue), black, black};
+        de_ui__emit_gradient(em, r, corners, 0);
         marker(ui, em,
                (de_vec4){r.x + s->saturation * r.z - knob * .5f,
                          r.y + (1 - s->value) * r.w - knob * .5f, knob, knob});
         break;
     }
     case PART_HUE: {
-        f32 w = r.z / HUE_SEGMENTS;
-        for (u32 i = 0; i < HUE_SEGMENTS; ++i) {
-            de_ui_hsv c = {(i + .5f) * 360.f / HUE_SEGMENTS, 1, 1};
-            de_ui__emit_rect(em, (de_vec4){r.x + i * w, r.y, w + .5f, r.w},
-                             linear(de_ui_hsv_to_rgba(c, 0xFF)), (de_vec4){0}, 0, 0);
-        }
+        hue_strip(em, r);
         f32 bar = 4 * ui->scale;
         de_ui__emit_rect(em, (de_vec4){r.x + s->hue / 360.f * r.z - bar * .5f, r.y, bar, r.w},
                          (de_vec4){0}, (de_vec4){1, 1, 1, 1}, 1.5f * ui->scale, bar * .5f);
