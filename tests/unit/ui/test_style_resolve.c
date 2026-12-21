@@ -210,15 +210,16 @@ TEST_F(ui_style_resolve, new_style_component_does_not_relayout_unchanged_next_fr
     style_step(f, 0);
     EXPECT_EQ(de_ui_get_layout_stats(f->ui).nodes_laid_out, 0u);
 }
-#if !defined(_WIN32)
 #include <stdlib.h>
-#include <unistd.h>
 /* DENG-1235: a pinned background beats the widget rule on the first frame, later frames and
- * every interaction state, while the rule keeps controlling the unpinned fields. */
+ * every interaction state, while the rule keeps controlling the unpinned fields. Defined on every
+ * platform: the DENG-1405 test below the non-Windows block uses it too (DENG-1440). */
 #define PIN_RULES                                                                                  \
     "[style.button]\nbackground='#ff0000'\nradius=4\n"                                          \
     "[style.\"button:hover\"]\nbackground='#0000ff'\nopacity=0.5\n"                           \
     "[style.\"button:pressed\"]\nbackground='#00ff00'\nopacity=0.25"
+#if !defined(_WIN32)
+#include <unistd.h>
 TEST_F(ui_style_resolve, pinned_background_survives_theme_and_later_frames, ui_fx) {
     ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
     de_entity e = style_button(f, (de_entity){0}, NULL);
