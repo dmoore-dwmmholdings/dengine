@@ -24,8 +24,18 @@
 #define WAIT_MS 10000u
 
 static bool live_enabled(void) {
+#if defined(_MSC_VER)
+    char *e = NULL;
+    size_t n = 0;
+    if (_dupenv_s(&e, &n, "DE_LAN_LIVE") != 0)
+        return false;
+    const bool on = e && strcmp(e, "1") == 0;
+    free(e);
+    return on;
+#else
     const char *e = getenv("DE_LAN_LIVE");
     return e && strcmp(e, "1") == 0;
+#endif
 }
 
 #if DE_HAS_NET
