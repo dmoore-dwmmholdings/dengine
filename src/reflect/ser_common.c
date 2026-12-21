@@ -4,21 +4,10 @@
  * See ser_internal.h.
  */
 
-/* getentropy() is not POSIX: ask for the platform extensions (glibc >= 2.25, macOS 10.12). */
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
-#define _DEFAULT_SOURCE
-#endif
-/* rand_s (the MSVC / UCRT wrapper around RtlGenRandom) is declared only with _CRT_RAND_S. */
-#if defined(_WIN32) && !defined(_CRT_RAND_S)
-#define _CRT_RAND_S
-#endif
-
 #include "ser_internal.h"
 
 #include "core/de_compiler.h"
+#include "platform/os_random.h"
 
 #include <float.h>
 #include <math.h>
@@ -27,22 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#if defined(_WIN32)
-/* rand_s is in <stdlib.h>. */
-#elif defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <sys/types.h>
-#if TARGET_OS_IPHONE
-/* iOS and iPadOS have no <sys/random.h>; arc4random_buf is the kernel CSPRNG (DENG-885). */
-#include <stdlib.h>
-#define DE__ENTROPY_ARC4RANDOM 1
-#else
-#include <sys/random.h>
-#endif
-#else
-#include <unistd.h>
-#endif
 
 /* ---- Output staging ------------------------------------------------------------------------ */
 
@@ -310,24 +283,9 @@ de_log_category de__ser_log_category(void) {
 
 /* ---- Scene IDs ----------------------------------------------------------------------------- */
 
-static bool os_entropy(u64 *out) {
-#if defined(_WIN32)
-    unsigned int lo, hi;
-    if (rand_s(&lo) != 0 || rand_s(&hi) != 0)
-        return false;
-    *out = ((u64)hi << 32) | (u64)lo;
-    return true;
-#elif defined(DE__ENTROPY_ARC4RANDOM)
-    arc4random_buf(out, sizeof *out);
-    return true;
-#else
-    return getentropy(out, sizeof *out) == 0;
-#endif
-}
-
 u64 de_scene_id_new(void) {
     u64 id = 0;
-    if (!os_entropy(&id)) {
+    if (!de__os_random(&id, sizeof id)) {
         /* No OS entropy (never seen in practice): mix the time, a per-thread counter and an
          * address, so IDs from one process still differ. Not cryptographic; it does not need to
          * be, a scene ID only has to be unique. */
@@ -345,7 +303,7 @@ u64 de_scene_id_new(void) {
     }
     /* 0 is "no scene ID": draw again (probability 2^-64). */
     while (id == 0) {
-        if (!os_entropy(&id))
+        if (!de__os_random(&id, sizeof id))
             id = 1;
     }
     return id;

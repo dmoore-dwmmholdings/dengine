@@ -146,6 +146,7 @@ and `de_prefab_instantiate`.
 | `materials_gallery_ibl` | every material layer, one row each, lit by a sky environment |
 | `materials_gallery_lights` | the same gallery lit by a sun, a point, a spot, a rect and a disk light |
 | `materials_furnace` | white spheres in a uniform environment; C checks every sphere interior is within 2 % of the radiance × exposure |
+| `materials_metal_furnace` | white metal spheres, Standard and layered (a black base under one full metal layer), in a uniform 256 px environment; the same C furnace check (DENG-1011) |
 | `materials_khr_samples` | procedural stand-ins for five Khronos sample models (`assets/LICENSES.md`) |
 
 - `assets/gen_assets.py` writes every asset (Python 3 standard library). Edit the script, run it,

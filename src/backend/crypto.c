@@ -2,43 +2,19 @@
  *
  * SHA-256 (FIPS 180-4), HMAC-SHA-256 (RFC 2104), base64url without padding (RFC 4648 §5), OS
  * randomness, and RSASSA-PKCS1-v1_5 verification with SHA-256 (RFC 8017 §8.2.2), which is what
- * Apple's RS256 identity tokens need. Monocypher has no SHA-256 or RSA, and the net module (which
- * has a random source) is optional, so the backend carries these small pieces itself.
+ * Apple's RS256 identity tokens need. Monocypher has no SHA-256 or RSA, and the net module is
+ * optional, so the backend carries these small pieces itself (randomness: platform/os_random.h).
  *
  * The RSA code only verifies: every input (modulus, exponent, signature) is public, so it does not
  * try to be constant time. The test-only private-key use (de__rsa_modexp with the private
  * exponent, to sign test tokens) is not a production path. */
 
-/* getentropy() is not POSIX: ask for the platform extensions (glibc >= 2.25, macOS 10.12). */
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
-#define _DEFAULT_SOURCE
-#endif
-/* rand_s (the UCRT wrapper around RtlGenRandom, a CSPRNG) is declared only with _CRT_RAND_S. */
-#if defined(_WIN32) && !defined(_CRT_RAND_S)
-#define _CRT_RAND_S
-#endif
-
 #include "backend_internal.h"
+
+#include "platform/os_random.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-/* rand_s is in <stdlib.h>. */
-#elif defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <sys/types.h>
-#if TARGET_OS_IPHONE
-#define DE__BENTROPY_ARC4RANDOM 1
-#else
-#include <sys/random.h>
-#endif
-#else
-#include <unistd.h>
-#endif
 
 /* ---------- SHA-256 ---------- */
 
@@ -54,6 +30,29 @@ static const u32 k_sha256_k[64] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
     0xc67178f2u};
 
+#if defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+
+/* The ARMv8 SHA-256 instructions (every Apple arm64 target has them): the same compression
+ * function as the portable rounds below, several times faster. */
+static void sha256_block(u32 h[8], const u8 *p) {
+    const uint32x4_t abcd0 = vld1q_u32(h), efgh0 = vld1q_u32(h + 4);
+    uint32x4_t abcd = abcd0, efgh = efgh0, w[4];
+    for (u32 i = 0; i < 4; ++i)
+        w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16u * i)));
+    for (u32 i = 0; i < 16; ++i) { /* four rounds each */
+        const uint32x4_t wk = vaddq_u32(w[i & 3u], vld1q_u32(k_sha256_k + 4u * i));
+        if (i < 12) /* the schedule words of rounds 4i+16 .. 4i+19 */
+            w[i & 3u] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3u], w[(i + 1u) & 3u]),
+                                        w[(i + 2u) & 3u], w[(i + 3u) & 3u]);
+        const uint32x4_t prev = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, prev, wk);
+    }
+    vst1q_u32(h, vaddq_u32(abcd, abcd0));
+    vst1q_u32(h + 4, vaddq_u32(efgh, efgh0));
+}
+#else
 static u32 ror32(u32 x, u32 n) {
     return (x >> n) | (x << (32u - n));
 }
@@ -94,6 +93,7 @@ static void sha256_block(u32 h[8], const u8 *p) {
     h[6] += g;
     h[7] += hh;
 }
+#endif
 
 void de__sha256_init(de__sha256_ctx *s) {
     static const u32 iv[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -266,34 +266,9 @@ bool de__b64url_decode(de_str in, u8 *out, size_t cap, size_t *out_len) {
 /* ---------- OS randomness ---------- */
 
 de_result de__backend_random(void *out, size_t bytes) {
-    u8 *p = (u8 *)out;
-    size_t done = 0;
-#if defined(_WIN32)
-    while (done < bytes) {
-        unsigned int v = 0;
-        if (rand_s(&v) != 0)
-            break;
-        size_t n = bytes - done < sizeof v ? bytes - done : sizeof v;
-        memcpy(p + done, &v, n);
-        v = 0;
-        done += n;
-    }
-#elif defined(DE__BENTROPY_ARC4RANDOM)
-    arc4random_buf(p, bytes);
-    done = bytes;
-#else
-    while (done < bytes) {
-        size_t n = bytes - done < 256u ? bytes - done : 256u;
-        if (getentropy(p + done, n) != 0)
-            break;
-        done += n;
-    }
-#endif
-    if (done < bytes) {
-        memset(out, 0, bytes);
-        return DE_FAIL(DE_ERR_INTERNAL, "backend: the OS random source failed");
-    }
-    return DE_OK;
+    if (de__os_random(out, bytes))
+        return DE_OK;
+    return DE_FAIL(DE_ERR_INTERNAL, "backend: the OS random source failed");
 }
 
 /* ---------- RSA (big numbers in little-endian u32 limbs) ---------- */
