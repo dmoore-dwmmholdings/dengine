@@ -4,15 +4,20 @@
 #include "ui/widgets/advanced_internal.h"
 #if defined(DE_UI_TEST_FONTS)
 #include "../text/runtime_test_util.h"
-static de_vec2 direct_size(runtime_fx *fonts, const char *s, f32 size_px, f32 wrap) {
+static de_vec2 direct_size_dir(runtime_fx *fonts, const char *s, f32 size_px, f32 wrap,
+                               de_text_dir direction) {
     de_text_style style = {.font = fonts->latin, .size_px = size_px};
-    de_text_layout_desc d = {.utf8 = {s, strlen(s)}, .style = &style, .max_width = wrap};
+    de_text_layout_desc d = {
+        .utf8 = {s, strlen(s)}, .style = &style, .max_width = wrap, .direction = direction};
     de_text_layout *l = NULL;
     if (de_text_layout_build(fonts->t, &d, NULL, &l) != DE_OK)
         return (de_vec2){-1, -1};
     de_vec2 size = de_text_layout_size(l);
     de_text_layout_free(l);
     return size;
+}
+static de_vec2 direct_size(runtime_fx *fonts, const char *s, f32 size_px, f32 wrap) {
+    return direct_size_dir(fonts, s, size_px, wrap, DE_DIR_AUTO);
 }
 #endif
 TEST_F(ui_text_metrics, matches_the_text_widget_and_reports_lines, ui_fx) {
@@ -121,6 +126,9 @@ TEST_F(ui_text_metrics, invalid_arguments, ui_fx) {
     d.wrap_width = NAN;
     EXPECT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_ERR_INVALID_ARGUMENT);
     d.wrap_width = 0;
+    d.direction = (de_text_dir)7; /* DENG-1389 */
+    EXPECT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_ERR_INVALID_ARGUMENT);
+    d.direction = DE_DIR_AUTO;
     d.style = NULL;
     EXPECT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_ERR_INVALID_ARGUMENT);
 }
@@ -469,6 +477,58 @@ TEST_F(ui_text_metrics, node_graph_long_title_header_grows_and_ports_follow, ui_
     EXPECT_EQ(now.node, 0u);
     EXPECT_EQ(now.port, 0u);
     f->ui->desc.text = NULL;
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
+TEST_F(ui_text_metrics, rtl_node_measures_in_its_draw_direction, ui_fx) {
+    /* DENG-1389: text that starts with a strong LTR character resolved LTR under DE_DIR_AUTO
+     * while an RTL node draws it with DE_DIR_RTL. Bidi run edges kern differently, so an AUTO
+     * box measured narrower than the drawn line and wrapped its last word. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    const char *s = "Ty, AV.";
+    const de_vec2 rtl = direct_size_dir(&fonts, s, 20, 0, DE_DIR_RTL),
+                  ltr = direct_size_dir(&fonts, s, 20, 0, DE_DIR_AUTO);
+    ASSERT_TRUE(rtl.x > 0 && ltr.x > 0);
+    /* The test needs a string whose RTL and AUTO widths differ. */
+    ASSERT_TRUE(fabsf(rtl.x - ltr.x) > .5f);
+    /* de_ui_measure_text takes the direction. */
+    de_text_style style = {.font = fonts.latin, .size_px = 20};
+    de_ui_text_metrics m = {0};
+    de_ui_text_measure_desc d = {.utf8 = {s, strlen(s)}, .style = &style, .scale = 1};
+    ASSERT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_OK);
+    EXPECT_FLOAT_EQ(m.size.x, ltr.x, .001f);
+    d.direction = DE_DIR_RTL;
+    ASSERT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_OK);
+    EXPECT_FLOAT_EQ(m.size.x, rtl.x, .001f);
+    /* An AUTO box around the text of an RTL node is as wide as the RTL line. (The box checks
+     * use the rounded rect; the text itself wraps when rounding takes off a fraction, DENG-1438.) */
+    de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root), text = ui_node(f, box);
+    ui_node_edit(f, root)->direction = DE_UI_ROW;
+    DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
+    label->style.font = fonts.latin;
+    label->style.size_px = 20;
+    memcpy(label->text, s, strlen(s));
+    ui_frame(f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(ltr.x), .5f);
+    /* An ancestor's DeUiDirection changes the measure in the same pass (DENG-1388). */
+    DeUiDirection *dir = de_entity_add(f->world, root, f->ui->ids.direction);
+    dir->direction = DE_UI_DIRECTION_RTL;
+    ui_frame(f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    /* The UI direction does too. */
+    de_entity_remove(f->world, root, f->ui->ids.direction);
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    ui_frame(f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    const u32 index = de_ui__find(f->ui, box);
+    ASSERT_TRUE(index != DE_UI_NONE_INDEX);
+    EXPECT_FLOAT_EQ(f->ui->records[index].intrinsic.x, rtl.x, .001f);
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_INHERIT);
     runtime_fx_teardown(&fonts);
 #else
     SKIP("font cooker disabled");
