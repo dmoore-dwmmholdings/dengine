@@ -26,10 +26,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__ARM_FEATURE_SHA2)
-#include <arm_neon.h>
-#endif
-
 #if defined(_WIN32)
 /* rand_s is in <stdlib.h>. */
 #elif defined(__APPLE__)
@@ -59,6 +55,8 @@ static const u32 k_sha256_k[64] = {
     0xc67178f2u};
 
 #if defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+
 /* The ARMv8 SHA-256 instructions (every Apple arm64 target has them): the same compression
  * function as the portable rounds below, several times faster. */
 static void sha256_block(u32 h[8], const u8 *p) {
