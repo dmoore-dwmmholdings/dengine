@@ -625,10 +625,12 @@ const BP_TREE *BP_TREE_GET(const BP_WORLD *p, u32 tree) {
     return bp != NULL && tree < BP_TREE_COUNT ? &bp->trees[tree] : NULL;
 }
 
+#ifdef BP_PROXY /* 3D only: no 2D caller */
 u32 BP_PROXY(const BP_WORLD *p, u32 index) {
     const BP_T *bp = p != NULL ? BP_GET(p) : NULL;
     return bp != NULL && index < bp->capacity ? bp->proxy[index] : BP_TREE_NULL;
 }
+#endif
 
 typedef struct query_ctx {
     const BP_WORLD *p;

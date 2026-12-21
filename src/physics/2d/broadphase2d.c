@@ -65,7 +65,6 @@ static bool box_valid(const de_aabb2d *b) {
 #define BP_STATS             de__bp2d_stats_get
 #define BP_VALIDATE          de__bp2d_validate
 #define BP_TREE_GET          de__bp2d_tree
-#define BP_PROXY             de__bp2d_proxy
 #define BP_QUERY_AABB        de__bp2d_query_aabb
 #define BP_RAYCAST           de__bp2d_raycast
 #include "physics/broadphase/broadphase_impl.inl"
