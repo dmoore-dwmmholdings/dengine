@@ -130,6 +130,9 @@ void de_ui__scroll_frame(de_ui *ui, de_entity e, f32 dt) {
     const f32 sign = mirrored(ui, e) ? -1.f : 1.f;
     if (inside(n->computed_rect, p)) {
         de_vec2 wheel = de_mouse_wheel(in);
+        /* DENG-963: Shift turns a vertical wheel into a horizontal one, as in browsers. */
+        if (wheel.x == 0 && (de_key_down(in, DE_KEY_LSHIFT) || de_key_down(in, DE_KEY_RSHIFT)))
+            wheel = (de_vec2){wheel.y, 0};
         wheel.x *= sign;
         offset.x -= wheel.x * 40 * ui->scale;
         offset.y -= wheel.y * 40 * ui->scale;

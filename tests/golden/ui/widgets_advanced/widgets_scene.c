@@ -35,6 +35,8 @@ typedef struct ui_scene {
     de_load_handle loads[3];
     de_entity root;
     de_result error;
+    u32 max_nodes; // 0: the 256 the other sheets use
+    bool grid_rows; // the data grid binds its own rows: do not label them "Item N"
 } ui_scene;
 static de_component component(ui_scene *s, const char *name) {
     de_component c = de_component_find(s->world, name);
@@ -95,7 +97,7 @@ static de_result pump(ui_scene *s) {
     DE_TRY(de_world_run_schedule(s->world, DE_SCHEDULE_POST_UPDATE, 1.f / 60, 0));
     const de_ui_event *ev;
     while ((ev = de_event_next(s->world, &s->bindings)))
-        if (ev->kind == DE_UI_EV_BIND_ITEM) {
+        if (ev->kind == DE_UI_EV_BIND_ITEM && !s->grid_rows) {
             DeUiText *text = de_entity_add(s->world, ev->target, component(s, "DeUiText"));
             snprintf(text->text, sizeof text->text, "Item %u", (u32)ev->value);
             text->style = (de_text_style){.font = s->font, .size_px = 20, .color = ink};
@@ -165,7 +167,7 @@ static de_result setup(ui_scene *s, de_golden_ctx *ctx, f32 scale) {
                                       .text = s->text,
                                       .assets = s->assets,
                                       .reference_height = UI_H / scale,
-                                      .max_nodes = 256},
+                                      .max_nodes = s->max_nodes ? s->max_nodes : 256},
                         &s->ui));
     de_ui_set_viewport(s->ui, UI_W, UI_H, (de_window_insets){0});
     de_ui_attach(s->ui, s->world);
@@ -356,6 +358,76 @@ static void content(ui_scene *s, bool editing) {
         de_ui__dropdown_submit(s->ui, drop);
     }
 }
+/* DENG-963 (PFL-R19.AC3): a card sheet wider than its grid. Ten 140 px columns scroll sideways
+ * with the header; the cursor column is revealed, and the RTL grid mirrors the scroll. */
+static const char *const sheet_columns[10] = {"Name",  "Set",    "Rarity", "Cost", "Power",
+                                              "Guard", "Artist", "Price",  "Qty",  "Notes"};
+static u32 sheet_cell(void *user, u32 row, u32 column, char *text, u32 capacity) {
+    static const char *const names[] = {"Ember Fox", "Tide Caller", "Stone Warden", "Gale Kite",
+                                        "Night Owl", "Sun Priest"};
+    static const char *const rarity[] = {"Common", "Uncommon", "Rare", "Mythic"};
+    (void)user;
+    switch (column) {
+    case 0: snprintf(text, capacity, "%s", names[row % 6]); break;
+    case 1: snprintf(text, capacity, "Set %c", 'A' + (int)(row % 4)); break;
+    case 2: snprintf(text, capacity, "%s", rarity[row % 4]); break;
+    case 3: snprintf(text, capacity, "%u", row % 7 + 1); break;
+    case 4: snprintf(text, capacity, "%u", row * 3 % 9); break;
+    case 5: snprintf(text, capacity, "%u", row * 5 % 8); break;
+    case 6: snprintf(text, capacity, "Artist %u", row % 5 + 1); break;
+    case 7: snprintf(text, capacity, "$%u.%02u", row % 12, row * 37 % 100); break;
+    case 8: snprintf(text, capacity, "x%u", row % 4 + 1); break;
+    default: snprintf(text, capacity, "Note %u", row); break;
+    }
+    return 0;
+}
+static void sheet_header(void *user, u32 column, char *text, u32 capacity) {
+    (void)user;
+    snprintf(text, capacity, "%s", column < 10 ? sheet_columns[column] : "");
+}
+static de_entity sheet(ui_scene *s, f32 x, bool rtl) {
+    de_entity grid = widget(s, "DeUiDataGrid", x, 176, 560, 400, 0);
+    font(s, grid, 16);
+    if (rtl) {
+        DeUiDirection *d = add(s, grid, "DeUiDirection");
+        if (d)
+            d->direction = DE_UI_DIRECTION_RTL;
+    }
+    DeUiDataGrid *g = de_entity_get(s->world, grid, component(s, "DeUiDataGrid"));
+    if (!g)
+        return grid;
+    g->row_count = 60;
+    g->column_count = 10;
+    g->select = DE_UI_GRID_SELECT_ROWS | DE_UI_GRID_SELECT_MULTI;
+    for (u32 i = 0; i < 10; ++i) {
+        g->column_ids[i] = de_name_from(sheet_columns[i]);
+        g->column_widths[i] = 140;
+    }
+    de_ui_data_grid_source source = {.cell = sheet_cell, .header = sheet_header};
+    if (de_ui_data_grid_set_source(s->ui, grid, &source) != DE_OK)
+        s->error = DE_ERR_INTERNAL;
+    return grid;
+}
+static void grid_content(ui_scene *s) {
+    label(s, s->root, 40, 24, 1160, 48, "Wide data grid", 30);
+    label(s, s->root, 40, 76, 1160, 30,
+          "Ten columns in a 560 px grid: the header and rows scroll together", 18);
+    label(s, s->root, 40, 136, 560, 28, "LTR, cursor on Price", 20);
+    label(s, s->root, 680, 136, 560, 28, "RTL, cursor on Guard", 20);
+    de_entity ltr = sheet(s, 40, false), rtl = sheet(s, 680, true);
+    /* Lay the grids out first, so the cursor knows the column overflow. */
+    for (u32 i = 0; i < 4 && s->error == DE_OK; ++i)
+        s->error = pump(s);
+    if (s->error != DE_OK)
+        return;
+    /* The cursor reveals its column: LTR scrolls to Price, RTL to Guard. */
+    if (de_ui_data_grid_set_cursor(s->ui, ltr, (de_ui_data_grid_cell){2, 7}) != DE_OK ||
+        de_ui_data_grid_set_cursor(s->ui, rtl, (de_ui_data_grid_cell){4, 5}) != DE_OK ||
+        de_ui_data_grid_select_rows(s->ui, ltr, 2, 2, DE_UI_GRID_SET) != DE_OK ||
+        de_ui_data_grid_select_rows(s->ui, rtl, 4, 1, DE_UI_GRID_SET) != DE_OK)
+        s->error = DE_ERR_INTERNAL;
+    de_ui_set_focus(s->ui, ltr);
+}
 /* DENG-960: the colour picker's HSV area and hue strip as smooth GPU gradient quads, plus
  * DeUiGradient fills (four corners, a two-stop fill inside a rounded border, an alpha fade). */
 static void gradient(ui_scene *s, f32 x, f32 y, f32 width, f32 height, f32 border, f32 radius,
@@ -405,6 +477,10 @@ static void scene(de_golden_ctx *ctx, int mode) {
         return;
     }
     ui_scene s = {0};
+    if (mode == 3) {
+        s.max_nodes = 2048; // the two wide grids need more than 256 nodes
+        s.grid_rows = true;
+    }
     const de_allocator *allocator = de_heap_allocator();
     u8 *pixels = DE_ALLOC(allocator, (u64)UI_W * UI_H * 4, 16, DE_MEM_GENERAL);
     if (!pixels) {
@@ -415,6 +491,8 @@ static void scene(de_golden_ctx *ctx, int mode) {
     if (result == DE_OK) {
         if (mode == 2)
             picker(&s);
+        else if (mode == 3)
+            grid_content(&s);
         else
             content(&s, mode == 1);
         result = render(&s, 1);
@@ -437,6 +515,9 @@ DE_GOLDEN_SCENE(ui_widgets_advanced_controls) {
 DE_GOLDEN_SCENE(ui_color_picker) {
     scene(ctx, 2);
 }
+DE_GOLDEN_SCENE(ui_data_grid_hscroll) {
+    scene(ctx, 3);
+}
 
 #else
 DE_GOLDEN_SCENE(ui_widgets_advanced_text) {
@@ -446,6 +527,9 @@ DE_GOLDEN_SCENE(ui_widgets_advanced_controls) {
     de_golden_skip(ctx, "requires UI/render cooking");
 }
 DE_GOLDEN_SCENE(ui_color_picker) {
+    de_golden_skip(ctx, "requires UI/render cooking");
+}
+DE_GOLDEN_SCENE(ui_data_grid_hscroll) {
     de_golden_skip(ctx, "requires UI/render cooking");
 }
 #endif
