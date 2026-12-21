@@ -591,6 +591,11 @@ const de__tree2d *de__bp2d_tree(const de_physics2d_world *p, u32 tree) {
     return bp != NULL && tree < DE__BP2D_TREE_COUNT ? &bp->trees[tree] : NULL;
 }
 
+u32 de__bp2d_proxy(const de_physics2d_world *p, u32 index) {
+    const de__bp2d *bp = p != NULL ? de__bp2d_get(p) : NULL;
+    return bp != NULL && index < bp->capacity ? bp->proxy[index] : DE__TREE2D_NULL;
+}
+
 typedef struct query_ctx {
     const de_physics2d_world *p;
     const de_collision_filter *filter;
