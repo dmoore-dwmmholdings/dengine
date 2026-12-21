@@ -417,6 +417,183 @@ static void ltc_rect(lx *f, de_gpu_backend b) {
     EXPECT_EQ(r->counters[DE__LIGHTING_COUNTER_LOCAL / 4u], 2u);
 }
 
+/* GGX f cos(theta_l) of the engine's specular lobe with F = 1 (shaders/brdf/ggx.slang: D, the
+ * height-correlated Smith G2, alpha = perceptual roughness^2) for unit wo, wi and normal n. */
+static f64 ggx_cos_ref(f64 alpha, f64 f0, f64 f90, const f64 n[3], const f64 wo[3],
+                       const f64 wi[3]) {
+    const f64 nol = n[0] * wi[0] + n[1] * wi[1] + n[2] * wi[2];
+    const f64 nov = n[0] * wo[0] + n[1] * wo[1] + n[2] * wo[2];
+    if (!(nol > 0.0) || !(nov > 0.0))
+        return 0.0;
+    f64 h[3] = {wo[0] + wi[0], wo[1] + wi[1], wo[2] + wi[2]};
+    const f64 hl = sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    const f64 noh = (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]) / hl;
+    const f64 a2 = alpha * alpha;
+    const f64 dd = noh * noh * (a2 - 1.0) + 1.0;
+    const f64 d = a2 / (PI_D * dd * dd);
+    const f64 lv = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - nov * nov) / (nov * nov)));
+    const f64 ll = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - nol * nol) / (nol * nol)));
+    const f64 voh = (wo[0] * h[0] + wo[1] * h[1] + wo[2] * h[2]) / hl;
+    const f64 fr = f0 + (f90 - f0) * pow(1.0 - (voh > 0.0 ? voh : 0.0), 5.0); /* Schlick */
+    return fr * d / (1.0 + lv + ll) / (4.0 * nov);
+}
+
+/* The specular radiance / luminance (F = 1) of a rect emitter c + u ax + v ay (|u| <= hx,
+ * |v| <= hy) emitting towards `front`, seen from `eye` at point p with normal n and perceptual
+ * roughness `rough`: the GGX lobe integrated over the emitter's area (midpoint rule in double). */
+static f64 spec_numeric(const f32 c[3], const f32 ax[3], const f32 ay[3], f32 hx, f32 hy,
+                        const f32 front[3], const f32 eye[3], const f32 p[3], const f32 n[3],
+                        f32 rough, f64 f0, f64 f90) {
+    const u32 N = 400;
+    const f64 da = (2.0 * hx / N) * (2.0 * hy / N);
+    const f64 alpha = (f64)rough * rough > 1e-4 ? (f64)rough * rough : 1e-4;
+    f64 nn[3] = {n[0], n[1], n[2]}, wo[3] = {eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]};
+    const f64 nl = sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+    const f64 ol = sqrt(wo[0] * wo[0] + wo[1] * wo[1] + wo[2] * wo[2]);
+    for (u32 k = 0; k < 3; ++k) {
+        nn[k] /= nl;
+        wo[k] /= ol;
+    }
+    f64 sum = 0.0;
+    for (u32 j = 0; j < N; ++j)
+        for (u32 i = 0; i < N; ++i) {
+            const f64 u = -hx + (i + 0.5) * 2.0 * hx / N, v = -hy + (j + 0.5) * 2.0 * hy / N;
+            f64 w[3];
+            for (u32 k = 0; k < 3; ++k)
+                w[k] = c[k] + u * ax[k] + v * ay[k] - p[k];
+            const f64 r2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2], rl = sqrt(r2);
+            const f64 wi[3] = {w[0] / rl, w[1] / rl, w[2] / rl};
+            const f64 cl = -(wi[0] * front[0] + wi[1] * front[1] + wi[2] * front[2]);
+            if (cl > 0.0)
+                sum += ggx_cos_ref(alpha, f0, f90, nn, wo, wi) * cl / r2 * da;
+        }
+    return sum;
+}
+
+/* lights_ltc_rect_specular_vs_reference (DENG-1013): a 100 nits rect light reflected in a glossy
+ * plane, compared with L x the GGX lobe (with Schlick Fresnel) integrated over the rect (a
+ * numerical reference): (a) 6 x 4 m behind a camera that looks straight down, roughness 0.1, a
+ * metal (F0 = F90 = 1, no diffuse) and a black dielectric (F0 = 0.04, F90 = 1, no diffuse); (b)
+ * 3 x 2 m at the mirror direction of an oblique camera, roughness 0.3 (metal); (c) the metal of
+ * (a) with the light's shadow map on (an unoccluded plane keeps the whole highlight). The
+ * reference uses the material's roughness, so the G-buffer's encoding is under test too. Every 5th
+ * pixel is within 5% + 1% of the reference's peak, and the highlight (above half the reference's
+ * peak) covers the reference's pixels within 3%: a softbox highlight of the rect's projected size.
+ */
+static void ltc_rect_specular_case(lx *f, de_gpu_backend b, f32 rough, bool metal, de_vec3 eye,
+                                   de_affine xf, f32 w, f32 h, bool shadows) {
+    lx_open(f, b);
+    f->eye = eye;
+    lx_floor(f,
+             metal ? material_add(1.0f, rough, 1.0f, 1.0f) : material_add(0.0f, rough, 0.0f, 1.0f));
+    if (shadows) {
+        ASSERT_EQ(de__shadow_atlas_create_ex(f->dev, &f->alloc, &f->atlas), DE_OK);
+        f->w.f.instances.flags[0] |= DE__RW_INST_CAST_SHADOWS;
+    }
+    const f64 f0 = metal ? 1.0 : 0.04, f90 = 1.0;
+    const f32 lum = 100.0f;
+    world_light(&f->w, 0,
+                &(DeLight){.kind = DE_LIGHT_RECT,
+                           .color = {1, 1, 1},
+                           .intensity = lum,
+                           .area_size = {w, h},
+                           .cast_shadows = shadows},
+                xf);
+    lx_run(f);
+    const lx_result *r = &f->res;
+    const f32 ax[3] = {xf.m[0], xf.m[1], xf.m[2]}, ay[3] = {xf.m[3], xf.m[4], xf.m[5]};
+    const f32 front[3] = {-xf.m[6], -xf.m[7], -xf.m[8]};
+    const f32 c[3] = {xf.m[9], xf.m[10], xf.m[11]};
+    const f32 e3[3] = {eye.x, eye.y, eye.z};
+    const f32 range = de__light_derived_range(lum * w * h, 0.05f);
+    const size_t n = (size_t)r->width * r->height;
+    f32 *want = (f32 *)malloc(n * sizeof *want);
+    ASSERT_TRUE(want != NULL);
+    f32 peak = 0.0f;
+    for (size_t i = 0; i < n; i += 5) {
+        surf s;
+        want[i] = -1.0f;
+        if (!surf_at(r, i, &s))
+            continue;
+        f32 d[3];
+        for (u32 k = 0; k < 3; ++k)
+            d[k] = s.pos[k] - c[k];
+        const f32 win = de__light_window(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), range);
+        want[i] =
+            lum * win *
+            (f32)spec_numeric(c, ax, ay, 0.5f * w, 0.5f * h, front, e3, s.pos, s.n, rough, f0, f90);
+        peak = want[i] > peak ? want[i] : peak;
+    }
+    u32 checked = 0, bad = 0, lit_ref = 0, lit_got = 0;
+    f32 worst = 0.0f, got_peak = 0.0f;
+    for (size_t i = 0; i < n; i += 5) {
+        if (want[i] < 0.0f)
+            continue;
+        const f32 got = r->lighting[4 * i];
+        ++checked;
+        lit_ref += want[i] > 0.5f * peak;
+        lit_got += got > 0.5f * peak;
+        got_peak = got > got_peak ? got : got_peak;
+        const f32 e = fabsf(got - want[i]) / (want[i] + 0.2f * peak);
+        worst = e > worst ? e : worst;
+        bad += !close_to(got, want[i], 0.05f, 0.01f * peak);
+    }
+    /* Evidence (DE_LTC_EVIDENCE_DIR): the GPU's specular | the reference, every 5th column,
+     * scaled to the reference's peak, as a PGM. */
+    const char *dir = getenv("DE_LTC_EVIDENCE_DIR");
+    if (dir && *dir && r->width % 5u == 0u) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/rect_specular_%s_r%03u.pgm", dir,
+                 metal ? "metal" : "dielectric", (unsigned)(rough * 100.0f + 0.5f));
+        FILE *file = fopen(path, "wb");
+        ASSERT_TRUE(file != NULL);
+        const u32 cw = r->width / 5u;
+        fprintf(file, "P5\n%u %u\n255\n", 2u * cw, r->height);
+        for (u32 y = 0; y < r->height; ++y)
+            for (u32 half = 0; half < 2u; ++half)
+                for (u32 x = 0; x < cw; ++x) {
+                    const size_t i = (size_t)y * r->width + 5u * x;
+                    const f32 v = half ? want[i] : r->lighting[4 * i];
+                    const u8 q = v > 0.0f ? (u8)fminf(255.0f, 255.0f * v / peak) : 0;
+                    ASSERT_EQ(fwrite(&q, 1, 1, file), 1u);
+                }
+        ASSERT_EQ(fclose(file), 0);
+    }
+    free(want);
+    printf("rect specular (roughness %.2f, %s): %u px, %u bad, worst %.3f%%; peak %.3f "
+           "(reference %.3f); highlight %u px (reference %u)\n",
+           rough, metal ? "metal" : "dielectric", checked, bad, 100.0 * worst, got_peak, peak,
+           lit_got, lit_ref);
+    EXPECT_GT(checked, 1000u);
+    EXPECT_GT(lit_ref, 100u);
+    EXPECT_EQ(bad, 0u);
+    EXPECT_TRUE(fabsf((f32)lit_got - (f32)lit_ref) <= 0.03f * (f32)lit_ref);
+    EXPECT_EQ(r->counters[DE__LIGHTING_COUNTER_LOCAL / 4u], 1u);
+}
+
+static void ltc_rect_specular(lx *f, de_gpu_backend b) {
+    ltc_rect_specular_case(f, b, 0.1f, true, (de_vec3){0.0f, 0.0f, 10.0f}, at(0.0f, 0.0f, 12.0f),
+                           6.0f, 4.0f, false);
+}
+
+static void ltc_rect_specular_dielectric(lx *f, de_gpu_backend b) {
+    ltc_rect_specular_case(f, b, 0.1f, false, (de_vec3){0.0f, 0.0f, 10.0f}, at(0.0f, 0.0f, 12.0f),
+                           6.0f, 4.0f, false);
+}
+
+static void ltc_rect_specular_oblique(lx *f, de_gpu_backend b) {
+    /* The camera at (0, -6, 6); the rect 12.7 m up the mirror direction (0, 1, 1), facing the
+     * origin (its -Z along (0, -1, -1)). */
+    ltc_rect_specular_case(f, b, 0.3f, true, (de_vec3){0.0f, -6.0f, 6.0f},
+                           pointing(0.0f, 9.0f, 9.0f, (de_vec3){1, 0, 0}, -0.25f * (f32)PI_D), 3.0f,
+                           2.0f, false);
+}
+
+static void ltc_rect_specular_shadowed(lx *f, de_gpu_backend b) {
+    ltc_rect_specular_case(f, b, 0.1f, true, (de_vec3){0.0f, 0.0f, 10.0f}, at(0.0f, 0.0f, 12.0f),
+                           6.0f, 4.0f, true);
+}
+
 /* lights_emissive_proxy: a bright emissive square (5000 nits, 0.5 m) 1.5 m above the plane gets a
  * proxy point light (an isotropic sphere emitter of the bounds' radius R: L pi R^2 cd) that lights
  * the plane; above r.emissive_light_threshold only. */
@@ -901,6 +1078,18 @@ static void small_mixed_light_sets(lx *f, de_gpu_backend b) {
     }                                                                                              \
     TEST_F(clustered_lights, lights_ltc_rect_vs_reference_##sfx, lx) {                             \
         ltc_rect(f, backend);                                                                      \
+    }                                                                                              \
+    TEST_F(clustered_lights, lights_ltc_rect_specular_vs_reference_##sfx, lx) {                    \
+        ltc_rect_specular(f, backend);                                                             \
+    }                                                                                              \
+    TEST_F(clustered_lights, lights_ltc_rect_specular_oblique_##sfx, lx) {                         \
+        ltc_rect_specular_oblique(f, backend);                                                     \
+    }                                                                                              \
+    TEST_F(clustered_lights, lights_ltc_rect_specular_dielectric_##sfx, lx) {                      \
+        ltc_rect_specular_dielectric(f, backend);                                                  \
+    }                                                                                              \
+    TEST_F(clustered_lights, lights_ltc_rect_specular_shadowed_##sfx, lx) {                        \
+        ltc_rect_specular_shadowed(f, backend);                                                    \
     }                                                                                              \
     TEST_F(clustered_lights, lights_emissive_proxy_##sfx, lx) {                                    \
         emissive_proxy(f, backend);                                                                \
