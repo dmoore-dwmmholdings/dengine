@@ -575,6 +575,13 @@ tiers = ["base"]
 threshold_mean = 0.001
 threshold_p99 = 0.015
 
+[scene.ui_color_picker]
+description = "Colour picker HSV area and hue strip as GPU gradient quads, plus DeUiGradient fills (DENG-960)"
+size = [1280,720]
+tiers = ["base"]
+threshold_mean = 0.001
+threshold_p99 = 0.015
+
 [scene.ui_world_1m]
 description = "Physical1.6m UI panel with real MSDF at1m"
 size = [1280,720]
