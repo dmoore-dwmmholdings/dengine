@@ -35,6 +35,8 @@ typedef struct ui_scene {
     de_load_handle loads[3];
     de_entity root;
     de_result error;
+    u32 max_nodes; // 0: the 256 the other sheets use
+    bool grid_rows; // the data grid binds its own rows: do not label them "Item N"
 } ui_scene;
 static de_component component(ui_scene *s, const char *name) {
     de_component c = de_component_find(s->world, name);
@@ -95,7 +97,7 @@ static de_result pump(ui_scene *s) {
     DE_TRY(de_world_run_schedule(s->world, DE_SCHEDULE_POST_UPDATE, 1.f / 60, 0));
     const de_ui_event *ev;
     while ((ev = de_event_next(s->world, &s->bindings)))
-        if (ev->kind == DE_UI_EV_BIND_ITEM) {
+        if (ev->kind == DE_UI_EV_BIND_ITEM && !s->grid_rows) {
             DeUiText *text = de_entity_add(s->world, ev->target, component(s, "DeUiText"));
             snprintf(text->text, sizeof text->text, "Item %u", (u32)ev->value);
             text->style = (de_text_style){.font = s->font, .size_px = 20, .color = ink};
@@ -165,7 +167,7 @@ static de_result setup(ui_scene *s, de_golden_ctx *ctx, f32 scale) {
                                       .text = s->text,
                                       .assets = s->assets,
                                       .reference_height = UI_H / scale,
-                                      .max_nodes = 256},
+                                      .max_nodes = s->max_nodes ? s->max_nodes : 256},
                         &s->ui));
     de_ui_set_viewport(s->ui, UI_W, UI_H, (de_window_insets){0});
     de_ui_attach(s->ui, s->world);
@@ -444,6 +446,10 @@ static void scene(de_golden_ctx *ctx, int mode) {
         return;
     }
     ui_scene s = {0};
+    if (mode == 2) {
+        s.max_nodes = 2048; // the two wide grids need more than 256 nodes
+        s.grid_rows = true;
+    }
     const de_allocator *allocator = de_heap_allocator();
     u8 *pixels = DE_ALLOC(allocator, (u64)UI_W * UI_H * 4, 16, DE_MEM_GENERAL);
     if (!pixels) {
