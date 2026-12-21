@@ -36,6 +36,7 @@ struct de__rt_reflections {
     de_gpu_pipeline kernels[5];
     de_cvar max_roughness;
     u32 reference;
+    bool estimator_only; /* acceptance: publish the resolved estimate without denoising */
     reflection_view views[32];
 };
 typedef struct reflection_pass {
@@ -363,9 +364,9 @@ de_result de__rt_reflections_build(de__rt_reflections *s, de_rg *g, de__vis_cont
     de_rg_export(g, raw, DE_ACCESS_SHADER_READ);
     de_rg_export(g, output, DE_ACCESS_SHADER_READ);
     de_rg_export(g, distance, DE_ACCESS_SHADER_READ);
-    DE_TRY(de__denoise_specular(s->denoiser, g, vc, lc, output, distance, true, s->reference != 0,
-                                de_rg_import_buffer(g, v->rays, DE_ACCESS_SHADER_READ),
-                                p->params.scale));
+    DE_TRY(de__denoise_specular(
+        s->denoiser, g, vc, lc, output, distance, true, s->reference != 0 || s->estimator_only,
+        de_rg_import_buffer(g, v->rays, DE_ACCESS_SHADER_READ), p->params.scale));
     inputs->indirect_specular = output;
     inputs->indirect_specular_opaque = true;
     inputs->indirect_specular_layers = true;
@@ -390,4 +391,8 @@ bool de__rt_reflections_get(const de__rt_reflections *s, de_view view,
 void de__rt_reflections_reference(de__rt_reflections *s, u32 samples) {
     if (s)
         s->reference = samples > 4096 ? 4096 : samples;
+}
+void de__rt_reflections_estimator_only(de__rt_reflections *s, bool enabled) {
+    if (s)
+        s->estimator_only = enabled;
 }

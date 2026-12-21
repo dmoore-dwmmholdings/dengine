@@ -18,4 +18,7 @@ typedef struct de__rt_reflections_info {
 bool de__rt_reflections_get(const de__rt_reflections *, de_view, de__rt_reflections_info *);
 /* Independent fixed-Hammersley integration mode for acceptance; zero restores production1spp. */
 void de__rt_reflections_reference(de__rt_reflections *, u32 samples);
+/* Acceptance only: keep production 1spp sampling but skip the specular denoiser, so tests can
+ * measure the Monte Carlo estimator itself. False restores production. */
+void de__rt_reflections_estimator_only(de__rt_reflections *, bool enabled);
 #endif
