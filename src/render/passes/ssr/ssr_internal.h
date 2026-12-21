@@ -41,14 +41,17 @@ void de__ssr_destroy(de__ssr *s);
 void de__ssr_view_complete(de__ssr *s, de_view view, u64 frame, bool success);
 /** Reusable even when reflections=OFF. Probe-capture views deliberately have no history. */
 de__scene_history *de__ssr_scene_history(de__ssr *s);
-typedef struct de__ssr_info {
+/** A view's last SSR or SSGI trace (tests and diagnostics). */
+typedef struct de__screen_trace_info {
     u64 frame;
     u32 width, height, trace_width, trace_height, dispatches;
     bool history_valid;
     f32 previous_exposure, current_exposure;
     de_gpu_texture output;
     de_gpu_texture temporal, moments; /**< Owned persistent history; borrowed until resize. */
-} de__ssr_info;
+    de_gpu_texture rays; /**< SSGI only: borrowed transient incident radiance/confidence. */
+} de__screen_trace_info;
+typedef de__screen_trace_info de__ssr_info;
 bool de__ssr_view_info(const de__ssr *s, de_view view, de__ssr_info *out);
 DE_EXTERN_C_END
 #endif
