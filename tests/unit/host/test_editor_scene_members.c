@@ -290,6 +290,9 @@ static void bench(mem_fx *f, u32 n, bool load) {
         load_ms = (double)(de_time_now_ns() - t2) / 1e6;
         free(copy);
         EXPECT_EQ(fnv(serialize(f)), hash); /* the reload saves back to the same bytes */
+        /* DENG-1442: the parse was O(n^2) in tomlc17's key lookup (518 ms release, about 1.9 s
+         * debug before the table index). A generous bound, for load on the test machine. */
+        EXPECT_TRUE(load_ms < 1000.0);
     }
     printf("DENG-1414 bench: %u entities, save %.1f ms, reloadFromText %.1f ms, text %zu bytes, "
            "fnv %016llx\n",
