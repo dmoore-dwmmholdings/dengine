@@ -99,9 +99,18 @@ de_vec2 de_ui__measure_text(de_ui *ui, de_entity entity, de_vec2 available) {
         index != DE_UI_NONE_INDEX && !ui->records[index].measure_dirty ? &ui->records[index] : NULL;
     if (!record)
         return measure_text_layout(ui, text, available.x, direction);
+    /* DENG-1445: lines break greedily, where the next visible glyph passes the wrap width. Text
+     * wrapped at W0 into lines no wider than S.x breaks at the same places, and so has the same
+     * size, at any wrap width in [S.x, W0]. Nested squeezed rows measure a leaf at many such
+     * widths; this shapes it once for all of them. */
+    const bool wraps = available.x > 0 && isfinite(available.x);
     u32 slot = 0;
     for (u32 i = 0; i < DE_UI_MEASURE_SLOTS; ++i) {
-        if (record->text_sizes[i].used && record->text_sizes[i].width == available.x) {
+        const f32 width = record->text_sizes[i].width;
+        if (record->text_sizes[i].used &&
+            (width == available.x ||
+             (wraps && width > 0 && isfinite(width) && available.x <= width &&
+              available.x >= record->text_sizes[i].size.x))) {
             record->text_sizes[i].used = measure_stamp(ui);
             return record->text_sizes[i].size;
         }
@@ -160,27 +169,33 @@ de_vec2 de_ui__measure_image(de_ui *ui, de_entity entity, de_vec2 available) {
 #endif
     return (de_vec2){0};
 }
+static de_vec2 measure_node(de_ui_layout *layout, u32 index, de_vec2 available, de_vec2 assigned,
+                            u32 axes, bool width_only);
 /* A non-wrapping row squeezes its items when they do not fit, and a text item then wraps onto
  * more lines. Measure the container's height at the squeezed widths, as flex.c will lay it out
  * (DENG-1380). Returns the tallest outer child height, or a negative number when nothing is
- * squeezed. */
-static f32 squeezed_row_height(de_ui_layout *layout, u32 index, de_vec2 content, f32 gap_total) {
+ * squeezed. DENG-1445: the flex bases are widths only, so finding them does not squeeze the
+ * children's own rows; each child's height is then measured once, at its squeezed width. */
+static f32 squeezed_row_height(de_ui_layout *layout, u32 index, de_vec2 content) {
     de_ui *ui = layout->ui;
     de_ui_record *record = &ui->records[index];
     if (!isfinite(content.x) || content.x <= 0)
         return -1;
     u32 count = 0;
-    f32 used = gap_total;
+    f32 used = 0;
     for (u32 c = record->first_child; c != DE_UI_NONE_INDEX; c = ui->records[c].next_sibling) {
         de_ui_record *r = &ui->records[c];
         if (r->node.display == DE_UI_NONE || (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
             continue;
-        used += de_ui__measure(layout, c, content).x +
+        used += de_ui__measure_width(layout, c, content) +
                 de_ui__length(r->node.margin[1], content.x, ui->scale, 0) +
                 de_ui__length(r->node.margin[3], content.x, ui->scale, 0);
         ++count;
     }
-    if (!count || used <= content.x + .001f)
+    if (count < 2)
+        return -1;
+    used += (count - 1) * record->node.gap * ui->scale;
+    if (used <= content.x + .001f)
         return -1;
     f32 *main = DE_ALLOC(&layout->allocator, (u64)count * 2 * sizeof *main, _Alignof(f32), DE_MEM_UI);
     if (!main)
@@ -194,7 +209,7 @@ static f32 squeezed_row_height(de_ui_layout *layout, u32 index, de_vec2 content,
         de_ui_record *r = &ui->records[c];
         if (r->node.display == DE_UI_NONE || (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
             continue;
-        main[n] = de_ui__measure(layout, c, content).x;
+        main[n] = de_ui__measure_width(layout, c, content);
         minimum[n] = fmaxf(0, de_ui__length(r->node.min_width, content.x, ui->scale, 0));
         frozen[n++] = false;
     }
@@ -251,15 +266,29 @@ static f32 squeezed_row_height(de_ui_layout *layout, u32 index, de_vec2 content,
     return tallest;
 }
 de_vec2 de_ui__measure(de_ui_layout *layout, u32 index, de_vec2 available) {
-    return de_ui__measure_assigned(layout, index, available, (de_vec2){0}, 0);
+    return measure_node(layout, index, available, (de_vec2){0}, 0, false);
+}
+f32 de_ui__measure_width(de_ui_layout *layout, u32 index, de_vec2 available) {
+    return measure_node(layout, index, available, (de_vec2){0}, 0, true).x;
 }
 de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 available,
                                 de_vec2 assigned, u32 axes) {
+    return measure_node(layout, index, available, assigned, axes, false);
+}
+/* With `width_only`, only the result's x is valid (DENG-1445). A width never depends on a
+ * squeeze, which changes heights only, so a width-only measure skips it and measures its
+ * children by width too, so the number of widths a node is measured at no longer doubles with
+ * each squeezed row above it. A full result also answers a width-only lookup. */
+static de_vec2 measure_node(de_ui_layout *layout, u32 index, de_vec2 available, de_vec2 assigned,
+                            u32 axes, bool width_only) {
     de_ui *ui = layout->ui;
     de_ui_record *record = &ui->records[index];
     const DeUiNode *node = &record->node;
     if (node->display == DE_UI_NONE)
         return (de_vec2){0};
+    /* A leaf has no rows to squeeze, so its full measure costs the same; keep one entry. */
+    if (record->first_child == DE_UI_NONE_INDEX)
+        width_only = false;
     /* Only the assigned axes take part in the key: the others are not read. */
     if (!(axes & 1u))
         assigned.x = 0;
@@ -272,11 +301,13 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
     } else
         for (u32 i = 0; i < DE_UI_MEASURE_SLOTS; ++i) {
             de_ui_measure_slot *slot = &record->measured[i];
-            if (slot->used && slot->axes == axes && slot->available.x == available.x &&
+            if (slot->used && slot->axes == axes && (width_only || !slot->width_only) &&
+                slot->available.x == available.x &&
                 slot->available.y == available.y && slot->assigned.x == assigned.x &&
                 slot->assigned.y == assigned.y) {
                 slot->used = measure_stamp(ui);
-                record->intrinsic = slot->result;
+                if (!slot->width_only)
+                    record->intrinsic = slot->result;
                 return slot->result;
             }
         }
@@ -318,13 +349,20 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
     f32 wrap_extent = 0, line_main = 0, line_cross = 0, wrap_main_max = 0, wrap_cross = 0;
     u32 line_items = 0, line_total = 0;
     bool row = node->direction == DE_UI_ROW || node->direction == DE_UI_ROW_REVERSE;
+    /* A squeezed row's height comes from its children at their squeezed widths, so the plain
+     * measure of each child only has to give its width (DENG-1445). A column that wraps breaks
+     * its lines by the children's heights, so it needs them in full. */
+    f32 squeezed = -1;
+    if (!width_only && row && !wrapped && node->display == DE_UI_FLEX)
+        squeezed = squeezed_row_height(layout, index, content);
+    const bool child_width_only = (width_only && !(wrapped && !row)) || squeezed >= 0;
     for (u32 child = record->first_child; child != DE_UI_NONE_INDEX;
          child = ui->records[child].next_sibling) {
         de_ui_record *r = &ui->records[child];
         if (r->node.display == DE_UI_NONE ||
             (r->component_mask & (DE_UI_HAS_ANCHOR | DE_UI_HAS_POPUP)))
             continue;
-        de_vec2 size = de_ui__measure(layout, child, content);
+        de_vec2 size = measure_node(layout, child, content, (de_vec2){0}, 0, child_width_only);
         f32 mt = de_ui__length(r->node.margin[0], content.y, ui->scale, 0),
             mr = de_ui__length(r->node.margin[1], content.x, ui->scale, 0),
             mb = de_ui__length(r->node.margin[2], content.y, ui->scale, 0),
@@ -372,11 +410,8 @@ de_vec2 de_ui__measure_assigned(de_ui_layout *layout, u32 index, de_vec2 availab
         else
             children.y += (count - 1) * node->gap * ui->scale;
     }
-    if (row && !wrapped && node->display == DE_UI_FLEX && count > 1) {
-        f32 squeezed = squeezed_row_height(layout, index, content, (count - 1) * node->gap * ui->scale);
-        if (squeezed > children.y)
-            children.y = squeezed;
-    }
+    if (squeezed >= 0)
+        children.y = squeezed;
     intrinsic.x = fmaxf(intrinsic.x, children.x);
     intrinsic.y = fmaxf(intrinsic.y, children.y);
 dimensions:
@@ -390,7 +425,8 @@ dimensions:
         intrinsic.x = assigned.x;
     if (axes & 2u)
         intrinsic.y = assigned.y;
-    record->intrinsic = intrinsic;
+    if (!width_only)
+        record->intrinsic = intrinsic;
     /* Store in an empty slot, else evict the least recently used one. */
     de_ui_measure_slot *slot = &record->measured[0];
     for (u32 i = 1; i < DE_UI_MEASURE_SLOTS && slot->used; ++i)
@@ -400,6 +436,7 @@ dimensions:
                                  .assigned = assigned,
                                  .result = intrinsic,
                                  .axes = axes,
+                                 .width_only = width_only,
                                  .used = measure_stamp(ui)};
     return intrinsic;
 }
