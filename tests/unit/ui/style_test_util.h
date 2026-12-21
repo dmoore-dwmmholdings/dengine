@@ -13,6 +13,10 @@
 #else
 #define STYLE_TEST_NOTIFY_CHANGE(assets, vpath) ((void)0)
 #endif
+/* Deadline for one OS file-watch reload. The poll loops leave as soon as the reload lands, so the
+ * bound only matters when fseventsd/inotify lags behind a loaded host (DENG-1446: multi-second
+ * delivery while other builds run); it is not a performance budget. */
+#define STYLE_TEST_RELOAD_WAIT_NS 30000000000ULL
 static inline de_result style_install(de_ui *ui, const char *source) {
     de_ui_style_system *state = ui->style;
     /* Isolate cascade tests from the separately verified embedded widget theme. */

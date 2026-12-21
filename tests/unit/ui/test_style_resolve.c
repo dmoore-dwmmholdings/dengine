@@ -331,7 +331,7 @@ TEST_F(ui_style_resolve, registered_asset_blob_and_real_hot_reload_keep_old_on_e
     ASSERT_EQ(de_file_write_all_atomic("uistyle:/style.toml", updated, strlen(updated)), DE_OK);
 #if DE__ASSET_RELOAD_ENABLED
     STYLE_TEST_NOTIFY_CHANGE(f->assets, "uistyle:/style.toml");
-    u64 end = de_time_now_ns() + 5000000000ULL;
+    u64 end = de_time_now_ns() + STYLE_TEST_RELOAD_WAIT_NS;
     do {
         de_asset_system_update(f->assets, f->world);
         style_step(f, 1.f / 60.f);
@@ -343,7 +343,7 @@ TEST_F(ui_style_resolve, registered_asset_blob_and_real_hot_reload_keep_old_on_e
     const char *broken = "[style.button]\nopacity='broken'\n";
     ASSERT_EQ(de_file_write_all_atomic("uistyle:/style.toml", broken, strlen(broken)), DE_OK);
     STYLE_TEST_NOTIFY_CHANGE(f->assets, "uistyle:/style.toml");
-    end = de_time_now_ns() + 5000000000ULL;
+    end = de_time_now_ns() + STYLE_TEST_RELOAD_WAIT_NS;
     char error[256] = {0};
     de_result reload_error = DE_OK;
     do {
