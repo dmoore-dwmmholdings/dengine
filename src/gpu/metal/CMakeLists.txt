@@ -58,13 +58,7 @@ endif()
 
 # DENG-43: reproducible native translation source (bootstrap, independent of the cooker).
 set(_de_mtl_accel_source "${DE_ROOT_DIR}/shaders/rhi/accel_instances_metal.metal")
-set(_de_mtl_accel_header "${CMAKE_CURRENT_BINARY_DIR}/mtl_accel_shader.h")
-add_custom_command(OUTPUT "${_de_mtl_accel_header}"
-    COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${_de_mtl_accel_source}"
-        "-DOUT=${_de_mtl_accel_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_accel.cmake"
-    DEPENDS "${_de_mtl_accel_source}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_accel.cmake"
-    VERBATIM)
-target_sources(de_gpu_metal PRIVATE "${_de_mtl_accel_header}")
-target_include_directories(de_gpu_metal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+de_embed_file(de_gpu_metal STATIC NUL INPUT "${_de_mtl_accel_source}"
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mtl_accel_shader.h" SYMBOL de__mtl_accel_translation)
 
 set_source_files_properties(mtl_rt_pipeline.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

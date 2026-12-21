@@ -33,6 +33,7 @@ include(DeBuildTypes)
 include(DeOptions)
 include(DeCompiler)
 include(DeModule)
+include(DeEmbed)
 # Test helpers (de_add_test, de_add_fuzz_target) arrive with DENG-63. Included here, before any
 # subdirectory, so third_party smoke tests and module tests can use them.
 include(DeTesting OPTIONAL)
