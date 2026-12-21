@@ -199,9 +199,19 @@ void de__image_fit(u32 sw, u32 sh, u32 max_size, u32 *dw, u32 *dh) {
 }
 
 bool de__image_has_alpha(const u8 *pixels, u64 texels) {
-    for (u64 i = 0; i < texels; ++i)
-        if (pixels[4u * i + 3u] != 255u)
+    /* ANDs blocks of 64 texels as little-endian u32s (alpha is the top byte), so the loop
+     * vectorises and still stops early. */
+    for (u64 i = 0; i < texels;) {
+        const u64 end = texels - i > 64u ? i + 64u : texels;
+        u32 all = 0xFFFFFFFFu;
+        for (; i < end; ++i) {
+            u32 t;
+            memcpy(&t, pixels + 4u * i, sizeof t);
+            all &= t;
+        }
+        if (all < 0xFF000000u)
             return true;
+    }
     return false;
 }
 

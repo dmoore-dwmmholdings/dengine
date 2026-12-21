@@ -37,6 +37,7 @@ if(TARGET de_physics)
     target_sources(de_physics PRIVATE
         broadphase/aabb_tree.h
         broadphase/aabb_tree.c
+        broadphase/aabb_tree_impl.inl
         broadphase/broadphase.h
         broadphase/broadphase.c)
 endif()
