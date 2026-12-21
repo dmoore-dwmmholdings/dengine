@@ -80,7 +80,8 @@ typedef struct de_ui_grid_state {
      * (rows_count + 1 entries, owned by de_ui_advanced.grid_tops); rows_valid says it matches the
      * inputs below. */
     f32 *rows_y;
-    u32 rows_count, rows_generation;
+    u32 rows_count, content_epoch, rows_content_epoch, dirty_lo, dirty_hi;
+    bool dirty_any;
     f32 rows_scale, rows_min, rows_font_size, rows_letter_spacing;
     f32 rows_widths[DE_UI_GRID_COLUMN_MAX];
     de_font rows_font;
