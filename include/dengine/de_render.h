@@ -682,7 +682,6 @@ typedef struct de_hdr_settings {
     f32 paper_white_nits, peak_nits, ui_brightness_nits;
     bool force_sdr;
 } de_hdr_settings;
-DE_API void de_renderer_set_hdr(de_renderer *r, const de_hdr_settings *s);
 
 /* ---------- Render graph (for engine passes and game-defined passes) ----------
  * SPEC §12.3 (DENG-171). A de_rg is one frame's graph. Passes declare what they read and write,

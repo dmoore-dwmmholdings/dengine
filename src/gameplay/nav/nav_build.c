@@ -250,15 +250,6 @@ void de__nav_soup_add_tri(de__nav_soup *s, de_dvec3 a, de_dvec3 b, de_dvec3 c) {
     add_recast_tri(s, v);
 }
 
-void de__nav_soup_append(de__nav_soup *s, const de__nav_soup *src) {
-    for (u32 t = 0; t < src->tri_count; ++t) {
-        f32 v[9];
-        for (u32 i = 0; i < 3; ++i)
-            memcpy(&v[i * 3u], &src->verts[(u32)src->tris[t * 3u + i] * 3u], sizeof(f32) * 3u);
-        add_recast_tri(s, v);
-    }
-}
-
 static de_vec3 v3(f32 x, f32 y, f32 z) {
     de_vec3 r;
     r.x = x;

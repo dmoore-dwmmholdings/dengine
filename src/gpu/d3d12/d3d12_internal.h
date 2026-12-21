@@ -584,7 +584,6 @@ D3D12_CPU_DESCRIPTOR_HANDLE de__d3d12_desc_cpu(const d3d12_desc_heap *h, u32 ind
  * since it was created; 0 for other devices or without the debug layer. Drains stored messages
  * first. */
 u32 de__d3d12_debug_error_count(de_gpu_device *d);
-u32 de__d3d12_debug_warning_count(de_gpu_device *d);
 /** True when `d` is a D3D12 device whose debug layer is on. */
 bool de__d3d12_debug_layer_active(de_gpu_device *d);
 /** The device's ID3D12Device (borrowed), or NULL for other devices. */

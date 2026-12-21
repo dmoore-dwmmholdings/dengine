@@ -110,10 +110,6 @@ path = "src/anim/anim_reflect.c"
 module = "anim"
 
 [[source]]
-path = "src/anim/anim_stub.c"
-module = "anim"
-
-[[source]]
 path = "src/anim/sampling.c"
 module = "anim"
 

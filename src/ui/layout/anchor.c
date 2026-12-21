@@ -53,7 +53,8 @@ void de_ui__popups(de_ui_layout *layout) {
         u32 owner = de_ui__find(ui, r->parent);
         bool rtl = owner == DE_UI_NONE_INDEX ? ui->default_rtl : ui->records[owner].rtl,
              keep = owner != DE_UI_NONE_INDEX && ui->records[owner].keep;
-        bool mirror = rtl && !keep;
+        /* DENG-1386: a popup that keeps its physical place aligns as under LTR. */
+        bool mirror = rtl && !keep && !(r->direction_bits & 8u);
         u8 placement = popup->placement;
         if (mirror && placement == DE_UI_POPUP_LEFT)
             placement = DE_UI_POPUP_RIGHT;

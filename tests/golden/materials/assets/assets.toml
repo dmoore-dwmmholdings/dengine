@@ -19,6 +19,7 @@ generate_lods = false
 "tex/bumps" = { type = "texture", source = "textures/bumps_normal.png", usage = "normal" }
 "env/sky" = { type = "texture", source = "env/sky.exr", usage = "environment", env_size = 32, env_samples = 256, compression = "none" }
 "env/uniform" = { type = "texture", source = "env/uniform.exr", usage = "environment", env_size = 8, env_samples = 64, compression = "none" }
+"env/uniform256" = { type = "texture", source = "env/uniform.exr", usage = "environment", env_size = 256, env_samples = 1024, compression = "none" }
 "mat/aniso_0" = { type = "material", source = "materials/aniso_0.mat.toml" }
 "mat/aniso_1" = { type = "material", source = "materials/aniso_1.mat.toml" }
 "mat/aniso_2" = { type = "material", source = "materials/aniso_2.mat.toml" }
@@ -52,6 +53,10 @@ generate_lods = false
 "mat/furnace_diel_r0" = { type = "material", source = "materials/furnace_diel_r0.mat.toml" }
 "mat/furnace_diel_r1" = { type = "material", source = "materials/furnace_diel_r1.mat.toml" }
 "mat/furnace_diel_r5" = { type = "material", source = "materials/furnace_diel_r5.mat.toml" }
+"mat/furnace_layered_metal_r05" = { type = "material", source = "materials/furnace_layered_metal_r05.mat.toml" }
+"mat/furnace_layered_metal_r1" = { type = "material", source = "materials/furnace_layered_metal_r1.mat.toml" }
+"mat/furnace_layered_metal_r5" = { type = "material", source = "materials/furnace_layered_metal_r5.mat.toml" }
+"mat/furnace_metal_r05" = { type = "material", source = "materials/furnace_metal_r05.mat.toml" }
 "mat/furnace_metal_r1" = { type = "material", source = "materials/furnace_metal_r1.mat.toml" }
 "mat/furnace_metal_r2" = { type = "material", source = "materials/furnace_metal_r2.mat.toml" }
 "mat/furnace_metal_r5" = { type = "material", source = "materials/furnace_metal_r5.mat.toml" }
@@ -118,4 +123,5 @@ generate_lods = false
 "scenes/graph" = { type = "scene", source = "scenes/graph.scene.toml" }
 "scenes/khr_samples" = { type = "scene", source = "scenes/khr_samples.scene.toml" }
 "scenes/layers_furnace" = { type = "scene", source = "scenes/layers_furnace.scene.toml" }
+"scenes/metal_furnace" = { type = "scene", source = "scenes/metal_furnace.scene.toml" }
 "scenes/triplanar" = { type = "scene", source = "scenes/triplanar.scene.toml" }

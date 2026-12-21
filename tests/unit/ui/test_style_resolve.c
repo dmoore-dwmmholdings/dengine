@@ -210,15 +210,16 @@ TEST_F(ui_style_resolve, new_style_component_does_not_relayout_unchanged_next_fr
     style_step(f, 0);
     EXPECT_EQ(de_ui_get_layout_stats(f->ui).nodes_laid_out, 0u);
 }
-#if !defined(_WIN32)
 #include <stdlib.h>
-#include <unistd.h>
 /* DENG-1235: a pinned background beats the widget rule on the first frame, later frames and
- * every interaction state, while the rule keeps controlling the unpinned fields. */
+ * every interaction state, while the rule keeps controlling the unpinned fields. Defined on every
+ * platform: the DENG-1405 test below the non-Windows block uses it too (DENG-1440). */
 #define PIN_RULES                                                                                  \
     "[style.button]\nbackground='#ff0000'\nradius=4\n"                                          \
     "[style.\"button:hover\"]\nbackground='#0000ff'\nopacity=0.5\n"                           \
     "[style.\"button:pressed\"]\nbackground='#00ff00'\nopacity=0.25"
+#if !defined(_WIN32)
+#include <unistd.h>
 TEST_F(ui_style_resolve, pinned_background_survives_theme_and_later_frames, ui_fx) {
     ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
     de_entity e = style_button(f, (de_entity){0}, NULL);
@@ -393,3 +394,73 @@ TEST_F(ui_style_resolve, registered_asset_blob_and_real_hot_reload_keep_old_on_e
     EXPECT_EQ(rmdir(directory), 0);
 }
 #endif
+/* DENG-1405: the cache probe must run past a dead entity's slot, so a live entity whose entry sits
+ * later in the same chain keeps its pins and authored snapshot and gets no duplicate entry. */
+static u32 style_cache_entries_for(const de_ui_style_system *s, u32 capacity, de_entity e) {
+    u32 n = 0;
+    for (u32 i = 0; i < capacity; ++i)
+        n += s->cache[i].entity.bits == e.bits;
+    return n;
+}
+static u32 style_cache_bucket(u32 capacity, de_entity e) {
+    u64 h = e.bits;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (u32)h & (capacity - 1);
+}
+TEST_F(ui_style_resolve, live_entry_after_dead_slot_keeps_pin_and_has_no_duplicate, ui_fx) {
+    ASSERT_EQ(style_install(f->ui, PIN_RULES), DE_OK);
+    u32 cap = f->ui->hash_capacity;
+    /* Spawn buttons until two start in the same bucket: D is inserted first, E lands after it. */
+    de_entity d = {0}, e = {0};
+    de_entity *first = calloc(cap, sizeof *first);
+    ASSERT_TRUE(first != NULL);
+    const de_vec4 own = {0.f, .5f, 0.f, 1.f};
+    for (u32 i = 0; i < cap * 4 && !e.bits; ++i) {
+        de_entity n = style_button(f, (de_entity){0}, NULL);
+        u32 b = style_cache_bucket(cap, n);
+        if (!first[b].bits)
+            first[b] = n;
+        else {
+            d = first[b];
+            e = n;
+        }
+    }
+    free(first);
+    ASSERT_TRUE(e.bits != 0);
+    ASSERT_EQ(de_ui_set_background(f->ui, e, own), DE_OK);
+    style_step(f, 1.f / 60.f);
+    de_ui_style_system *s = f->ui->style;
+    ASSERT_EQ(style_cache_entries_for(s, cap, e), 1u);
+    /* Cache insertion follows query order, so make E the entry that sits later in the chain. */
+    u32 di = cap, ei = cap;
+    for (u32 i = 0; i < cap; ++i) {
+        if (s->cache[i].entity.bits == d.bits)
+            di = i;
+        if (s->cache[i].entity.bits == e.bits)
+            ei = i;
+    }
+    ASSERT_TRUE(di < cap && ei < cap);
+    if (ei < di) {
+        de_entity t = d;
+        d = e;
+        e = t;
+        ASSERT_EQ(de_ui_set_background(f->ui, e, own), DE_OK);
+        style_step(f, 1.f / 60.f);
+    }
+    de_entity_despawn(f->world, d);
+    for (u32 frame = 0; frame < 3; ++frame) {
+        style_step(f, 1.f / 60.f);
+        EXPECT_FLOAT_EQ(style_get(f, e).background.x, 0.f, 0);
+        EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+        EXPECT_EQ(style_cache_entries_for(s, cap, e), 1u);
+    }
+    /* Hover on and off restores the pinned value, not a stylesheet-polluted snapshot. */
+    ((DeUiInteractionState *)de_entity_add(f->world, e, f->ui->ids.state))->hovered = true;
+    style_step(f, 1.f / 60.f);
+    ((DeUiInteractionState *)de_entity_get(f->world, e, f->ui->ids.state))->hovered = false;
+    style_step(f, 1.f / 60.f);
+    EXPECT_FLOAT_EQ(style_get(f, e).background.y, .5f, 0);
+    EXPECT_EQ(style_cache_entries_for(s, cap, e), 1u);
+}
