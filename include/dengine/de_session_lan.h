@@ -16,10 +16,11 @@
  *     session host  <---- connection with the connect token, JOIN with the ticket ----
  *
  * Secrets. The advert (DNS-SD TXT record) is public and holds only: the advert version, the game
- * id and version, the open and total seats, and the session protocol version. The join ticket and
- * the connect token travel only inside the encrypted ticket connection (XChaCha20-Poly1305 after
- * an X25519 exchange), are never logged, and are wiped from every buffer once used. The LAN host's
- * server key is random per host and never leaves it.
+ * id and version, the open and total seats, the session protocol version and a public session id
+ * (DENG-944; random per host unless the game sets it, for example from a de_backend lobby id).
+ * The join ticket and the connect token travel only inside the encrypted ticket connection
+ * (XChaCha20-Poly1305 after an X25519 exchange), are never logged, and are wiped from every buffer
+ * once used. The LAN host's server key is random per host and never leaves it.
  *
  * Host authentication (DENG-1112). The ticket connection alone encrypts but does not prove who
  * answers: on a hostile network another device could answer the browse (or relay the
@@ -115,18 +116,26 @@ typedef struct de_session_lan_advert {
     u32 seats_open;                      /**< `so`: at most seats_total */
     u32 seats_total;                     /**< `st`: 1..DE_SESSION_SEATS_MAX */
     u32 protocol;                        /**< `p`: DE_SESSION_PROTOCOL_VERSION of the host */
+    /** `id` (DENG-944, optional): a public id of the session or lobby, 1..16 lowercase hex digits.
+     * 0 = absent. Unique per host. It is not a secret and grants nothing: joining still needs the
+     * join code. The browser uses it to list a host once when DNS-SD renames the instance.
+     * Players seated = seats_total - seats_open. */
+    u64 session_id;
 } de_session_lan_advert;
 
 /**
- * Writes `a` as a TXT record (keys v, g, gv, so, st, p). `version` and `protocol` 0 are written as
- * DE_SESSION_LAN_ADVERT_VERSION and DE_SESSION_PROTOCOL_VERSION.
+ * Writes `a` as a TXT record (keys v, g, gv, so, st, p, and id when session_id is not 0).
+ * `version` and `protocol` 0 are written as DE_SESSION_LAN_ADVERT_VERSION and
+ * DE_SESSION_PROTOCOL_VERSION.
  * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL argument, bad game id, bad seat counts);
- *         DE_ERR_OUT_OF_MEMORY (`cap` too small; 96 bytes is always enough).
+ *         DE_ERR_OUT_OF_MEMORY (`cap` too small; 128 bytes is always enough).
  */
 DE_API de_result de_session_lan_advert_encode(const de_session_lan_advert *a, u8 *txt, u32 cap,
                                               u32 *out_len);
 /**
  * Reads an advert from a TXT record. Unknown keys are ignored, so later versions can add some.
+ * `id` is optional (session_id 0 when absent); a present `id` that is not 1..16 hex digits or is
+ * 0 is DE_ERR_PARSE.
  * @return DE_OK; DE_ERR_INVALID_ARGUMENT (NULL argument); DE_ERR_PARSE (not a valid TXT record,
  *         a key missing, a number that does not parse or is out of range, a bad game id, more open
  *         seats than seats); DE_ERR_VERSION_MISMATCH (`v` is not DE_SESSION_LAN_ADVERT_VERSION).
@@ -200,7 +209,8 @@ typedef struct de_session_lan_host_desc {
     const char *name;
     /** Service type. NULL = DE_SESSION_LAN_SERVICE_TYPE. */
     const char *service_type;
-    /** What the advert says; seats_open and seats_total change with set_seats. */
+    /** What the advert says; seats_open and seats_total change with set_seats. advert.session_id
+     * 0 = a random id (read it back with de_session_lan_host_advert). */
     de_session_lan_advert advert;
     /** Numeric bind address. NULL = `0.0.0.0:0` (every IPv4 interface, an ephemeral port). */
     const char *bind_address;
@@ -250,6 +260,9 @@ DE_API de_result de_session_lan_host_set_seats(de_session_lan_host *lan, u32 sea
 DE_API void de_session_lan_host_poll(de_session_lan_host *lan);
 /** The bound UDP port. */
 DE_API u16 de_session_lan_host_port(const de_session_lan_host *lan);
+/** Copies the advert the host publishes now, with its session_id (DENG-944). @return false for
+ * NULL arguments. */
+DE_API bool de_session_lan_host_advert(const de_session_lan_host *lan, de_session_lan_advert *out);
 /** Tickets issued so far. */
 DE_API u32 de_session_lan_host_tickets_issued(const de_session_lan_host *lan);
 /**
@@ -277,6 +290,9 @@ typedef struct de_session_lan_host_info {
     char name[DE_MDNS_NAME_MAX + 1];      /**< the DNS-SD instance name */
     char address[DE_MDNS_ADDRESS_MAX];    /**< numeric `ip:port` for de_session_lan_join_create */
     de_session_lan_advert advert;
+    /** Milliseconds from de_session_lan_browser_create() to the first FOUND of this host
+     * (DENG-944, the discovery time of PFL-R89.AC2). Kept when the host's advert changes. */
+    u32 found_after_ms;
 } de_session_lan_host_info;
 
 typedef struct de_session_lan_browser_desc {
@@ -287,7 +303,9 @@ typedef struct de_session_lan_browser_desc {
     const char *game;
 } de_session_lan_browser_desc;
 
-/** Starts the browse. Hosts with an advert that does not decode are not listed.
+/** Starts the browse. Hosts with an advert that does not decode are not listed. A host is listed
+ * once: by instance name, and by advert session_id when it is not 0 (a FOUND under a new name with
+ * a listed session id replaces that entry, as when DNS-SD renames a host after a name conflict).
  * @return DE_OK; DE_ERR_INVALID_ARGUMENT; DE_ERR_OUT_OF_MEMORY; the backend's browse errors. */
 DE_API de_result de_session_lan_browser_create(const de_session_lan_browser_desc *desc,
                                                de_session_lan_browser **out);
