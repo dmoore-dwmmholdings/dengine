@@ -983,7 +983,9 @@ static f32 label_bind(de_ui *ui, de_entity e, de_entity label, u32 index,
                                       .style = &shown->style,
                                       .align = shown->align,
                                       .wrap_width = title_w,
-                                      .scale = 1};
+                                      .scale = 1,
+                                      .direction = de_ui_node_is_rtl(ui, label) ? DE_DIR_RTL
+                                                                                : DE_DIR_AUTO};
         if (de_ui_measure_text(ui, &md, NULL, 0, &m) == DE_OK && isfinite(m.size.y) &&
             m.size.y > title_h)
             title_h = m.size.y;
