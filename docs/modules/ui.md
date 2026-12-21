@@ -561,7 +561,7 @@ per node.
   also resolves every record's direction (hidden ones too) before it measures.
 - Physical place: `DeUiDirection.place_physical` keeps a node's own place unmirrored under an RTL
   parent, so its `DeUiAnchor` is physical (a tip at the pointer, a plate under a seat). A popup with
-  it aligns to its anchor's start edge and keeps LEFT and RIGHT. Its content still mirrors
+  it aligns to its anchor's left edge and keeps LEFT and RIGHT. Its content still mirrors
   (DENG-1386).
 - Widgets: scroll bars move to the left and scrolled content starts at the right; single-line text
   inputs align right, shape as RTL and swap the arrow keys; sliders, progress bars and toggles fill
