@@ -697,7 +697,8 @@ static bool title_translated(de_ui *ui, de_name id) {
     if (!id.hash || !ui->desc.text)
         return false;
     de_str s = de_loc(ui->desc.text, id);
-    if (!s.ptr)
+    /* Without DE_NAME_LOOKUP (Release, Shipping) a missing key resolves to an empty string. */
+    if (!s.ptr || !s.len)
         return false;
     const char *name = de_name_str(id);
     if (name && s.len == strlen(name) + 4 && !memcmp(s.ptr, "[[", 2) &&

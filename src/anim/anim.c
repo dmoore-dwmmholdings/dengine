@@ -2,6 +2,7 @@
 #include "anim/graph_internal.h"
 #include "asset/slots_internal.h"
 #include <dengine/de_reflect.h>
+#include <stdlib.h>
 #include <string.h>
 typedef struct DeAnimSystemRef {
     de_anim_system *system;
@@ -24,6 +25,56 @@ static void release_entry(de_anim_system *s, de__anim_entry *entry) {
     }
     memset(entry, 0, sizeof *entry);
 }
+bool de__anim_live_reserve(const de_allocator *a, de__anim_live *live, u32 capacity) {
+    u32 *list = DE_ALLOC(a, (size_t)capacity * sizeof *list, 16, DE_MEM_GENERAL);
+    u32 *scratch = DE_ALLOC(a, (size_t)capacity * sizeof *scratch, 16, DE_MEM_GENERAL);
+    if (!list || !scratch) {
+        if (list)
+            DE_FREE(a, list, (size_t)capacity * sizeof *list);
+        if (scratch)
+            DE_FREE(a, scratch, (size_t)capacity * sizeof *scratch);
+        return false;
+    }
+    if (live->count)
+        memcpy(list, live->list, (size_t)live->count * sizeof *list);
+    de__anim_live_free(a, live);
+    live->list = list;
+    live->scratch = scratch;
+    live->capacity = capacity;
+    return true;
+}
+void de__anim_live_free(const de_allocator *a, de__anim_live *live) {
+    if (live->list)
+        DE_FREE(a, live->list, (size_t)live->capacity * sizeof *live->list);
+    if (live->scratch)
+        DE_FREE(a, live->scratch, (size_t)live->capacity * sizeof *live->scratch);
+    live->list = live->scratch = NULL;
+    live->capacity = 0;
+}
+void de__anim_live_add(de__anim_live *live, u32 index) {
+    live->list[live->count++] = index;
+}
+static int live_cmp(const void *x, const void *y) {
+    u32 a = *(const u32 *)x, b = *(const u32 *)y;
+    return (a > b) - (a < b);
+}
+void de__anim_live_merge(de__anim_live *live) {
+    u32 n = live->sorted, total = live->count;
+    if (n == total)
+        return;
+    qsort(live->list + n, total - n, sizeof *live->list, live_cmp);
+    u32 i = 0, j = n, k = 0;
+    while (i < n && j < total)
+        live->scratch[k++] = live->list[i] < live->list[j] ? live->list[i++] : live->list[j++];
+    while (i < n)
+        live->scratch[k++] = live->list[i++];
+    while (j < total)
+        live->scratch[k++] = live->list[j++];
+    u32 *t = live->list;
+    live->list = live->scratch;
+    live->scratch = t;
+    live->sorted = total;
+}
 static bool reserve(de_anim_system *s, u32 index) {
     if (index < s->capacity)
         return true;
@@ -36,6 +87,11 @@ static bool reserve(de_anim_system *s, u32 index) {
     de__anim_entry *entries =
         DE_ALLOC(s->alloc, (size_t)capacity * sizeof *entries, 16, DE_MEM_GENERAL);
     u32 *jobs = DE_ALLOC(s->alloc, (size_t)capacity * sizeof *jobs, 16, DE_MEM_GENERAL);
+    if (entries && jobs && !de__anim_live_reserve(s->alloc, &s->live, capacity)) {
+        DE_FREE(s->alloc, entries, (size_t)capacity * sizeof *entries);
+        DE_FREE(s->alloc, jobs, (size_t)capacity * sizeof *jobs);
+        return false;
+    }
     if (!entries || !jobs) {
         if (entries)
             DE_FREE(s->alloc, entries, (size_t)capacity * sizeof *entries);
@@ -154,6 +210,8 @@ static void gather(const de_query_chunk *chunk, void *user) {
             /* Asset-cache replacement must not discard a same-actor timing
              * handoff. Otherwise a clip switch after a visual frame rebases
              * the fixed clock from that visual frame's advanced time. */
+            if (!e->entity.bits)
+                de__anim_live_add(&s->live, index);
             bool handoff = e->entity.bits == entity.bits && e->visual_output;
             f32 visual_time = e->visual_time;
             bool visual_playing = e->visual_playing;
@@ -283,15 +341,20 @@ void de__anim_prepare(de_system_ctx *ctx, bool fixed) {
     }
     de_query_each(ctx->world, ctx->queries[0], gather, s);
     /* Canonical publication and callback order, independent of archetype layout. */
-    for (u32 i = 0; i < s->capacity; ++i) {
+    de__anim_live_merge(&s->live);
+    u32 kept = 0;
+    for (u32 n = 0; n < s->live.count; ++n) {
+        u32 i = s->live.list[n];
         de__anim_entry *e = &s->entries[i];
-        if (e->entity.bits && e->seen != s->epoch) {
+        if (e->seen != s->epoch) {
             release_entry(s, e);
             continue;
         }
-        if (e->seen == s->epoch && e->ready && e->animator->deterministic == fixed)
+        s->live.list[kept++] = i;
+        if (e->ready && e->animator->deterministic == fixed)
             s->jobs[s->job_count++] = i;
     }
+    s->live.count = s->live.sorted = kept;
 }
 static void sample(de_system_ctx *ctx) {
     de_anim_system *s = ctx->user;
@@ -328,8 +391,8 @@ static void finalize(de_system_ctx *ctx) {
         de_task_parallel_for(s->tasks, s->job_count, 32, finalize_range, s);
     else
         finalize_range(0, s->job_count, s);
-    for (u32 i = 0; i < s->capacity; ++i) {
-        de__anim_entry *e = &s->entries[i];
+    for (u32 n = 0; n < s->live.count; ++n) {
+        de__anim_entry *e = &s->entries[s->live.list[n]];
         if (!e->ready || !de_entity_alive(s->world, e->entity) ||
             (e->animator->deterministic && !de__anim_fixed_pose_valid(s, e)))
             continue;
@@ -381,8 +444,9 @@ void de_anim_destroy(de_anim_system *s) {
         if (s->resource.id)
             de_resource_remove(s->world, s->resource);
     }
-    for (u32 i = 0; i < s->capacity; ++i)
-        release_entry(s, &s->entries[i]);
+    for (u32 n = 0; n < s->live.count; ++n)
+        release_entry(s, &s->entries[s->live.list[n]]);
+    de__anim_live_free(s->alloc, &s->live);
     de__anim_graphs_shutdown(s);
     for (u32 i = 0; i < DE__ANIM_POSE_POOL_CLASSES; ++i)
         de_pool_destroy(s->pose_pools[i]);

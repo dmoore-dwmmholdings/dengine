@@ -85,10 +85,12 @@ files = ["src/tomlc17.c", "src/tomlc17.h"]
 # UBSan fix in page_create() (null-pointer member access); see the patch header. DENG-356.
 # Per-parse opt-in duplicate assignment policy for localization (DENG-509).
 # Error line and column in toml_result_t for UI stylesheet errors (DENG-780).
+# Hash index for tables of 32+ keys: tab_find was a linear scan, O(n^2) per parse (DENG-1442).
 patches = [
     "patches/0001-page-create-offsetof.patch",
     "patches/0002-per-parse-duplicate-policy.patch",
     "patches/0003-error-position.patch",
+    "patches/0004-table-key-index.patch",
 ]
 
 [[lib]]

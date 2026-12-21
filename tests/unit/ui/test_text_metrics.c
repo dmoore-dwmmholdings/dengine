@@ -1,6 +1,7 @@
 /* test_text_metrics.c: de_ui_measure_text, the editor's text metrics with the game's fonts
  * (DENG-782). The fixture's live viewport is 400x100 with reference height 100 (scale 1). */
 #include "ui_test_util.h"
+#include "ui/layout/layout_internal.h"
 #include "ui/widgets/advanced_internal.h"
 #if defined(DE_UI_TEST_FONTS)
 #include "../text/runtime_test_util.h"
@@ -299,8 +300,9 @@ TEST_F(ui_text_metrics, auto_width_text_in_row_fits_content_when_centered, ui_fx
         if (!align)
             reference = width;
         EXPECT_TRUE(reference > 0.f && reference < 200.f);
-        EXPECT_FLOAT_EQ(width, reference, .5f);
-        EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, .5f);
+        /* Aligned text can measure a fraction wider; the box rounds each width up (DENG-1438). */
+        EXPECT_FLOAT_EQ(width, reference, 1.f);
+        EXPECT_FLOAT_EQ(ui_rect(f, sib).x, reference, 1.f);
     }
     runtime_fx_teardown(&fonts);
 #else
@@ -350,6 +352,74 @@ TEST_F(ui_text_metrics, auto_height_follows_text_squeezed_in_percent_width_row, 
         EXPECT_TRUE(outer.w + .5f >= m.size.y);
         ui_node_edit(f, root)->display = DE_UI_NONE;
     }
+    runtime_fx_teardown(&fonts);
+#else
+    SKIP("font cooker disabled");
+#endif
+}
+#if defined(DE_UI_TEST_FONTS)
+/* A row that cannot fit its items: `leaves` text leaves, the next level and a fixed sibling. */
+static void nested_squeezed_rows(ui_fx *f, runtime_fx *fonts, de_entity parent, u32 depth,
+                                 u32 leaves) {
+    const char *s = "The quick brown fox wraps over multiple lines";
+    de_entity row = ui_node(f, parent);
+    ui_node_edit(f, row)->direction = DE_UI_ROW;
+    for (u32 i = 0; i < leaves; ++i) {
+        de_entity text = ui_node(f, row);
+        DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
+        label->style.font = fonts->latin;
+        label->style.size_px = 16;
+        memcpy(label->text, s, strlen(s));
+    }
+    if (depth > 1)
+        nested_squeezed_rows(f, fonts, row, depth - 1, leaves);
+    de_entity sib = ui_node(f, row);
+    ui_node_edit(f, sib)->width = (de_ui_len){DE_UI_PX, 40};
+    ui_node_edit(f, sib)->height = (de_ui_len){DE_UI_PX, 10};
+}
+/* Text layouts built by the first layout pass of the tree, and by a second unchanged one. */
+static u64 nested_squeezed_text_calls(ui_fx *f, runtime_fx *fonts, u32 depth, u32 leaves,
+                                      u64 *second_frame) {
+    de_entity root = ui_node(f, (de_entity){0});
+    ui_node_edit(f, root)->direction = DE_UI_COLUMN;
+    nested_squeezed_rows(f, fonts, root, depth, leaves);
+    u64 before = f->ui->text_measure_calls;
+    ui_frame(f);
+    u64 first = f->ui->text_measure_calls - before;
+    before = f->ui->text_measure_calls;
+    ui_frame(f);
+    *second_frame = f->ui->text_measure_calls - before;
+    ui_node_edit(f, root)->display = DE_UI_NONE;
+    ui_frame(f);
+    return first;
+}
+#endif
+TEST_F(ui_text_metrics, nested_squeezed_rows_shape_text_linearly_in_leaves, ui_fx) {
+    /* DENG-1399: measure and measure_assigned evicted each other from a one-entry cache, so each
+     * level of nested squeezed rows re-measured its whole subtree, and text was shaped again at
+     * widths it had already been shaped at. Each node now keeps a few results and its text sizes
+     * by width: the count grows linearly with the leaves and an unchanged frame shapes nothing. */
+#if defined(DE_UI_TEST_FONTS)
+    runtime_fx fonts = {0};
+    runtime_fx_setup(&fonts);
+    f->ui->desc.text = fonts.t;
+    de_ui_set_viewport(f->ui, 400, 100, (de_window_insets){0});
+    const u32 depth = 4;
+    u64 calls[3] = {0};
+    for (u32 i = 0; i < 3; ++i) {
+        const u32 leaves = 2u << i;
+        u64 second = 1;
+        calls[i] = nested_squeezed_text_calls(f, &fonts, depth, leaves, &second);
+        EXPECT_EQ(second, 0u);
+        EXPECT_TRUE(calls[i] >= (u64)depth * leaves);
+        /* Each level's squeeze measures its subtree at new widths, so a leaf is shaped at a few
+         * distinct widths per level above it, each once. */
+        EXPECT_TRUE(calls[i] <= (u64)leaves * depth * (1u << depth));
+    }
+    /* Doubling the leaves about doubles the layouts built (the slack covers cache evictions). */
+    EXPECT_TRUE(calls[1] <= 2 * calls[0] + depth * 2);
+    EXPECT_TRUE(calls[2] <= 2 * calls[1] + depth * 2);
+    f->ui->desc.text = NULL;
     runtime_fx_teardown(&fonts);
 #else
     SKIP("font cooker disabled");
@@ -505,8 +575,8 @@ TEST_F(ui_text_metrics, rtl_node_measures_in_its_draw_direction, ui_fx) {
     d.direction = DE_DIR_RTL;
     ASSERT_EQ(de_ui_measure_text(f->ui, &d, NULL, 0, &m), DE_OK);
     EXPECT_FLOAT_EQ(m.size.x, rtl.x, .001f);
-    /* An AUTO box around the text of an RTL node is as wide as the RTL line. (The box checks
-     * use the rounded rect; the text itself wraps when rounding takes off a fraction, DENG-1438.) */
+    /* An AUTO box around the text of an RTL node is as wide as the RTL line. (DENG-1438: the
+     * box is the width rounded up, so the text does not wrap.) */
     de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root), text = ui_node(f, box);
     ui_node_edit(f, root)->direction = DE_UI_ROW;
     DeUiText *label = de_entity_add(f->world, text, f->ui->ids.text);
@@ -514,20 +584,23 @@ TEST_F(ui_text_metrics, rtl_node_measures_in_its_draw_direction, ui_fx) {
     label->style.size_px = 20;
     memcpy(label->text, s, strlen(s));
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(ltr.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(ltr.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, ltr.y, .5f);
     /* An ancestor's DeUiDirection changes the measure in the same pass (DENG-1388). */
     DeUiDirection *dir = de_entity_add(f->world, root, f->ui->ids.direction);
     dir->direction = DE_UI_DIRECTION_RTL;
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(rtl.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, rtl.y, .5f);
     /* The UI direction does too. */
     de_entity_remove(f->world, root, f->ui->ids.direction);
     de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
     ui_frame(f);
-    EXPECT_FLOAT_EQ(ui_rect(f, box).z, roundf(rtl.x), .5f);
+    EXPECT_FLOAT_EQ(ui_rect(f, box).z, ceilf(rtl.x), .001f);
+    EXPECT_FLOAT_EQ(de_ui__measure_text(f->ui, text, (de_vec2){ui_rect(f, text).z, 0}).y, rtl.y, .5f);
     const u32 index = de_ui__find(f->ui, box);
     ASSERT_TRUE(index != DE_UI_NONE_INDEX);
-    EXPECT_FLOAT_EQ(f->ui->records[index].intrinsic.x, rtl.x, .001f);
+    EXPECT_FLOAT_EQ(f->ui->records[index].intrinsic.x, ceilf(rtl.x), .001f);
     de_ui_set_direction(f->ui, DE_UI_DIRECTION_INHERIT);
     runtime_fx_teardown(&fonts);
 #else
