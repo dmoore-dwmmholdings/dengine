@@ -33,6 +33,9 @@ endif()
 if(WIN32)
     list(APPEND _de_platform_libs dnsapi) # DnsServiceRegister/Browse/Resolve (mdns_win32.c, DENG-1088)
 endif()
+if(WIN32)
+    list(APPEND _de_platform_libs winhttp) # the HTTPS client (http_win32.c, DENG-943)
+endif()
 
 de_add_module(
     NAME platform
@@ -311,6 +314,26 @@ if(TARGET de_platform)
                                     DE_MDNS_AVAHI_SYSTEM=1)
     else()
         target_sources(de_platform PRIVATE mdns_stub.c)
+    endif()
+endif()
+
+# ---- HTTPS client (DENG-943) ----
+# http_common.c (request checks, worker threads, retries, cancellation, completion queue) on every
+# platform. The backend is http_apple.m (NSURLSession, system trust) on Apple platforms,
+# http_win32.c (WinHTTP, system trust; winhttp is linked above) on Windows and http_stub.c
+# (DE_ERR_UNSUPPORTED) everywhere else. Tests inject their own backend.
+if(TARGET de_platform)
+    target_sources(de_platform PRIVATE http_internal.h http_common.c)
+    if(APPLE)
+        target_sources(de_platform PRIVATE http_apple.m)
+        set_source_files_properties(http_apple.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set(_de_http_frameworks "$<LINK_LIBRARY:FRAMEWORK,Foundation>")
+        target_link_libraries(de_platform PRIVATE ${_de_http_frameworks})
+        set_property(TARGET de_platform APPEND PROPERTY DE_MODULE_LIBS ${_de_http_frameworks})
+    elseif(WIN32)
+        target_sources(de_platform PRIVATE http_win32.c)
+    else()
+        target_sources(de_platform PRIVATE http_stub.c)
     endif()
 endif()
 
