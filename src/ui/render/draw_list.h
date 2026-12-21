@@ -88,6 +88,22 @@ void de_ui__emit_rect(de_ui_draw_emitter *emitter, de_vec4 rect, de_vec4 fill, d
 /** An anti-aliased line segment from `a` to `b` (physical pixels), `width` pixels wide, with
  * round caps. @return false when the quad cap dropped it. */
 bool de_ui__emit_line(de_ui_draw_emitter *emitter, de_vec2 a, de_vec2 b, f32 width, de_vec4 color);
+/** Quad flag (DENG-960): a RECT quad filled with a four-corner gradient. The corner colours are
+ * sRGB-encoded straight-alpha RGBA in color (top left), border (top right), outline (bottom left)
+ * and shadow (bottom right). The fragment shader interpolates them bilinearly per pixel in
+ * sRGB-encoded space with premultiplied alpha, then decodes to linear; params.x is the corner
+ * radius. There is no border. */
+#define DE_UI_QUAD_FLAG_GRADIENT 4u
+/** Corner order of de_ui__emit_gradient: top left, top right, bottom left, bottom right. */
+enum { DE_UI_CORNER_TL, DE_UI_CORNER_TR, DE_UI_CORNER_BL, DE_UI_CORNER_BR };
+/** A four-corner gradient over `rect` (physical pixels) with rounded `radius`. `corners` are
+ * sRGB-encoded straight-alpha RGBA in [0, 1] (not the linear colours of de_ui__emit_rect); see
+ * DE_UI_QUAD_FLAG_GRADIENT for the interpolation. The emitter's opacity scales each corner's
+ * alpha. @return false when the quad cap dropped it. */
+bool de_ui__emit_gradient(de_ui_draw_emitter *emitter, de_vec4 rect, const de_vec4 corners[4],
+                          f32 radius);
+/** The packed 0xRRGGBBAA colour as sRGB-encoded straight-alpha floats (no decode). */
+de_vec4 de_ui__color_encoded(u32 rgba);
 
 #define DE_UI_RENDER_SNAPSHOTS 4u
 #define DE_UI_RENDER_GPU_SLOTS 4u

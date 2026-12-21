@@ -176,6 +176,15 @@ static const de_field_info image_fields[] = {
     F(DeUiImage, nine_slice, DE_FK_VEC4, AUTH, 0, 10000, "px", "Nine-slice source borders", NULL,
       0),
     F(DeUiImage, tint, DE_FK_COLOR, AUTH, 0, 1, NULL, "Linear image tint", NULL, 0)};
+static const de_field_info gradient_fields[] = {
+    F(DeUiGradient, top_left, DE_FK_U32, AUTH, 0, 0, NULL, "Top-left 0xRRGGBBAA sRGB colour", NULL,
+      0),
+    F(DeUiGradient, top_right, DE_FK_U32, AUTH, 0, 0, NULL, "Top-right 0xRRGGBBAA sRGB colour",
+      NULL, 0),
+    F(DeUiGradient, bottom_left, DE_FK_U32, AUTH, 0, 0, NULL,
+      "Bottom-left 0xRRGGBBAA sRGB colour", NULL, 0),
+    F(DeUiGradient, bottom_right, DE_FK_U32, AUTH, 0, 0, NULL,
+      "Bottom-right 0xRRGGBBAA sRGB colour", NULL, 0)};
 static const de_field_info text_fields[] = {
     F(DeUiText, loc_id, DE_FK_NAME, AUTH, 0, 0, NULL, "Localized string ID", NULL, 0),
     F(DeUiText, style, DE_FK_STRUCT, AUTH, 0, 0, NULL, "Font and text formatting", "de_text_style",
@@ -260,11 +269,12 @@ de_result de_ui__reflect(de_ui *ui, de_world *world) {
                                          DESC(DeUiInteractionState, state_fields, NULL),
                                          DESC(DeUiImage, image_fields, image_construct),
                                          DESC(DeUiText, text_fields, text_construct),
-                                         DESC(DeUiDirection, direction_fields, NULL)};
+                                         DESC(DeUiDirection, direction_fields, NULL),
+                                         DESC(DeUiGradient, gradient_fields, NULL)};
     de_component *components[] = {&ui->ids.node,      &ui->ids.anchor, &ui->ids.grid,
                                   &ui->ids.grid_item, &ui->ids.popup,  &ui->ids.style,
                                   &ui->ids.state,     &ui->ids.image,  &ui->ids.text,
-                                  &ui->ids.direction};
+                                  &ui->ids.direction, &ui->ids.gradient};
     for (u32 i = 0; i < DE_UI_COMPONENTS; ++i) {
         DE_TRY(type(r, &descriptions[i], &id));
         *components[i] = de_component_register(world, id, DE_COMP_SNAPSHOT | DE_COMP_SERIALIZE);
