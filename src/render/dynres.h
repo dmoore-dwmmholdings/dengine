@@ -37,7 +37,7 @@ typedef struct de__dynres {
     u32 ring_n, ring_head;
     u32 wait;             /**< frames before the next change */
     u32 calm;             /**< consecutive frames under the rise band */
-    u64 last_frame;       /**< the frame index of the last timing fed (de__dynres_feed) */
+    u64 last_frame;       /**< the frame index of the last timing fed */
     bool hold;            /**< DENG-1292: the scale is frozen (de__dynres_hold); a reset clears it */
 } de__dynres;
 

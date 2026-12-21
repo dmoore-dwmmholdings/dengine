@@ -307,8 +307,6 @@ de_result de__forward_opaque_create_ex(de__vis_shared *vis, struct de__lighting 
                                        u32 samples, de__forward_opaque **out);
 void de__forward_opaque_destroy(de__forward_opaque *fo);
 bool de__forward_opaque_enabled(const de__forward_opaque *fo);
-/** The colour pass's samples per pixel (1: no MSAA). */
-u32 de__forward_opaque_samples(const de__forward_opaque *fo);
 
 /** DENG-1317: most game models with a forward hook. */
 #define DE__FWD_HOOK_MAX 8u
