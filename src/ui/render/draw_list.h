@@ -127,6 +127,7 @@ struct de_ui_render {
     struct de_ui_world_state *world;
     de_view_frame_info pixel_layout;
     bool pixel_layout_valid;
+    u32 extract_font_lookups; /* font pins + page lookups of the last Extract (DENG-1400) */
     u64 stats_frame;
     de_ui_render_stats stats;
     de_log_category log;
