@@ -474,6 +474,27 @@ TEST_F(sprite_anim, removed_and_recycled_entities_release_state_and_restart, spr
     sprite_frame(f, 0);
     EXPECT_EQ(sprite_index(f, e), 0u);
 }
+/* DENG-1431: the sprite scan walks live entries, not the power-of-two capacity. */
+TEST_F(sprite_anim, entry_scan_is_bounded_by_live_entries_not_capacity, sprite_fx) {
+    sprite_load(f, 100, false);
+    de_component transform = de_builtin_components(f->base.world).transform;
+    for (u32 i = 0; i < 3000; ++i) {
+        de_entity filler;
+        ASSERT_EQ(de_entity_spawn_with(f->base.world, &transform, 1, &filler), DE_OK);
+    }
+    de_entity e[3];
+    for (u32 i = 0; i < 3; ++i)
+        e[i] = sprite_spawn(f, "run", true);
+    sprite_frame(f, .1f);
+    u32 live, capacity;
+    de__sprite_scan_stats(f->base.anim, &live, &capacity);
+    EXPECT_EQ(live, 3u);
+    EXPECT_TRUE(capacity >= 3000u);
+    de_entity_despawn(f->base.world, e[1]);
+    sprite_frame(f, .1f);
+    de__sprite_scan_stats(f->base.anim, &live, &capacity);
+    EXPECT_EQ(live, 2u);
+}
 TEST_F(sprite_anim, clip_kind_rejects_wrong_types_and_identifies_both_clip_formats, sprite_fx) {
     sprite_load(f, 100, false);
     load_assets(&f->base, 3);

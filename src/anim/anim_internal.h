@@ -7,6 +7,18 @@
 #include "anim/formats/de_cooked_skeleton.h"
 #include "anim/pose.h"
 #include "anim/sprite_clip_format.h"
+/* Ascending list of entry indices that hold a live entity. Per-frame scans walk
+ * this list instead of the full (power-of-two) entry capacity. Indices in
+ * [sorted, count) were appended since the last merge and are unordered. */
+typedef struct de__anim_live {
+    u32 *list, *scratch;
+    u32 count, sorted, capacity;
+} de__anim_live;
+bool de__anim_live_reserve(const de_allocator *a, de__anim_live *live, u32 capacity);
+void de__anim_live_free(const de_allocator *a, de__anim_live *live);
+void de__anim_live_add(de__anim_live *live, u32 index);
+void de__anim_live_merge(de__anim_live *live);
+de_result de__sprite_register_asset(de_anim_system *);
 typedef struct de__anim_asset {
     de_allocator allocator;
     size_t bytes;
@@ -125,6 +137,7 @@ struct de_anim_system {
     u32 capacity;
     u32 *jobs;
     u32 job_capacity, job_count;
+    de__anim_live live;
     u64 epoch, restore_count;
     f32 dt;
     de_pool *pose_pools[DE__ANIM_POSE_POOL_CLASSES];
@@ -139,10 +152,12 @@ struct de_anim_system {
     u64 *checksum_rows;
     u32 checksum_capacity;
 };
-de_result de__sprite_register_asset(de_anim_system *);
+
 de_result de_anim__sprite_init(de_anim_system *, de_world *);
 de_result de__anim_features_init(de_anim_system *, de_world *);
 void de__sprite_shutdown(de_anim_system *);
+/* Live sprite entries / entry capacity, for tests that pin the scan bound. */
+void de__sprite_scan_stats(const de_anim_system *, u32 *live, u32 *capacity);
 void de__anim_prepare(de_system_ctx *, bool fixed);
 de_anim_system *de__anim_for_world(de_world *);
 de_result de__anim_deterministic_init(de_anim_system *, de_world *);
