@@ -79,8 +79,9 @@ Run each pass twice: once with the Mac as host and once with the Windows PC as h
    ```sh
    de-lan-probe browse --seconds 10
    ```
-   Expect, within a few seconds: `FOUND name="Owner test" address=<host IPv4>:<port> game=count21 seats=1/2`.
-   Exit code 0.
+   Expect: `FOUND name="Owner test" address=<host IPv4>:<port> game=count21 seats=1/2
+   found_after_ms=<ms>`. Exit code 0. PFL-R89.AC2 (DENG-944): `found_after_ms` is at most 3000
+   (the time from the start of the browse to the first answer). Record it.
 
 3. The code step. On the other device, type a wrong code first (change one digit of the code
    from step 1):
@@ -171,6 +172,21 @@ Then:
 5. Optional: step 10 (IPv6-only) on Linux. A link-local address carries the interface index from
    Avahi: `[fe80::...%2]:<port>`.
 
+## Same-machine timing check (DENG-944)
+
+`ctest -R session_lan_live` advertises and browses through the real DNS-SD service of one machine
+(two backends stand for two devices) and prints the time to discovery. It sends multicast, so it
+skips unless `DE_LAN_LIVE=1`, and it has the labels `lan_live` and `network` (not `unit`):
+
+```sh
+DE_LAN_LIVE=1 ctest --preset dev -L lan_live -V | grep LAN_DISCOVERY
+```
+
+Expect two lines, each at most 3000 ms (the test fails above that):
+`LAN_DISCOVERY advertise_then_browse found_after_ms=<ms> ...` and
+`LAN_DISCOVERY browse_then_advertise ms=<ms> ...`. The host binds 127.0.0.1, so the firewall does
+not ask. This check does not replace step 2 on two devices.
+
 ## Recording the result
 
 Comment on DENG-1088 with, for each direction (Mac host and Windows host): the OS versions, pass
@@ -186,3 +202,21 @@ An iOS app that uses LAN discovery passes `LAN_DISCOVERY` to `de_ios_bundle()` (
 blocks the browse and the advert and shows no prompt. `LOCAL_NETWORK_USAGE "<text>"` sets the
 prompt text and `BONJOUR_SERVICES <type>...` sets the types. `ctest -R ios_plist_window_keys` checks
 the keys. A device run is not part of this page.
+
+An app with its own Info.plist adds the same keys by hand (PFL-R57.AC3). The purpose string is the
+text iOS shows in the permission prompt; write it for the game:
+
+```xml
+<key>NSLocalNetworkUsageDescription</key>
+<string>Playfoil finds and hosts card tables on your local network.</string>
+<key>NSBonjourServices</key>
+<array>
+    <string>_dengine-lan._udp</string>
+</array>
+```
+
+List every service type the app browses or advertises (`service_type` in the LAN host and browser
+descs; the default is `DE_SESSION_LAN_SERVICE_TYPE`). iOS asks once, at the first browse or
+advert. When the player says no, the browse finds nothing, so a game shows
+"no tables found" with a hint to allow local network access in Settings, and still offers joining
+by address.
