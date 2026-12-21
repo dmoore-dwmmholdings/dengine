@@ -442,19 +442,6 @@ u32 de__nav_mesh_tile_count(const de__nav_mesh *m) {
     return n;
 }
 
-u32 de__nav_mesh_poly_count(const de__nav_mesh *m) {
-    if (m == nullptr)
-        return 0;
-    const dtNavMesh *nav = m->nav;
-    u32 n = 0;
-    for (int i = 0; i < nav->getMaxTiles(); ++i) {
-        const dtMeshTile *t = nav->getTile(i);
-        if (t != nullptr && t->header != nullptr)
-            n += (u32)t->header->polyCount;
-    }
-    return n;
-}
-
 bool de__nav_mesh_point_on_poly(const de__nav_mesh *m, const f32 p[3], f32 max_dy) {
     if (m == nullptr || p == nullptr)
         return false;

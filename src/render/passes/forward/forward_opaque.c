@@ -78,7 +78,7 @@ struct de__forward_opaque {
         de_gpu_pipeline color, color_base;
         de_gpu_pipeline color_layered[DE__FWD_LAYER_MASKS], color_finish[DE__FWD_LAYER_MASKS];
     } sets[FO_SHADOW_SETS];
-    /* DENG-1317: the forward hooks of game models (de__forward_opaque_set_model), one pipeline each
+    /* DENG-1317: the forward hooks of game models, one pipeline each
      * made with the colour pipelines' state. Main thread writes, between frames. */
     struct {
         u32 model;
@@ -323,10 +323,6 @@ void de__forward_opaque_destroy(de__forward_opaque *fo) {
 
 bool de__forward_opaque_enabled(const de__forward_opaque *fo) {
     return fo != NULL && fo->enabled;
-}
-
-u32 de__forward_opaque_samples(const de__forward_opaque *fo) {
-    return fo != NULL ? fo->samples : 1u;
 }
 
 /* =================================================================================================

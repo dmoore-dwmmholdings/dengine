@@ -67,7 +67,6 @@ tests/unit/<mod>/  tests/fuzz/<mod>/  tests/golden/<scene>/  tests/determinism/<
 | Cooker library / importers | `tools/cook/lib/`, `tools/cook/importers/` | |
 | Pack format (runtime reader) / writer | `src/asset/dpak/` / `tools/pack/lib/` | |
 | World streaming cells | `src/world/streaming/` | |
-| Save games / C binding layer | `src/services/save/` / `src/services/bind/` | |
 | 2D physics | `src/physics/2d/` (same deterministic module) | |
 | Editor | `tools/editor/` | |
 

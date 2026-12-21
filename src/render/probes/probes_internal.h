@@ -110,6 +110,5 @@ typedef struct de__probe_info {
 } de__probe_info;
 bool de__probes_info(const de_renderer *r, u64 entity, de__probe_info *out);
 de_result de__probes_readback(de_renderer *r, u64 entity, void *payload, u64 size);
-bool de__probes_capture_view(const de_renderer *r, de_view view);
 DE_EXTERN_C_END
 #endif

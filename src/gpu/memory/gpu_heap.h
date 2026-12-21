@@ -126,8 +126,6 @@ de_result de__gpu_mem_alloc(de_gpu_device *d, u32 cls, u64 size, u64 align, u32 
 /** Frees an allocation and zeroes the record. Only once the GPU is done with it. NULL / zero
  * records are ignored. */
 void de__gpu_mem_free(de_gpu_device *d, de__gpu_alloc *a);
-/** CPU address of a host-visible allocation (heap->mapped + offset), or NULL. */
-void *de__gpu_mem_mapped(const de__gpu_alloc *a);
 
 /* ---------- Statistics ---------- */
 

@@ -57,6 +57,8 @@ de_add_module(
         crash_common.c
         crash_internal.h
         crash_${_de_platform_os}.c
+        os_random.h
+        os_random.c
     DEPS core
     LIBS ${_de_platform_libs}
 )
