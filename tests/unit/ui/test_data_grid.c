@@ -6,9 +6,11 @@
 #include "ui/widgets/widgets_internal.h"
 #include "ui/render/draw_list.h"
 #include "../input/input_test_util.h"
+#include <math.h>
 #include <stdio.h>
 #define NONE_ROW 0xFFFFFFFFu
 #define EXPECT_F32_EQ(a, b) EXPECT_TRUE((a) == (b))
+#define EXPECT_NEAR(a, b, eps) EXPECT_TRUE(fabsf((f32)(a) - (f32)(b)) <= (eps))
 
 /* ---------- A source over a table of generated values ---------- */
 
@@ -800,4 +802,245 @@ TEST_F(ui_data_grid, range_limit_and_api_edges, grid_fx) {
     ui_frame(&f->base);
     EXPECT_FALSE(de_ui_data_grid_cursor(ui, f->grid, &c));
     EXPECT_EQ(pooled_rows(f), 0u);
+}
+
+/* ---------- Horizontal scroll (DENG-963, PFL-R19.AC3) ---------- */
+
+/* Eight 120 px columns (960 px) in the 400 px grid: the body shows 390 px beside its scrollbar. */
+static void wide(grid_fx *f) {
+    DeUiDataGrid *g = grid_edit(f);
+    g->column_count = 8;
+    for (u32 i = 0; i < 8; ++i) {
+        g->column_ids[i] = de_name_from(i ? "wide" : "name");
+        g->column_widths[i] = 120;
+    }
+    frame(f);
+    frame(f);
+    frame(f);
+}
+#define WIDE_MAX (960.f - 390.f)
+static de_vec4 part_rect(grid_fx *f, de_entity parent, u32 kind, u32 column) {
+    for (de_entity c = de_entity_children_first(f->base.world, parent); c.bits;
+         c = de_entity_children_next(f->base.world, c)) {
+        const de_ui_grid_part *p =
+            de_entity_get_const(f->base.world, c, f->base.ui->advanced->grid_part);
+        if (p && p->kind == kind && p->column == column)
+            return ui_rect(&f->base, c);
+    }
+    return (de_vec4){0};
+}
+/* The bound row with the lowest index (row 0 until the body scrolls down). */
+static de_entity first_row(grid_fx *f) {
+    de_entity best = {0};
+    u32 best_row = UINT32_MAX;
+    for (de_entity r = de_entity_children_first(f->base.world, state(f)->body); r.bits;
+         r = de_entity_children_next(f->base.world, r)) {
+        const de_ui_grid_row *gr =
+            de_entity_get_const(f->base.world, r, f->base.ui->advanced->grid_row);
+        if (gr && gr->bound && gr->row < best_row) {
+            best = r;
+            best_row = gr->row;
+        }
+    }
+    return best;
+}
+/* Header cell and first-row cell of `column` start at the same x. */
+static void expect_aligned(grid_fx *f, u32 column, f32 x) {
+    de_vec4 h = part_rect(f, state(f)->header, DE_UI__GRID_HEADER_CELL, column);
+    de_vec4 c = part_rect(f, first_row(f), DE_UI__GRID_CELL, column);
+    EXPECT_NEAR(h.x, x, .5f);
+    EXPECT_NEAR(c.x, x, .5f);
+    EXPECT_NEAR(h.z, c.z, .5f);
+}
+static void wheel(grid_fx *f, de_vec2 at, f32 dx, f32 dy, bool shift) {
+    input_test_mouse_move(f->input, at.x, at.y, 0, 0);
+    if (shift)
+        input_test_key(f->input, DE_KEY_LSHIFT, true);
+    /* The wheel event carries the pointer position, as a platform wheel event does. */
+    de__input_event event = input_test_event(DE_RAW_MOUSE_WHEEL);
+    event.mouse_wheel.x = at.x;
+    event.mouse_wheel.y = at.y;
+    event.mouse_wheel.dx = dx;
+    event.mouse_wheel.dy = dy;
+    de__input_inject(f->input, &event);
+    frame(f);
+    if (shift)
+        input_test_key(f->input, DE_KEY_LSHIFT, false);
+    frame(f);
+}
+static f32 body_y(grid_fx *f) {
+    const DeUiScroll *scroll =
+        de_entity_get_const(f->base.world, state(f)->body, f->base.ui->advanced->scroll);
+    return scroll->offset.y;
+}
+
+TEST_F(ui_data_grid, fitting_columns_add_no_horizontal_scroll, grid_fx) {
+    EXPECT_FALSE(state(f)->hscroll);
+    EXPECT_EQ(state(f)->hbar.bits, 0u);
+    const DeUiNode *h = de_entity_get_const(f->base.world, state(f)->header, f->base.ui->ids.node);
+    EXPECT_EQ((u32)h->padding[3].unit, (u32)DE_UI_AUTO);
+    const DeUiNode *r = de_entity_get_const(f->base.world, first_row(f), f->base.ui->ids.node);
+    EXPECT_FALSE(r->clip);
+    /* Auto columns share the body width: 3 x 130 = 390. */
+    EXPECT_F32_EQ(state(f)->widths[0], 130.f);
+    wheel(f, cell_at(f, 1, 1), -3, 0, false);
+    EXPECT_F32_EQ(state(f)->scroll_x, 0.f);
+}
+
+TEST_F(ui_data_grid, wide_columns_scroll_header_and_body_together, grid_fx) {
+    wide(f);
+    ASSERT_TRUE(state(f)->hscroll);
+    de_vec4 b = ui_rect(&f->base, state(f)->body), bar = ui_rect(&f->base, state(f)->hbar);
+    EXPECT_NEAR(bar.w, 10.f, .5f);
+    EXPECT_NEAR(bar.y, b.y + b.w, .5f);
+    const DeUiNode *r = de_entity_get_const(f->base.world, first_row(f), f->base.ui->ids.node);
+    EXPECT_TRUE(r->clip);
+    expect_aligned(f, 0, b.x);
+    /* A horizontal wheel delta. */
+    de_vec2 at = {b.x + 100, b.y + 50};
+    wheel(f, at, -2, 0, false);
+    EXPECT_F32_EQ(state(f)->scroll_x, 80.f);
+    expect_aligned(f, 0, b.x - 80);
+    expect_aligned(f, 3, b.x - 80 + 360);
+    /* Shift turns the vertical wheel sideways; the body does not scroll down. */
+    wheel(f, at, 0, -1, true);
+    EXPECT_F32_EQ(state(f)->scroll_x, 120.f);
+    EXPECT_F32_EQ(body_y(f), 0.f);
+    expect_aligned(f, 1, b.x);
+    /* Over the header too, and clamped at the end. */
+    de_vec4 h = ui_rect(&f->base, state(f)->header);
+    wheel(f, (de_vec2){h.x + 50, h.y + 5}, -100, 0, false);
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX);
+    expect_aligned(f, 7, b.x + 390 - 120);
+    /* A plain wheel still scrolls the rows. */
+    wheel(f, at, 0, -1, false);
+    EXPECT_TRUE(body_y(f) >= 40.f); /* 40 px plus the wheel's inertia */
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX);
+    /* Hit tests follow the scroll: a click selects the column drawn under the pointer. */
+    de_vec4 c6 = part_rect(f, first_row(f), DE_UI__GRID_CELL, 6);
+    click(f, (de_vec2){c6.x + 10, at.y}, 0);
+    de_ui_data_grid_cell cur;
+    ASSERT_TRUE(de_ui_data_grid_cursor(f->base.ui, f->grid, &cur));
+    EXPECT_EQ(cur.column, 6u);
+    /* Narrow the columns again: the scroll resets and the bar hides. */
+    for (u32 i = 0; i < 8; ++i)
+        grid_edit(f)->column_widths[i] = 40;
+    frame(f);
+    frame(f);
+    EXPECT_FALSE(state(f)->hscroll);
+    EXPECT_F32_EQ(state(f)->scroll_x, 0.f);
+    EXPECT_F32_EQ(ui_rect(&f->base, state(f)->hbar).z, 0.f);
+    r = de_entity_get_const(f->base.world, first_row(f), f->base.ui->ids.node);
+    EXPECT_FALSE(r->clip);
+    expect_aligned(f, 0, b.x);
+}
+
+TEST_F(ui_data_grid, scrollbar_thumb_drags_and_track_pages, grid_fx) {
+    wide(f);
+    de_vec4 bar = ui_rect(&f->base, state(f)->hbar);
+    f32 track = bar.z - 10, size = track * 390.f / 960.f, travel = track - size;
+    /* The track right of the thumb pages one view. */
+    click(f, (de_vec2){bar.x + track - 4, bar.y + 5}, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, 390.f);
+    click(f, (de_vec2){bar.x + 4, bar.y + 5}, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, 0.f);
+    /* Dragging the thumb by half its travel scrolls half way. */
+    de_vec2 p = {bar.x + size * .5f, bar.y + 5}, q = {p.x + travel * .5f, p.y};
+    input_test_mouse_move(f->input, p.x, p.y, 0, 0);
+    mouse_button(f, true, p);
+    frame(f);
+    input_test_mouse_move(f->input, q.x, q.y, q.x - p.x, 0);
+    frame(f);
+    mouse_button(f, false, q);
+    frame(f);
+    EXPECT_NEAR(state(f)->scroll_x, WIDE_MAX * .5f, 1.f);
+    /* The draw list has a thumb quad where the thumb is. */
+    f32 pos = state(f)->scroll_x / WIDE_MAX * travel;
+    const struct de_ui_render *r = f->base.ui->render;
+    bool thumb = false;
+    for (u32 i = 0; i < r->build.count; ++i) {
+        de_vec4 g = r->build.commands[i].gpu.rect;
+        if (fabsf(g.y - bar.y) < .5f && fabsf(g.x - (bar.x + pos)) < 1 && fabsf(g.z - size) < 1)
+            thumb = true;
+    }
+    EXPECT_TRUE(thumb);
+    EXPECT_EQ(de_ui_data_grid_selected_row_count(f->base.ui, f->grid), 0u);
+}
+
+TEST_F(ui_data_grid, keyboard_cursor_scrolls_its_column_into_view, grid_fx) {
+    wide(f);
+    click(f, cell_at(f, 0, 0), 0);
+    for (u32 i = 0; i < 3; ++i)
+        key(f, DE_KEY_RIGHT, 0);
+    /* Column 3 ends at 480: it scrolls just far enough to show it. */
+    EXPECT_F32_EQ(state(f)->scroll_x, 480.f - 390.f);
+    key(f, DE_KEY_END, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX);
+    key(f, DE_KEY_LEFT, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX); /* column 6 is already in view */
+    key(f, DE_KEY_HOME, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, 0.f);
+}
+
+TEST_F(ui_data_grid, touch_drag_pans_both_axes, grid_fx) {
+    wide(f);
+    de_vec4 b = ui_rect(&f->base, state(f)->body);
+    de_vec2 p = {b.x + 300, b.y + 200}, q = {p.x - 150, p.y - 56};
+    EXPECT_TRUE(inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_DOWN, p));
+    EXPECT_TRUE(inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_MOVE, q));
+    inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_UP, q);
+    ui_frame(&f->base);
+    ui_frame(&f->base);
+    EXPECT_F32_EQ(state(f)->scroll_x, 150.f);
+    EXPECT_F32_EQ(body_y(f), 56.f);
+    EXPECT_EQ(de_ui_data_grid_selected_row_count(f->base.ui, f->grid), 0u);
+    expect_aligned(f, 0, b.x - 150);
+}
+
+/* Under RTL the first column is at the right; a larger scroll shows columns further left. */
+TEST_F(ui_data_grid, rtl_horizontal_scroll_mirrors, grid_fx) {
+    de_ui_set_direction(f->base.ui, DE_UI_DIRECTION_RTL);
+    wide(f);
+    ASSERT_TRUE(state(f)->hscroll);
+    de_vec4 b = ui_rect(&f->base, state(f)->body), h = ui_rect(&f->base, state(f)->header);
+    de_vec4 c0 = part_rect(f, first_row(f), DE_UI__GRID_CELL, 0);
+    EXPECT_NEAR(c0.x + c0.z, b.x + b.z, .5f);
+    /* A wheel delta to the left (dx > 0) moves the content right. */
+    de_vec2 at = {b.x + 200, b.y + 50};
+    wheel(f, at, 3, 0, false);
+    EXPECT_F32_EQ(state(f)->scroll_x, 120.f);
+    c0 = part_rect(f, first_row(f), DE_UI__GRID_CELL, 0);
+    de_vec4 h0 = part_rect(f, state(f)->header, DE_UI__GRID_HEADER_CELL, 0);
+    EXPECT_NEAR(c0.x + c0.z, b.x + b.z + 120, .5f);
+    EXPECT_NEAR(h0.x + h0.z, h.x + h.z + 120, .5f);
+    /* The thumb sits at the right end at 0 and moves left. */
+    de_vec4 bar = ui_rect(&f->base, state(f)->hbar);
+    f32 track = bar.z - 10, size = track * 390.f / 960.f, travel = track - size;
+    f32 thumb_x = bar.x + bar.z - 120.f / WIDE_MAX * travel - size;
+    const struct de_ui_render *r = f->base.ui->render;
+    bool thumb = false;
+    for (u32 i = 0; i < r->build.count; ++i) {
+        de_vec4 g = r->build.commands[i].gpu.rect;
+        if (fabsf(g.y - bar.y) < .5f && fabsf(g.x - thumb_x) < 1 && fabsf(g.z - size) < 1)
+            thumb = true;
+    }
+    EXPECT_TRUE(thumb);
+    /* Hit test: click column 2 where it is drawn. */
+    de_vec4 c2 = part_rect(f, first_row(f), DE_UI__GRID_CELL, 2);
+    click(f, (de_vec2){c2.x + 10, c2.y + 10}, 0);
+    de_ui_data_grid_cell cur;
+    ASSERT_TRUE(de_ui_data_grid_cursor(f->base.ui, f->grid, &cur));
+    EXPECT_EQ(cur.column, 2u);
+    /* Keyboard: End reveals the last column at the left edge, beside the scrollbar. */
+    key(f, DE_KEY_END, 0);
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX);
+    de_vec4 c7 = part_rect(f, first_row(f), DE_UI__GRID_CELL, 7);
+    EXPECT_NEAR(c7.x, b.x + 10, .5f);
+    /* A touch drag to the left shows the start again. */
+    de_vec2 p = {b.x + 200, b.y + 200}, q = {p.x - 400, p.y};
+    inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_DOWN, p);
+    inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_MOVE, q);
+    inject(f, DE_UI_POINTER_TOUCH, DE_UI_POINTER_UP, q);
+    ui_frame(&f->base);
+    EXPECT_F32_EQ(state(f)->scroll_x, WIDE_MAX - 400);
 }

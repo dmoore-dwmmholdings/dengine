@@ -19,7 +19,7 @@
 #define DOUBLE_PRESS .45f
 #define PAN_SLOP 8.f
 #define NONE 0xFFFFFFFFu
-enum { ZONE_NONE, ZONE_HEADER, ZONE_BODY };
+enum { ZONE_NONE, ZONE_HEADER, ZONE_BODY, ZONE_HBAR };
 enum { COMMIT_SUBMIT, COMMIT_BLUR, COMMIT_AWAY };
 
 /* ---------- Access ---------- */
@@ -306,6 +306,134 @@ static bool columns_op(de_ui *ui, de_entity e, u64 lo, u64 hi, de_ui_grid_select
     return differs;
 }
 
+/* ---------- Horizontal scroll (DENG-963) ----------
+ * When the columns are wider than the body, the grid owns a horizontal offset. The header and every
+ * row shift their cells by a negative start padding, so the header and the body move together, and
+ * rows clip their cells. Under RTL the layout mirrors that padding with the row, so a larger offset
+ * shows columns further left. A grid whose columns fit keeps the layout it had before. */
+static f32 columns_px(const de_ui_grid_state *s, u32 n, f32 scale) {
+    f32 w = 0;
+    for (u32 i = 0; i < n; ++i)
+        w += s->widths[i];
+    return w * scale;
+}
+/* The width the cells show in: the body without its vertical scrollbar. */
+static f32 view_px(de_ui *ui, const de_ui_grid_state *s) {
+    return fmaxf(0, rect_of(ui, s->body).z - GUTTER * ui->scale);
+}
+static f32 max_scroll_x(de_ui *ui, de_entity e) {
+    const de_ui_grid_state *s = state_const(ui, e);
+    const DeUiDataGrid *g = grid_of(ui, e);
+    if (!s || !g || !(ui->scale > 0) || !(rect_of(ui, s->body).z > 0))
+        return 0;
+    f32 over = columns_px(s, column_count(g), ui->scale) - view_px(ui, s);
+    return over > .5f ? over : 0;
+}
+static void set_scroll_x(de_ui *ui, de_entity e, f32 x) {
+    f32 max = max_scroll_x(ui, e);
+    x = isfinite(x) ? fmaxf(0, fminf(x, max)) : 0;
+    const de_ui_grid_state *s = state_const(ui, e);
+    if (s && s->scroll_x != x)
+        state_of(ui, e)->scroll_x = x;
+}
+static f32 dir_sign(de_ui *ui, de_entity e) {
+    return de_ui_node_is_mirrored(ui, e) ? -1.f : 1.f;
+}
+/* Start padding `shift` (reference pixels, 0 = none) and clip on a header or row node. */
+static void shift_node(de_ui *ui, de_entity c, f32 shift, bool clip, bool set_clip) {
+    const DeUiNode *n = de_entity_get_const(ui->world, c, ui->ids.node);
+    if (!n)
+        return;
+    const de_ui_len pad = n->padding[3];
+    bool same = shift != 0 ? pad.unit == DE_UI_PX && pad.value == shift
+                           : pad.unit == DE_UI_AUTO || (pad.unit == DE_UI_PX && pad.value == 0);
+    if (same && (!set_clip || n->clip == clip))
+        return;
+    DeUiNode *w = de_entity_get(ui->world, c, ui->ids.node);
+    if (!same)
+        w->padding[3] = shift != 0 ? (de_ui_len){DE_UI_PX, shift} : (de_ui_len){DE_UI_AUTO, 0};
+    if (set_clip)
+        w->clip = clip;
+}
+static void apply_hscroll(de_ui *ui, de_entity e) {
+    de_ui_advanced *a = ui->advanced;
+    f32 max = max_scroll_x(ui, e);
+    const bool active = max > 0;
+    const de_ui_grid_state *s = state_const(ui, e);
+    if (!active && !s->hscroll)
+        return; /* never overflowed, or already reset */
+    set_scroll_x(ui, e, s->scroll_x);
+    s = state_const(ui, e);
+    if (active && !de_entity_alive(ui->world, s->hbar)) {
+        de_entity bar = de_ui__advanced_node(ui, e, 0, GUTTER);
+        if (bar.bits) {
+            ((DeUiNode *)de_entity_get(ui->world, bar, ui->ids.node))->width =
+                (de_ui_len){DE_UI_PERCENT, 100};
+            de_ui_grid_part *p = de_entity_add(ui->world, bar, a->grid_part);
+            if (p)
+                *p = (de_ui_grid_part){.owner = e, .kind = DE_UI__GRID_HBAR};
+            state_of(ui, e)->hbar = bar;
+        }
+        s = state_const(ui, e);
+    }
+    const de_entity header = s->header, body = s->body, hbar = s->hbar;
+    const f32 shift = active && ui->scale > 0 ? -s->scroll_x / ui->scale : 0;
+    shift_node(ui, header, shift, true, false);
+    for (de_entity c = de_entity_children_first(ui->world, body); c.bits;
+         c = de_entity_children_next(ui->world, c))
+        if (de_entity_has(ui->world, c, a->grid_row))
+            shift_node(ui, c, shift, active, true);
+    const DeUiNode *bn = de_entity_get_const(ui->world, hbar, ui->ids.node);
+    const de_ui_display display = active ? DE_UI_FLEX : DE_UI_NONE;
+    if (bn && bn->display != display)
+        ((DeUiNode *)de_entity_get(ui->world, hbar, ui->ids.node))->display = display;
+    de_ui_grid_state *w = state_of(ui, e);
+    w->hscroll = active;
+    if (!active)
+        w->scroll_x = 0;
+}
+/* The scrollbar thumb, and how far it can travel. The track leaves the corner under the vertical
+ * scrollbar: on the right, or on the left under RTL. */
+static de_vec4 hbar_thumb(de_ui *ui, de_entity e, f32 *travel) {
+    const de_ui_grid_state *s = state_const(ui, e);
+    const DeUiDataGrid *g = grid_of(ui, e);
+    de_vec4 r = rect_of(ui, s->hbar);
+    f32 gutter = GUTTER * ui->scale, track = fmaxf(0, r.z - gutter), view = view_px(ui, s),
+        content = columns_px(s, column_count(g), ui->scale), max = max_scroll_x(ui, e);
+    f32 size = fminf(track, fmaxf(16 * ui->scale, track * view / fmaxf(1, fmaxf(view, content))));
+    f32 pos = max > 0 ? fminf(1, s->scroll_x / max) * (track - size) : 0;
+    if (travel)
+        *travel = track - size;
+    f32 x = de_ui_node_is_mirrored(ui, e) ? r.x + r.z - pos - size : r.x + pos;
+    return (de_vec4){x, r.y, size, r.w};
+}
+/* Bring `column` fully into view; a column wider than the view shows its start. */
+static void reveal_column(de_ui *ui, de_entity e, u32 column) {
+    const de_ui_grid_state *s = state_const(ui, e);
+    const DeUiDataGrid *g = grid_of(ui, e);
+    if (!s || !g || column >= column_count(g) || !(max_scroll_x(ui, e) > 0))
+        return;
+    f32 left = columns_px(s, column, ui->scale), w = s->widths[column] * ui->scale,
+        view = view_px(ui, s), x = s->scroll_x;
+    if (left < x)
+        x = left;
+    else if (left + w > x + view)
+        x = fminf(left, left + w - view);
+    set_scroll_x(ui, e, x);
+}
+/* Wheel and trackpad: a horizontal delta, or a vertical one with Shift held, over the grid. */
+static void hscroll_wheel(de_ui *ui, de_entity e) {
+    de_input *in = ui->desc.input;
+    if (!(max_scroll_x(ui, e) > 0) || !inside(rect_of(ui, e), ui->widgets->pointer.position))
+        return;
+    de_vec2 wheel = de_mouse_wheel(in);
+    bool shift, ctrl;
+    modifiers(ui, &shift, &ctrl);
+    f32 dx = wheel.x != 0 ? wheel.x : shift ? wheel.y : 0;
+    if (dx != 0)
+        set_scroll_x(ui, e, state_const(ui, e)->scroll_x - dx * dir_sign(ui, e) * 40 * ui->scale);
+}
+
 /* ---------- Cursor and scrolling ---------- */
 static void reveal(de_ui *ui, de_entity e, u32 row) {
     const de_ui_grid_state *s = state_const(ui, e);
@@ -337,6 +465,7 @@ static bool move_cursor(de_ui *ui, de_entity e, u32 row, u32 column) {
     s->cursor_row = row;
     s->cursor_column = column;
     reveal(ui, e, row);
+    reveal_column(ui, e, column);
     return changed;
 }
 
@@ -506,6 +635,13 @@ static void build(de_ui *ui, de_entity e, const DeUiDataGrid *g) {
         de_entity_despawn_recursive(ui->world, old_header);
     if (old_body.bits && de_entity_alive(ui->world, old_body))
         de_entity_despawn_recursive(ui->world, old_body);
+    /* The scrollbar stays after the body: it is spawned again on the next overflow. */
+    if (s->hbar.bits && de_entity_alive(ui->world, s->hbar))
+        de_entity_despawn_recursive(ui->world, s->hbar);
+    s = state_of(ui, e);
+    s->hbar = (de_entity){0};
+    s->hscroll = false;
+    s->scroll_x = 0;
     de_entity header = de_ui__advanced_node(ui, e, 0, header_height(g));
     if (!header.bits)
         return;
@@ -812,7 +948,9 @@ void de_ui__grid_prepare(de_ui *ui, de_entity e) {
         else
             ++autos;
     }
-    f32 avail = ui->scale > 0 ? rect_of(ui, e).z / ui->scale - GUTTER : 0;
+    /* DENG-963: auto columns share the body width (the grid's content box) once it is laid out. */
+    f32 inner = rect_of(ui, body).z > 0 ? rect_of(ui, body).z : rect_of(ui, e).z;
+    f32 avail = ui->scale > 0 ? inner / ui->scale - GUTTER : 0;
     f32 share = autos ? fmaxf(MIN_AUTO_WIDTH, (avail - fixed) / (f32)autos) : 0;
     for (u32 i = 0; i < n; ++i)
         if (!(isfinite(g.column_widths[i]) && g.column_widths[i] > 0))
@@ -894,6 +1032,7 @@ void de_ui__grid_prepare(de_ui *ui, de_entity e) {
             if (de_entity_has(ui->world, c, a->grid_row))
                 apply_widths(ui, c);
     }
+    apply_hscroll(ui, e);
     /* The editor lost its input: Escape cancels; anything else (a blur) commits. */
     s = state_const(ui, e);
     if (s->edit_live) {
@@ -981,16 +1120,20 @@ static u32 locate(de_ui *ui, de_entity e, de_vec2 at, u32 *row, u32 *column, f32
     u32 n = column_count(g);
     *row = *column = NONE;
     de_vec4 h = rect_of(ui, s->header), b = rect_of(ui, s->body);
+    /* DENG-963: columns start scroll_x before the logical start edge. */
+    f32 sx = s->hscroll ? s->scroll_x : 0;
     if (inside(h, at)) {
-        *column = column_at(s, n, h.x, logical_x(ui, e, h, at.x), ui->scale, right);
+        *column = column_at(s, n, h.x - sx, logical_x(ui, e, h, at.x), ui->scale, right);
         return ZONE_HEADER;
     }
     f32 bx = logical_x(ui, e, b, at.x);
     if (inside(b, at) && bx < b.x + b.z - GUTTER * ui->scale) {
         *row = row_at(ui, e, at.y, false);
-        *column = column_at(s, n, b.x, bx, ui->scale, right);
+        *column = column_at(s, n, b.x - sx, bx, ui->scale, right);
         return ZONE_BODY;
     }
+    if (s->hscroll && inside(rect_of(ui, s->hbar), at))
+        return ZONE_HBAR;
     return ZONE_NONE;
 }
 /* A press or tap on (row, column): cursor, then the row selection the modifiers ask for. */
@@ -1090,9 +1233,22 @@ bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 at, de_ui_drag_phase phase
         s->press_column = column;
         s->press_at = at;
         s->press_offset = scroll_y(ui, s->body);
-        s->panned = s->press_double = false;
+        s->press_scroll_x = s->scroll_x;
+        s->panned = s->press_double = s->press_thumb = false;
         s->press_touch =
             ui->widgets->pointer.external && ui->widgets->pointer.last.kind == DE_UI_POINTER_TOUCH;
+        if (zone == ZONE_HBAR) {
+            /* The thumb drags; the track pages one view toward the press. */
+            de_vec4 thumb = hbar_thumb(ui, e, NULL);
+            if (at.x >= thumb.x && at.x < thumb.x + thumb.z)
+                s->press_thumb = true;
+            else {
+                bool after = (at.x >= thumb.x + thumb.z) == (dir_sign(ui, e) > 0);
+                f32 page = view_px(ui, s);
+                set_scroll_x(ui, e, s->scroll_x + (after ? page : -page));
+            }
+            return true;
+        }
         if (zone != ZONE_BODY || row == NONE)
             return true;
         /* In touch select mode (touch_toggle) taps only toggle: no double-tap edit. */
@@ -1121,6 +1277,13 @@ bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 at, de_ui_drag_phase phase
     }
     const de_ui_grid_state *s = state_const(ui, e);
     if (phase == DE_UI__DRAG_MOVE) {
+        if (s->press_zone == ZONE_HBAR && s->press_thumb) {
+            f32 travel = 0;
+            (void)hbar_thumb(ui, e, &travel);
+            f32 moved = (at.x - s->press_at.x) * dir_sign(ui, e);
+            set_scroll_x(ui, e, s->press_scroll_x + moved * max_scroll_x(ui, e) / fmaxf(1, travel));
+            return true;
+        }
         if (s->press_zone != ZONE_BODY || s->press_row == NONE)
             return true;
         if (s->press_touch) {
@@ -1133,6 +1296,8 @@ bool de_ui__grid_drag(de_ui *ui, de_entity e, de_vec2 at, de_ui_drag_phase phase
                 const DeUiScroll *v = de_entity_get_const(ui->world, body, a->scroll);
                 if (v)
                     de_ui_scroll_offset(ui, body, (de_vec2){v->offset.x, s->press_offset - dy});
+                /* DENG-963: the content follows the finger sideways too. */
+                set_scroll_x(ui, e, state_const(ui, e)->press_scroll_x - dx * dir_sign(ui, e));
             }
         } else
             drag_rows(ui, e, at.y);
@@ -1186,7 +1351,10 @@ static u32 page_row(const de_ui *ui, const de_ui_grid_state *s, const DeUiDataGr
 void de_ui__grid_frame(de_ui *ui, de_entity e) {
     de_ui_advanced *a = ui->advanced;
     de_input *in = ui->desc.input;
-    if (!in || !live(ui, e) || !de_ui__widget_enabled(ui, e) || de_ui_focused(ui).bits != e.bits)
+    if (!in || !live(ui, e) || !de_ui__widget_enabled(ui, e))
+        return;
+    hscroll_wheel(ui, e); /* DENG-963: the wheel needs the pointer over the grid, not focus */
+    if (de_ui_focused(ui).bits != e.bits)
         return;
     const de_ui_grid_state *s = state_const(ui, e);
     if (s->edit_live || s->edit_pending)
@@ -1372,6 +1540,15 @@ void de_ui__grid_draw(de_ui *ui, de_entity e, de_vec4 r, de_ui_draw_emitter *em)
             de_ui__emit_rect(em, r, none, error, 1.5f * sc, 0);
         if (focused && row->row == s->cursor_row && part->column == s->cursor_column)
             de_ui__emit_rect(em, r, none, cursor, 1.5f * sc, 0);
+        break;
+    }
+    case DE_UI__GRID_HBAR: {
+        if (!s->hscroll)
+            break;
+        de_vec4 track, thumb;
+        de_ui__scroll_colors(ui, &track, &thumb);
+        de_ui__emit_rect(em, r, track, none, 0, 0);
+        de_ui__emit_rect(em, hbar_thumb(ui, owner, NULL), thumb, none, 0, 3 * sc);
         break;
     }
     case DE_UI__GRID_EDITOR: {

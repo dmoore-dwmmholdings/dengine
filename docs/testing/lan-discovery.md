@@ -1,8 +1,10 @@
 # LAN discovery: the two-device check
 
 DENG-1088 (Disegno DBE-R16). LAN discovery is `include/dengine/de_session_lan.h`, built on the
-DNS-SD layer `include/dengine/de_mdns.h`. The unit tests (`ctest -R session_lan`) and the fuzz
-seeds (`ctest -R fuzz_session_lan_parse`) use an in-process fake and never send multicast. This
+DNS-SD layer `include/dengine/de_mdns.h`. The joining side (codecs, browser, join) is the library
+`de_session_client`, which iOS builds too; the host is in `de_backend` (DENG-1439). The unit
+tests (`ctest -R session_lan`; `session_lan_client` is the part that also runs on the iOS
+simulator) and the fuzz seeds (`ctest -R fuzz_session_lan_parse`) use an in-process fake and never send multicast. This
 page is the check on a real network, which only the owner runs.
 
 ## What it proves

@@ -78,6 +78,12 @@ if(TARGET de_ui)
  target_include_directories(test_ui_binding PRIVATE "${DE_ROOT_DIR}/src")
 endif()
 
+# DENG-1398 record hash tombstone cleanup.
+if(TARGET de_ui)
+ de_add_test(NAME ui_record_hash SOURCES test_record_hash.c LIBS de_ui de_platform de_ecs de_reflect de_test_support de_tp_tomlc17 LABELS unit ui)
+ target_include_directories(test_ui_record_hash PRIVATE "${DE_ROOT_DIR}/src")
+endif()
+
 if(TARGET test_ui_focus)
  target_sources(test_ui_focus PRIVATE test_terminal.c "${DE_ROOT_DIR}/examples/terminal_demo/session.c")
  if(WIN32)

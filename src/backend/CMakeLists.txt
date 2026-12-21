@@ -83,7 +83,8 @@
 # for LAN and online clients. It needs the net module (OPTIONAL_DEPS net, `#if DE_HAS_NET`);
 # without it the create functions return DE_ERR_UNSUPPORTED.
 #
-# LAN discovery (DENG-1088, DBE-R16): session_lan.c advertises a LAN session host over DNS-SD
+# LAN discovery (DENG-1088, DBE-R16): session_lan.c (the host; the browser and join are in
+# session_lan_client.c, module session_client) advertises a LAN session host over DNS-SD
 # (de_mdns.h, platform module), browses for hosts, and hands a joining device its join ticket and
 # connect token over a direct encrypted connection, in the DENG-1097 ticket reply format, so
 # de_session_udp_client_create_from_ticket() joins (include/dengine/de_session_lan.h). The TXT
@@ -96,7 +97,10 @@
 # The game-side client, JSON parser and game.toml reader are the module backend_client (target
 # de_backend_client, DENG-1364), built from client/. It builds on every platform, iOS included
 # (DE_WITH_BACKEND_CLIENT); this module, the server side, stays off on iOS (DE_WITH_BACKEND).
+# The joining side of sessions (LAN codecs, browser and join; the UDP session client) is the module
+# session_client (target de_session_client, DENG-1439), built from session_client/, also on iOS.
 add_subdirectory(client)
+add_subdirectory(session_client)
 
 set(_de_backend_secret_defs "")
 if(WIN32)
@@ -164,7 +168,8 @@ de_add_module(
         session_worker.c
         session_udp.c
         session_lan.c
-    DEPS core platform task reflect backend_client
+        session_lan_internal.h
+    DEPS core platform task reflect backend_client session_client
     OPTIONAL_DEPS net
     OPTIONAL_OPTION DE_WITH_BACKEND
     LIBS ${_de_backend_libs}
