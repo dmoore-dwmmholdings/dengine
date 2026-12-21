@@ -433,7 +433,7 @@ typedef struct d3d12_device {
     ID3D12InfoQueue1 *info1;
     DWORD info_cookie;  /**< RegisterMessageCallback cookie (info1); 0 = no callback */
     de_mutex info_lock; /**< draining stored messages (without a callback) */
-    de_atomic_u32 debug_errors, debug_warnings;
+    de_atomic_u32 debug_errors;
     de_log_category log;
     d3d12_queue queues[DE_QUEUE_COUNT_];
     d3d12_desc_heap resources; /**< CBV_SRV_UAV, DE__D3D12_RESOURCE_HEAP_SIZE */
@@ -580,24 +580,18 @@ D3D12_CPU_DESCRIPTOR_HANDLE de__d3d12_desc_cpu(const d3d12_desc_heap *h, u32 ind
 
 /* ---------- Test hooks (tests/unit/gpu/d3d12/) ---------- */
 
-/** Debug layer messages of severity ERROR or CORRUPTION (resp. WARNING) seen on a D3D12 device
+/** Debug layer messages of severity ERROR or CORRUPTION seen on a D3D12 device
  * since it was created; 0 for other devices or without the debug layer. Drains stored messages
  * first. */
 u32 de__d3d12_debug_error_count(de_gpu_device *d);
-u32 de__d3d12_debug_warning_count(de_gpu_device *d);
 /** True when `d` is a D3D12 device whose debug layer is on. */
 bool de__d3d12_debug_layer_active(de_gpu_device *d);
-/** The device's ID3D12Device (borrowed), or NULL for other devices. */
-ID3D12Device *de__d3d12_native_device(de_gpu_device *d);
-/** The resource of a buffer / texture of a D3D12 device (borrowed), or NULL. */
-ID3D12Resource *de__d3d12_buffer_resource(de_gpu_device *d, de_gpu_buffer b);
 /** GPU virtual address of a buffer of a D3D12 device (its sub-allocation offset added), or 0. */
 D3D12_GPU_VIRTUAL_ADDRESS de__d3d12_buffer_address(de_gpu_device *d, de_gpu_buffer b);
 /** DENG-417: true when buffer `b` is a range of a shared block resource. */
 bool de__d3d12_buffer_pooled(de_gpu_device *d, de_gpu_buffer b);
 /** DENG-417: live buffer ID3D12Resources of the device (own and block resources). */
 u32 de__d3d12_buffer_resource_count(de_gpu_device *d);
-ID3D12Resource *de__d3d12_texture_resource(de_gpu_device *d, de_gpu_texture t);
 /**
  * Copies the bytes of descriptor slot `index` of the resource heap (`sampler_heap` false) or the
  * sampler heap, from the mirror (`visible` false) or the shader-visible heap, into `out` (at most

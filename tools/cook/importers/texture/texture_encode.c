@@ -204,11 +204,6 @@ de_result de_tex_encode_ex(const de_allocator *a, de_gpu_format format, const f3
     return k_encoders[i].fn(rgba, width, height, dst, row_pitch);
 }
 
-de_result de_tex_encode(de_gpu_format format, const f32 *rgba, u32 width, u32 height, u8 *dst,
-                        u32 row_pitch) {
-    return de_tex_encode_ex(de_heap_allocator(), format, rgba, width, height, dst, row_pitch, NULL);
-}
-
 /* ---- DTEX writer ----------------------------------------------------------------------------- */
 
 void de_tex_dtex_free(const de_allocator *a, de_tex_dtex *t) {

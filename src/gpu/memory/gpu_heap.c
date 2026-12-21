@@ -370,12 +370,6 @@ void de__gpu_mem_free(de_gpu_device *d, de__gpu_alloc *a) {
     memset(a, 0, sizeof *a);
 }
 
-void *de__gpu_mem_mapped(const de__gpu_alloc *a) {
-    if (!a || !a->heap || !a->heap->mapped)
-        return NULL;
-    return (u8 *)a->heap->mapped + a->offset;
-}
-
 /* ---------- Statistics ---------- */
 
 de_result de__gpu_mem_class_stats(de_gpu_device *d, u32 cls, de__gpu_mem_stats *out) {

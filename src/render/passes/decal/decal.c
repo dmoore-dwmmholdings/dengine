@@ -164,7 +164,6 @@ struct de__decal {
     de_gpu_sampler sampler; /* trilinear clamp */
     u32 sampler_bindless;
     bool registered;
-    u32 passes;
     decal_view views[DE__VIEW_MAX];
 };
 
@@ -304,15 +303,8 @@ static void decal_stage(de__view_frame *vf, void *user) {
         de_rg_write(proj, p->gb0, DE_ACCESS_SHADER_WRITE);
         de_rg_write(proj, p->gb1, DE_ACCESS_SHADER_WRITE);
     }
-    if (copy == NULL || proj == NULL) {
+    if (copy == NULL || proj == NULL)
         g->oom = true;
-        return;
-    }
-    d->passes += 2u;
-}
-
-u32 de__decal_passes_added(const de__decal *d) {
-    return d != NULL ? d->passes : 0u;
 }
 
 void de__decal_destroy(de_renderer *r, de__decal *d) {

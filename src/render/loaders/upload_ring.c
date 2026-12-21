@@ -664,10 +664,6 @@ de_render_upload_stats de_render_uploader_stats(const de_render_uploader *cu) {
     return st;
 }
 
-de_gpu_fence de_render_uploader_fence(const de_render_uploader *u) {
-    return u != NULL ? u->fence : (de_gpu_fence){0};
-}
-
 void de__uploader_test_hold_fence(de_render_uploader *u, u64 cap) {
     de_mutex_lock(&u->lock);
     u->test_fence_cap = cap;

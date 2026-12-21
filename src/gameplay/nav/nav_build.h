@@ -126,8 +126,6 @@ void de__nav_soup_init(de__nav_soup *s, const de_allocator *a, de_dvec3 origin);
 void de__nav_soup_free(de__nav_soup *s);
 /** Adds a world-space triangle (counter-clockwise seen from outside / above). */
 void de__nav_soup_add_tri(de__nav_soup *s, de_dvec3 a, de_dvec3 b, de_dvec3 c);
-/** Appends another soup's triangles (same origin). */
-void de__nav_soup_append(de__nav_soup *s, const de__nav_soup *src);
 /** Composes poses: world = parent * child. */
 de__nav_pose de__nav_pose_mul(const de__nav_pose *parent, const de__nav_pose *child);
 de__nav_pose de__nav_pose_from(const de_transform *t);

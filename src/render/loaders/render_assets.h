@@ -141,9 +141,6 @@ typedef struct de_render_upload_stats {
 } de_render_upload_stats;
 de_render_upload_stats de_render_uploader_stats(const de_render_uploader *u);
 
-/** The fence the copy lists signal (one value per submitted flush). */
-de_gpu_fence de_render_uploader_fence(const de_render_uploader *u);
-
 /* ---------- Deferred unloads (DENG-422) ----------
  *
  * With pipelined rendering the render thread records frame N while the main thread runs
