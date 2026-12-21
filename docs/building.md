@@ -670,7 +670,7 @@ The options most often set on top of a preset:
 | `DE_BUILD_EXAMPLES` | `ON`, `OFF` in Shipping | Build `examples/`. |
 | `DE_BUILD_SHARED` | `OFF` | Build `dengine` as a shared library. Forced `OFF` in Shipping. |
 | `DE_HEADLESS` | `OFF` | Server build without renderer, GPU, audio or UI. |
-| `DE_WITH_<MOD>` | `ON` (`DE_WITH_STEAM`: `OFF`) | Removable modules: `AUDIO`, `NET`, `PHYSICS`, `UI`, `VFX`, `NAV`, `VIDEO`, `STEAM`. |
+| `DE_WITH_<MOD>` | `ON` | Removable modules: `AUDIO`, `NET`, `PHYSICS`, `UI`, `NAV`. |
 | `DE_GPU_D3D12`, `DE_GPU_VULKAN`, `DE_GPU_METAL` | per platform; `DE_GPU_VULKAN` ON everywhere | RHI backends. Vulkan needs no SDK to build (vendored headers; libvulkan is opened at run time, `DE_VULKAN_LIBRARY` overrides which library). |
 | `DE_WARNINGS_AS_ERRORS` | `ON` | `-Werror` / `/WX`. Keep it on. |
 | `DE_ENABLE_PROFILE` | `ON` | Define `DE_PROFILE=1` (profiler zones) in Release. Debug never defines it, Dev always does, Shipping never does. |

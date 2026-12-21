@@ -891,7 +891,6 @@ typedef struct de__vis_raster_compute_debug {
     u32 capacity_fixed; /**< a fixed triangle capacity (0: grow as needed), still at most
                              r.raster_compute_max_tris */
 } de__vis_raster_compute_debug;
-void de__vis_raster_compute_set_debug(de__vis_shared *s, const de__vis_raster_compute_debug *d);
 /** The `public static const uint` values of vis_expand.slang. */
 const de__vis_layout_const *de__vis_raster_compute_layout_consts(u32 *count);
 

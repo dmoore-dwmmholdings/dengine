@@ -840,7 +840,10 @@ static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
         return;
     }
     const f32 size = font.size_px, spacing = font.letter_spacing;
-    bool same = s->rows_valid && s->rows_count == rows && s->rows_generation == s->generation &&
+    /* DENG-1389: cells measure in the direction they are drawn in. */
+    const bool rtl = de_ui_node_is_rtl(ui, e);
+    bool same = s->rows_valid && s->rows_rtl == rtl && s->rows_count == rows &&
+                s->rows_generation == s->generation &&
                 s->rows_scale == ui->scale && s->rows_min == rh && s->rows_font.id == font.font.id &&
                 s->rows_font_size == size && s->rows_letter_spacing == spacing &&
                 !memcmp(s->rows_widths, s->widths, sizeof s->widths);
@@ -882,7 +885,8 @@ static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
                 de_ui_text_measure_desc d = {.utf8 = {text, len},
                                              .style = &font,
                                              .wrap_width = wrap[c],
-                                             .scale = scale};
+                                             .scale = scale,
+                                             .direction = rtl ? DE_DIR_RTL : DE_DIR_AUTO};
                 if (de_ui_measure_text(ui, &d, NULL, 0, &m) != DE_OK) {
                     de_error_clear();
                     continue;
@@ -901,6 +905,7 @@ static void update_rows(de_ui *ui, de_entity e, const DeUiDataGrid *g, f32 rh) {
         s->rows_font = font.font;
         s->rows_font_size = size;
         s->rows_letter_spacing = spacing;
+        s->rows_rtl = rtl;
         memcpy(s->rows_widths, s->widths, sizeof s->widths);
         s->rows_valid = true;
     }

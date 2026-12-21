@@ -311,10 +311,6 @@ static void decal_stage(de__view_frame *vf, void *user) {
     d->passes += 2u;
 }
 
-u32 de__decal_passes_added(const de__decal *d) {
-    return d != NULL ? d->passes : 0u;
-}
-
 void de__decal_destroy(de_renderer *r, de__decal *d) {
     if (d == NULL)
         return;

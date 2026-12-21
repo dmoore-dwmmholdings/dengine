@@ -16,7 +16,7 @@
  *     authenticates the server to the client and the client to the server.
  *   - Replay window: 256 sequences behind the newest one.
  *   - Constant-time compares (crypto_verify16/32) and crypto_wipe for every secret.
- *   - OS randomness (getentropy, rand_s) for ephemeral keys, token nonces and server secrets.
+ *   - OS randomness (platform/os_random.h) for ephemeral keys, token nonces and server secrets.
  *
  * Nothing here allocates. Nothing here sets the error context on the per-packet paths (a dropped
  * packet is a counter, not an error).
@@ -134,7 +134,7 @@ bool de__net_equal32(const u8 a[32], const u8 b[32]);
 /** Zeroes `bytes` at `p` in a way the compiler cannot remove (crypto_wipe). */
 void de__net_wipe(void *p, size_t bytes);
 
-/** Fills `out` with OS randomness (getentropy / rand_s). DE_ERR_INTERNAL when the OS fails
+/** Fills `out` with OS randomness (de__os_random). DE_ERR_INTERNAL when the OS fails
  * (`out` is zeroed then, never left half random). No allocation. */
 de_result de__net_random(void *out, size_t bytes);
 

@@ -733,14 +733,6 @@ u32 de__d3d12_debug_error_count(de_gpu_device *d) {
     return de_atomic_load_u32(&dd->debug_errors, DE_ATOMIC_RELAXED);
 }
 
-u32 de__d3d12_debug_warning_count(de_gpu_device *d) {
-    d3d12_device *dd = as_d3d12(d);
-    if (!dd)
-        return 0;
-    de__d3d12_drain_messages(dd);
-    return de_atomic_load_u32(&dd->debug_warnings, DE_ATOMIC_RELAXED);
-}
-
 bool de__d3d12_debug_layer_active(de_gpu_device *d) {
     d3d12_device *dd = as_d3d12(d);
     return dd && dd->info;

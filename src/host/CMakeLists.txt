@@ -16,9 +16,9 @@ de_add_module(
         startup_trace.c
         startup_trace.h
     DEPS
-        core platform task reflect ecs asset anim input text sky terrain foliage water decal streaming spline
-        tilemap crash mods save
-    OPTIONAL_DEPS gpu gpu_d3d12 gpu_vulkan gpu_metal render physics audio net ui vfx nav video steam
+        core platform task reflect ecs asset anim input text sky terrain foliage water streaming spline
+        tilemap crash
+    OPTIONAL_DEPS gpu gpu_d3d12 gpu_vulkan gpu_metal render physics audio net ui nav
 )
 
 # DENG-90: game.toml is read with the vendored tomlc17, through core's entry point

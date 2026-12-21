@@ -157,7 +157,7 @@ paths = ["src/text"]
 [[module]]
 name = "world/*"
 band = "gameplay"
-paths = ["src/world/*"]   # vfx, sky, terrain, water, decal, streaming
+paths = ["src/world/*"]   # sky, terrain, water, foliage, streaming
 
 [[module]]
 name = "gameplay"
@@ -168,7 +168,7 @@ headers = ["de_gameplay.h"]   # shared public API of the gameplay/* modules
 [[module]]
 name = "gameplay/*"
 band = "gameplay"
-paths = ["src/gameplay/*"]    # nav, tilemap, video
+paths = ["src/gameplay/*"]    # nav, tilemap
 
 # ---------------------------------------------------------------- host
 
@@ -187,7 +187,7 @@ headers = ["de_services.h"]   # shared public API of the services/* modules
 [[module]]
 name = "services/*"
 band = "host"
-paths = ["src/services/*"]    # steam, crash, mods, save, bind
+paths = ["src/services/*"]    # crash
 
 [[module]]
 name = "backend"
@@ -323,11 +323,6 @@ to = "world/terrain"
 why = "Foliage lands on and scatters over DeTerrain heights and splat weights (DENG-581: the DIDE world.foliage service)."
 
 [[allow]]
-from = "gameplay/video"
-to = "audio"
-why = "Video playback feeds its sound track to the audio mixer (DENG-60: OPTIONAL_DEPS audio)."
-
-[[allow]]
 from = "gameplay/tilemap"
 to = "physics"
 why = "Tilemaps build static DeCollider2D colliders and 2D chain shapes for their solid tiles (DENG-80: OPTIONAL_DEPS physics)."
@@ -351,7 +346,7 @@ why = "The app host owns and ticks the services (SPEC §10)."
 [[allow]]
 from = "host"
 to = "services/*"
-why = "The app host creates the crash, mods, save, steam and bind services (DENG-60: host DEPS crash mods save, OPTIONAL_DEPS steam)."
+why = "The app host creates the crash service (DENG-60: host DEPS crash)."
 
 [[allow]]
 from = "host"

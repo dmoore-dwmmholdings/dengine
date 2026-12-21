@@ -84,7 +84,7 @@ typedef struct de_ui_grid_state {
     f32 rows_scale, rows_min, rows_font_size, rows_letter_spacing;
     f32 rows_widths[DE_UI_GRID_COLUMN_MAX];
     de_font rows_font;
-    bool rows_valid, wrap_applied;
+    bool rows_valid, wrap_applied, rows_rtl;
     f32 widths[DE_UI_GRID_COLUMN_MAX]; /* Reference pixels, as laid out. */
     u32 edit_row, edit_column;
     bool edit_pending, edit_live, edit_error;

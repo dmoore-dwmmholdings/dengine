@@ -229,12 +229,6 @@ de__vis_raster_compute_stats de__vis_view_raster_compute_stats(const de__vis_sha
     return st->views[slot].stats;
 }
 
-void de__vis_raster_compute_set_debug(de__vis_shared *s, const de__vis_raster_compute_debug *d) {
-    rc_state *st = s != NULL ? (rc_state *)s->raster_compute : NULL;
-    if (st != NULL)
-        st->debug = d != NULL ? *d : (de__vis_raster_compute_debug){0};
-}
-
 /* =================================================================================================
  * One view
  * ============================================================================================== */
