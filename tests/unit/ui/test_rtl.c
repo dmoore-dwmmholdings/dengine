@@ -151,6 +151,109 @@ TEST_F(ui_rtl, popup_aligns_to_anchor_end_and_swaps_sides, ui_fx) {
     ui_frame(f);
     expect_rect(ui_rect(f, popup), 140, 10, 60, 20);
 }
+TEST_F(ui_rtl, direction_queries_need_no_layout_pass, ui_fx) {
+    /* DENG-1388: the queries resolve from the DeUiDirection chain and the UI direction now. */
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    de_entity root = ui_node(f, (de_entity){0}), box = ui_node(f, root), leaf = ui_node(f, box);
+    /* Made this frame, before any layout pass. */
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, leaf));
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->ui, leaf));
+    direction(f, box)->no_mirror = true;
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, leaf));
+    EXPECT_FALSE(de_ui_node_is_mirrored(f->ui, leaf));
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->ui, root));
+    *direction(f, box) = (DeUiDirection){.direction = DE_UI_DIRECTION_LTR};
+    EXPECT_FALSE(de_ui_node_is_rtl(f->ui, leaf));
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, root));
+    /* An explicit direction below an opted-out node uses its own no_mirror. */
+    *direction(f, root) = (DeUiDirection){.no_mirror = true};
+    *direction(f, box) = (DeUiDirection){.direction = DE_UI_DIRECTION_RTL};
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->ui, leaf));
+    EXPECT_FALSE(de_ui_node_is_mirrored(f->ui, root));
+    /* Not a UI node, or no entity. */
+    de_entity plain = de_entity_spawn(f->world);
+    EXPECT_FALSE(de_ui_node_is_rtl(f->ui, plain));
+    EXPECT_FALSE(de_ui_node_is_rtl(f->ui, (de_entity){0}));
+    EXPECT_FALSE(de_ui_node_is_mirrored(NULL, leaf));
+}
+TEST_F(ui_rtl, hidden_subtree_reads_the_current_direction, ui_fx) {
+    /* DENG-1388: layout skips a display-none subtree, but its direction still follows. */
+    de_entity root = ui_node(f, (de_entity){0}), hidden = ui_node(f, root),
+              leaf = ui_node(f, hidden);
+    ui_node_edit(f, hidden)->display = DE_UI_NONE;
+    ui_frame(f);
+    EXPECT_FALSE(de_ui_node_is_rtl(f->ui, leaf));
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, leaf));
+    ui_frame(f);
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, leaf));
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->ui, leaf));
+    /* The layout pass resolves hidden records too, so a shown subtree starts in step. */
+    const u32 index = de_ui__find(f->ui, leaf);
+    ASSERT_TRUE(index != DE_UI_NONE_INDEX);
+    EXPECT_TRUE(f->ui->records[index].rtl);
+    EXPECT_TRUE(f->ui->records[index].mirror);
+}
+TEST_F(ui_rtl, place_physical_keeps_the_node_place, ui_fx) {
+    /* DENG-1386: anchors stay physical; the node's content still mirrors. */
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    de_entity root = ui_node(f, (de_entity){0}), tip = ui_node(f, root), mirrored = ui_node(f, root);
+    const DeUiAnchor at = {.offset_min = {20, 0}, .offset_max = {120, 30}};
+    *(DeUiAnchor *)de_entity_add(f->world, tip, f->ui->ids.anchor) = at;
+    *(DeUiAnchor *)de_entity_add(f->world, mirrored, f->ui->ids.anchor) = at;
+    direction(f, tip)->place_physical = true;
+    de_entity a = ui_node(f, tip), b = ui_node(f, tip);
+    ui_node_edit(f, tip)->direction = DE_UI_ROW;
+    ui_node_edit(f, a)->width = (de_ui_len){DE_UI_PX, 30};
+    ui_node_edit(f, b)->width = (de_ui_len){DE_UI_PX, 30};
+    ui_frame(f);
+    expect_rect(ui_rect(f, tip), 20, 0, 100, 30);
+    expect_rect(ui_rect(f, mirrored), 280, 0, 100, 30);
+    expect_rect(ui_rect(f, a), 90, 0, 30, 30); /* the row inside still runs right to left */
+    expect_rect(ui_rect(f, b), 60, 0, 30, 30);
+    EXPECT_TRUE(de_ui_node_is_mirrored(f->ui, tip));
+    /* A flex child keeps its left-to-right slot; its siblings still mirror. */
+    de_entity c[3];
+    de_entity row = row_of_three(f, c);
+    direction(f, c[0])->place_physical = true;
+    ui_frame(f);
+    expect_rect(ui_rect(f, row), 0, 0, 400, 100);
+    expect_rect(ui_rect(f, c[0]), 0, 0, 50, 100);
+    expect_rect(ui_rect(f, c[1]), 300, 0, 50, 100);
+    /* Under LTR the flag changes nothing. */
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_LTR);
+    ui_frame(f);
+    expect_rect(ui_rect(f, tip), 20, 0, 100, 30);
+    expect_rect(ui_rect(f, a), 20, 0, 30, 30);
+    expect_rect(ui_rect(f, c[0]), 0, 0, 50, 100);
+    /* Clearing it mirrors the place again. */
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    direction(f, tip)->place_physical = false;
+    ui_frame(f);
+    expect_rect(ui_rect(f, tip), 280, 0, 100, 30);
+}
+TEST_F(ui_rtl, place_physical_popup_aligns_as_ltr, ui_fx) {
+    /* DENG-1386: the popup keeps the anchor's start edge and its LEFT/RIGHT placement. */
+    de_entity root = ui_node(f, (de_entity){0}), anchor = ui_node(f, root);
+    *(DeUiAnchor *)de_entity_add(f->world, anchor, f->ui->ids.anchor) =
+        (DeUiAnchor){.offset_min = {100, 10}, .offset_max = {200, 30}};
+    de_entity popup = ui_node(f, root);
+    DeUiNode *n = ui_node_edit(f, popup);
+    n->width = (de_ui_len){DE_UI_PX, 60};
+    n->height = (de_ui_len){DE_UI_PX, 20};
+    *(DeUiPopup *)de_entity_add(f->world, popup, f->ui->ids.popup) =
+        (DeUiPopup){.anchor = anchor, .placement = DE_UI_POPUP_BOTTOM};
+    direction(f, popup)->place_physical = true;
+    de_ui_set_direction(f->ui, DE_UI_DIRECTION_RTL);
+    ui_frame(f);
+    expect_rect(ui_rect(f, anchor), 200, 10, 100, 20);
+    expect_rect(ui_rect(f, popup), 200, 30, 60, 20);
+    ((DeUiPopup *)de_entity_get(f->world, popup, f->ui->ids.popup))->placement =
+        DE_UI_POPUP_RIGHT;
+    ui_frame(f);
+    expect_rect(ui_rect(f, popup), 300, 10, 60, 20);
+    EXPECT_TRUE(de_ui_node_is_rtl(f->ui, popup));
+}
 TEST_F(ui_rtl, locale_rule, ui_fx) {
     EXPECT_TRUE(de_ui_locale_is_rtl("ar"));
     EXPECT_TRUE(de_ui_locale_is_rtl("he-IL"));
