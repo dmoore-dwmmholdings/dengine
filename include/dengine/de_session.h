@@ -26,6 +26,11 @@
  *   host -> client
  *     WELCOME u8 type=0x81, u8 protocol, u16 seat, u16 seats, u32 session_id,
  *             u8 commitment[32] (de_session_seed_commitment of the seed, DBE-R19)
+ *             optional seat names (DENG-1396), present only when the host set a name: for each
+ *             seat in order, u8 len (0..DE_SESSION_SEAT_NAME_MAX) and len UTF-8 bytes. A WELCOME
+ *             without it is exactly 42 bytes: old peers send and accept that form, and an old
+ *             client that ignores bytes after the commitment ignores the names too.
+ *     NAMES   u8 type=0x85, the same per-seat name block as WELCOME's (de_session_announce_names)
  *     VIEW    u8 type=0x82, u32 state_version, view bytes (exactly what view() returned)
  *     REJECT  u8 type=0x83, u32 client_seq, u32 reason (de_session_reject), u32 game_reason
  *     END     u8 type=0x84, u32 reason (de_session_end_reason), u16 seats, i32 score[seats],
@@ -91,6 +96,8 @@ struct de_allocator; /* de_memory.h */
 #define DE_SESSION_SEED_BYTES 32u
 /** Wire protocol version sent in WELCOME. 2 added the seed commitment and reveal (DENG-953). */
 #define DE_SESSION_PROTOCOL_VERSION 2u
+/** Longest seat name, in bytes of UTF-8 (the LAN player name limit). */
+#define DE_SESSION_SEAT_NAME_MAX 32u
 /** Size of a seed commitment and of a state hash (SHA-256), in bytes. */
 #define DE_SESSION_HASH_BYTES 32u
 
@@ -466,6 +473,49 @@ DE_API void de_session_close(de_session_host *h, u32 session_id);
  */
 DE_API de_result de_session_issue_ticket(de_session_host *h, u32 session_id, u32 seat,
                                          u8 out[DE_SESSION_TICKET_BYTES]);
+
+/**
+ * Sets the display name of `seat` (DENG-1396). WELCOME (to a seat that joins or reconnects later)
+ * and de_session_announce_names() carry every seat's name, so all devices can show the same ones.
+ * `utf8` must be valid UTF-8 (no overlongs or surrogates), without control characters, and at most
+ * DE_SESSION_SEAT_NAME_MAX bytes. NULL or "" clears the name. A refused name leaves the old one.
+ * The LAN host (de_session_lan.h) calls this with the joining player's name; a name it cannot
+ * accept is dropped and the join still succeeds.
+ *
+ * @return DE_OK, DE_ERR_NOT_FOUND (no such session), DE_ERR_INVALID_ARGUMENT (seat out of range,
+ *         name too long or not valid)
+ */
+DE_API de_result de_session_set_seat_name(de_session_host *h, u32 session_id, u32 seat,
+                                          const char *utf8);
+
+/** Sends a NAMES message with every seat's current name to every connected seat. Call it once all
+ * players have joined (the start of the table), so seats that joined before others see their
+ * names. Only call it when every peer is this version or newer: an older client may not know the
+ * 0x85 message. DE_ERR_NOT_FOUND for an unknown session. */
+DE_API de_result de_session_announce_names(de_session_host *h, u32 session_id);
+
+/** A parsed WELCOME or NAMES message (client side). */
+typedef struct de_session_welcome {
+    u32 protocol;   /**< 0 for a NAMES message */
+    u32 seat;       /**< this client's seat (WELCOME only) */
+    u32 seats;
+    u32 session_id; /**< WELCOME only */
+    u8 commitment[DE_SESSION_HASH_BYTES]; /**< WELCOME only */
+    bool has_names; /**< the message carried a name block */
+    char names[DE_SESSION_SEATS_MAX][DE_SESSION_SEAT_NAME_MAX + 1]; /**< "" = no name */
+} de_session_welcome;
+
+/** Parses a WELCOME (0x81) message. Accepts the old 42-byte form (has_names false). A name block
+ * that is truncated, has a name over DE_SESSION_SEAT_NAME_MAX, invalid UTF-8 or control
+ * characters, or has bytes left over, refuses the whole message (DE_ERR_PARSE). */
+DE_API de_result de_session_welcome_parse(const void *msg, u32 size, de_session_welcome *out);
+
+/** Parses a NAMES (0x85) message into `w`, which must hold a parsed WELCOME (its `seats` must
+ * match the message). On failure `w` is unchanged. */
+DE_API de_result de_session_names_parse(const void *msg, u32 size, de_session_welcome *w);
+
+/** The name of `seat`, or "" when it has none or `seat` is out of range. Never NULL. */
+DE_API const char *de_session_welcome_seat_name(const de_session_welcome *w, u32 seat);
 
 /** A connection opened. Nothing is sent until it joins. */
 DE_API de_result de_session_host_on_connect(de_session_host *h, u64 conn);
