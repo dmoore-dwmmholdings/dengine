@@ -601,6 +601,9 @@ typedef struct gsx {
     bool set_view;
     bool check;  /* verify every table after each frame */
     u32 checked; /* frames verified */
+    bool want_sig;      /* DENG-1413: take the source signature after update(), as the RT tier does */
+    u64 sig;            /* ... of the last frame */
+    u64 sig_ns, sig_calls; /* ... and the CPU time those calls took */
 } gsx;
 
 static void gsx_setup(gsx *f) {
@@ -1051,6 +1054,12 @@ static bool gsx_frame(gsx *f) {
     const u64 n = ++f->frames;
     if (de__gpu_scene_update(f->gs, &f->w.f) != DE_OK)
         return false;
+    if (f->want_sig) {
+        const u64 t0 = de_time_now_ns();
+        f->sig = de__gpu_scene_source_signature(f->gs);
+        f->sig_ns += de_time_now_ns() - t0;
+        f->sig_calls++;
+    }
     if (f->set_view && de__gpu_scene_set_view(f->gs, 0, &f->view) != DE_OK)
         return false;
     de__rg_reset(f->g);
@@ -1969,4 +1978,138 @@ TEST_F(gpu_scene, no_heap_after_warmup, gsx) {
     const de_tracking_stats after = de_tracking_allocator_stats(&f->track);
     EXPECT_EQ(after.alloc_count, before.alloc_count);
     EXPECT_GT(de__gpu_scene_stats_get(f->gs)->total_bytes, 0u);
+}
+
+/* ---------- DENG-1413: de__gpu_scene_source_signature ---------- */
+
+static u64 sig_after_frame(gsx *f) {
+    EXPECT_TRUE(gsx_frame(f));
+    return f->sig;
+}
+
+/* Every kind of scene change that the signature detected before must still change it, and a frame
+ * with no change (or with changes the signature never saw: prev_transform, the camera) must not. */
+TEST_F(gpu_scene, source_signature_detects_changes, gsx) {
+    gsx_open(f, &(open_opts){.backend = DE_GPU_NULL, .instances = 256, .lights = 16});
+    f->check = false;
+    f->want_sig = true;
+    populate(f, 64, 8);
+    u64 base = sig_after_frame(f);
+    EXPECT_NE(base, 0u);
+    for (u32 i = 0; i < 3; ++i)
+        EXPECT_EQ(sig_after_frame(f), base); /* steady */
+
+    /* Pin instance 0 to mesh 1 and material 1 so that the mesh and material cases bite. */
+    frw_begin(&f->w);
+    f->w.f.instances.mesh[0].id = 1;
+    f->w.f.instances.materials[0].id = 1;
+    idirty(&f->w, 0);
+    frw_end(&f->w);
+    u64 s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    /* The camera and prev_transform alone are not in the signature. */
+    f->view.view.m[12] += 1.0f;
+    EXPECT_EQ(sig_after_frame(f), base);
+    frw_begin(&f->w);
+    f->w.f.instances.prev_transform[5].m[0] += 3.0f;
+    idirty(&f->w, 5);
+    frw_end(&f->w);
+    EXPECT_EQ(sig_after_frame(f), base);
+
+    /* Instance: transform, then every other packed field. */
+    frw_begin(&f->w);
+    f->w.f.instances.transform[3].m[4] += 0.5f;
+    idirty(&f->w, 3);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    f->w.f.instances.layer_mask[4] ^= 1u;
+    idirty(&f->w, 4);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    f->w.f.instances.flags[6] ^= DE__RW_INST_CAST_SHADOWS;
+    idirty(&f->w, 6);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    /* Mesh table entry and material table entry (assets reload in place). */
+    g_meshes[0].bindless[DE_RENDER_MESH_VERTICES] += 1000u;
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+    g_mats[0].standard.roughness += 0.25f;
+    frw_begin(&f->w);
+    idirty(&f->w, 0);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    /* Light edit, add, remove; instance add, remove. */
+    frw_begin(&f->w);
+    f->w.f.lights.light[2].intensity += 1.0f;
+    ldirty(&f->w, 2);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    const u32 added_light = frw_add_light(&f->w);
+    frw_end(&f->w);
+    ASSERT_NE(added_light, DE__RW_NONE);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    frw_remove_light(&f->w, added_light);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    const u32 added = frw_add_inst(&f->w);
+    frw_end(&f->w);
+    ASSERT_NE(added, DE__RW_NONE);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+
+    frw_begin(&f->w);
+    frw_remove_inst(&f->w, added);
+    frw_end(&f->w);
+    s = sig_after_frame(f);
+    EXPECT_NE(s, base);
+    base = s;
+    EXPECT_EQ(sig_after_frame(f), base);
+}
+
+/* The CPU time of one signature call over a scene of many instances (DENG-1413): steady frames,
+ * as the RT tier and the path tracer take it every frame (mid-frame: after update()). */
+TEST_F(gpu_scene, source_signature_bench, gsx) {
+    gsx_open(f, &(open_opts){.backend = DE_GPU_NULL, .instances = 5000, .lights = 128});
+    f->check = false;
+    f->want_sig = true;
+    populate(f, 5000, 100);
+    ASSERT_TRUE(gsx_frame(f));
+    for (u32 i = 0; i < 10; ++i)
+        static_frame(f);
+    f->sig_ns = f->sig_calls = 0;
+    for (u32 i = 0; i < 200; ++i)
+        static_frame(f);
+    printf("source_signature: 5000 instances, 100 lights: %.4f ms per call\n",
+           (f64)f->sig_ns / (f64)f->sig_calls * 1e-6);
 }
