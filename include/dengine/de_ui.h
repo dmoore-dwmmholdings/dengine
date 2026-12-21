@@ -780,8 +780,9 @@ DE_API bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker);
  *   and Ctrl or Cmd toggles the row (Ctrl+Shift adds the range). A mouse or pen drag selects the
  *   range from the press row. A second press on the same cell within 0.45 s starts editing
  *   when it is released.
- * - Touch: a drag scrolls the body; a tap selects like a press. With touch_toggle (a "select"
- *   mode on a tablet) a tap toggles the row instead, and a double tap does not edit.
+ * - Touch: a drag scrolls the body (and, in a wide grid, the columns); a tap selects like a
+ *   press. With touch_toggle (a "select" mode on a tablet) a tap toggles the row instead, and a
+ *   double tap does not edit.
  * - Header click: a DE_UI_GRID_COLUMN_SORTABLE column sends DE_UI_EV_SORT. With
  *   DE_UI_GRID_SELECT_COLUMNS the click selects the column (Shift: range, Ctrl or Cmd: toggle);
  *   a sortable column then sorts only from the right 24 px of its header cell.
@@ -792,6 +793,14 @@ DE_API bool de_ui_color_picker_sampling(const de_ui *ui, de_entity picker);
  * not auto-repeat. In the editor, Return commits and Escape cancels. Moving focus away, opening
  * another editor, or scrolling the edited row out of view also commits; a value the source
  * rejects then is discarded.
+ *
+ * Horizontal scroll (DENG-963). When the columns are wider than the body, the header and the
+ * rows scroll sideways together and a 10 px scrollbar appears under the body. A horizontal
+ * wheel or trackpad swipe, or Shift with a vertical wheel, scrolls the columns while the pointer
+ * is over the grid. Drag the thumb, or press the track to page by one view. Moving the cursor
+ * (keys or de_ui_data_grid_set_cursor()) scrolls its column into view. In an RTL grid the first
+ * column is at the right and the scroll mirrors. When the columns fit, there is no scrollbar and
+ * the grid is unchanged.
  *
  * Selection is row ranges (at most DE_UI_GRID_RANGE_MAX disjoint ranges) or a column set; the
  * two are exclusive. The grid sends DE_UI_EV_SELECT when user input or a select call changes

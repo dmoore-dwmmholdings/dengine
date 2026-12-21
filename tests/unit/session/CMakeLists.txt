@@ -2,7 +2,18 @@
 # DENG-942, DENG-953, Disegno DBE-R16 to DBE-R21). CTest names are session.<test>.
 # The sample plug-in count21_plugin.c is built three ways: linked into the test (the device form),
 # as a loadable module (the server form) and as a module with a wrong ABI major version.
-# Skipped with the backend module (DE_WITH_BACKEND=OFF).
+# Skipped with the backend module (DE_WITH_BACKEND=OFF), except session_lan_client.
+#
+# DENG-1439: the joining side of LAN sessions (codecs, browser, join checks) against module
+# session_client alone, so it also builds and runs on the iOS simulator, where de_backend is off.
+# No host: the fake DNS-SD of fake_mdns.c and one join to a closed loopback port.
+if(TARGET de_session_client)
+    de_add_test(NAME session_lan_client
+        SOURCES test_session_lan_client.c fake_mdns.c
+        LIBS de_session_client
+        TIMEOUT 60)
+endif()
+
 if(TARGET de_backend)
     foreach(_c21 count21_plugin count21_bad_plugin)
         add_library(${_c21} MODULE count21_plugin.c)

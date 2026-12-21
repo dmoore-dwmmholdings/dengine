@@ -575,6 +575,13 @@ tiers = ["base"]
 threshold_mean = 0.001
 threshold_p99 = 0.015
 
+[scene.ui_data_grid_hscroll]
+description = "DENG-963: wide data grid scrolled sideways with its header, LTR and RTL"
+size = [1280,720]
+tiers = ["base"]
+threshold_mean = 0.001
+threshold_p99 = 0.015
+
 [scene.ui_color_picker]
 description = "Colour picker HSV area and hue strip as GPU gradient quads, plus DeUiGradient fills (DENG-960)"
 size = [1280,720]
