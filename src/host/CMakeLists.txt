@@ -220,6 +220,8 @@ target_sources(de_host PRIVATE splash.c splash.h)
 if(DE_HAS_RENDER)
     target_link_libraries(de_host PRIVATE de_tp_stb)
     set_property(TARGET de_host APPEND PROPERTY DE_MODULE_LIBS de_tp_stb)
+    de_embed_file(de_host STATIC INPUT "${CMAKE_CURRENT_SOURCE_DIR}/branding/brand-atlas.png"
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/splash_atlas.h" SYMBOL de__splash_atlas_png)
 endif()
 
 # DENG-709: read-only cooked skeleton sampling; no renderer or preview world required.

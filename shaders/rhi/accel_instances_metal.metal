@@ -1,5 +1,5 @@
 // DENG-43: public 60-byte row-major instances -> Metal 72-byte indirect descriptors.
-// Embedded by src/gpu/metal/embed_accel.cmake. Runtime Metal compilation is the same bootstrap
+// Embedded by cmake/DeEmbed.cmake. Runtime Metal compilation is the same bootstrap
 // policy as the ICB encoder: no optional Slang installation is needed by the native backend.
 #include <metal_stdlib>
 using namespace metal;

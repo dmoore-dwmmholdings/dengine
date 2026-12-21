@@ -4,7 +4,7 @@
 #if DE_HAS_RENDER
 #include <dengine/de_gpu.h>
 #include "render/shaders/engine_shaders.h"
-#include "host/branding/splash_atlas.h"
+#include "splash_atlas.h" /* brand-atlas.png, embedded by de_embed_file */
 #include <stb_image.h>
 #endif
 
